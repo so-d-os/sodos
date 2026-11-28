@@ -1247,6 +1247,41 @@ void* umalloc_owned(uint32_t nbytes, uint32_t owner) { return arena_alloc(&high,
 /* Do fim do ultimo bloco livre que cabe: caches do kernel que ficam (buffers
  * de soquete, cache de pastas do FAT) nao picam o comeco da arena, onde os
  * programas pedem blocos grandes e contiguos (o JIT do Firefox reserva 2 GB). */
+/* O bloco livre mais baixo que comeca em min ou acima (pilhas de threads:
+ * acima da pilha principal do programa, ver kthread.c). 0 se nao houver. */
+void* umalloc_above_owned(uint32_t nbytes, uint32_t min, uint32_t owner) {
+  struct arena* a = &high;
+  struct mm_hdr* best = 0;
+  uint32_t need;
+  int b;
+  if (!a->ready || nbytes == 0) return 0;
+  need = blk_need(nbytes);
+  if (!need) return 0;
+  if (!find_fit(a, need)) return 0;  /* valida as listas */
+  for (b = bin_of(need); b < MM_NBIN; b++) {
+    uint32_t x;
+    for (x = a->bin[b]; x; x = fb(x)->next) {
+      struct mm_hdr* h = blk_at(x);
+      if (h->size < need || (uint32_t)h < min) continue;
+      if (!best || h < best) best = h;
+    }
+  }
+  if (!best) return 0;
+  fl_remove(a, best);
+  best->free = 0;
+  best->owner = owner;
+  split(a, best, need);
+  fl_conserta(a);
+  return (uint8_t*)best + sizeof(struct mm_hdr);
+}
+
+void* umalloc_top_owned(uint32_t nbytes, uint32_t owner) {
+  void* p = umalloc_top(nbytes);
+  struct mm_hdr* h = arena_hdr(&high, p);
+  if (h) h->owner = owner;
+  return p;
+}
+
 void* umalloc_top(uint32_t nbytes) {
   struct arena* a = &high;
   struct mm_hdr* best = 0;

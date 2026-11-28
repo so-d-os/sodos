@@ -1203,7 +1203,13 @@ static int dns_lookup(const char* name, uint32_t* ips, int maxips, int depth) {
       if (dns_got) break;
       {
         int w = wait_done(&spins, t0, 1500, 8000000u);
-        if (w == 2) return -3;
+        /* Tecla ou clique soltam o laco do WIN; uma thread de programa (o
+         * resolvedor do Firefox) segue esperando: ela nao segura o desktop,
+         * e desistir virava "nome nao encontrado". */
+        if (w == 2) {
+          if (!kt_in_thread()) return -3;
+          w = pit_ok ? (ms_now - t0) >= 1500u : spins >= 8000000u;
+        }
         if (w) break;
       }
     }
@@ -1240,27 +1246,65 @@ static int dns_name_len(const char* n) {
   return i;
 }
 
+static int dns_cache_get(const char* name, int len, uint32_t* out) {
+  int i;
+  time_poll();
+  if (len <= 0 || len >= (int)sizeof(dns_cache[0].name)) return 0;
+  for (i = 0; i < DNS_CACHE_N; i++) {
+    struct dns_ent* e = &dns_cache[i];
+    if (!e->exp) continue;
+    if ((int32_t)(e->exp - ms_now) <= 0) {
+      e->exp = 0;
+      continue;
+    }
+    if (dns_eq(e->name, name)) {
+      *out = e->ip;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Uma consulta por vez: o pedido (dns_wait_id, porta 53000) e a resposta
+ * (dns_got, dns_pkt) sao do sistema todo, e a espera solta o BKL
+ * (sched_yield numa thread). Duas threads do Firefox consultando juntas
+ * trocavam o id uma da outra: a resposta da primeira era jogada fora e ela
+ * esperava 1,5 s por tentativa ("dns sem resposta"). A segunda espera aqui.
+ * Variavel nova com guardas nas pontas (TROCA KERNEL). */
+static struct {
+  uint64_t guarda0[2];
+  volatile int busy;
+  uint32_t waits;      /* consultas que esperaram a vez (diagnostico) */
+  uint64_t guarda1[2];
+} DNSQ;
+
+#define DNS_QUEUE_MS 15000u
+extern int gui_input_pending(void);
+
 static int dns_resolve(const char* name, uint32_t* out) {
   uint32_t ips[4];
   int n, i, len, slot = 0;
   len = dns_name_len(name);
-  time_poll();
-  if (len > 0 && len < (int)sizeof(dns_cache[0].name)) {
-    for (i = 0; i < DNS_CACHE_N; i++) {
-      struct dns_ent* e = &dns_cache[i];
-      if (!e->exp) continue;
-      if ((int32_t)(e->exp - ms_now) <= 0) {
-        e->exp = 0;
-        continue;
-      }
-      if (dns_eq(e->name, name)) {
-        *out = e->ip;
-        return 0;
-      }
+  if (dns_cache_get(name, len, out)) return 0;
+  if (DNSQ.busy) {
+    uint32_t t0;
+    time_poll();
+    t0 = ms_now;
+    DNSQ.waits++;
+    while (DNSQ.busy) {
+      sched_yield();
+      time_poll();
+      if (ms_now - t0 >= DNS_QUEUE_MS) return -1;
+      /* o laco do WIN nao fica preso esperando a vez */
+      if (!kt_in_thread() && gui_input_pending()) return -1;
     }
+    /* quem estava na frente pode ter resolvido o mesmo nome */
+    if (dns_cache_get(name, len, out)) return 0;
   }
+  DNSQ.busy = 1;
   dns_ttl = 0xFFFFFFFFu;
   n = dns_lookup(name, ips, 4, 0);
+  DNSQ.busy = 0;
   if (n <= 0) return -1;
   *out = ips[0];
   if (len > 0 && len < (int)sizeof(dns_cache[0].name) && dns_ttl != 0xFFFFFFFFu) {

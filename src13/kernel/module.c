@@ -633,6 +633,8 @@ static struct {
   int id;
 } live[LIVE_MAX];
 
+void mstk_set(uint32_t pid, uint32_t top); /* mstk.c */
+
 static void live_add(uint32_t pid, uint32_t prev, int id) {
   int i;
   for (i = 0; i < LIVE_MAX; i++) {
@@ -906,6 +908,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
     }
     kbd_break_take();   /* Ctrl+C antigo (do prompt) nao mata o novo */
     live_add(pid, prev_pid, id);
+    mstk_set(pid, (uint32_t)(uintptr_t)stack + ssz);
     {
       uint64_t prev_fs = mod_fs_read();
       uint64_t prev_teb = kt_win_teb_get();

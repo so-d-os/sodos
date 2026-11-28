@@ -1436,7 +1436,20 @@ int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t 
    * com a thread ainda rodando nela; a memoria voltava para outro e o
    * agendador caia com a tarefa corrompida (webcam, 26/11/2026). */
   t->pid = kt_create_kernel ? 0 : mod_current_pid();
-  t->stack = (uint8_t*)umalloc_owned(stack_size, t->pid);
+  /* Acima da pilha principal do programa: o bloco livre mais baixo acima
+   * dela; depois o fim da arena; por ultimo qualquer um. O port do Firefox
+   * devolve a pilha principal no pthread_attr_getstack de qualquer thread e o
+   * SpiderMonkey tira dela o limite de recursao de cada worker: um worker com
+   * a pilha abaixo da principal morria na primeira linha (WhatsApp Web parado
+   * na abertura, 28/11/2026, com a pilha principal em 0xC4607560). Corrigido
+   * tambem no port (sodos_extra.c); isto cobre os FIREFOX.EXE ja ligados. */
+  {
+    extern uint32_t mod_stack_top(uint32_t pid);
+    uint32_t mtop = t->pid ? mod_stack_top(t->pid) : 0;
+    t->stack = mtop ? (uint8_t*)umalloc_above_owned(stack_size, mtop, t->pid) : 0;
+  }
+  if (!t->stack) t->stack = (uint8_t*)umalloc_top_owned(stack_size, t->pid);
+  if (!t->stack) t->stack = (uint8_t*)umalloc_owned(stack_size, t->pid);
   if (!t->stack) return E_NOMEM;
   fpu_init_area(t->xs);
   t->fs = fs_read();

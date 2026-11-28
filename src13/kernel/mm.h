@@ -28,6 +28,10 @@ void* umalloc(uint32_t nbytes);
 void* umalloc_owned(uint32_t nbytes, uint32_t owner);
 /* Bloco do kernel (dono 0) tirado do fim da arena: para caches que ficam. */
 void* umalloc_top(uint32_t nbytes);
+/* O mesmo, com dono (sai no fim do programa): pilhas de threads. */
+void* umalloc_top_owned(uint32_t nbytes, uint32_t owner);
+/* O bloco livre mais baixo a partir do endereco min, com dono; 0 se nao ha. */
+void* umalloc_above_owned(uint32_t nbytes, uint32_t min, uint32_t owner);
 void* umalloc_aligned(uint32_t nbytes, uint32_t align);
 /* Bloco no endereco addr (multiplo de 16) se a faixa estiver livre; 0 se nao. */
 void* umalloc_at(uint32_t addr, uint32_t nbytes, uint32_t owner);
