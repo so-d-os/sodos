@@ -1674,6 +1674,15 @@ static int k_cam_frame(void* buf, int max, int* seq, int timeout_ms) {
   return r;
 }
 static int k_cam_close(void) { return xhci_cam_close(); }
+/* Mais de uma webcam: n de 1 a k_cam_count() (0 = a primeira) vale a partir
+ * do proximo k_cam_open; -1 nao ha essa, -2 alguma esta transmitindo. */
+static int k_cam_select(int n) { return xhci_cam_select(n); }
+/* Quantas webcams ha; *sel (opcional) = a escolhida (0 = a primeira). */
+static int k_cam_count(int* sel) {
+  int s = 0, n = xhci_cam_count(&s);
+  if (sel) *sel = s;
+  return n;
+}
 
 struct kexp {
   const char* name;
@@ -1878,6 +1887,8 @@ static const struct kexp table[] = {
   EXP(k_cam_open),
   EXP_NOLOCK(k_cam_frame),
   EXP(k_cam_close),
+  EXP(k_cam_select),
+  EXP(k_cam_count),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

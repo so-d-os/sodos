@@ -197,15 +197,17 @@ int cmd_webcam(int argc, char** argv) {
   const uint8_t* data = 0;
   uint8_t* img = 0;
   uint32_t len = 0, ilen = 0;
-  int i, want_w = 0, skip = 10, kind = 0, w = 0, h = 0, list = 0, show = 0, rc;
+  int i, want_w = 0, skip = 10, kind = 0, w = 0, h = 0, list = 0, show = 0, rc, pick = -1;
   for (i = 1; i < argc; i++) {
     const char* a = argv[i];
     if (!a || !a[0]) continue;
     if (arg_eq(a, "/?") || arg_eq(a, "-h")) {
-      puts_k("WEBCAM [arquivo] [/L] [/SHOW] [/W:largura | /R:LxA] [/S:quadros]\n"
+      puts_k("WEBCAM [arquivo] [/L] [/C:n] [/SHOW] [/W:largura | /R:LxA] [/S:quadros]\n"
              "  Tira uma foto da webcam USB (UVC) e grava em JPG (ou BMP, se a\n"
              "  camera so tiver YUY2). Sem arquivo: D:\\TEMP\\WEBCAM.JPG.\n"
-             "  /L lista formatos e tamanhos.  /W largura maxima (padrao 640).\n"
+             "  /L lista as webcams (* = a escolhida) e os formatos e tamanhos dela.\n"
+             "  /C:n escolhe a webcam n da lista (vale para tudo ate reiniciar).\n"
+             "  /W largura maxima (padrao 640).\n"
              "  /R tamanho exato, ex.: /R:640x360.\n"
              "  /SHOW abre uma janela no WIN com a webcam ao vivo (/R muda o tamanho).\n"
              "  /S quadros descartados antes da foto (padrao 10: a exposicao\n"
@@ -232,6 +234,11 @@ int cmd_webcam(int argc, char** argv) {
         return 1;
       }
       want_w = rw | (rh << 16);
+    } else if ((a[0] == '/' || a[0] == '-') && (a[1] == 'C' || a[1] == 'c') && a[2] == ':') {
+      if (!arg_num(a + 3, &pick) || pick < 1) {
+        puts_k("webcam: /C:n escolhe a webcam n (webcam /L lista)\n");
+        return 1;
+      }
     } else if ((a[0] == '/' || a[0] == '-') && (a[1] == 'S' || a[1] == 's') && a[2] == ':') {
       if (!arg_num(a + 3, &skip) || skip > 300) {
         puts_k("webcam: /S:quadros (0 a 300)\n");
@@ -242,6 +249,25 @@ int cmd_webcam(int argc, char** argv) {
       return 1;
     } else {
       file = a;
+    }
+  }
+  if (pick > 0) {
+    int r = xhci_cam_select(pick);
+    if (r == -2) {
+      puts_k("webcam: uma webcam esta transmitindo; feche o programa dela antes de trocar\n");
+      return 1;
+    }
+    if (r != 0) {
+      puts_k("webcam: nao ha essa webcam. As que ha:\n");
+      xhci_cam_list(wc_out, (int)sizeof(wc_out));
+      puts_k(wc_out);
+      return 1;
+    }
+    /* so /C:n: mostra a lista com a escolhida marcada */
+    if (!list && !show && !file) {
+      xhci_cam_list(wc_out, (int)sizeof(wc_out));
+      puts_k(wc_out);
+      return 0;
     }
   }
   if (show) {
@@ -273,6 +299,11 @@ int cmd_webcam(int argc, char** argv) {
     return 0;
   }
   if (list) {
+    int k = xhci_cam_list(wc_out, (int)sizeof(wc_out));
+    if (xhci_cam_count(0) > 1 && k > 0) {
+      puts_k("Webcams (webcam /C:n escolhe):\n");
+      puts_k(wc_out);
+    }
     xhci_cam_describe(wc_out, (int)sizeof(wc_out));
     puts_k(wc_out);
     (void)serial_log_save();

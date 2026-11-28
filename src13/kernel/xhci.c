@@ -2124,14 +2124,47 @@ static uint32_t le16(const volatile uint8_t* b) {
   return b[0] | ((uint32_t)b[1] << 8);
 }
 
-static int cam_find(void) {
-  int i, q;
-  for (i = 0; i < UDEV_MAX; i++) {
-    if (devs[i].kind != UD_OTHER || !devs[i].slot) continue;
-    for (q = 0; q < devs[i].nifc; q++)
-      if (devs[i].ifc[q][0] == 0x0E) return i;
+/* Escolha da webcam quando ha mais de uma (webcam /C:n, k_cam_select):
+ * sel = 0 e a primeira; n >= 1 e a n-esima da lista de cam_list. Numa struct
+ * propria com guardas (o TROCA nao aceita static novo solto, nem campo novo
+ * no "cam", que esta vivo). */
+static struct {
+  uint32_t g0;
+  int sel;
+  uint32_t g1;
+} camsel = { 0x43534C30u, 0, 0x43534C31u };
+
+static int cam_is(const struct udev* d) {
+  int q;
+  if (d->kind != UD_OTHER || !d->slot) return 0;
+  for (q = 0; q < d->nifc; q++)
+    if (d->ifc[q][0] == 0x0E) return 1;
+  return 0;
+}
+
+/* Webcams em devs[] numa ordem que nao muda com a ordem de enumeracao:
+ * controlador, porta raiz, caminho nos hubs. Devolve quantas (ate max). */
+static int cam_list(int* out, int max) {
+  uint32_t key[UDEV_MAX];
+  int i, n = 0, j;
+  for (i = 0; i < UDEV_MAX && n < max; i++) {
+    uint32_t k;
+    if (!cam_is(&devs[i])) continue;
+    k = ((uint32_t)(devs[i].x - xcs) << 28) | ((uint32_t)(devs[i].port & 0xFF) << 20) | (devs[i].route & 0xFFFFFu);
+    for (j = n; j > 0 && key[j - 1] > k; j--) {
+      key[j] = key[j - 1];
+      out[j] = out[j - 1];
+    }
+    key[j] = k;
+    out[j] = i;
+    n++;
   }
-  return -1;
+  return n;
+}
+
+static int cam_find(void) {
+  int l[UDEV_MAX], n = cam_list(l, UDEV_MAX), s = camsel.sel > 0 ? camsel.sel - 1 : 0;
+  return s < n ? l[s] : -1;
 }
 
 /* Le o descritor de configuracao inteiro e acha interfaces, formatos,
@@ -3138,6 +3171,71 @@ int xhci_cam_frame(void* buf, int max, int* seq, int timeout_ms) {
 int xhci_cam_close(void) {
   if (cam.s.run && cam.s.owner != kt_cur_pid()) return -2;
   return cam_close_u();
+}
+
+/* Quantas webcams ha e qual esta escolhida (1-based; 0 = a primeira). */
+int xhci_cam_count(int* sel) {
+  int l[UDEV_MAX], n;
+  xl_enter();
+  if (!xc_n) (void)xc_up(0);
+  n = cam_list(l, UDEV_MAX);
+  xl_leave();
+  if (sel) *sel = camsel.sel;
+  return n;
+}
+
+/* Escolhe a webcam n (1..xhci_cam_count; 0 = a primeira, como antes). Vale
+ * para o comando webcam e para os k_cam_* a partir do proximo open.
+ * 0 = ok, -1 = nao ha a n, -2 = uma webcam esta transmitindo (feche antes). */
+int xhci_cam_select(int n) {
+  int l[UDEV_MAX], c;
+  if (n < 0) return -1;
+  if (cam.s.run) return -2;
+  xl_enter();
+  if (!xc_n) (void)xc_up(0);
+  c = cam_list(l, UDEV_MAX);
+  xl_leave();
+  if (n > c) return -1;
+  camsel.sel = n;
+  cam.dev = -1;
+  xlog("[xhci] webcam: escolhida a ");
+  log_hex("", (uint32_t)n);
+  return 0;
+}
+
+/* Uma linha por webcam: numero, controlador, porta e velocidade; * marca
+ * a escolhida. */
+int xhci_cam_list(char* out, int max) {
+  static const char* const spd[] = { "?", "FS", "LS", "HS", "SS", "SS+" };
+  int l[UDEV_MAX], n, i, pos = 0, cur;
+  if (!out || max < 2) return 0;
+  out[0] = 0;
+  xl_enter();
+  if (!xc_n) (void)xc_up(0);
+  n = cam_list(l, UDEV_MAX);
+  cur = camsel.sel > 0 ? camsel.sel : 1;
+  if (!n) pos = put_s(out, pos, max, "Nenhuma webcam USB (classe de video 0E).\n");
+  for (i = 0; i < n; i++) {
+    const struct udev* d = &devs[l[i]];
+    const struct xc* x = d->x;
+    pos = put_s(out, pos, max, i + 1 == cur ? "* " : "  ");
+    pos = put_u(out, pos, max, (uint32_t)(i + 1));
+    pos = put_s(out, pos, max, "  xHCI ");
+    pos = put_hex2(out, pos, max, (uint32_t)x->bus);
+    pos = put_s(out, pos, max, ":");
+    pos = put_hex2(out, pos, max, (uint32_t)x->dev);
+    pos = put_s(out, pos, max, ".");
+    pos = put_u(out, pos, max, (uint32_t)x->fun);
+    pos = put_s(out, pos, max, " porta ");
+    pos = put_path(out, pos, max, d);
+    pos = put_s(out, pos, max, "  ");
+    pos = put_s(out, pos, max, spd[d->speed >= 0 && d->speed <= 5 ? d->speed : 0]);
+    if (cam.s.run && cam.dev == l[i]) pos = put_s(out, pos, max, "  (transmitindo)");
+    pos = put_s(out, pos, max, "\n");
+  }
+  if (camsel.sel > n) pos = put_s(out, pos, max, "  (a escolhida nao esta ligada: webcam /C:1)\n");
+  xl_leave();
+  return pos;
 }
 
 /* ---------- RIT (video/visual.c) ---------- */

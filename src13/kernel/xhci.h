@@ -64,6 +64,13 @@ int xhci_cam_open(int kind, int w, int h, int* maxlen);
 int xhci_cam_frame(void* buf, int max, int* seq, int timeout_ms);
 int xhci_cam_close(void);
 
+/* Mais de uma webcam: lista (uma por linha, * na escolhida), quantas ha e
+ * escolher (n de 1 a count; 0 = a primeira). select: 0 ok, -1 nao ha, -2
+ * transmitindo. */
+int xhci_cam_list(char* out, int max);
+int xhci_cam_count(int* sel);
+int xhci_cam_select(int n);
+
 /* Mapeia um BAR de PCI em identidade, sem cache (outros drivers usam). 0 = ok. */
 int pci_mmio_map(uint64_t phys, uint64_t len);
 
