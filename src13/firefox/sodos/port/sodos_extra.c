@@ -40,10 +40,35 @@ extern char __sodos_stack_size[];
 #endif
 #define SO_STACK_HEADROOM 0x4000u /* argv/ambiente ficam no topo da pilha */
 
+/* pthread_getattr_np marca o attr com a thread (type = ATTR_OF_THREAD e o
+ * pthread_t em stacksize): o pthread_attr_t e alocado pelo Gecko (ex.:
+ * js::GetNativeStackBase), entao o tamanho dele nao pode mudar sem
+ * recompilar tudo. Antes o getattr_np nao fazia nada e o getstack devolvia a
+ * pilha principal para qualquer thread: o SpiderMonkey calculava o limite de
+ * recursao de cada worker a partir dela, e um worker com a pilha abaixo da
+ * principal dava "too much recursion" na primeira linha (WhatsApp Web,
+ * 28/11/2026). */
+#define ATTR_OF_THREAD 0x50544841 /* "AHTP" */
+extern int sodos_thread_stack(pthread_t th, void** lo, size_t* size) __attribute__((weak));
+
+static int attr_thread_stack(const pthread_attr_t* a, void** addr, size_t* size) {
+  if (!a || a->type != ATTR_OF_THREAD || !sodos_thread_stack) return -1;
+  return sodos_thread_stack((pthread_t)(uintptr_t)a->stacksize, addr, size);
+}
+
 int pthread_attr_getstack(const pthread_attr_t* a, void** addr, size_t* size) {
   uintptr_t top = (uintptr_t)__sodos_stack_top;
   size_t sz = SO_STACK_SIZE;
-  (void)a;
+  {
+    void* lo;
+    size_t n;
+    if (attr_thread_stack(a, &lo, &n) == 0) {
+      if (addr) *addr = lo;
+      if (size) *size = n;
+      return 0;
+    }
+  }
+  /* a thread principal (ou um attr comum): a pilha do processo */
   if (!top || sz < 0x20000u) {
     /* Sem a informacao do loader: assume o padrao do kernel. */
     sz = 0x100000u;
@@ -55,7 +80,11 @@ int pthread_attr_getstack(const pthread_attr_t* a, void** addr, size_t* size) {
   return 0;
 }
 int pthread_getattr_np(pthread_t t, pthread_attr_t* a) {
-  (void)t; (void)a; return 0;
+  if (!a) return 22; /* EINVAL */
+  a->type = ATTR_OF_THREAD;
+  a->stacksize = (size_t)(uintptr_t)t;
+  a->detached = 0;
+  return 0;
 }
 
 int pthread_condattr_setclock(pthread_condattr_t* a, clockid_t id) { (void)a; (void)id; return 0; }

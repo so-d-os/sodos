@@ -837,6 +837,10 @@ int pthread_attr_setstacksize(pthread_attr_t* a, size_t size) {
 
 int pthread_attr_getstacksize(const pthread_attr_t* a, size_t* size) {
   if (!a || !size) return EINVAL;
+  if (a->type == 0x50544841) { /* de pthread_getattr_np: sodos_extra.c */
+    void* lo;
+    return pthread_attr_getstack(a, &lo, size);
+  }
   *size = a->stacksize ? a->stacksize : DEFAULT_STACK;
   return 0;
 }

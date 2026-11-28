@@ -48,7 +48,11 @@ static inline void px_guard_end_(int* p) {
 #undef PATH_MAX
 #define PATH_MAX 260
 #define LIST_MAX 16384
-#define FILE_CAP (64 * 1024 * 1024)
+/* 512 MB: com 64 MB os bancos do IndexedDB do WhatsApp Web pararam em
+ * 64 MB (e o WAL atras deles); o SQLite nao gravava mais e a pagina nao
+ * passava da abertura (28/11/2026). O FIREFOX.EXE de 26/11 foi remendado
+ * no binario (D:\FIREFOX\FILECAP.TXT). */
+#define FILE_CAP (512 * 1024 * 1024)
 
 /* Um arquivo aberto: os bytes ficam na memoria e o fsync/close grava no
  * disco so as paginas de 4 KB que mudaram (k_fwrite_at, FAT32.DLL), ou o
