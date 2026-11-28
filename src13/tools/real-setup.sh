@@ -8,13 +8,16 @@
 # - fstab: linha "user,noauto" em /mnt/sodoshd, para o make montar e desmontar
 #   sem sudo (o Linux nunca monta sozinho no boot).
 # - GRUB: entrada "SODOS (SSD)" com atalho F8, que carrega \BOOT\KERNEL.ELF e
-#   \BOOT\SODOS.PAK da propria particao. A entrada padrao nao muda, e a entrada
-#   antiga (F6, /boot/sodos) continua.
+#   \BOOT\SODOS.PAK da propria particao. Ela e a primeira do menu (08_, antes
+#   do 10_linux) e, com GRUB_DEFAULT=0, a selecionada por padrao; o Linux vem
+#   logo abaixo e a entrada antiga (F6, /boot/sodos) continua no fim.
 set -e
 
 UUID=${REAL_UUID:-72F8-35A2}
 MNT=${REAL_MNT:-/mnt/sodoshd}
-ENTRY=/etc/grub.d/42_sodos_ssd
+ENTRY=/etc/grub.d/08_sodos_ssd
+# Ate 28/11/2026 a entrada era a ultima do menu, com este nome.
+OLD_ENTRY=/etc/grub.d/42_sodos_ssd
 OWNER=${SUDO_UID:-1000}
 GROUP=${SUDO_GID:-1000}
 TAG="# sodos-real (tools/real-setup.sh)"
@@ -49,9 +52,12 @@ menuentry 'SODOS (SSD, particao SODOSHD)' --hotkey=f8 {
 }
 EOF
     chmod +x "$ENTRY"
+    rm -f "$OLD_ENTRY"
+    grep -q '^GRUB_DEFAULT=0' /etc/default/grub ||
+      echo "AVISO: GRUB_DEFAULT em /etc/default/grub nao e 0; o SODOS fica em primeiro, mas nao e o padrao."
     ;;
   remove)
-    rm -f "$ENTRY"
+    rm -f "$ENTRY" "$OLD_ENTRY"
     sed -i "\|^$TAG\$|d; \|^UUID=$UUID $MNT |d" /etc/fstab
     systemctl daemon-reload || true
     ;;
