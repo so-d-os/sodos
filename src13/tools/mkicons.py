@@ -310,6 +310,16 @@ def g_sair(p):             # liga/desliga
     p.arc(32, 34, 20, -55, 235)
     p.line((32, 8), (32, 30))
 
+def g_reinic(p):           # seta em volta (Reiniciar, no submenu do Sair)
+    p.arc(32, 34, 20, -40, 245)
+    a = math.radians(245)                        # ponta no fim do arco
+    x, y = 32 + 20 * math.cos(a), 34 + 20 * math.sin(a)
+    tx, ty = -math.sin(a), math.cos(a)           # sentido do arco (horario)
+    nx, ny = math.cos(a), math.sin(a)            # para fora
+    p.fpoly([(x + 8 * tx, y + 8 * ty),
+             (x - 3 * tx + 7 * nx, y - 3 * ty + 7 * ny),
+             (x - 3 * tx - 7 * nx, y - 3 * ty - 7 * ny)])
+
 def g_fontes(p):           # Aa
     p.line((6, 52), (20, 12), (34, 52))
     p.line((11, 38), (29, 38))
@@ -376,7 +386,7 @@ GLYPHS = {
     "ATALHO": g_atalho, "PROGRAMA": g_programa,
     # menu Iniciar e Configuracoes
     "NOTAS": g_notas, "GERENC": g_gerenc, "EXPLORER": g_arq, "CONFIG": g_config,
-    "NAVEGA": g_web, "COMMAND": g_cmd, "SAIR": g_sair, "TELA": g_monitor,
+    "NAVEGA": g_web, "COMMAND": g_cmd, "SAIR": g_sair, "REINIC": g_reinic, "TELA": g_monitor,
     "FONTES": g_fontes, "FONTADV": g_fontadv, "DESIGN": g_design, "MENU": g_menu,
     "ABRIRCOM": g_abrircom, "TEMAS": g_temas, "REDE": g_rede,
     # programas conhecidos (NOME.EXE no desktop usa NOME.ICN)

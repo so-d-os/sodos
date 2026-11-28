@@ -1271,6 +1271,7 @@ static const char* th_menu_icon(const char* label) {
     {"Fontes avancadas", "FONTADV"}, {"Design", "DESIGN"}, {"Menu", "MENU"},
     {"Abrir com", "ABRIRCOM"}, {"Temas", "TEMAS"}, {"Nova pasta", "PASTA"},
     {"Console", "CMD"}, {"Configuracoes de tela", "TELA"}, {"Novo arquivo", "ARQUIVO"},
+    {"Fechar ambiente", "ATALHO"}, {"Reiniciar", "REINIC"}, {"Desligar", "SAIR"},
   };
   int i;
   for (i = 0; i < (int)(sizeof(map) / sizeof(map[0])); i++)
@@ -9964,7 +9965,25 @@ struct start_menu {
   int x, y, w, h, item_h, n;
   int sub_x, sub_y, sub_w, sub_h;
   int mode_x, mode_y, mode_w, mode_h;
+  int sair_x, sair_y, sair_w, sair_h;   /* submenu do Sair (menu_cfg == 2) */
 };
+
+/* Submenu do Sair: menu_cfg (e *c_cfg no desktop vivo) vale 1 para o de
+ * Configuracoes e 2 para este. */
+#define SAIR_N 3
+static const char* const sair_labels[SAIR_N] = { "Fechar ambiente", "Reiniciar", "Desligar" };
+int cmd_reboot(int argc, char** argv);     /* kernel/version.c */
+int cmd_desligar(int argc, char** argv);
+
+/* Reiniciar (1) ou Desligar (2) pelo menu S: registra nos logs e nao volta. */
+static void sair_maquina(int item) {
+  char* av[2];
+  av[0] = item == 1 ? "reboot" : "desligar";
+  av[1] = "(menu S do WIN)";
+  serial_puts(item == 1 ? "[visual] Reiniciar (menu)\n" : "[visual] Desligar (menu)\n");
+  if (item == 1) cmd_reboot(2, av);
+  else cmd_desligar(2, av);
+}
 
 static void start_menu_geom(struct start_menu* m, int scr_w, int scr_h, int bar_h,
                             int menu_w, int menu_item_h, int scale) {
@@ -9998,6 +10017,24 @@ static void start_menu_geom(struct start_menu* m, int scr_w, int scr_h, int bar_
   if (m->mode_y + m->mode_h > scr_h - bar_h)
     m->mode_y = scr_h - bar_h - m->mode_h;
   if (m->mode_y < 2) m->mode_y = 2;
+  m->sair_w = m->sub_w;
+  m->sair_h = menu_item_h * SAIR_N + 4;
+  m->sair_x = m->x + m->w - 4;
+  m->sair_y = m->y + 6 * menu_item_h;
+  if (m->sair_x + m->sair_w > scr_w - 2)
+    m->sair_x = m->x - m->sair_w + 4;
+  if (m->sair_y + m->sair_h > scr_h - bar_h)
+    m->sair_y = scr_h - bar_h - m->sair_h;
+}
+
+/* Linha do submenu do Sair sob (x,y), ou -1. */
+static int sair_item(const struct start_menu* m, int x, int y) {
+  int it;
+  if (!wm_pt(x, y, m->sair_x, m->sair_y, m->sair_w, m->sair_h)) return -1;
+  it = (y - m->sair_y - 2) / (m->item_h > 0 ? m->item_h : 1);
+  if (it < 0) it = 0;
+  if (it >= SAIR_N) it = SAIR_N - 1;
+  return it;
 }
 
 static void menu_row(int x, int y, int w, int h, const char* label, int hot, int arrow,
@@ -12068,16 +12105,24 @@ static void chrome_paint_over(void) {
     };
     menu_panel(gm.x, gm.y, gm.w, gm.h);
     for (mi = 0; mi < gm.n; mi++) {
-      int hot = (mi == 3 && c_cfg && *c_cfg) ||
+      int hot = (mi == 3 && c_cfg && *c_cfg == 1) || (mi == 6 && c_cfg && *c_cfg == 2) ||
                 ((int)sys_mx >= gm.x && (int)sys_mx < gm.x + gm.w &&
                  (int)sys_my >= gm.y + mi * gm.item_h &&
                  (int)sys_my < gm.y + (mi + 1) * gm.item_h);
       menu_row(gm.x + 1, gm.y + 2 + mi * gm.item_h, gm.w - 2, gm.item_h - 2,
-               labels[mi], hot, mi == 3, c_win, c_title, c_white, c_black, c_scale);
+               labels[mi], hot, mi == 3 || mi == 6, c_win, c_title, c_white, c_black, c_scale);
     }
     menu_frame(gm.x, gm.y, gm.w, gm.h, c_black);
   }
-  if (c_cfg && *c_cfg) {
+  if (c_cfg && *c_cfg == 2) {
+    int si = sair_item(&gm, (int)sys_mx, (int)sys_my);
+    menu_panel(gm.sair_x, gm.sair_y, gm.sair_w, gm.sair_h);
+    for (mi = 0; mi < SAIR_N; mi++)
+      menu_row(gm.sair_x + 1, gm.sair_y + 2 + mi * gm.item_h, gm.sair_w - 2, gm.item_h - 2,
+               sair_labels[mi], si == mi, 0, c_win, c_title, c_white, c_black, c_scale);
+    menu_frame(gm.sair_x, gm.sair_y, gm.sair_w, gm.sair_h, c_black);
+  }
+  if (c_cfg && *c_cfg == 1) {
     int tela_hot = (c_tela && *c_tela) ||
                    wm_pt((int)sys_mx, (int)sys_my, gm.sub_x, gm.sub_y, gm.sub_w, gm.item_h);
     int font_hot = wm_pt((int)sys_mx, (int)sys_my, gm.sub_x, gm.sub_y + gm.item_h,
@@ -12109,7 +12154,7 @@ static void chrome_paint_over(void) {
              "Temas", th_hot, 0, c_win, c_title, c_white, c_black, c_scale);
     menu_frame(gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h, c_black);
   }
-  if (c_cfg && *c_cfg && c_tela && *c_tela) {
+  if (c_cfg && *c_cfg == 1 && c_tela && *c_tela) {
     menu_panel(gm.mode_x, gm.mode_y, gm.mode_w, gm.mode_h);
     for (mi = 0; mi < DISP_N; mi++) {
       int mode = mi - 1;
@@ -12227,7 +12272,20 @@ static int chrome_on_click(int x, int y) {
     }
     return 1;
   }
-  if (*chrome_menu && c_cfg && *c_cfg &&
+  if (*chrome_menu && c_cfg && *c_cfg == 2 && sair_item(&gm, x, y) >= 0) {
+    int item = sair_item(&gm, x, y);
+    *chrome_menu = 0;
+    *c_cfg = 0;
+    *c_tela = 0;
+    if (item == 0) {
+      serial_puts("[visual] Sair (menu)\n");
+      chrome_leave = 1;
+      return 2;
+    }
+    sair_maquina(item);
+    return 1;
+  }
+  if (*chrome_menu && c_cfg && *c_cfg == 1 &&
       wm_pt(x, y, gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h)) {
     int item = (y - gm.sub_y) / c_item_h;
     if (item <= 0) {
@@ -12270,6 +12328,9 @@ static int chrome_on_click(int x, int y) {
     if (item == 3) {
       *c_cfg = 1;
       *c_tela = 0;
+    } else if (item >= 6) {
+      *c_cfg = 2;   /* submenu: Fechar ambiente, Reiniciar, Desligar */
+      *c_tela = 0;
     } else {
       *chrome_menu = 0;
       *c_cfg = 0;
@@ -12279,11 +12340,6 @@ static int chrome_on_click(int x, int y) {
       else if (item == 2) wm_open_explorer(c_wins, c_focus, c_big);
       else if (item == 4) wm_open_browser(c_wins, c_focus, c_big);
       else if (item == 5) wm_open_command(c_wins, c_focus, c_big);
-      else if (item >= 6) {
-        serial_puts("[visual] Sair (menu)\n");
-        chrome_leave = 1;
-        return 2;
-      }
     }
     return 1;
   }
@@ -12905,16 +12961,25 @@ static int win_wm_run_u(void) {
         };
         menu_panel(gm.x, gm.y, gm.w, gm.h);
         for (mi = 0; mi < gm.n; mi++) {
-          int hot = (mi == 3 && menu_cfg) ||
+          int hot = (mi == 3 && menu_cfg == 1) || (mi == 6 && menu_cfg == 2) ||
                     ((int)mx >= gm.x && (int)mx < gm.x + gm.w &&
                      (int)my >= gm.y + mi * gm.item_h &&
                      (int)my < gm.y + (mi + 1) * gm.item_h);
           menu_row(gm.x + 1, gm.y + 2 + mi * gm.item_h, gm.w - 2, gm.item_h - 2,
-                   labels[mi], hot, mi == 3, col_win, col_title, col_white, col_black, scale);
+                   labels[mi], hot, mi == 3 || mi == 6, col_win, col_title, col_white, col_black,
+                   scale);
         }
         menu_frame(gm.x, gm.y, gm.w, gm.h, col_black);
       }
-      if (menu_open && menu_cfg) {
+      if (menu_open && menu_cfg == 2) {
+        int si = sair_item(&gm, (int)mx, (int)my);
+        menu_panel(gm.sair_x, gm.sair_y, gm.sair_w, gm.sair_h);
+        for (mi = 0; mi < SAIR_N; mi++)
+          menu_row(gm.sair_x + 1, gm.sair_y + 2 + mi * gm.item_h, gm.sair_w - 2, gm.item_h - 2,
+                   sair_labels[mi], si == mi, 0, col_win, col_title, col_white, col_black, scale);
+        menu_frame(gm.sair_x, gm.sair_y, gm.sair_w, gm.sair_h, col_black);
+      }
+      if (menu_open && menu_cfg == 1) {
         int tela_hot = menu_tela ||
                        wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.item_h);
         int font_hot = wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + gm.item_h,
@@ -12946,7 +13011,7 @@ static int win_wm_run_u(void) {
                  "Temas", th_hot, 0, col_win, col_title, col_white, col_black, scale);
         menu_frame(gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h, col_black);
       }
-      if (menu_open && menu_cfg && menu_tela) {
+      if (menu_open && menu_cfg == 1 && menu_tela) {
         menu_panel(gm.mode_x, gm.mode_y, gm.mode_w, gm.mode_h);
         for (mi = 0; mi < DISP_N; mi++) {
           int mode = mi - 1;
@@ -13144,21 +13209,27 @@ static int win_wm_run_u(void) {
           struct start_menu gm;
           int cfg = menu_cfg;
           int tela = menu_tela;
-          int over_cfg, over_tela, over_font, over_adv, over_modes, over_main;
+          int over_cfg, over_tela, over_font, over_adv, over_modes, over_main, over_sair;
           start_menu_geom(&gm, w, h, bar_h, menu_w, menu_item_h, scale);
           over_cfg = wm_pt((int)mx, (int)my, gm.x, gm.y + 3 * gm.item_h, gm.w, gm.item_h);
-          over_tela = menu_cfg && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.item_h);
-          over_font = menu_cfg && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + gm.item_h,
-                                       gm.sub_w, gm.item_h);
-          over_adv = menu_cfg && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + 2 * gm.item_h,
-                                      gm.sub_w, gm.item_h);
+          over_tela = menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.item_h);
+          over_font = menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + gm.item_h,
+                                            gm.sub_w, gm.item_h);
+          over_adv = menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + 2 * gm.item_h,
+                                           gm.sub_w, gm.item_h);
           over_modes = menu_tela && wm_pt((int)mx, (int)my, gm.mode_x, gm.mode_y, gm.mode_w, gm.mode_h);
           over_main = wm_pt((int)mx, (int)my, gm.x, gm.y, gm.w, gm.h);
+          /* a linha do Sair, ou o proprio submenu dele ja aberto */
+          over_sair = wm_pt((int)mx, (int)my, gm.x, gm.y + 6 * gm.item_h, gm.w, gm.item_h) ||
+                      (menu_cfg == 2 && sair_item(&gm, (int)mx, (int)my) >= 0);
           if (over_modes || over_tela) {
             cfg = 1;
             tela = 1;
           } else if (over_font || over_adv || over_cfg) {
             cfg = 1;
+            tela = 0;
+          } else if (over_sair) {
+            cfg = 2;
             tela = 0;
           } else if (over_main) {
             cfg = 0;
@@ -13177,8 +13248,10 @@ static int win_wm_run_u(void) {
             int row = -1;
             if (menu_tela && wm_pt((int)mx, (int)my, gm.mode_x, gm.mode_y, gm.mode_w, gm.mode_h))
               row = 200 + ((int)my - (gm.mode_y + 2)) / (gm.item_h > 0 ? gm.item_h : 1);
-            else if (menu_cfg && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h))
+            else if (menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h))
               row = 100 + ((int)my - gm.sub_y) / (gm.item_h > 0 ? gm.item_h : 1);
+            else if (menu_cfg == 2 && sair_item(&gm, (int)mx, (int)my) >= 0)
+              row = 300 + sair_item(&gm, (int)mx, (int)my);
             else if (over_main)
               row = ((int)my - gm.y) / (gm.item_h > 0 ? gm.item_h : 1);
             if (row != menu_row_hot) {
@@ -13455,7 +13528,20 @@ static int win_wm_run_u(void) {
               }
               handled = 1;
               need_draw = 1;
-            } else if (menu_cfg && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h)) {
+            } else if (menu_cfg == 2 && sair_item(&gm, (int)mx, (int)my) >= 0) {
+              int item = sair_item(&gm, (int)mx, (int)my);
+              menu_open = 0;
+              menu_cfg = 0;
+              menu_tela = 0;
+              if (item == 0) {
+                serial_puts("[visual] Sair (menu)\n");
+                win_session_free(wins);
+                return 0;
+              }
+              sair_maquina(item);
+              handled = 1;
+              need_draw = 1;
+            } else if (menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.sub_h)) {
               int item = ((int)my - gm.sub_y) / gm.item_h;
               if (item <= 0) {
                 menu_tela = 1;
@@ -13497,6 +13583,9 @@ static int win_wm_run_u(void) {
               if (item == 3) {
                 menu_cfg = 1;
                 menu_tela = 0;
+              } else if (item >= 6) {
+                menu_cfg = 2;   /* submenu: Fechar ambiente, Reiniciar, Desligar */
+                menu_tela = 0;
               } else {
                 menu_open = 0;
                 menu_cfg = 0;
@@ -13506,11 +13595,6 @@ static int win_wm_run_u(void) {
                 else if (item == 2) wm_open_explorer(wins, &focus, big);
                 else if (item == 4) wm_open_browser(wins, &focus, big);
                 else if (item == 5) wm_open_command(wins, &focus, big);
-                else {
-                  serial_puts("[visual] Sair (menu)\n");
-                  win_session_free(wins);
-                  return 0;
-                }
               }
               handled = 1;
               need_draw = 1;

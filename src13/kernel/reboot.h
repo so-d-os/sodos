@@ -5,6 +5,9 @@
 /* Reinicia o PC. Nao retorna. */
 void sys_reboot(void) __attribute__((noreturn));
 
+/* Desliga o PC (ACPI S5; no QEMU/Bochs as portas 0x604/0xB004). Nao retorna. */
+void sys_poweroff(void) __attribute__((noreturn));
+
 /* Recebe cada scancode (set 1) lido do teclado em 0x60, inclusive os
  * prefixos 0xE0 e as solturas. Ctrl+Alt+Del chama hang_ctrl_alt_del().
  * Devolve o que fazer com o byte na fila do teclado (ps2in.c): */

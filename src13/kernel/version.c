@@ -476,7 +476,8 @@ void version_reboot_note(const char* motivo) {
   thermal_note(line + 11);
 }
 
-int cmd_reboot(int argc, char** argv) {
+/* Registra "REBOOT/DESLIGA pelo comando ..." como o REBOOT sempre fez. */
+static void parada_log(const char* acao, int argc, char** argv) {
   static const char order[] = {'D', 'U', 'Z'};
   char line[200];
   int d = rtc_date(), t = rtc_time(), i;
@@ -499,7 +500,9 @@ int cmd_reboot(int argc, char** argv) {
     cat(line, (int)sizeof line, ":");
     cat_u(line, (int)sizeof line, (unsigned)(t % 100), 2);
   }
-  cat(line, (int)sizeof line, " UTC  REBOOT pelo comando, no ar ha ");
+  cat(line, (int)sizeof line, " UTC  ");
+  cat(line, (int)sizeof line, acao);
+  cat(line, (int)sizeof line, " pelo comando, no ar ha ");
   cat_u(line, (int)sizeof line, up / 60u, 1);
   cat(line, (int)sizeof line, " min ");
   cat_u(line, (int)sizeof line, up % 60u, 2);
@@ -512,7 +515,6 @@ int cmd_reboot(int argc, char** argv) {
     }
   }
   cat(line, (int)sizeof line, "\r\n");
-  puts_k("Registrando e reiniciando...\n");
   serial_puts("[reboot] ");
   serial_puts(line);
   for (i = 0; i < (int)sizeof order; i++)
@@ -522,10 +524,22 @@ int cmd_reboot(int argc, char** argv) {
   syslog_stamp();
   {
     const char* r = line;                /* so "REBOOT ...": o log ja poe a hora */
-    while (*r && !(r[0] == 'R' && r[1] == 'E' && r[2] == 'B')) r++;
+    while (*r && !(r[0] == acao[0] && r[1] == acao[1] && r[2] == acao[2])) r++;
     syslog_puts(*r ? r : line);
   }
   syslog_save_now();                    /* SET SYSTEMLOG=1: CONSOLE.LOG ja */
   (void)serial_log_save();
+}
+
+int cmd_reboot(int argc, char** argv) {
+  puts_k("Registrando e reiniciando...\n");
+  parada_log("REBOOT", argc, argv);
   sys_reboot();
+}
+
+/* Desligar do menu S do WIN: registra como o REBOOT e desliga (ACPI S5). */
+int cmd_desligar(int argc, char** argv) {
+  puts_k("Registrando e desligando...\n");
+  parada_log("DESLIGA", argc, argv);
+  sys_poweroff();
 }

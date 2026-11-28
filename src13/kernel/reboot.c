@@ -44,6 +44,185 @@ void sys_reboot(void) {
   }
 }
 
+/* ---------------------------------------------------------------- desligar
+ * ACPI S5: PM1a/PM1b_CNT da FADT recebem SLP_TYP (do pacote \_S5_ do DSDT)
+ * com SLP_EN. Antes, se o SCI_EN esta desligado, liga o modo ACPI pelo
+ * SMI_CMD. Plataforma "hardware-reduced" (sem PM1): SLEEP_CONTROL_REG.
+ * O que falta (sem RSDP, sem _S5_) cai nas portas do QEMU/Bochs, como o
+ * comando shutdown. */
+static inline void outw(uint16_t port, uint16_t val) {
+  __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+static inline uint16_t inw(uint16_t port) {
+  uint16_t ret;
+  __asm__ volatile ("inw %1, %0" : "=a"(ret) : "Nd"(port));
+  return ret;
+}
+static uint32_t po_rd32(const volatile uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t po_rd64(const volatile uint8_t* p) {
+  return (uint64_t)po_rd32(p) | ((uint64_t)po_rd32(p + 4) << 32);
+}
+static int po_eq(const volatile uint8_t* p, const char* s, int n) {
+  int i;
+  for (i = 0; i < n; i++)
+    if (p[i] != (uint8_t)s[i]) return 0;
+  return 1;
+}
+/* Pagina mapeada nas tabelas do kernel (PML4 em 0x1000), como no i2chid.c. */
+static int po_mapped(uint64_t a) {
+  volatile uint64_t* t = (volatile uint64_t*)0x1000;
+  uint64_t e = t[(a >> 39) & 511u];
+  if (!(e & 1u)) return 0;
+  t = (volatile uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  e = t[(a >> 30) & 511u];
+  if (!(e & 1u)) return 0;
+  if (e & 0x80u) return 1;
+  t = (volatile uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  e = t[(a >> 21) & 511u];
+  if (!(e & 1u)) return 0;
+  if (e & 0x80u) return 1;
+  t = (volatile uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  return (int)(t[(a >> 12) & 511u] & 1u);
+}
+static int po_range(uint64_t a, uint64_t n) {
+  uint64_t p;
+  if (!a) return 0;
+  for (p = a & ~0xFFFull; p < a + n; p += 0x1000u)
+    if (!po_mapped(p)) return 0;
+  return 1;
+}
+static const volatile uint8_t* po_rsdp(void) {
+  uintptr_t ebda = ((uintptr_t)(*(const volatile uint16_t*)0x40E)) << 4, p;
+  if (po_eq((const volatile uint8_t*)0x5F00, "RSD PTR ", 8)) return (const volatile uint8_t*)0x5F00;
+  if (ebda >= 0x80000 && ebda < 0xA0000)
+    for (p = ebda; p + 20 <= ebda + 1024; p += 16)
+      if (po_eq((const volatile uint8_t*)p, "RSD PTR ", 8)) return (const volatile uint8_t*)p;
+  for (p = 0xE0000; p + 20 <= 0x100000; p += 16)
+    if (po_eq((const volatile uint8_t*)p, "RSD PTR ", 8)) return (const volatile uint8_t*)p;
+  return 0;
+}
+static const volatile uint8_t* po_fadt(void) {
+  const volatile uint8_t* r = po_rsdp();
+  const volatile uint8_t* t;
+  uint64_t x;
+  uint32_t len, i;
+  if (!r) return 0;
+  x = (r[15] >= 2) ? po_rd64(r + 24) : 0;
+  if (x && po_range(x, 36)) {
+    t = (const volatile uint8_t*)(uintptr_t)x;
+    len = po_rd32(t + 4);
+    if (len >= 36 && po_range(x, len))
+      for (i = 0; i < (len - 36) / 8; i++) {
+        uint64_t e = po_rd64(t + 36 + i * 8);
+        if (po_range(e, 36) && po_eq((const volatile uint8_t*)(uintptr_t)e, "FACP", 4))
+          return (const volatile uint8_t*)(uintptr_t)e;
+      }
+  }
+  x = po_rd32(r + 16);
+  if (x && po_range(x, 36)) {
+    t = (const volatile uint8_t*)(uintptr_t)x;
+    len = po_rd32(t + 4);
+    if (len >= 36 && po_range(x, len))
+      for (i = 0; i < (len - 36) / 4; i++) {
+        uint64_t e = po_rd32(t + 36 + i * 4);
+        if (po_range(e, 36) && po_eq((const volatile uint8_t*)(uintptr_t)e, "FACP", 4))
+          return (const volatile uint8_t*)(uintptr_t)e;
+      }
+  }
+  return 0;
+}
+/* Um inteiro do pacote AML: 0 (ZeroOp), 1 (OneOp), 0x0A b (BytePrefix), ou
+ * a constante direta. Devolve os bytes consumidos (0 = nao entendeu). */
+static int po_aml_int(const volatile uint8_t* p, int* v) {
+  if (p[0] == 0x00 || p[0] == 0x01) { *v = p[0]; return 1; }
+  if (p[0] == 0x0A) { *v = p[1]; return 2; }
+  if (p[0] == 0x0B) { *v = p[1] | (p[2] << 8); return 3; }
+  if (p[0] == 0xFF) { *v = 0xFF; return 1; }
+  return 0;
+}
+/* SLP_TYPa/b do Name(_S5_, Package(){a, b, ...}) no DSDT. 0 = achou. */
+static int po_s5(const volatile uint8_t* fadt, int* a, int* b) {
+  uint32_t flen = po_rd32(fadt + 4), len, i;
+  uint64_t d = po_rd32(fadt + 40);
+  const volatile uint8_t* t;
+  if (flen >= 148 && po_rd64(fadt + 140)) d = po_rd64(fadt + 140);
+  if (!po_range(d, 36)) return -1;
+  t = (const volatile uint8_t*)(uintptr_t)d;
+  len = po_rd32(t + 4);
+  if (len <= 36 || len > 0x800000u || !po_range(d, len)) return -1;
+  for (i = 36; i + 12 < len; i++) {
+    const volatile uint8_t* p = t + i;
+    int n;
+    if (!po_eq(p, "_S5_", 4)) continue;
+    /* NameOp (0x08) antes, direto ou com '\' no meio */
+    if (!(p[-1] == 0x08 || (p[-1] == '\\' && p[-2] == 0x08))) continue;
+    p += 4;
+    if (*p != 0x12) continue;                 /* PackageOp */
+    p++;
+    p += ((*p >> 6) & 3) + 1;                 /* PkgLength */
+    p++;                                      /* NumElements */
+    n = po_aml_int(p, a);
+    if (!n) continue;
+    p += n;
+    if (!po_aml_int(p, b)) *b = 0;
+    return 0;
+  }
+  return -1;
+}
+
+void sys_poweroff(void) {
+  const volatile uint8_t* f = po_fadt();
+  serial_puts("[desligar] desligando\n");
+  __asm__ volatile ("cli");
+  if (f) {
+    uint32_t flen = po_rd32(f + 4);
+    uint32_t smi = po_rd32(f + 48);
+    uint8_t enable = f[52];
+    uint32_t pm1a = po_rd32(f + 64), pm1b = po_rd32(f + 68);
+    int ta = 0, tb = 0;
+    if (!pm1a && flen >= 184 && f[172] == 1) pm1a = (uint32_t)po_rd64(f + 176);  /* X_PM1a_CNT (porta) */
+    if (!pm1b && flen >= 196 && f[184] == 1) pm1b = (uint32_t)po_rd64(f + 188);
+    if (po_s5(f, &ta, &tb) == 0) {
+      serial_puts("[desligar] _S5_ ");
+      serial_hex32((uint32_t)ta);
+      serial_puts(" PM1a ");
+      serial_hex32(pm1a);
+      serial_puts("\n");
+      if (pm1a) {
+        int n;
+        /* modo ACPI: SCI_EN (bit 0) desligado e ha SMI_CMD -> pede ACPI_ENABLE */
+        if (!(inw((uint16_t)pm1a) & 1u) && smi && enable) {
+          outb((uint16_t)smi, enable);
+          for (n = 0; n < 300 && !(inw((uint16_t)pm1a) & 1u); n++) reboot_delay();
+        }
+        if (pm1b)
+          outw((uint16_t)pm1b, (uint16_t)((inw((uint16_t)pm1b) & ~0x3C00u) |
+                                          ((unsigned)tb & 7u) << 10 | 0x2000u));
+        outw((uint16_t)pm1a, (uint16_t)((inw((uint16_t)pm1a) & ~0x3C00u) |
+                                        ((unsigned)ta & 7u) << 10 | 0x2000u));
+        reboot_delay();
+        reboot_delay();
+      } else if (flen >= 256 && f[244] == 1 && po_rd64(f + 248)) {
+        /* hardware-reduced: SLEEP_CONTROL_REG, SLP_TYP nos bits 2-4 e SLP_EN 5 */
+        outb((uint16_t)po_rd64(f + 248), (uint8_t)((((unsigned)ta & 7u) << 2) | 0x20u));
+        reboot_delay();
+        reboot_delay();
+      }
+    } else {
+      serial_puts("[desligar] sem _S5_ no DSDT\n");
+    }
+  } else {
+    serial_puts("[desligar] sem FADT\n");
+  }
+  /* QEMU (PIIX4) e Bochs, como o comando shutdown */
+  outw(0x604, 0x2000);
+  outw(0xB004, 0x2000);
+  serial_puts("[desligar] a maquina nao desligou\n");
+  for (;;) __asm__ volatile ("hlt");
+}
+
 /* Estado proprio: cada leitor de 0x60 (shell, WIN, mouse) tem o seu, mas
  * todos passam os bytes por aqui. Esquerdo e direito em bits separados
  * para soltar um nao zerar o outro. */
