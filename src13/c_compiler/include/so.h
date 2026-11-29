@@ -197,6 +197,52 @@ struct k_cpu_stat {
 int k_cpu_count(void);
 int k_cpu_stat(int i, struct k_cpu_stat* out);
 
+/* Gerente de processos (TASKMGR.EXE; kernel/kthread.c, kt_sched_ctl). Kernels
+ * de 2026-11-29 em diante: procure com k_dl_sym(0, "k_sched_ctl", 0) e guarde
+ * num ponteiro de nome k_* (o cc so passa argumentos em registrador assim).
+ *   k_sched_ctl(op, a, b, out, max)
+ *   0  versao (1)
+ *   1  afinidade do programa: a = pid, b = mascara de CPUs (0 = todas). As
+ *      threads dele, e as que criar depois, so rodam nessas CPUs
+ *   2  prioridade do programa: a = pid, b = -2 minima .. 0 normal .. 2 maxima
+ *      (ordem na fila da CPU e fatia de 2, 4, 8, 16 ou 32 ms)
+ *   3  preferencia da CPU: a = cpu, b = 1 preferida, 0 normal, -1 evitada
+ *   4  CPU reservada: a = cpu (1..), b = pid dono (0 = solta); as threads dos
+ *      outros programas saem dela. -11 se nao sobraria CPU para os outros
+ *   5  threads: out = struct k_sched_thr[max]; devolve quantas
+ *   6  programas: out = struct k_sched_pid[max]; devolve quantos
+ *   7  CPUs: out = struct k_sched_cpu[max]; devolve quantas
+ * Erros: -22 argumento invalido, -12 tabela cheia. A thread principal de um
+ * programa roda no mundo (CPU0): os ajustes valem para as threads criadas
+ * por k_thread_create. Os ajustes de um programa somem quando ele termina. */
+#define K_SCHED_VER 1
+struct k_sched_thr {
+  unsigned tid, pid, cpu;
+  unsigned state;     /* 1 rodando, 2 na fila, 3 esperando */
+  unsigned mask;      /* afinidade em vigor */
+  unsigned run_ms;    /* CPU gasta desde que nasceu */
+  int prio;
+  unsigned flags;     /* 1 tempo real, 2 thread do Windows (WINE), 4 numa CPU agora */
+};
+struct k_sched_pid {
+  unsigned pid;
+  unsigned mask;      /* afinidade pedida (0 = todas) */
+  int prio;
+  unsigned threads;
+  unsigned thr_ms;    /* CPU gasta pelas threads */
+  unsigned world_ms;  /* CPU gasta pela thread principal (no mundo) */
+  unsigned cpus;      /* CPUs em que ha thread dele rodando ou na fila */
+  unsigned pad;
+};
+struct k_sched_cpu {
+  int pref;
+  unsigned owner;     /* pid dono (reservada); 0 = de todos */
+  unsigned flags;     /* 1 online, 2 tempo real (RIT), 4 estacionada (temperatura) */
+  unsigned queue;     /* threads na fila */
+  unsigned cur_pid, cur_tid;   /* thread rodando agora; 0 = mundo ou parada */
+  unsigned busy_ms, idle_ms;
+};
+
 /* Temperatura e indicadores (kernel/thermal.c; mesmo layout de kernel/thermal.h).
  * Valores em graus C; K_HW_NONE = sem leitura. *_hist: uma amostra a cada
  * step_s segundos, a mais nova no fim (hist_n validas); -128 = sem leitura.

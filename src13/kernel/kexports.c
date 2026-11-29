@@ -1625,6 +1625,11 @@ static void k_thread_yield(void) {
   kt_bkl_leave();
 }
 static int k_thread_tls(unsigned long long fs) { return kt_thread_tls(fs); }
+/* Gerente de processos (TASKMGR.EXE): afinidade e prioridade por pid,
+ * preferencia e reserva por CPU, listas. Ver kt_sched_ctl no kthread.c. */
+static int k_sched_ctl(int op, unsigned a, unsigned b, void* out, int max) {
+  return kt_sched_ctl(op, a, b, out, max);
+}
 void kt_if_check(const char* onde, uint64_t marca);
 static int k_futex_wait(volatile int* addr, int val, int timeout_ms) {
   int r;
@@ -1899,6 +1904,7 @@ static const struct kexp table[] = {
   EXP(k_cam_close),
   EXP(k_cam_select),
   EXP(k_cam_count),
+  EXP(k_sched_ctl),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

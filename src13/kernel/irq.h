@@ -9,6 +9,7 @@ uint64_t irq_ticks(void);
 /* Ticks do BSP trabalhando e ocioso (marcado por cpu_idle). */
 uint64_t irq_busy(void);
 uint64_t irq_idle(void);
+int irq_idle_now(void);
 /* 1 = BSP esperando (tecla, tarefa em outra CPU); o tick conta como ocioso. */
 void cpu_idle(int on);
 /* Gancho do tick (IRQ0), chamado depois do EOI com o RIP interrompido e

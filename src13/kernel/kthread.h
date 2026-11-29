@@ -95,6 +95,11 @@ int kt_thread_tls(uint64_t fs);
 /* TEB do Windows da tarefa corrente = base do GS dela; 0 = nenhum. */
 void kt_win_teb_set(uint64_t teb);
 uint64_t kt_win_teb_get(void);
+/* Gerente de processos (k_sched_ctl; ver o comentario no kthread.c e em
+ * c_compiler/include/so.h): 0 versao, 1 afinidade do pid, 2 prioridade do
+ * pid, 3 preferencia da CPU, 4 CPU reservada a um pid, 5 lista de threads,
+ * 6 lista de programas, 7 lista de CPUs. */
+int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max);
 /* Fim do programa pid: mata e libera as threads dele (mundo, com BKL). */
 void kt_release_pid(uint32_t pid);
 /* sched_yield de dentro de uma thread: solta o BKL e cede a CPU. */

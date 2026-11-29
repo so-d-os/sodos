@@ -298,6 +298,8 @@ uint64_t irq_idle(void) { return bsp_idle_ticks; }
 
 /* Marca o BSP como ocioso (esperando tecla/tarefa) para o TOP. */
 void cpu_idle(int on) { bsp_idle_flag = on ? 1 : 0; }
+/* 1 = o mundo esta parado em hlt (kthread.c: tempo de CPU por programa). */
+int irq_idle_now(void) { return bsp_idle_flag; }
 
 extern volatile int hang_force;          /* hang.c */
 void hang_tick(uint64_t rip);
