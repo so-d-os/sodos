@@ -1,10 +1,13 @@
 /* xcopy.cpp - XCOPY do SODOS: copia arquivos e arvores de pastas.
  *
- *   XCOPY origem [destino] [/S] [/E] [/I] [/Y] [/-Y] [/D] [/L] [/Q] [/F] [/?]
+ *   XCOPY origem [destino] [/S] [/E] [/I] [/Y] [/-Y] [/D] [/L] [/Q] [/F] [/M] [/?]
  *
  * origem   arquivo, pasta ou mascara com * e ? ("D:\SRC\*.C").
  *          Pasta sem mascara = tudo o que tem dentro dela.
  * destino  pasta ou arquivo; sem destino, a pasta atual.
+ * /M       move: apaga cada arquivo depois de gravar a copia e tira as
+ *          pastas da origem que ficaram vazias (o MOVE do shell entre
+ *          unidades chama assim).
  *
  * Compila com:  cc -o XCOPY.EXE xcopy.cpp   (ou o BUILD.BAT desta pasta)
  *
@@ -221,6 +224,8 @@ public:
   int list_only;    /* /L */
   int quiet;        /* /Q */
   int show_full;    /* /F */
+  int move;         /* /M */
+  int rm_top;       /* /M com a origem pasta: tira ela tambem */
   int all;          /* respondeu "Todos" */
   int stop;         /* respondeu "Cancelar" */
   int copied;
@@ -236,6 +241,8 @@ public:
     list_only = 0;
     quiet = 0;
     show_full = 0;
+    move = 0;
+    rm_top = 0;
     all = 0;
     stop = 0;
     copied = 0;
@@ -320,6 +327,8 @@ public:
     }
     free(buf);
     copied++;
+    /* /M: so apaga depois que a copia foi gravada */
+    if (move && k_fdelete(src) < 0) fail("copiei mas nao apaguei", src);
   }
 
   /* Copia de src_dir os itens que casam com mask para dst_dir.
@@ -368,6 +377,8 @@ public:
       if (inside(stop_at, a)) continue;
       found += copy_dir(a, mask, b, stop_at, depth + 1);
     }
+    /* /M: a pasta que ficou vazia sai (com arquivo pulado fica: -2) */
+    if (move && !list_only && !stop && (depth > 0 || rm_top)) k_rmdir(src_dir);
     return found;
   }
 };
@@ -376,7 +387,7 @@ public:
 
 static void usage(void) {
   printf("Copia arquivos e arvores de pastas.\n\n");
-  printf("XCOPY origem [destino] [/S] [/E] [/I] [/Y] [/-Y] [/D] [/L] [/Q] [/F]\n\n");
+  printf("XCOPY origem [destino] [/S] [/E] [/I] [/Y] [/-Y] [/D] [/L] [/Q] [/F] [/M]\n\n");
   printf("  origem   arquivo, pasta ou mascara (* e ?)\n");
   printf("  destino  pasta ou arquivo (sem ele: a pasta atual)\n");
   printf("  /S  inclui as subpastas (menos as vazias)\n");
@@ -385,7 +396,8 @@ static void usage(void) {
   printf("  /Y  sobrescreve sem perguntar     /-Y  pergunta (padrao)\n");
   printf("  /D  so copia o que e mais novo que o destino\n");
   printf("  /L  so mostra o que seria copiado\n");
-  printf("  /Q  nao mostra os nomes           /F  mostra origem -> destino\n\n");
+  printf("  /Q  nao mostra os nomes           /F  mostra origem -> destino\n");
+  printf("  /M  move: apaga a origem depois de copiar (o MOVE entre unidades)\n\n");
   printf("Exemplos:\n");
   printf("  xcopy D:\\SRC U:\\BAK\\SRC /E /I\n");
   printf("  xcopy *.C U:\\FONTES /Y\n");
@@ -420,6 +432,7 @@ int main(int argc, char** argv) {
         case 'L': x.list_only = 1; break;
         case 'Q': x.quiet = 1; break;
         case 'F': x.show_full = 1; break;
+        case 'M': x.move = 1; break;
         default:
           printf("XCOPY: opcao invalida: %s\n", a);
           return 4;
@@ -458,6 +471,7 @@ int main(int argc, char** argv) {
   if (!has_wild(src) && is_dir(src)) {
     strcpy(dir, src);
     strcpy(mask, "*");
+    x.rm_top = x.move && x.sub;
   } else {
     split_path(src, dir, mask);
     if (!mask[0]) strcpy(mask, "*");
@@ -502,6 +516,7 @@ int main(int argc, char** argv) {
     printf("Cancelado. ");
   }
   if (x.list_only) printf("%d arquivo(s) a copiar\n", x.copied);
+  else if (x.move) printf("%d arquivo(s) movido(s)\n", x.copied);
   else printf("%d arquivo(s) copiado(s)\n", x.copied);
   if (x.dirs_made && !x.quiet) printf("%d pasta(s) criada(s)\n", x.dirs_made);
   if (x.errors) {

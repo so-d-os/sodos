@@ -153,7 +153,7 @@ SHELL_CMD_C = shell/cmd_help.c shell/cmd_keyb.c shell/cmd_more.c shell/cmd_echo.
 SHELL_CMD_O = $(SHELL_CMD_C:.c=.o)
 
 # Comandos de discos (pasta disks/)
-DISKS_CMD_C = disks/cmd_mount.c disks/cmd_dir.c disks/cmd_cat.c disks/cmd_fdisk.c disks/cmd_format.c disks/cmd_copy.c disks/cmd_disks.c disks/cmd_df.c disks/cmd_dstat.c
+DISKS_CMD_C = disks/cmd_mount.c disks/cmd_dir.c disks/cmd_cat.c disks/cmd_fdisk.c disks/cmd_format.c disks/cmd_copy.c disks/cmd_move.c disks/cmd_disks.c disks/cmd_df.c disks/cmd_dstat.c
 DISKS_CMD_O = $(DISKS_CMD_C:.c=.o)
 
 CMD_O = $(SHELL_CMD_O) $(DISKS_CMD_O)
@@ -262,6 +262,7 @@ kernel.elf: kernel/version.h kernel/kernel.c kernel/bootinfo.c fs/files.c execut
 	$(CC) $(CFLAGS) -c disks/cmd_fdisk.c -o disks/cmd_fdisk.o
 	$(CC) $(CFLAGS) -c disks/cmd_format.c -o disks/cmd_format.o
 	$(CC) $(CFLAGS) -c disks/cmd_copy.c -o disks/cmd_copy.o
+	$(CC) $(CFLAGS) -c disks/cmd_move.c -o disks/cmd_move.o
 	$(CC) $(CFLAGS) -c disks/cmd_disks.c -o disks/cmd_disks.o
 	$(CC) $(CFLAGS) -c disks/cmd_df.c -o disks/cmd_df.o
 	$(CC) $(CFLAGS) -c disks/cmd_dstat.c -o disks/cmd_dstat.o

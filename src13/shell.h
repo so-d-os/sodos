@@ -196,6 +196,7 @@ int text_file(const char* path, int more);
 int cmd_fdisk(int argc, char** argv);
 int cmd_format(int argc, char** argv);
 int cmd_copy(int argc, char** argv);
+int cmd_mv(int argc, char** argv);
 int cmd_disks(int argc, char** argv);
 int cmd_free(int argc, char** argv);
 int cmd_smp(int argc, char** argv);

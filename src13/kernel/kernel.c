@@ -2219,6 +2219,8 @@ void shell_register_all(void) {
   register_builtin("fdisk", cmd_fdisk);
   register_builtin("format", cmd_format);
   register_builtin("copy", cmd_copy);
+  register_builtin("move", cmd_mv);
+  register_builtin("mv", cmd_mv);
   register_builtin("disks", cmd_disks);
   register_builtin("free", cmd_free);
   register_builtin("df", cmd_df);
