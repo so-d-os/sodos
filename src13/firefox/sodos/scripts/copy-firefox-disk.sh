@@ -1,5 +1,5 @@
 #!/bin/sh
-# copy-firefox-disk.sh <disco> - copia o FIREFOX.EXE e dependencias para D:\FIREFOX.
+# copy-firefox-disk.sh <disco> - copia o FIREFOX.EXE e dependencias para D:\APPS\FIREFOX.
 #
 # Chamado por "make disk-files". Sem build do browser, avisa e nao falha.
 #
@@ -29,8 +29,9 @@ mkdir_d() {
   mdir -i "$DISK@@512" "::/$1" >/dev/null 2>&1 || mmd -i "$DISK@@512" "::/$1" || exit 1
 }
 
-mkdir_d FIREFOX
-mcopy -o -i "$DISK@@512" "$EXE" ::/FIREFOX/FIREFOX.EXE || exit 1
+mkdir_d APPS
+mkdir_d APPS/FIREFOX
+mcopy -o -i "$DISK@@512" "$EXE" ::/APPS/FIREFOX/FIREFOX.EXE || exit 1
 
 # mcopy nao segue links: monta uma copia de verdade e manda a arvore inteira.
 T=$(mktemp -d /tmp/sodos-ffdisk-XXXXXX)
@@ -39,17 +40,17 @@ trap 'rm -rf "$T"' EXIT
    --exclude=pingsender --exclude='gmp-*' . 2>/dev/null) | tar -x -C "$T"
 n=$(find "$T" -type f | wc -l)
 if [ "$n" -gt 0 ]; then
-  (cd "$T" && mcopy -s -o -Q -i "$DISK@@512" * ::/FIREFOX/) || exit 1
+  (cd "$T" && mcopy -s -o -Q -i "$DISK@@512" * ::/APPS/FIREFOX/) || exit 1
 fi
 # As prefs do port vao em browser/defaults/preferences: essa pasta e lida
 # DEPOIS de defaults/pref, entao sobrepoe o firefox.js do upstream (que fixa
 # browser.startup.homepage=about:home, por exemplo). Os arquivos entram em
 # ordem alfabetica: "sodos.js" vem depois de "firefox.js".
-mkdir_d FIREFOX/BROWSER/DEFAULTS
-mkdir_d FIREFOX/BROWSER/DEFAULTS/PREFERENCES
+mkdir_d APPS/FIREFOX/BROWSER/DEFAULTS
+mkdir_d APPS/FIREFOX/BROWSER/DEFAULTS/PREFERENCES
 mcopy -o -i "$DISK@@512" "$S/sodos/prefs/sodos.js" \
-  ::/FIREFOX/BROWSER/DEFAULTS/PREFERENCES/SODOS.JS || exit 1
-echo "Firefox: FIREFOX.EXE e $n arquivos de recursos em D:\\FIREFOX."
-echo "Firefox: preferencias padrao em D:\\FIREFOX\\browser\\defaults\\preferences\\sodos.js."
+  ::/APPS/FIREFOX/BROWSER/DEFAULTS/PREFERENCES/SODOS.JS || exit 1
+echo "Firefox: FIREFOX.EXE e $n arquivos de recursos em D:\\APPS\\FIREFOX."
+echo "Firefox: preferencias padrao em D:\\APPS\\FIREFOX\\browser\\defaults\\preferences\\sodos.js."
 [ "$n" -lt 5000 ] && echo "Firefox: poucos recursos; rode build-browser64.sh build misc e depois build libs."
 exit 0

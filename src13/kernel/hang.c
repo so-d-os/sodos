@@ -479,7 +479,7 @@ static void build_text(const char* why, int shots_ok) {
   for (i = 0; i < MOD_MAX; i++) {
     if (!mod_get(i, &m)) continue;
     ts("  ");
-    tx(m.base, 8);
+    tx(m.base, (m.base >> 32) ? 12 : 8);
     tc(' ');
     tx(m.size, 8);
     tc(' ');

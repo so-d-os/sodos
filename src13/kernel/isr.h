@@ -34,7 +34,5 @@ isr_ret_t isr_dispatch(isr_frame_t* f);
 /* k_fault_entry: o programa corrente recebe as suas excecoes (#DE, #UD, #GP,
  * #PF, #MF, #AC, #XM) em entry em vez da tela de EXCEPTION. 0 desliga. */
 int isr_fault_set(uint64_t entry);
-/* Fim do processo: esquece a entrada de falhas dele. */
-void isr_fault_release(uint32_t pid);
 /* Double Fault: escreve em VGA e trava; nao retorna */
 void isr_df_panic(isr_frame_t* f);

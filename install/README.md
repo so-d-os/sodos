@@ -32,7 +32,7 @@ Ou direto, de qualquer pasta: `sh install/install.sh [-n] <disco> [componente...
 | `config.lst` | `D:\AGENT.CFG` (se existir; tem a chave da API) e `D:\NET\WIFI.SIM` |
 | `desktop.lst` | `D:\USER\DEFAULT\DESKTOP`: o que está em `src13/content` e as miniaturas `.THM` |
 | `drivers.lst` | DLLs de `D:\SODOS\DRV` e firmware em `D:\SODOS\FW` |
-| `firefox.lst` | `D:\FIREFOX` (pelo script do port) e o atalho `FIREFOX.EXE` no desktop |
+| `firefox.lst` | `D:\APPS\FIREFOX` (pelo script do port) e o atalho `FIREFOX.EXE` no desktop |
 | `lib.lst` | Bibliotecas `.so` em `D:\LIB` |
 | `programas.lst` | Raiz do `D:`: `.EXE`, `.DLL`, compilador, libc, headers (`D:\SYS`), exemplos |
 | `qemu.lst` | `D:\UTILS\QEMU` (pelo script do port) |

@@ -320,6 +320,34 @@ static void* find_export(struct module* m, const char* name) {
 
 static void unload(int id);
 
+/* Imagem SOX2 acima de 4 GB (hm_user_alloc): dono proprio, que o fim de um
+ * programa (hm_free_owner(pid)) nao solta; so o unload. */
+#define MOD_HI_OWNER 0xFFFFFF10u
+#define MOD_HI_CHUNK (1024u * 1024u)
+
+static void raw_free(void* p) {
+  if (!p) return;
+  if ((uintptr_t)p >> 32) hm_user_free(p);
+  else ufree(p);
+}
+
+/* Le [off, off+len) do arquivo para dst, que pode estar acima de 4 GB: passa
+ * por um bloco baixo de 1 MB (os drivers de disco, como o FAT32.DLL, so
+ * recebem ponteiros baixos). bounce 0: dst e baixo, le direto. 0 ok. */
+static int read_span_to(const char* path, uint32_t off, uint8_t* dst, uint32_t len, uint8_t* bounce) {
+  while (len) {
+    uint32_t n = len > MOD_HI_CHUNK ? MOD_HI_CHUNK : len;
+    uint32_t k;
+    if (file_read_at(path, off, (char*)(bounce ? bounce : dst), (int)n) != (int)n) return -1;
+    if (bounce)
+      for (k = 0; k < n; k++) dst[k] = bounce[k];
+    dst += n;
+    off += n;
+    len -= n;
+  }
+  return 0;
+}
+
 static void release(int id) {
   if (id < 0 || id >= MOD_MAX || !mods[id].used) return;
   /* Biblioteca ELF vive ate o processo acabar (elf_release_pid). */
@@ -335,7 +363,7 @@ static void unload(int id) {
   if (m->is_dll && m->entry != SOX_NO_ENTRY)
     ((dllmain_fn)(m->base + m->entry))(SOX_DLL_DETACH);
   for (i = 0; i < m->ndeps; i++) release(m->deps[i]);
-  ufree(m->raw);
+  raw_free(m->raw);
   ufree(m->exports);
   ufree(m->strtab);
   ufree(m->elf);
@@ -401,7 +429,10 @@ static int load(const char* req, int want_dll) {
   char bname[32];
   int fsz;
   uint8_t* file;
-  struct sox_hdr* h;
+  uint8_t* bounce = 0;
+  struct sox_hdr hd;
+  struct sox_hdr* h = &hd;
+  uint32_t foff = 0;   /* file guarda o arquivo a partir daqui (SOX2: so as tabelas) */
   struct module* m;
   int id;
   int is64;
@@ -432,17 +463,10 @@ static int load(const char* req, int want_dll) {
     set_err("arquivo invalido: ", bname);
     return -1;
   }
-  file = (uint8_t*)umalloc_owned((uint32_t)fsz + 1u, 0);
-  if (!file) {
-    set_err("sem memoria para ", bname);
-    return -1;
-  }
-  if (file_load(path, (char*)file, fsz + 1) != fsz) {
-    ufree(file);
+  if (file_read_at(path, 0, (char*)&hd, (int)sizeof(hd)) != (int)sizeof(hd)) {
     set_err("erro lendo ", bname);
     return -1;
   }
-  h = (struct sox_hdr*)file;
   is64 = (h->magic == SOX_MAGIC2) || ((h->flags & SOX_FLAG_64) != 0);
   if ((h->magic != SOX_MAGIC && h->magic != SOX_MAGIC2) ||
       h->off_image + h->image_size > (uint32_t)fsz ||
@@ -451,10 +475,33 @@ static int load(const char* req, int want_dll) {
       h->off_exports + h->nexports * sizeof(struct sox_export) > (uint32_t)fsz ||
       h->off_strtab + h->strtab_size > (uint32_t)fsz ||
       ((h->flags & SOX_FLAG_DLL) != 0) != (want_dll != 0)) {
-    ufree(file);
     set_err(want_dll ? "nao e DLL SOX: " : "nao e EXE SOX: ", bname);
     return -1;
   }
+  /* SOX2 (64 bits): a imagem vai para a RAM acima de 4 GB e e lida do disco
+   * direto para la; na arena alta (abaixo de 4 GB, fragmentada depois de
+   * horas com o WINE) ficam so as tabelas depois dela (relocacoes, imports,
+   * strtab). Antes o arquivo inteiro e a imagem iam para a arena alta: o
+   * FIREFOX.EXE pedia dois blocos de 273 MB e falhava ("sem memoria"). Se as
+   * tabelas nao estiverem todas depois da imagem, le o arquivo inteiro. */
+  {
+    uint32_t end = h->off_image + h->image_size;
+    if (is64 && h->off_relocs >= end && (!h->nimports || h->off_imports >= end) &&
+        (!h->nexports || h->off_exports >= end) && (!h->strtab_size || h->off_strtab >= end))
+      foff = end;
+  }
+  file = (uint8_t*)umalloc_owned((uint32_t)fsz - foff + 1u, 0);
+  if (!file) {
+    set_err("sem memoria para ", bname);
+    return -1;
+  }
+  if (foff ? read_span_to(path, foff, file, (uint32_t)fsz - foff, 0) != 0
+           : file_load(path, (char*)file, fsz + 1) != fsz) {
+    ufree(file);
+    set_err("erro lendo ", bname);
+    return -1;
+  }
+#define FP(o) ((o) >= foff ? file + ((o) - foff) : file)
   for (id = 0; id < MOD_MAX; id++)
     if (!mods[id].used) break;
   if (id >= MOD_MAX) {
@@ -465,17 +512,39 @@ static int load(const char* req, int want_dll) {
   m = &mods[id];
   total = h->image_size + h->bss_size;
   /* PIEs tem dados com alinhamento de ate uma pagina. */
-  m->raw = (uint8_t*)umalloc_owned((total ? total : 1u) + 4096u, 0);
+  m->raw = 0;
+  if (foff) m->raw = (uint8_t*)hm_user_alloc((uint64_t)(total ? total : 1u) + 4096u, 4096u, MOD_HI_OWNER);
+  if (!m->raw) m->raw = (uint8_t*)umalloc_owned((total ? total : 1u) + 4096u, 0);
   m->base = m->raw ? (uint8_t*)(((uintptr_t)m->raw + 4095u) & ~(uintptr_t)4095u) : 0;
   m->strtab = (char*)umalloc_owned(h->strtab_size + 1u, 0);
   m->exports = (struct sox_export*)umalloc_owned(h->nexports * sizeof(struct sox_export) + 1u, 0);
-  if (!m->base || !m->strtab || !m->exports) {
-    ufree(m->raw);
+  bounce = foff ? (uint8_t*)umalloc_owned(MOD_HI_CHUNK, 0) : 0;
+  if (!m->base || !m->strtab || !m->exports || (foff && !bounce)) {
+    raw_free(m->raw);
     ufree(m->strtab);
     ufree(m->exports);
+    ufree(bounce);
     ufree(file);
     set_err("sem memoria para ", bname);
     return -1;
+  }
+  if (foff) {
+    int rr = read_span_to(path, h->off_image, m->base, h->image_size, bounce);
+    ufree(bounce);
+    if (rr != 0) {
+      raw_free(m->raw);
+      ufree(m->strtab);
+      ufree(m->exports);
+      ufree(file);
+      set_err("erro lendo ", bname);
+      return -1;
+    }
+    serial_puts("[mod] ");
+    serial_puts(bname);
+    serial_puts((uintptr_t)m->base >> 32 ? " acima de 4 GB, base=" : " abaixo de 4 GB, base=");
+    serial_hex32((uint32_t)((uint64_t)(uintptr_t)m->base >> 32));
+    serial_hex32((uint32_t)(uintptr_t)m->base);
+    serial_puts("\n");
   }
   m->used = 1;
   m->refs = 1;
@@ -491,19 +560,22 @@ static int load(const char* req, int want_dll) {
   m->elf = 0;
   m->nexports = h->nexports;
   m->strtab_size = h->strtab_size;
-  for (i = 0; i < h->image_size; i++) m->base[i] = file[h->off_image + i];
+  i = 0;
+  if (!foff)
+    for (; i < h->image_size; i++) m->base[i] = file[h->off_image + i];
+  else i = h->image_size; /* ja lida do disco (read_span_to) */
   for (; i < total; i++) m->base[i] = 0;
-  for (i = 0; i < h->strtab_size; i++) m->strtab[i] = (char)file[h->off_strtab + i];
+  for (i = 0; i < h->strtab_size; i++) m->strtab[i] = (char)FP(h->off_strtab)[i];
   m->strtab[h->strtab_size] = '\0';
   {
-    const struct sox_export* ex = (const struct sox_export*)(file + h->off_exports);
+    const struct sox_export* ex = (const struct sox_export*)FP(h->off_exports);
     for (i = 0; i < h->nexports; i++) {
       m->exports[i] = ex[i];
       if (ex[i].value >= total) m->exports[i].value = 0;
     }
   }
   {
-    const uint32_t* rel = (const uint32_t*)(file + h->off_relocs);
+    const uint32_t* rel = (const uint32_t*)FP(h->off_relocs);
     for (i = 0; i < h->nrelocs; i++) {
       uint32_t width = is64 ? 8u : 4u;
       if (rel[i] + width > h->image_size) {
@@ -519,8 +591,8 @@ static int load(const char* req, int want_dll) {
     }
   }
   load_nest++;
-  if (resolve_imports(id, (const struct sox_import*)(file + h->off_imports), h->nimports,
-                      (const char*)(file + h->off_strtab), h->strtab_size, is64) != 0) {
+  if (resolve_imports(id, (const struct sox_import*)FP(h->off_imports), h->nimports,
+                      (const char*)FP(h->off_strtab), h->strtab_size, is64) != 0) {
     load_nest--;
     m->entry = SOX_NO_ENTRY;
     unload(id);
@@ -529,6 +601,7 @@ static int load(const char* req, int want_dll) {
   }
   load_nest--;
   ufree(file);
+#undef FP
   if (m->entry != SOX_NO_ENTRY && m->entry >= total) {
     set_err("entrada invalida em ", bname);
     m->entry = SOX_NO_ENTRY;
@@ -633,12 +706,27 @@ static struct {
   int id;
 } live[LIVE_MAX];
 
+/* Entrada de faltas da CPU de cada programa (k_fault_entry): estado do
+ * proprio processo, como o sighand do Linux. Fica ao lado de live[] (mesmo
+ * indice), nasce zerada com o processo e some com ele. Antes era uma tabela
+ * de 32 vagas em isr.c: com o Claude aberto (~29 processos do Windows) os do
+ * Cursor ficavam sem vaga e int3/#PF deles derrubavam o processo.
+ * Guarda o pid: o live[] e limpo antes do exec_release, e as threads do
+ * processo ainda podem falhar ate o kt_release_pid; a entrada so sai em
+ * mod_fault_release, no mesmo ponto em que saia da tabela antiga. */
+static struct {
+  uint32_t pid;
+  uint64_t entry;
+} live_fault[LIVE_MAX];
+
 void mstk_set(uint32_t pid, uint32_t top); /* mstk.c */
 
 static void live_add(uint32_t pid, uint32_t prev, int id) {
   int i;
   for (i = 0; i < LIVE_MAX; i++) {
     if (live[i].pid) continue;
+    live_fault[i].pid = 0;
+    live_fault[i].entry = 0;
     live[i].pid = pid;
     live[i].prev = prev;
     live[i].id = id;
@@ -654,6 +742,33 @@ static int live_find(uint32_t pid) {
   return -1;
 }
 
+/* k_fault_entry (isr.c): 0 liga/desliga, -1 se o pid nao esta rodando. */
+int mod_fault_set(uint32_t pid, uint64_t entry) {
+  int i = live_find(pid);
+  if (i < 0) return -1;
+  live_fault[i].entry = entry;
+  live_fault[i].pid = entry ? pid : 0;
+  return 0;
+}
+/* Entrada de faltas do pid, ou 0. Chamada na falta (isr.c), sem trava: so le. */
+uint64_t mod_fault_get(uint32_t pid) {
+  int i;
+  if (!pid) return 0;
+  for (i = 0; i < LIVE_MAX; i++)
+    if (live_fault[i].pid == pid) return live_fault[i].entry;
+  return 0;
+}
+/* Fim do processo (exec_release). */
+static void mod_fault_release(uint32_t pid) {
+  int i;
+  if (!pid) return;
+  for (i = 0; i < LIVE_MAX; i++)
+    if (live_fault[i].pid == pid) {
+      live_fault[i].pid = 0;
+      live_fault[i].entry = 0;
+    }
+}
+
 /* O que o fim do mod_exec devolve: DLLs, exports, imagem, .so e o heap. */
 static void exec_release(uint32_t pid, int id) {
   kt_release_pid(pid);   /* threads param antes do heap sumir */
@@ -666,7 +781,7 @@ static void exec_release(uint32_t pid, int id) {
   vmem_release_pid(pid);          /* memoria virtual do Windows (sem reservas: so um if) */
   ufree_owner(pid);
   hm_free_owner(pid);
-  isr_fault_release(pid);
+  mod_fault_release(pid);
   wine_low_release_pid(pid);      /* imagem de base fixa (sem pedidos: so um if) */
   if (id < 0) wine_exec_done_pid(pid);   /* EXE do Windows: pode soltar o WINE.DLL */
 }
@@ -1051,9 +1166,10 @@ int mod_get(int i, struct mod_info* out) {
   out->pid = m->pid;
   out->is_dll = m->is_dll;
   out->refs = m->refs;
-  out->base = (uint32_t)(uintptr_t)m->base;
+  out->base = (uint64_t)(uintptr_t)m->base;
   out->size = m->size;
-  out->blk[0] = (uint32_t)(uintptr_t)m->raw;
+  /* blk[] sao blocos da arena alta (abaixo de 4 GB); a imagem acima nao conta */
+  out->blk[0] = ((uintptr_t)m->raw >> 32) ? 0 : (uint32_t)(uintptr_t)m->raw;
   out->blk[1] = (uint32_t)(uintptr_t)(m->elf ? (void*)m->elf : (void*)m->exports);
   out->blk[2] = (uint32_t)(uintptr_t)m->strtab;
   return 1;
@@ -1075,7 +1191,8 @@ void mod_list(void) {
     puts_k(mods[i].is_dll ? "  DLL " : "  EXE ");
     puts_k(mods[i].name);
     puts_k("  base ");
-    put_hex((uint32_t)mods[i].base);
+    if ((uintptr_t)mods[i].base >> 32) put_hex((uint32_t)((uint64_t)(uintptr_t)mods[i].base >> 32));
+    put_hex((uint32_t)(uintptr_t)mods[i].base);
     puts_k("  ");
     uint32_to_string(mods[i].size, n, sizeof(n));
     puts_k(n);

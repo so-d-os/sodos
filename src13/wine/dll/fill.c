@@ -137,9 +137,21 @@ static WINAPI BOOL ReadDirectoryChangesW(HANDLE h, void* buf, DWORD len, BOOL su
     wset_lasterr(6); /* ERROR_INVALID_HANDLE */
     return 0;
   }
-  if (!ov || comp) {
+  if (!ov) {
     wset_lasterr(1); /* ERROR_INVALID_FUNCTION: sem aviso sincrono */
     return 0;
+  }
+  if (comp) {
+    /* Com rotina de conclusao (APC; o @parcel/watcher do Cursor usa): fica
+     * pendente e nunca avisa, como a vigia por OVERLAPPED. O hEvent e do
+     * programa (o watcher guarda nele um ponteiro), entao nao entra em
+     * watch_ov: o cancelamento nao mexe nele. Recusar derrubava o processo
+     * (excecao C++ do watcher sem quem a trate). */
+    ov->internal = 0x103; /* STATUS_PENDING */
+    ov->internal_high = 0;
+    if (wine_debug >= 2) wlog("ReadDirectoryChangesW (rotina de conclusao): pendente em ", f->path ? f->path : "?");
+    wset_lasterr(997);
+    return 1;
   }
   ov->internal = 0x103; /* STATUS_PENDING */
   ov->internal_high = 0;

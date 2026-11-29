@@ -487,6 +487,45 @@ static void run_atexit(void) {
     if (f) f();
   }
 }
+/* Tabelas onexit do ucrt (_onexit_table_t: first, last, end), usadas pelo
+ * CRT estatico das DLLs (ex.: dxil.dll no processo GPU do Cursor). A DLL
+ * guarda a tabela e chama _execute_onexit_table no DLL_PROCESS_DETACH. */
+struct onexit_table {
+  vfn* first;
+  vfn* last;
+  vfn* end;
+};
+static WINAPI int _initialize_onexit_table(struct onexit_table* t) {
+  if (!t) return -1;
+  if (!t->first) t->first = t->last = t->end = 0;
+  return 0;
+}
+static WINAPI int _register_onexit_function(struct onexit_table* t, vfn f) {
+  if (!t) return -1;
+  if (t->last == t->end) {
+    size_t n = (size_t)(t->end - t->first), nn = n ? n * 2 : 32;
+    vfn* p = (vfn*)wheap_realloc(t->first, nn * sizeof(vfn));
+    if (!p) return -1;
+    t->first = p;
+    t->last = p + n;
+    t->end = p + nn;
+  }
+  *t->last++ = f;
+  return 0;
+}
+static WINAPI int _execute_onexit_table(struct onexit_table* t) {
+  vfn *first, *last;
+  if (!t) return -1;
+  first = t->first;
+  last = t->last;
+  t->first = t->last = t->end = 0; /* uma funcao registrada aqui dentro vai para uma tabela nova */
+  while (last > first) {
+    vfn f = *--last;
+    if (f) f();
+  }
+  if (first) wheap_free(first);
+  return 0;
+}
 static WINAPI void _cexit(void) { run_atexit(); }
 static WINAPI void _c_exit(void) {}
 static WINAPI __attribute__((noreturn)) void ms_exit(int c) {
@@ -719,7 +758,8 @@ const struct wine_sym crt_syms[] = {
     S(_set_fmode), S(_set_new_mode), S(_set_invalid_parameter_handler), S(__setusermatherr),
     S(_fpreset), S(_controlfp), S(_controlfp_s), S(_seh_filter_exe), S(__C_specific_handler),
     S(_initterm), S(_initterm_e), S(_crt_atexit), S(_crt_at_quick_exit), {"atexit", (void*)_crt_atexit},
-    {"_onexit", (void*)ms_onexit}, S(_cexit), S(_c_exit), M(exit), {"_exit", (void*)ms__exit},
+    {"_onexit", (void*)ms_onexit}, S(_initialize_onexit_table), S(_register_onexit_function),
+    S(_execute_onexit_table), S(_cexit), S(_c_exit), M(exit), {"_exit", (void*)ms__exit},
     {"quick_exit", (void*)ms__exit}, M(abort), M(signal), S(_errno), S(_invalid_parameter_noinfo),
     S(_invalid_parameter_noinfo_noreturn), S(__getmainargs), S(__wgetmainargs), S(__set_app_type),
     {"_iob", (void*)iob}, {"__initenv", (void*)&crt_environ_v},

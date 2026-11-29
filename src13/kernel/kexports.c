@@ -1149,6 +1149,15 @@ static int k_gui_hover(int on) {
   gui_thread_leave(g);
   return r;
 }
+/* Arrastar e soltar entre janelas (EXPLORER): ver gui_dnd em visual.h.
+ * Kernels de 2026-11-29 em diante; os programas procuram com
+ * k_dl_sym(0, "k_gui_dnd", 0). */
+static int k_gui_dnd(int op, char* buf, int max) {
+  int g = gui_thread_enter();
+  int r = gui_dnd(op, buf, max);
+  gui_thread_leave(g);
+  return r;
+}
 static int k_gui_clip(int on) {
   int g = gui_thread_enter();
   int r = gui_clip_set(on);
@@ -1395,7 +1404,7 @@ static int k_ps(struct k_proc* out, int max) {
     p->kind = m->is_dll ? KP_DLL : KP_EXE;
     p->pid = m->is_dll ? 0 : m->pid;
     p->state = m->is_dll ? 'S' : (m->pid == cur ? 'R' : 'E');
-    p->base = m->base;
+    p->base = (uint32_t)m->base; /* k_proc: 32 bits (acima de 4 GB sai truncado no TOP) */
     p->image_kb = to_kb(ps_tmp.image[i]);
     p->data_kb = to_kb(ps_tmp.data[i]);
     p->refs = (uint32_t)m->refs;
@@ -1819,6 +1828,7 @@ static const struct kexp table[] = {
   EXP(k_gui_event),
   EXP(k_gui_raw),
   EXP(k_gui_hover),
+  EXP(k_gui_dnd),
   EXP(k_gui_clip),
   EXP(k_gui_pixels),
   EXP(k_gui_quality),

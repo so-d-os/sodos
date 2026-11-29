@@ -320,7 +320,7 @@ static void find_cands(void) {
 
 static volatile uint8_t* dw;     /* controlador em uso */
 static int dw_depth = 8;         /* comandos de leitura pendentes no maximo */
-static uint32_t dw_aborts;
+static uint32_t dw_aborts, dw_recovers, dw_addr, dw_speed;
 
 static uint32_t r32(uint32_t off) { return *(volatile uint32_t*)(dw + off); }
 static void w32(uint32_t off, uint32_t v) { *(volatile uint32_t*)(dw + off) = v; }
@@ -348,7 +348,42 @@ static int dw_setup(volatile uint8_t* b, uint32_t addr, uint32_t speed) {
     if (dw_depth < 2) dw_depth = 2;
   }
   w32(DW_ENABLE, 1);
+  dw_addr = addr;
+  dw_speed = speed;
   return 0;
+}
+
+/* Barramento preso: um reboot no meio de uma leitura deixa o touchpad
+ * segurando o SDA em baixo, e o mestre nem consegue mandar o START (toda
+ * transferencia acaba em tempo esgotado, ate em endereco que daria NAK).
+ * ABORT do DesignWare e, se o controlador tiver, a recuperacao de SDA preso
+ * (IC_ENABLE bit 3: ate 9 pulsos de SCL e um STOP). Depois, liga de novo. */
+static void dw_recover(void) {
+  uint32_t t0, sp = 0;
+  w32(DW_ENABLE, 1u | 2u);                       /* ABORT */
+  t0 = now_ms();
+  while (r32(DW_ENABLE) & 2u) if (late(t0, &sp, 20)) break;
+  w32(DW_ENABLE, 1u | 8u);                       /* SDA_STUCK_RECOVERY */
+  t0 = now_ms(); sp = 0;
+  while (r32(DW_ENABLE) & 8u) if (late(t0, &sp, 50)) break;
+  (void)r32(DW_CLR_ABRT);
+  (void)r32(DW_CLR_INTR);
+  (void)dw_setup(dw, dw_addr, dw_speed);
+  dw_recovers++;
+}
+
+/* Nivel de SCL e SDA pelos pinos do GPIO da AMD (Cezanne: I2C0 145/146,
+ * I2C1 147/148, I2C2 113/114, I2C3 19/20). So para o log. */
+static void dw_pins_log(uint32_t base) {
+  static const uint32_t bs[4] = { 0xFEDC2000u, 0xFEDC3000u, 0xFEDC4000u, 0xFEDC5000u };
+  static const uint16_t scl[4] = { 145, 147, 113, 19 };
+  int i;
+  for (i = 0; i < 4 && bs[i] != base; i++) { }
+  if (i == 4 || pci_mmio_map(0xFED81000u, 0x1000) != 0) return;
+  ilog_hex("[i2chid]   status/raw_intr ", (r32(DW_STATUS) << 16) | (r32(0x34) & 0xFFFFu));
+  ilog_hex("[i2chid]   SCL/SDA (1=alto) ",
+           (((*(volatile uint32_t*)(uintptr_t)(0xFED81500u + 4u * scl[i]) >> 16) & 1u) << 4) |
+           ((*(volatile uint32_t*)(uintptr_t)(0xFED81500u + 4u * (scl[i] + 1u)) >> 16) & 1u));
 }
 
 /* Escreve w[0..nw) e le nr bytes (com restart entre os dois). Devolve os bytes
@@ -595,14 +630,28 @@ static int try_cand(const struct cand* c) {
     ilog_hex("[i2chid]   controlador nao desliga: ", base);
     return -1;
   }
-  for (k = 0; k < 2; k++) {
-    w[0] = (uint8_t)regs[k];
-    w[1] = (uint8_t)(regs[k] >> 8);
-    n = dw_xfer(w, 2, d, 30, 50);
-    if (n == 30 && rd16(d) == 30 && rd16(d + 2) == 0x0100) break;
-    if (n == -1) { ilog_hex("[i2chid]   sem resposta (NAK) em ", base); return -1; }
+  {
+    int tries, ok = 0;
+    for (tries = 0; tries < 2 && !ok; tries++) {
+      int to = 0;
+      for (k = 0; k < 2; k++) {
+        w[0] = (uint8_t)regs[k];
+        w[1] = (uint8_t)(regs[k] >> 8);
+        n = dw_xfer(w, 2, d, 30, 50);
+        if (n == 30 && rd16(d) == 30 && rd16(d + 2) == 0x0100) { ok = 1; break; }
+        if (n == -1) { ilog_hex("[i2chid]   sem resposta (NAK) em ", base); return -1; }
+        if (n == -2) to = 1;
+      }
+      if (ok) break;
+      ilog_hex(to ? "[i2chid]   tempo esgotado (barramento preso?): " : "[i2chid]   descritor HID invalido, bytes ", (uint32_t)n);
+      if (!to) return -1;
+      dw_pins_log(base);
+      dw_recover();
+      isleep(10);
+    }
+    if (!ok) return -1;
+    if (tries) ilog_hex("[i2chid]   barramento recuperado, tentativas ", (uint32_t)tries);
   }
-  if (k == 2) { ilog("[i2chid]   descritor HID invalido\n"); return -1; }
   rd_len = rd16(d + 4);
   rd_reg = rd16(d + 6);
   in_reg = rd16(d + 8);
@@ -790,6 +839,7 @@ int i2chid_poll(int* dx, int* dy, int* dz, int* btn) {
   n = dw_xfer(0, 0, ib, (int)(max_in > sizeof ib ? sizeof ib : max_in), 5);
   if (n < 2) {
     if (++errs <= 3 || errs % 1000 == 0) ilog_hex("[i2chid] erro na leitura: ", (uint32_t)n);
+    if (n == -2 && errs % 4 == 0) dw_recover();  /* preso de novo: solta o barramento */
     goto out;
   }
   errs = 0;

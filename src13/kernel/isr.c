@@ -285,7 +285,7 @@ static void crash_build(void) {
   for (i = 0; i < MOD_MAX; i++) {
     if (!mod_get(i, &m)) continue;
     ls("  ");
-    lhex(m.base, 8);
+    lhex(m.base, (m.base >> 32) ? 12 : 8);
     lc(' ');
     lhex(m.size, 8);
     lc(' ');
@@ -476,45 +476,19 @@ static void call_on_stack(void (*fn)(void), void* top) {
  * (c_compiler/lib/sigfault64.c) monta siginfo/ucontext, chama o handler do
  * sigaction e retoma no contexto que ele deixou. O SpiderMonkey precisa disso:
  * os traps de WebAssembly sao ud2 e esperam SIGILL. */
-#define FAULT_MAX 32
 static const isr_ret_t isr_ret0 = { 0, 0 };
-static struct {
-  uint32_t pid;
-  uint64_t entry;
-} fault_tab[FAULT_MAX];
 
+/* A entrada e estado do processo (module.c, ao lado da tabela de programas
+ * rodando), sem limite proprio: antes eram 32 vagas aqui. */
 int isr_fault_set(uint64_t entry) {
   uint32_t pid = mod_current_pid();
-  int i, freei = -1;
   if (!pid) return -1;
-  for (i = 0; i < FAULT_MAX; i++) {
-    if (fault_tab[i].pid == pid) {
-      if (!entry) fault_tab[i].pid = 0;
-      fault_tab[i].entry = entry;
-      return 0;
-    }
-    if (!fault_tab[i].pid && freei < 0) freei = i;
-  }
-  if (!entry) return 0;
-  if (freei < 0) return -1;
-  fault_tab[freei].entry = entry;
-  fault_tab[freei].pid = pid;
-  return 0;
-}
-
-void isr_fault_release(uint32_t pid) {
-  int i;
-  for (i = 0; i < FAULT_MAX; i++)
-    if (fault_tab[i].pid == pid) {
-      fault_tab[i].pid = 0;
-      fault_tab[i].entry = 0;
-    }
+  return mod_fault_set(pid, entry);
 }
 
 static uint64_t fault_target(const isr_frame_t* f) {
   uint32_t pid = fault_pid();
   uint64_t v = f->int_no;
-  int i;
   if (!pid || crash_depth) return 0;
   if (v != 0 && v != 3 && v != 6 && v != 13 && v != 14 && v != 16 && v != 17 && v != 19) return 0;
   /* int3 so vai para programas do Windows (EXCEPTION_BREAKPOINT); a libc nao
@@ -527,9 +501,7 @@ static uint64_t fault_target(const isr_frame_t* f) {
   if (f->eip < 0x100000 && !kt_win_teb_get()) return 0;
   /* A entrada roda logo abaixo do frame: a pilha tem que existir ali. */
   if (!mapped((uint64_t)(uintptr_t)f - 0x4000) || !mapped(f->esp_dummy)) return 0;
-  for (i = 0; i < FAULT_MAX; i++)
-    if (fault_tab[i].pid == pid && fault_tab[i].entry) return fault_tab[i].entry;
-  return 0;
+  return mod_fault_get(pid);
 }
 
 /* ---------- amostragem de CPU (smp prof) ----------

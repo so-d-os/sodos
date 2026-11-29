@@ -669,15 +669,103 @@ static DWORD wfmo(DWORD n, const HANDLE* hs, BOOL all, DWORD ms, void* caller) {
   }
   return wwait_from((int)n, objs, all, ms, caller);
 }
+/* ---------- APCs de usuario (QueueUserAPC) ----------
+ * Fila unica (o WINE.DLL e uma copia so para os processos), por thread
+ * (struct wobj da thread). A APC roda na propria thread, numa espera
+ * alertavel (SleepEx, WaitFor*Ex com alertable): a espera devolve
+ * WAIT_IO_COMPLETION. O @parcel/watcher do Cursor (NodeService) poe o
+ * trabalho na thread dele assim e, se o QueueUserAPC falha, lanca uma
+ * excecao C++ que derruba o processo. */
+#define WAIT_IO_COMPLETION 0xC0
+#define WAPC_MAX 256
+struct wapc {
+  struct wobj* t;
+  void* fn;
+  uintptr_t arg;
+};
+static struct wapc apc_q[WAPC_MAX];
+static int apc_n;
+static volatile int apc_word; /* muda a cada APC posta: acorda as esperas alertaveis */
+
+static WINAPI DWORD QueueUserAPC(void* fn, HANDLE h, uintptr_t arg) {
+  struct wobj* t = h == (HANDLE)(intptr_t)-2 ? wthread() : wh_get(h, OBJ_THREAD);
+  if (!t || !fn || t->exited) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  wlock();
+  if (apc_n >= WAPC_MAX) {
+    wunlock();
+    wlog("QueueUserAPC: fila cheia", 0);
+    wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+  }
+  apc_q[apc_n].t = t;
+  apc_q[apc_n].fn = fn;
+  apc_q[apc_n].arg = arg;
+  apc_n++;
+  wunlock();
+  __sync_fetch_and_add(&apc_word, 1);
+  k_futex_wake(&apc_word, -1);
+  return 1;
+}
+/* roda as APCs desta thread; 1 se rodou alguma */
+static int apc_run(void) {
+  struct wobj* me = wthread();
+  int ran = 0;
+  if (!me) return 0;
+  for (;;) {
+    void* fn = 0;
+    uintptr_t arg = 0;
+    int i;
+    wlock();
+    for (i = 0; i < apc_n; i++)
+      if (apc_q[i].t == me) {
+        fn = apc_q[i].fn;
+        arg = apc_q[i].arg;
+        memmove(&apc_q[i], &apc_q[i + 1], (size_t)(apc_n - i - 1) * sizeof(apc_q[0]));
+        apc_n--;
+        break;
+      }
+    wunlock();
+    if (!fn) return ran;
+    ((void(WINAPI*)(uintptr_t))fn)(arg);
+    ran = 1;
+  }
+}
+/* thread que acabou: as APCs dela nao rodam mais */
+static void apc_drop(struct wobj* t) {
+  int i, j = 0;
+  wlock();
+  for (i = 0; i < apc_n; i++)
+    if (apc_q[i].t != t) apc_q[j++] = apc_q[i];
+  apc_n = j;
+  wunlock();
+}
+/* Espera alertavel: em fatias de ate 50 ms, olhando a fila entre elas. */
+static DWORD wfmo_alert(DWORD n, const HANDLE* hs, BOOL all, DWORD ms, void* caller) {
+  uint64_t t0 = wnow_ms();
+  for (;;) {
+    DWORD r, slice = 50;
+    if (apc_run()) return WAIT_IO_COMPLETION;
+    if (ms != INFINITE) {
+      uint64_t el = wnow_ms() - t0;
+      if (el >= ms) slice = 0;
+      else if (ms - el < slice) slice = (DWORD)(ms - el);
+    }
+    r = wfmo(n, hs, all, slice, caller);
+    if (r != WAIT_TIMEOUT || !slice) return r;
+  }
+}
 static WINAPI DWORD WaitForMultipleObjectsEx(DWORD n, const HANDLE* hs, BOOL all, DWORD ms, BOOL alert) {
-  (void)alert;
+  if (alert) return wfmo_alert(n, hs, all, ms, __builtin_return_address(0));
   return wfmo(n, hs, all, ms, __builtin_return_address(0));
 }
 static WINAPI DWORD WaitForMultipleObjects(DWORD n, const HANDLE* hs, BOOL all, DWORD ms) {
   return wfmo(n, hs, all, ms, __builtin_return_address(0));
 }
 static WINAPI DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alert) {
-  (void)alert;
+  if (alert) return wfmo_alert(1, &h, 0, ms, __builtin_return_address(0));
   return wfmo(1, &h, 0, ms, __builtin_return_address(0));
 }
 static WINAPI DWORD WaitForSingleObject(HANDLE h, DWORD ms) { return wfmo(1, &h, 0, ms, __builtin_return_address(0)); }
@@ -699,9 +787,24 @@ static WINAPI void Sleep(DWORD ms) {
   if (ms >= 100) wwait_end();
 }
 static WINAPI DWORD SleepEx(DWORD ms, BOOL a) {
-  (void)a;
-  Sleep(ms);
-  return 0;
+  uint64_t t0;
+  if (!a) {
+    Sleep(ms);
+    return 0;
+  }
+  /* alertavel: acorda com uma APC nova (apc_word) ou no fim do prazo */
+  t0 = wnow_ms();
+  for (;;) {
+    int g = apc_word, w = 1000;
+    if (apc_run()) return WAIT_IO_COMPLETION;
+    if (ms != INFINITE) {
+      uint64_t el = wnow_ms() - t0;
+      if (el >= ms) return 0;
+      if (ms - el < (uint64_t)w) w = (int)(ms - el);
+    }
+    k_futex_wait(&apc_word, g, w);
+    if (wp()->exit_req) park_if_exiting();
+  }
 }
 static WINAPI BOOL SwitchToThread(void) {
   k_thread_yield();
@@ -1101,6 +1204,7 @@ static WINAPI BOOL GetQueuedCompletionStatus(HANDLE h, DWORD* bytes, uintptr_t* 
 /* ---------- threads ---------- */
 static void thread_finish(struct wobj* t, DWORD code) {
   wtrack_exit(t);
+  apc_drop(t);
   wlock();
   t->exited = 1;
   t->exit_code = code;
@@ -1366,7 +1470,7 @@ static WINAPI BOOL GetExitCodeProcess(HANDLE h, DWORD* code) {
 const struct wine_sym obj_syms[] = {
     S(CloseHandle), S(DuplicateHandle), S(ReOpenFile), S(GetHandleInformation), S(SetHandleInformation),
     S(WaitForMultipleObjectsEx), S(WaitForMultipleObjects), S(WaitForSingleObjectEx),
-    S(WaitForSingleObject), S(Sleep), S(SleepEx), S(SwitchToThread), S(WaitOnAddress),
+    S(WaitForSingleObject), S(Sleep), S(SleepEx), S(QueueUserAPC), S(SwitchToThread), S(WaitOnAddress),
     S(WakeByAddressSingle), S(WakeByAddressAll), S(RtlWaitOnAddress), S(RtlWakeAddressSingle),
     S(RtlWakeAddressAll), S(RtlFillMemory), S(RtlExitUserProcess), S(CreateEventA), S(CreateEventW), S(CreateEventExW),
     S(SetEvent), S(ResetEvent), S(CreateMutexW), S(CreateMutexA), S(CreateMutexExW), S(OpenMutexW),

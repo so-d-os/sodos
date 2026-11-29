@@ -33,6 +33,10 @@ void vga_force_text_mode(void);
 #define GUI_EV_SCAN  7  /* ev[3] = byte do teclado PS/2 (set 1, com E0 e soltar) */
 #define GUI_EV_MOVE  8  /* ev[1]=x ev[2]=y ev[3]=botoes (1 esq, 2 dir, 4 meio) */
 #define GUI_EV_RESIZE 9 /* a janela mudou de tamanho: ev[1]=largura ev[2]=altura */
+/* Arrastar e soltar (k_gui_dnd): soltaram um arquivo ou pasta de outra janela
+ * (ou do desktop) aqui. ev[1]=x ev[2]=y ev[3]=1 pasta; o caminho vem do
+ * k_gui_dnd(3, buf, max). */
+#define GUI_EV_DROP  10
 #define GUI_KEY_UP    0x101
 #define GUI_KEY_DOWN  0x102
 #define GUI_KEY_LEFT  0x103
@@ -61,6 +65,19 @@ int gui_input_pending(void);
 int gui_raw_set(int on);
 /* 1: o programa trata Ctrl+V (recebe 22) em vez de o WIN digitar o texto. */
 int gui_clip_set(int on);
+/* Arrastar e soltar entre janelas (k_gui_dnd). op 1: com o botao apertado
+ * na janela, buf = caminho que o rato leva (max = 1 se e pasta); 2: o que
+ * aconteceu no soltar (GUI_DND_*; buf recebe a pasta de destino); 3: caminho
+ * que caiu nesta janela (GUI_EV_DROP; devolve 1 se pasta); 4: buf = nome de
+ * um item novo do desktop, que fica onde soltaram; 0: desiste. */
+int gui_dnd(int op, char* buf, int max);
+#define GUI_DND_NADA    0  /* ainda arrastando, ou nada pendente */
+#define GUI_DND_PROPRIA 1  /* soltou na propria janela: o programa decide */
+#define GUI_DND_PASTA   2  /* mover/copiar para a pasta buf (desktop ou pasta dele) */
+#define GUI_DND_BARRA   3  /* o WIN fixou na barra de tarefas */
+#define GUI_DND_JANELA  4  /* foi para outra janela (GUI_EV_DROP la) */
+#define GUI_DND_RECUSA  5  /* lugar que nao aceita */
+#define GUI_DND_DESK    0x10 /* junto com PASTA: buf e o proprio desktop */
 void gui_pixels(int x, int y, int w, int h, const void* rgba, int stride);
 /* Thread de programa (outra CPU) em volta de um gui_*: a janela corrente
  * passa a ser a do programa dela. enter devolve o que leave repoe (-1: nada

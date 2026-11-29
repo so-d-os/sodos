@@ -16,6 +16,21 @@
 #define GUI_EV_SCAN  7  /* ev.key = byte do teclado PS/2 (set 1, com E0 e soltar) */
 #define GUI_EV_MOVE  8  /* ev.x, ev.y, ev.key = botoes (1 esq, 2 dir, 4 meio) */
 #define GUI_EV_RESIZE 9 /* maximizar/restaurar: ev.x = largura, ev.y = altura */
+/* Arrastar e soltar (kernels de 2026-11-29 em diante; k_dl_sym(0, "k_gui_dnd",
+ * 0)): soltaram aqui um arquivo/pasta de outra janela ou do desktop. ev.x,
+ * ev.y = ponto; ev.key = 1 pasta; o caminho vem de k_gui_dnd(3, buf, max).
+ * k_gui_dnd(op, buf, max): 1 comeca a levar buf (max = 1 pasta) com o botao
+ * apertado; 2 no GUI_EV_UP diz o destino (GUI_DND_*, buf = pasta); 3 caminho
+ * do GUI_EV_DROP; 4 buf = nome novo no desktop fica no ponto do soltar; 0
+ * desiste. */
+#define GUI_EV_DROP  10
+#define GUI_DND_NADA    0
+#define GUI_DND_PROPRIA 1  /* soltou na propria janela */
+#define GUI_DND_PASTA   2  /* mover/copiar para a pasta buf */
+#define GUI_DND_BARRA   3  /* o WIN fixou na barra */
+#define GUI_DND_JANELA  4  /* foi para outra janela */
+#define GUI_DND_RECUSA  5
+#define GUI_DND_DESK    0x10 /* com PASTA: buf e o desktop */
 
 #define GUI_KEY_UP    0x101
 #define GUI_KEY_DOWN  0x102

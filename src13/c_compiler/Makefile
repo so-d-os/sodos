@@ -124,7 +124,7 @@ $(O)/TELAS.EXE: ../utils/telas_cfg.c $(O)/GUI.DLL include/widgets.h $(HCC) $(HEA
 $(O)/COMMAND.EXE: examples/command.c $(HCC) $(HEADERS)
 	$(HCC) -o $@ examples/command.c
 
-# Atalho do Firefox no desktop (vai como FIREFOX.EXE): abre D:\FIREFOX\FIREFOX.EXE.
+# Atalho do Firefox no desktop (vai como FIREFOX.EXE): abre D:\APPS\FIREFOX\FIREFOX.EXE.
 $(O)/FFLAUNCH.EXE: ../utils/fflaunch.c $(HCC) $(HEADERS)
 	$(HCC) -o $@ ../utils/fflaunch.c
 

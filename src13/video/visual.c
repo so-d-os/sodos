@@ -7785,6 +7785,87 @@ static int g_rs_x, g_rs_y, g_rs_w, g_rs_h;
 static int g_cap = -1;
 static int g_rcap = -1; /* janela de programa que recebeu o botao direito */
 
+/* ---------------------------------------------------------------------------
+ * Arrastar e soltar entre janelas (2026-11-29, k_gui_dnd). O EXPLORER, com o
+ * botao apertado num item e o rato longe do ponto do clique, chama
+ * gui_dnd(1, caminho): o WIN desenha o item seguindo a seta (dnd_desenha) e,
+ * no soltar, decide o destino (dnd_soltar): a propria janela (o programa
+ * trata), outra janela de programa (GUI_EV_DROP la, com o caminho em
+ * gui_dnd(3)), a barra de tarefas (o WIN fixa) ou o desktop (o programa
+ * move/copia para a pasta do desktop ou para a pasta do desktop sob a seta).
+ * Estado em struct com guardas nas pontas (TROCA).
+ * ------------------------------------------------------------------------- */
+#define DND_PATH 300
+static struct {
+  uint32_t g0;
+  int on;              /* 1 = levando um item */
+  int src;             /* janela de origem (gwins) */
+  int dir;             /* o item e pasta */
+  int x, y;            /* seta na tela, para redesenhar so quando muda */
+  int res, res_src;    /* resultado do ultimo soltar e para quem */
+  int rx, ry;          /* ponto do soltar (tela) */
+  int to;              /* janela que recebeu o GUI_EV_DROP */
+  int got_dir;
+  char path[DND_PATH];
+  char res_dir[DND_PATH];
+  char got[DND_PATH];  /* o que caiu na janela to */
+  uint32_t g1;
+} dnd = { 0x444E4430u, 0, -1, 0, 0, 0, 0, -1, 0, 0, -1, 0, {0}, {0}, {0}, 0x444E4431u };
+
+static void dnd_desk_pos(const char* name);
+
+static void dnd_cp(char* d, const char* s, int max) {
+  int i = 0;
+  while (s && s[i] && i < max - 1) {
+    d[i] = s[i];
+    i++;
+  }
+  d[i] = 0;
+}
+
+int gui_dnd(int op, char* buf, int max) {
+  int r;
+  if (!gui_ok()) return -1;
+  switch (op) {
+    case 0:
+      if (dnd.on && dnd.src == gui_ix) {
+        dnd.on = 0;
+        win_api_dirty = 1;
+      }
+      return 0;
+    case 1:
+      if (!buf || !buf[0]) return -1;
+      if (g_cap != gui_ix) return -2; /* o botao ja soltou (ou nao e desta janela) */
+      dnd_cp(dnd.path, buf, DND_PATH);
+      dnd.dir = max ? 1 : 0;
+      dnd.src = gui_ix;
+      dnd.res = GUI_DND_NADA;
+      dnd.res_src = -1;
+      dnd.x = (int)sys_mx;
+      dnd.y = (int)sys_my;
+      dnd.on = 1;
+      win_api_dirty = 1;
+      return 0;
+    case 2:
+      if (dnd.on && dnd.src == gui_ix) return GUI_DND_NADA;
+      if (dnd.res_src != gui_ix) return GUI_DND_NADA;
+      if (buf && max > 0) dnd_cp(buf, dnd.res_dir, max);
+      r = dnd.res;
+      dnd.res = GUI_DND_NADA;
+      dnd.res_src = -1;
+      return r;
+    case 3:
+      if (dnd.to != gui_ix || !dnd.got[0]) return -1;
+      if (buf && max > 0) dnd_cp(buf, dnd.got, max);
+      return dnd.got_dir;
+    case 4:
+      if (!buf || !buf[0]) return -1;
+      dnd_desk_pos(buf);
+      return 0;
+  }
+  return -1;
+}
+
 static void task_arm(struct gui_task* t, void (*fn)(void)) {
   uintptr_t top = ((uintptr_t)t->stack + TASK_STACK) & ~(uintptr_t)15;
   uint64_t* sp = (uint64_t*)top;
@@ -8776,20 +8857,25 @@ static void desk_pos_save(void) {
   if (file_save(DESK_POS_CFG, b, n) != 0) serial_puts("[visual] DESKPOS.CFG nao gravou\n");
 }
 
-/* o item i passa a ficar em (x, y) */
-static void desk_pos_set(int i, int x, int y) {
-  int k;
+/* o item de nome name (pode ainda nao existir: arrastar e soltar) passa a
+ * ficar em (x, y) */
+static void desk_pos_set_nome(const char* name, int x, int y) {
+  int k, j;
   for (k = 0; k < desk_pos_n; k++)
-    if (desk_nome_eq(desk_pos[k].name, desk_items[i].name)) break;
+    if (desk_nome_eq(desk_pos[k].name, name)) break;
   if (k == desk_pos_n) {
     if (desk_pos_n >= DESK_POS_MAX) return;
-    for (int j = 0; j < DESK_NAME; j++) desk_pos[k].name[j] = desk_items[i].name[j];
+    for (j = 0; j < DESK_NAME - 1 && name[j]; j++) desk_pos[k].name[j] = name[j];
+    desk_pos[k].name[j] = 0;
     desk_pos_n++;
   }
   desk_pos[k].x = (int16_t)x;
   desk_pos[k].y = (int16_t)y;
   desk_pos_save();
 }
+
+/* o item i passa a ficar em (x, y) */
+static void desk_pos_set(int i, int x, int y) { desk_pos_set_nome(desk_items[i].name, x, y); }
 static volatile int desk_dirty;   /* win_desk_touch: rele no proximo quadro */
 /* Renomear no desktop (depois de Nova pasta): indice, texto e nome antigo */
 static int desk_ren = -1;
@@ -9529,14 +9615,20 @@ static void desk_draw(int icon, int ch, int scale, int sw, int sh, int bar_h,
   }
 }
 
-static int desk_hit(int mx, int my, int icon, int ch, int scale, int sw, int sh, int bar_h) {
+/* icone sob (mx, my), sem contar o pulado (o que esta sendo arrastado) */
+static int desk_hit_skip(int mx, int my, int icon, int ch, int scale, int sw, int sh, int bar_h,
+                         int skip) {
   int i;
   for (i = 0; i < desk_n; i++) {
     int x, y;
     if (!desk_place(i, icon, ch, scale, sw, sh, bar_h, &x, &y)) break;
-    if (wm_pt(mx, my, x, y, icon, icon + 2 + ch)) return i;
+    if (i != skip && wm_pt(mx, my, x, y, icon, icon + 2 + ch)) return i;
   }
   return -1;
+}
+
+static int desk_hit(int mx, int my, int icon, int ch, int scale, int sw, int sh, int bar_h) {
+  return desk_hit_skip(mx, my, icon, ch, scale, sw, sh, bar_h, -1);
 }
 
 static void wm_open_browser(struct wm_win* wins, int* focus, int big) {
@@ -11305,16 +11397,29 @@ static void tb_fix_save(void) {
   if (file_save(TB_CFG, b, n) != 0) serial_puts("[visual] BARRA.CFG nao gravou\n");
 }
 
-/* nome curto: "D:\X\TELAS.EXE" -> "TELAS"; "#Command" -> "Command" */
+/* nome curto: "D:\X\TELAS.EXE" -> "TELAS"; "#Command" -> "Command";
+ * pasta fixada (com \ no fim): "D:\SOURCE\" -> "SOURCE" */
 static void tb_nome(const char* key, char* out) {
   const char* b = key;
-  int i, k = 0;
+  int i, k = 0, n = 0, pasta;
   if (key[0] == '#') {
     tb_cp(out, key + 1, 16);
     return;
   }
-  for (i = 0; key[i]; i++)
+  while (key[n]) n++;
+  pasta = n > 0 && key[n - 1] == '\\';
+  if (pasta) n--;
+  for (i = 0; i < n; i++)
     if (key[i] == '\\' || key[i] == '/' || key[i] == ':') b = key + i + 1;
+  if (pasta) {
+    if (b >= key + n) b = key; /* raiz: "D:\" -> "D:" */
+    while (b + k < key + n && k < 15) {
+      out[k] = b[k];
+      k++;
+    }
+    out[k] = 0;
+    return;
+  }
   while (b[k] && b[k] != '.' && k < 15) {
     out[k] = b[k];
     k++;
@@ -11412,6 +11517,16 @@ static void tb_icone(const struct tb_item* t, int x, int y, int s, int scale) {
   char l[3];
   uint32_t hsh = 0;
   int i, cw = FONT_W * scale, ch = (vga_bios_font_ok ? FONT_H : 8) * scale;
+  if (t->key[0] != '#') {
+    /* pasta ou arquivo fixado (arrastado do Explorer): icone do tipo */
+    int n = 0;
+    while (t->key[n]) n++;
+    if (n > 0 && t->key[n - 1] == '\\') {
+      if (th_desk_icon("PASTA", x, y, s)) return;
+    } else if (!app_is_prog(t->key) && !desk_ext_is(t->key, "BAT")) {
+      if (th_desk_icon(t->nome, x, y, s) || th_desk_icon("ARQUIVO", x, y, s)) return;
+    }
+  }
   if (th_desk_icon(t->nome, x, y, s)) return;
   for (i = 0; t->nome[i]; i++) hsh = hsh * 31u + (uint8_t)t->nome[i];
   fill_round(x, y, s, s, s / 5, gui_col(cores[hsh % 6u]));
@@ -11460,6 +11575,27 @@ static int tb_botao(const char* key, int* bx, int* by, int* bs) {
   return 0;
 }
 
+/* Abre o fixado key (caminho): pasta (com \ no fim) no Explorer, programa
+ * pelo wm_exec, o resto pelo programa associado, como no desktop. */
+static void tb_abre(const char* key) {
+  int n = 0;
+  while (key[n]) n++;
+  if (n > 0 && key[n - 1] == '\\') {
+    if (!wm_open_folder(c_wins, c_focus, c_big, key)) app_status_set("nao achei o EXPLORER.EXE");
+  } else if (app_is_prog(key) || desk_ext_is(key, "BAT"))
+    wm_exec(c_wins, c_focus, c_big, key);
+  else if (linkext_fn && linkext_fn(key) == 0) {
+    /* LINKEXT.DLL achou o programa da extensao */
+  } else if (desk_is_image(key))
+    wm_open_image(c_wins, c_focus, c_big, key);
+  else if (desk_is_video(key))
+    wm_open_video(c_wins, c_focus, c_big, key);
+  else if (desk_is_text(key))
+    wm_open_notepad_file(c_wins, c_focus, c_big, key);
+  else
+    app_status_set("nao sei abrir este arquivo");
+}
+
 /* Clique num botao da barra. 1 = tratado. Esquerdo: abre o fixado fechado
  * ou traz para a frente a proxima janela do programa. Direito (tb_direito):
  * fixa ou desafixa. */
@@ -11485,7 +11621,7 @@ static int tb_clique(int x, int y) {
     return 1;
   }
   if (t->n == 0) {
-    if (t->key[0] != '#') wm_exec(c_wins, c_focus, c_big, t->key);
+    if (t->key[0] != '#') tb_abre(t->key);
     else if (tb_eq(t->key, "#Command")) wm_open_command(c_wins, c_focus, c_big);
     else if (tb_eq(t->key, "#Bloco de notas")) wm_open_notepad(c_wins, c_focus, c_big);
     else if (tb_eq(t->key, "#Gerenciador")) wm_open_mgr(c_wins, c_focus, c_big);
@@ -11545,6 +11681,170 @@ static int tb_clique(int x, int y) {
   }
   win_api_dirty = 1;
   return 1;
+}
+
+/* ---- arrastar e soltar (o comeco do bloco esta junto do g_cap) ---- */
+
+/* Fixa path na barra (arrastado do Explorer ou do desktop). Atalho .LNK vira
+ * o programa dele; pasta fica com \ no fim (o clique abre no Explorer). */
+static int dnd_pin(const char* path, int dir) {
+  char key[TB_KEY];
+  int k, n = 0;
+  if (!tb_fix_lido) tb_fix_load();
+  if (!dir && desk_ext_is(path, "LNK")) {
+    if (!desk_lnk_target(path, key, TB_KEY)) {
+      app_status_set("atalho vazio");
+      return 0;
+    }
+  } else {
+    while (path[n]) n++;
+    if (n == 0 || n >= TB_KEY - 2) {
+      app_status_set("caminho longo demais para a barra");
+      return 0;
+    }
+    tb_cp(key, path, TB_KEY);
+    if (dir && key[n - 1] != '\\') {
+      key[n] = '\\';
+      key[n + 1] = 0;
+    }
+  }
+  for (k = 0; k < tb_nfix; k++)
+    if (tb_eq(tb_fix[k], key)) {
+      app_status_set("ja esta na barra");
+      return 1;
+    }
+  if (tb_nfix >= TB_MAX) {
+    app_status_set("barra cheia");
+    return 0;
+  }
+  tb_cp(tb_fix[tb_nfix++], key, TB_KEY);
+  tb_fix_save();
+  app_status_set("fixado na barra");
+  win_api_dirty = 1;
+  return 1;
+}
+
+/* Entrega path a janela de programa id como GUI_EV_DROP em (x, y) da tela. */
+static int dnd_entrega(int id, const char* path, int dir, int x, int y) {
+  struct gui_win* gw;
+  int ry;
+  if (!gwins || id < 0 || id >= GUI_MAX || !gwins[id].open || gwins[id].panel) return 0;
+  gw = &gwins[id];
+  ry = y - (gw->oy + gw->title_h);
+  if (ry < 0) return 0; /* na barra de titulo */
+  dnd_cp(dnd.got, path, DND_PATH);
+  dnd.got_dir = dir ? 1 : 0;
+  dnd.to = id;
+  gq_push(gw, GUI_EV_DROP, x - gw->ox, ry, dnd.got_dir);
+  win_api_dirty = 1;
+  return 1;
+}
+
+/* gui_dnd(4): o item novo name do desktop fica no ponto do ultimo soltar */
+static void dnd_desk_pos(const char* name) {
+  int s = c_icon > 0 ? c_icon : 48, x = dnd.rx - s / 2, y = dnd.ry - s / 2;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  desk_pos_set_nome(name, x, y);
+  desk_dirty = 1;
+}
+
+/* O que fica sob (x, y) se soltar agora: GUI_DND_* e, para o desktop, o item
+ * pasta sob a seta (*di, -1 nenhum). id: janela de programa. */
+static int dnd_alvo(struct wm_win* wins, int src, int x, int y, int icon, int ch, int scale, int w,
+                    int h, int bar_h, int* id, int* di) {
+  int hk = HIT_NONE, i;
+  *id = -1;
+  *di = -1;
+  if (bar_h > 0 && y >= h - bar_h) return GUI_DND_BARRA;
+  i = z_top(wins, x, y, &hk);
+  if (hk == HIT_GUI && i >= 0) {
+    *id = i;
+    if (i == src) return GUI_DND_PROPRIA;
+    if (gwins[i].panel || y < gwins[i].oy + gwins[i].title_h) return GUI_DND_RECUSA;
+    return GUI_DND_JANELA;
+  }
+  if (hk != HIT_NONE) return GUI_DND_RECUSA;
+  i = desk_hit(x, y, icon, ch, scale, w, h, bar_h);
+  if (i >= 0 && i < desk_n && desk_items[i].dir) *di = i;
+  return GUI_DND_PASTA;
+}
+
+/* Soltou o item do gui_dnd(1) em (x, y). O resultado fica para a janela de
+ * origem ler com gui_dnd(2) quando o GUI_EV_UP chegar la. */
+static void dnd_soltar(struct wm_win* wins, int x, int y, int icon, int ch, int scale, int w,
+                       int h, int bar_h) {
+  int id, di, r = dnd_alvo(wins, dnd.src, x, y, icon, ch, scale, w, h, bar_h, &id, &di);
+  dnd.on = 0;
+  dnd.rx = x;
+  dnd.ry = y;
+  dnd.res_dir[0] = 0;
+  dnd.res_src = dnd.src;
+  if (r == GUI_DND_BARRA) {
+    if (!dnd_pin(dnd.path, dnd.dir)) r = GUI_DND_RECUSA;
+  } else if (r == GUI_DND_JANELA) {
+    if (!dnd_entrega(id, dnd.path, dnd.dir, x, y)) r = GUI_DND_RECUSA;
+  } else if (r == GUI_DND_PASTA) {
+    if (di >= 0) {
+      int n = 0;
+      dnd_cp(dnd.res_dir, desk_items[di].path, DND_PATH - 2);
+      while (dnd.res_dir[n]) n++;
+      if (n > 0 && dnd.res_dir[n - 1] != '\\') {
+        dnd.res_dir[n] = '\\';
+        dnd.res_dir[n + 1] = 0;
+      }
+    } else if (desk_ensure_root(dnd.res_dir, DND_PATH) == 0)
+      r = GUI_DND_PASTA | GUI_DND_DESK;
+    else
+      r = GUI_DND_RECUSA;
+  }
+  dnd.res = r;
+  win_api_dirty = 1;
+}
+
+/* O item levado (path, de src: janela, -1 = desktop), junto da seta, com o
+ * que acontece se soltar ali. */
+static void dnd_desenha(struct wm_win* wins, const char* path, int dir, int src, int mx, int my,
+                        int icon, int ch, int scale, int w, int h, int bar_h) {
+  const char* nome = path;
+  const char* kind;
+  const char* dica = 0;
+  char linha[96];
+  int i, n, s = icon > 36 ? icon * 2 / 3 : 24, x = mx + 14, y = my + 12, id, di, cw, tw;
+  int r = dnd_alvo(wins, src, mx, my, icon, ch, scale, w, h, bar_h, &id, &di);
+  for (i = 0; path[i]; i++)
+    if ((path[i] == '\\' || path[i] == ':') && path[i + 1]) nome = path + i + 1;
+  if (dir) kind = "PASTA";
+  else if (desk_ext_is(path, "LNK")) kind = "ATALHO";
+  else if (app_is_prog(path) || desk_ext_is(path, "BAT")) kind = "PROGRAMA";
+  else if (desk_is_image(path)) kind = "IMAGEM";
+  else kind = "ARQUIVO";
+  if (x + s > w) x = mx - 14 - s;
+  if (y + s + ch + 8 > h) y = my - 12 - s - ch - 8;
+  if (!th_desk_icon(kind, x, y, s))
+    fill_round(x, y, s, s, s / 5, gui_col(dir ? 0xD9A534u : 0x5A7FB0u));
+  if (r == GUI_DND_BARRA) dica = "Fixar na barra";
+  else if (r == GUI_DND_JANELA) dica = "Soltar na janela";
+  else if (r == GUI_DND_RECUSA) dica = "Nao pode soltar aqui";
+  else if (r == GUI_DND_PASTA && di >= 0) dica = "Mover para a pasta";
+  else if (r == GUI_DND_PASTA) dica = "Area de trabalho";
+  n = 0;
+  for (i = 0; nome[i] && nome[i] != '\\' && n < 40; i++) linha[n++] = nome[i];
+  if (dica) {
+    const char* sep = "  > ";
+    for (i = 0; sep[i]; i++) linha[n++] = sep[i];
+    for (i = 0; dica[i] && n < (int)sizeof(linha) - 1; i++) linha[n++] = dica[i];
+  }
+  linha[n] = 0;
+  cw = FONT_W * scale;
+  tw = n * cw + 12;
+  {
+    int lx = x, ly = y + s + 4;
+    if (lx + tw > w) lx = w - tw;
+    if (lx < 0) lx = 0;
+    fill_round(lx, ly, tw, ch + 6, 4, gui_col(r == GUI_DND_RECUSA ? 0xA8324Au : UI_ACCENT));
+    draw_text_t(lx + 6, ly + 3, linha, 0xFFFFFFu, scale);
+  }
 }
 
 /* Barra de tarefas: logo "S" (abre o menu), marca, programas e data/hora. */
@@ -12955,6 +13255,15 @@ static int win_wm_run_u(void) {
         fill_rect(g_rs_x, g_rs_y, 2, g_rs_h, oc);
         fill_rect(g_rs_x + g_rs_w - 2, g_rs_y, 2, g_rs_h, oc);
       }
+      if (dnd.on)
+        dnd_desenha(wins, dnd.path, dnd.dir, dnd.src, (int)mx, (int)my, icon, ch, scale, w, h,
+                    bar_h);
+      else if (desk_press >= 0 && desk_press < desk_n && desk_arr &&
+               (((int)my >= h - bar_h) || !z_empty(wins, (int)mx, (int)my)))
+        /* icone do desktop sobre uma janela ou a barra: o desenho dele fica
+         * atras, entao vai uma copia junto da seta */
+        dnd_desenha(wins, desk_items[desk_press].path, desk_items[desk_press].dir, -1, (int)mx,
+                    (int)my, icon, ch, scale, w, h, bar_h);
       if (menu_open) {
         static const char* labels[] = {
           "Bloco de notas", "Gerenciador", "Explorer", "Configuracoes", "Navegador", "Command", "Sair"
@@ -13349,6 +13658,12 @@ static int win_wm_run_u(void) {
         } else if (left && gwins && g_cap >= 0 && g_cap < GUI_MAX && gwins[g_cap].open) {
           gq_push(&gwins[g_cap], GUI_EV_DRAG, (int)mx - gwins[g_cap].ox,
                   (int)my - (gwins[g_cap].oy + gwins[g_cap].title_h), 1);
+          /* levando um item (k_gui_dnd): ele segue a seta */
+          if (dnd.on && dnd.src == g_cap && ((int)mx != dnd.x || (int)my != dnd.y)) {
+            dnd.x = (int)mx;
+            dnd.y = (int)my;
+            need_draw = 1;
+          }
         } else if (left && drag >= 0 && wins[drag].used) {
           int min_w = big ? 180 : 120;
           int min_h = big ? 100 : 70;
@@ -13878,7 +14193,40 @@ static int win_wm_run_u(void) {
         }
         if (!left) {
           if (desk_press >= 0 && desk_press < desk_n && desk_arr) {
-            desk_pos_set(desk_press, desk_drag_x, desk_drag_y);
+            /* icone do desktop solto: na barra fixa; numa janela de programa
+             * (Explorer) vai como GUI_EV_DROP; numa pasta do desktop entra
+             * nela; senao fica onde soltou */
+            struct desk_item* di = &desk_items[desk_press];
+            int hk = HIT_NONE, id = z_top(wins, (int)mx, (int)my, &hk), alvo;
+            if (bar_h > 0 && (int)my >= h - bar_h) {
+              (void)dnd_pin(di->path, di->dir);
+            } else if (hk == HIT_GUI && id >= 0) {
+              dnd.src = -1;
+              if (!dnd_entrega(id, di->path, di->dir, (int)mx, (int)my))
+                app_status_set("nao pode soltar aqui");
+            } else if (hk == HIT_NONE &&
+                       (alvo = desk_hit_skip((int)mx, (int)my, icon, ch, scale, w, h, bar_h,
+                                             desk_press)) >= 0 &&
+                       alvo < desk_n && desk_items[alvo].dir) {
+              char to[DESK_PATH + DESK_NAME + 2];
+              int n = 0, k, rc;
+              for (k = 0; desk_items[alvo].path[k] && n < DESK_PATH; k++)
+                to[n++] = desk_items[alvo].path[k];
+              to[n++] = '\\';
+              for (k = 0; di->name[k] && n < (int)sizeof(to) - 1; k++) to[n++] = di->name[k];
+              to[n] = 0;
+              rc = drives_rename(di->path, to);
+              if (rc == 0) app_status_set("movido para a pasta");
+              else if (rc == -3) app_status_set("ja existe um item com esse nome la");
+              else app_status_set("nao foi possivel mover");
+              desk_dirty = 1;
+            } else if (hk == HIT_NONE) {
+              desk_pos_set(desk_press, desk_drag_x, desk_drag_y);
+            }
+            need_draw = 1;
+          }
+          if (dnd.on) {
+            dnd_soltar(wins, (int)mx, (int)my, icon, ch, scale, w, h, bar_h);
             need_draw = 1;
           }
           desk_press = -1;

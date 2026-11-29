@@ -103,6 +103,21 @@ static gui_edit_t g_ren_edit;
 static int g_ren_ext = -1;
 static int g_ren_x, g_ren_y, g_ren_w, g_ren_h;
 
+/* Arrastar e soltar: segurar um item e mover leva o item (k_gui_dnd do WIN:
+ * para outra pasta da lista, outra janela do Explorer, o desktop ou a barra
+ * de tarefas). k_dnd = 0 num kernel antigo: so dentro da janela. O nome
+ * comeca com k_ de proposito: o cc so passa os argumentos em registradores
+ * (como o kernel espera) para chamadas a nomes k_*. */
+static int (*k_dnd)(int, char*, int);
+static int g_dn_row = -1;          /* linha com o botao apertado: pode virar arrasto */
+static int g_dn_x, g_dn_y;
+static int g_drag_on;              /* passou do limiar: levando g_drag_path */
+static int g_drag_win;             /* o WIN desenha o item e diz o destino */
+static int g_drag_dir;
+static int g_drop_row = -1;        /* pasta da lista sob a seta (realce) */
+static char g_drag_path[PATHMAX];  /* sem \ no fim */
+static int g_reload_n;             /* reler a pasta daqui a pouco (outro mexeu) */
+
 static int pick_pattern_ok(const char* name);
 static const char* name_ext(const char* n);
 static void focus_set(int f);
@@ -905,34 +920,23 @@ static int desktop_dir(char* out, int max) {
   return 0;
 }
 
-/* Botao direito > Criar atalho: grava NOME.LNK (texto com o caminho do .EXE)
- * na pasta do desktop. O WIN abre o .EXE ao clicar no icone. */
-static void make_shortcut(void) {
-  struct k_direntl* e = sel_ent();
-  char target[PATHMAX];
-  char dir[PATHMAX];
+/* Grava NOME.LNK (texto com o caminho do .EXE target, de nome exe) na pasta
+ * dir; o nome do .LNK vai para nm_out. 0 = criado, 1 = ja havia um para o
+ * mesmo programa, <0 = erro (status ja escrito). */
+static int make_lnk(const char* target, const char* exe, const char* dir, char* nm_out, int nmax) {
   char base[9];
   char lnk[PATHMAX];
   char body[PATHMAX + 4];
+  char nm[16];
   int i, n, try_;
-  if (!e || e->dir || !is_exe(e->name)) {
-    set_status("atalho so para .EXE");
-    return;
-  }
-  copy_str(target, g_path, PATHMAX);
-  cat_str(target, e->name, PATHMAX);
   if (strlen(target) > 62) {
     set_status("caminho longo demais para atalho (max 62)");
-    return;
-  }
-  if (desktop_dir(dir, PATHMAX) != 0) {
-    set_status("nao achei nem criei USER\\DEFAULT\\DESKTOP");
-    return;
+    return -1;
   }
   /* nome 8.3: ate 8 letras do nome do programa */
   n = 0;
-  for (i = 0; e->name[i] && e->name[i] != '.' && n < 8; i++) {
-    char c = e->name[i];
+  for (i = 0; exe[i] && exe[i] != '.' && n < 8; i++) {
+    char c = exe[i];
     if (c >= 'a' && c <= 'z') c -= 32;
     if (c == ' ') continue;
     base[n++] = c;
@@ -942,7 +946,6 @@ static void make_shortcut(void) {
   copy_str(body, target, PATHMAX);
   cat_str(body, "\r\n", sizeof(body));
   for (try_ = 0; try_ < 10; try_++) {
-    char nm[16];
     char old[PATHMAX];
     int ol;
     copy_str(nm, base, sizeof(nm));
@@ -952,9 +955,9 @@ static void make_shortcut(void) {
       nm[l] = (char)('0' + try_);
       nm[l + 1] = 0;
     }
+    cat_str(nm, ".LNK", sizeof(nm));
     copy_str(lnk, dir, PATHMAX);
     cat_str(lnk, nm, PATHMAX);
-    cat_str(lnk, ".LNK", PATHMAX);
     if (k_fsize(lnk) < 0) break;
     /* ja existe: se aponta para o mesmo programa, nada a fazer */
     ol = k_fload(lnk, old, PATHMAX);
@@ -967,20 +970,189 @@ static void make_shortcut(void) {
         char b[200];
         snprintf(b, sizeof(b), "atalho ja existe: %s", lnk);
         set_status(b);
-        return;
+        copy_str(nm_out, nm, nmax);
+        return 1;
       }
     }
   }
   if (k_fsave(lnk, body, (int)strlen(body)) < 0) {
     set_status("nao foi possivel gravar o atalho");
-    return;
+    return -1;
   }
   {
     char b[200];
     snprintf(b, sizeof(b), "atalho criado: %s", lnk);
     set_status(b);
   }
-  if (ci_cmp(g_path, dir) == 0) load_dir(g_path);
+  copy_str(nm_out, nm, nmax);
+  return 0;
+}
+
+/* Botao direito > Criar atalho: grava NOME.LNK (texto com o caminho do .EXE)
+ * na pasta do desktop. O WIN abre o .EXE ao clicar no icone. */
+static void make_shortcut(void) {
+  struct k_direntl* e = sel_ent();
+  char target[PATHMAX];
+  char dir[PATHMAX];
+  char nm[16];
+  if (!e || e->dir || !is_exe(e->name)) {
+    set_status("atalho so para .EXE");
+    return;
+  }
+  copy_str(target, g_path, PATHMAX);
+  cat_str(target, e->name, PATHMAX);
+  if (desktop_dir(dir, PATHMAX) != 0) {
+    set_status("nao achei nem criei USER\\DEFAULT\\DESKTOP");
+    return;
+  }
+  if (make_lnk(target, e->name, dir, nm, (int)sizeof(nm)) == 0 && ci_cmp(g_path, dir) == 0)
+    load_dir(g_path);
+}
+
+/* ------------------------------------------------- copiar / mover / soltar */
+/* nome no fim do caminho (sem \ no fim) */
+static const char* base_name(const char* p) {
+  const char* b = p;
+  int i;
+  for (i = 0; p[i]; i++)
+    if ((p[i] == '\\' || p[i] == ':') && p[i + 1]) b = p + i + 1;
+  return b;
+}
+
+static int same_drive(const char* a, const char* b) {
+  return a[0] && b[0] && a[1] == ':' && b[1] == ':' && up_c((unsigned char)a[0]) == up_c((unsigned char)b[0]);
+}
+
+/* 1 se p comeca pela pasta d (d sem \ no fim): p e d ou fica dentro de d */
+static int path_inside(const char* p, const char* d) {
+  int i;
+  for (i = 0; d[i]; i++)
+    if (up_c((unsigned char)p[i]) != up_c((unsigned char)d[i])) return 0;
+  return p[i] == 0 || p[i] == '\\';
+}
+
+/* Copia um arquivo inteiro (ate 256 MB). 0 ok. */
+static int copy_file(const char* from, const char* to) {
+  int sz = k_fsize(from), r;
+  char* b;
+  if (sz < 0) return -1;
+  if (sz > 256 * 1024 * 1024) return -2;
+  b = (char*)malloc((size_t)sz + 1);
+  if (!b) return -3;
+  r = sz ? k_fload(from, b, sz + 1) : 0;
+  if (r != sz) {
+    free(b);
+    return -4;
+  }
+  r = k_fsave(to, b, sz);
+  free(b);
+  return r < 0 ? -5 : 0;
+}
+
+/* Copia a pasta from (sem \ no fim) para to, com tudo dentro. 0 ok. */
+static int copy_tree(const char* from, const char* to, int depth) {
+  struct k_direntl* ents;
+  char lst[PATHMAX];
+  int n, i, rc = 0;
+  if (depth > 16) return -9;
+  if (!dir_exists(to) && k_mkdir(to) != 0) return -6;
+  ents = (struct k_direntl*)malloc(sizeof(*ents) * MAXENT);
+  if (!ents) return -3;
+  snprintf(lst, sizeof(lst), "%s\\", from);
+  n = k_dir_long(lst, ents, MAXENT);
+  for (i = 0; i < n && rc == 0; i++) {
+    char s[PATHMAX];
+    char d[PATHMAX];
+    if (!strcmp(ents[i].name, ".") || !strcmp(ents[i].name, "..")) continue;
+    snprintf(s, sizeof(s), "%s\\%s", from, ents[i].name);
+    snprintf(d, sizeof(d), "%s\\%s", to, ents[i].name);
+    rc = ents[i].dir ? copy_tree(s, d, depth + 1) : copy_file(s, d);
+  }
+  free(ents);
+  return n < 0 ? -7 : rc;
+}
+
+/* Apaga a pasta p (sem \ no fim) com tudo dentro. 0 ok. */
+static int del_tree(const char* p, int depth) {
+  struct k_direntl* ents;
+  char lst[PATHMAX];
+  int n, i, rc = 0;
+  if (depth > 16) return -9;
+  ents = (struct k_direntl*)malloc(sizeof(*ents) * MAXENT);
+  if (!ents) return -3;
+  snprintf(lst, sizeof(lst), "%s\\", p);
+  n = k_dir_long(lst, ents, MAXENT);
+  for (i = 0; i < n && rc == 0; i++) {
+    char s[PATHMAX];
+    if (!strcmp(ents[i].name, ".") || !strcmp(ents[i].name, "..")) continue;
+    snprintf(s, sizeof(s), "%s\\%s", p, ents[i].name);
+    rc = ents[i].dir ? del_tree(s, depth + 1) : (k_fdelete(s) >= 0 ? 0 : -8);
+  }
+  free(ents);
+  if (rc == 0) rc = k_rmdir(p);
+  return rc;
+}
+
+/* Leva src (arquivo ou pasta, sem \ no fim) para a pasta dst (com \ no fim):
+ * na mesma unidade move, em outra copia (o original fica). desk: dst e o
+ * desktop, onde um .EXE vira atalho (como no Windows) e o icone fica no
+ * ponto em que soltaram. 1 = mudou algo no disco. */
+static int dnd_transfer(const char* src, int isdir, const char* dst, int desk) {
+  char from_dir[PATHMAX];
+  char to[PATHMAX];
+  char b[300];
+  const char* name = base_name(src);
+  int rc, mv;
+  if (!name[0] || name == src) return 0;
+  copy_str(from_dir, src, PATHMAX);
+  from_dir[name - src] = 0; /* com \ no fim */
+  if (desk && !isdir && is_exe(name)) {
+    char nm[16];
+    int r = make_lnk(src, name, dst, nm, (int)sizeof(nm));
+    if (r >= 0 && k_dnd) k_dnd(4, nm, 0);
+    return r == 0;
+  }
+  if (ci_cmp(from_dir, dst) == 0) {
+    if (desk && k_dnd) {
+      k_dnd(4, (char*)name, 0);
+      set_status("icone no lugar novo");
+      return 0;
+    }
+    set_status("ja esta nesta pasta");
+    return 0;
+  }
+  if (isdir && path_inside(dst, src)) {
+    set_status("nao da para mover a pasta para dentro dela mesma");
+    return 0;
+  }
+  copy_str(to, dst, PATHMAX);
+  cat_str(to, name, PATHMAX);
+  if (k_fsize(to) >= 0 || dir_exists(to)) {
+    snprintf(b, sizeof(b), "ja existe %s em %s", name, dst);
+    set_status(b);
+    return 0;
+  }
+  /* o WIN guarda o lugar pelo nome: antes de o icone aparecer */
+  if (desk && k_dnd) k_dnd(4, (char*)name, 0);
+  mv = same_drive(src, dst);
+  set_status(mv ? "movendo..." : "copiando...");
+  if (mv) {
+    rc = k_frename(src, to);
+    if (rc == -5 || rc == -7) {
+      /* a unidade (ou o FAT32.DLL) nao move: copia e apaga o original */
+      rc = isdir ? copy_tree(src, to, 0) : copy_file(src, to);
+      if (rc == 0) rc = isdir ? del_tree(src, 0) : (k_fdelete(src) >= 0 ? 0 : -8);
+    }
+  } else
+    rc = isdir ? copy_tree(src, to, 0) : copy_file(src, to);
+  if (rc != 0) {
+    snprintf(b, sizeof(b), "nao foi possivel %s %s (erro %d)", mv ? "mover" : "copiar", name, rc);
+    set_status(b);
+    return 1;
+  }
+  snprintf(b, sizeof(b), "%s %s para %s", name, mv ? "movido" : "copiado", dst);
+  set_status(b);
+  return 1;
 }
 
 
@@ -1937,10 +2109,14 @@ static void draw_list(void) {
     int idx = g_top + i, iy = y + 1 + i * row_h, sel = idx == g_sel, ty = iy + (row_h - f_ui.h) / 2;
     struct k_direntl* e = row_ent(idx);
     char b[120];
-    if (sel) {
+    if (idx == g_drop_row) {
+      /* pasta que recebe o item arrastado */
+      fill(x + 2, iy, iw - 4, row_h, P.list_sel);
+      frame(x + 2, iy, iw - 4, row_h, P.focus);
+    } else if (sel) {
       fill(x + 2, iy, iw - 4, row_h, P.list_sel);
       if (P.dark == 0) frame(x + 2, iy, iw - 4, row_h, mixc(P.list_sel, P.focus, 70));
-    } else if (hover(x + 2, iy, iw - 4, row_h))
+    } else if (!g_drag_on && hover(x + 2, iy, iw - 4, row_h))
       fill(x + 2, iy, iw - 4, row_h, P.list_hot);
     if (e->dir) ico_folder(x + 10, iy + row_h / 2 - 7, 16);
     else ico_file(x + 10, iy + row_h / 2 - 8, 16, e->name);
@@ -2296,6 +2472,155 @@ static void scroll_to_sel(void) {
   if (g_top < 0) g_top = 0;
 }
 
+/* ------------------------------------------------------ arrastar: eventos */
+/* Pasta de destino sob (x, y) da janela: uma pasta da lista, a linha ".."
+ * (a pasta de cima) ou um lugar do painel da esquerda: 1 (*row = a linha da
+ * lista, -1 no painel). No resto da lista: a pasta aberta, 2. Fora: 0.
+ * skip: a linha que esta sendo levada. out com \ no fim. */
+static int drop_dest_at(int x, int y, int skip, char* out, int* row) {
+  int arg = 0, id = hr_find(x, y, &arg);
+  *row = -1;
+  if (id == H_ROW && arg != skip) {
+    struct k_direntl* e = row_ent(arg);
+    if (is_up_row(arg)) {
+      copy_str(out, g_path, PATHMAX);
+      path_parent(out);
+      *row = arg;
+      return 1;
+    }
+    if (e && e->dir) {
+      copy_str(out, g_path, PATHMAX);
+      cat_str(out, e->name, PATHMAX);
+      cat_str(out, "\\", PATHMAX);
+      *row = arg;
+      return 1;
+    }
+  }
+  if (id == H_PLACE && arg >= 0 && arg < NPL && pl_path[arg][0]) {
+    copy_str(out, pl_path[arg], PATHMAX);
+    path_normalize(out);
+    return 1;
+  }
+  if (id == H_ROW || id == H_LIST) {
+    copy_str(out, g_path, PATHMAX);
+    return 2;
+  }
+  return 0;
+}
+
+/* rele a pasta sem perder a rolagem, a marca e o status */
+static void reload_keep(void) {
+  int top = g_top;
+  char nm[256];
+  char st[200];
+  struct k_direntl* e = sel_ent();
+  nm[0] = 0;
+  if (e) copy_str(nm, e->name, (int)sizeof(nm));
+  copy_str(st, g_status, (int)sizeof(st));
+  load_dir(g_path);
+  g_top = top;
+  if (nm[0]) select_name(nm);
+  g_follow = 0;
+  set_status(st);
+}
+
+static void drag_reset(void) {
+  g_dn_row = -1;
+  g_drop_row = -1;
+  g_drag_on = 0;
+  g_drag_win = 0;
+}
+
+/* Esc durante o arrasto */
+static void drag_cancel(void) {
+  if (g_drag_win && k_dnd) k_dnd(0, 0, 0);
+  drag_reset();
+  set_status("arrastar cancelado");
+}
+
+static void drag_begin(void) {
+  struct k_direntl* e;
+  if (g_dn_row < 0 || is_up_row(g_dn_row) || !(e = row_ent(g_dn_row))) {
+    g_dn_row = -1;
+    return;
+  }
+  copy_str(g_drag_path, g_path, PATHMAX);
+  cat_str(g_drag_path, e->name, PATHMAX);
+  g_drag_dir = e->dir;
+  g_drag_on = 1;
+  g_drag_win = k_dnd && k_dnd(1, g_drag_path, g_drag_dir) == 0;
+  g_sel = g_dn_row;
+  last_row = -1; /* o soltar nao vale como primeiro clique de um duplo */
+}
+
+/* GUI_EV_DRAG: depois de 6 pixels o item vai junto da seta */
+static void drag_move(int x, int y) {
+  char d[PATHMAX];
+  int row, dx = x - g_dn_x, dy = y - g_dn_y;
+  if (g_dn_row < 0) return;
+  if (!g_drag_on) {
+    if (dx <= 6 && dx >= -6 && dy <= 6 && dy >= -6) return;
+    drag_begin();
+    if (!g_drag_on) return;
+  }
+  g_drop_row = -1;
+  if (x >= 0 && y >= 0 && x < fbw && y < fbh && drop_dest_at(x, y, g_dn_row, d, &row) == 1) {
+    char b[300];
+    g_drop_row = row;
+    snprintf(b, sizeof(b), "soltar em %s", d);
+    set_status(b);
+  } else if (x >= 0 && y >= 0 && x < fbw && y < fbh)
+    set_status("solte numa pasta, no desktop ou na barra de tarefas");
+}
+
+/* GUI_EV_UP: onde caiu o item levado */
+static void drag_end(int x, int y) {
+  char d[PATHMAX];
+  int r = GUI_DND_PROPRIA, row, changed = 0, was = g_drag_on, win = g_drag_win;
+  drag_reset();
+  if (!was) return;
+  d[0] = 0;
+  if (win) r = k_dnd(2, d, PATHMAX);
+  else if (x < 0 || y < 0 || x >= fbw || y >= fbh) r = GUI_DND_RECUSA;
+  if (r == GUI_DND_NADA) r = GUI_DND_PROPRIA;
+  switch (r & 0x0F) {
+    case GUI_DND_PROPRIA:
+      if (drop_dest_at(x, y, -1, d, &row) == 1 && row != g_sel)
+        changed = dnd_transfer(g_drag_path, g_drag_dir, d, 0);
+      else
+        set_status("");
+      break;
+    case GUI_DND_PASTA:
+      if (d[0]) changed = dnd_transfer(g_drag_path, g_drag_dir, d, (r & GUI_DND_DESK) != 0);
+      break;
+    case GUI_DND_BARRA:
+      set_status("fixado na barra de tarefas");
+      break;
+    case GUI_DND_JANELA:
+      set_status("enviado para a outra janela");
+      g_reload_n = 2; /* a outra janela move; rele daqui a pouco */
+      break;
+    default:
+      set_status("nao pode soltar ali");
+      break;
+  }
+  if (changed) reload_keep();
+}
+
+/* GUI_EV_DROP: outra janela (ou o desktop) soltou um item aqui */
+static void on_drop(int x, int y) {
+  char src[PATHMAX];
+  char d[PATHMAX];
+  int dir, row, l;
+  if (!k_dnd || g_pick) return;
+  dir = k_dnd(3, src, PATHMAX);
+  if (dir < 0) return;
+  l = (int)strlen(src);
+  if (l > 3 && src[l - 1] == '\\') src[--l] = 0;
+  if (!drop_dest_at(x, y, -1, d, &row)) copy_str(d, g_path, PATHMAX);
+  if (dnd_transfer(src, dir, d, 0)) reload_keep();
+}
+
 static void dk_answer(int yes) {
   int kind = dk;
   dk = 0;
@@ -2417,7 +2742,13 @@ static void on_down(int x, int y, int button) {
       }
       if (dbl) {
         last_row = -1;
+        g_dn_row = -1;
         cmd_run(CM_OPEN);
+      } else if (!g_pick && !is_up_row(arg)) {
+        /* segurar e mover leva o item (drag_move) */
+        g_dn_row = arg;
+        g_dn_x = x;
+        g_dn_y = y;
       }
       break;
     }
@@ -2493,6 +2824,10 @@ static void menu_key(int k) {
 
 /* tecla; 1 = fechar a janela */
 static int on_key(int k, int mods) {
+  if (g_drag_on && k == 27) {
+    drag_cancel();
+    return 0;
+  }
   if (dk) {
     if (k == 27 || k == 'n' || k == 'N') dk_answer(dk == DK_MSG);
     else if (k == '\r' || k == '\n') dk_answer(dk != DK_OVER);
@@ -2572,7 +2907,7 @@ int main(int argc, char** argv) {
   char lastpath[PATHMAX];
   char pick_init[PATHMAX];
   int scr_w = 0, scr_h = 0, need = 1;
-  int (*hov)(int) = 0;
+  int (*k_hov)(int) = 0; /* k_: o cc passa o argumento em registrador */
   const char* title;
 
   if (argc > 1 && argv[1] && argv[1][0] == '@') {
@@ -2608,8 +2943,9 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  hov = (int (*)(int))k_dl_sym(0, "k_gui_hover", 0);
-  if (hov) hov(1);
+  k_hov = (int (*)(int))k_dl_sym(0, "k_gui_hover", 0);
+  if (k_hov) k_hov(1);
+  k_dnd = (int (*)(int, char*, int))k_dl_sym(0, "k_gui_dnd", 0);
   k_win_size(&scr_w, &scr_h);
   pal_sync();
   ui_font_init(scr_h >= 1000 ? 16 : scr_h >= 700 ? 15 : 13);
@@ -2687,7 +3023,14 @@ int main(int argc, char** argv) {
     t = wait_ev(&ev, 600);
     if (t < 0) break;
     if (pal_sync()) need = 1;
-    if (t == GUI_EV_NONE) continue;
+    if (t == GUI_EV_NONE) {
+      /* mandou um item para outra janela: ela move, depois esta rele */
+      if (g_reload_n > 0 && --g_reload_n == 0 && !g_drag_on && g_ren < 0) {
+        reload_keep();
+        need = 1;
+      }
+      continue;
+    }
     do {
       if (ev.type == GUI_EV_CLOSE) {
         pick_answer(0);
@@ -2698,6 +3041,7 @@ int main(int argc, char** argv) {
         g_mx = ev.x;
         g_my = ev.y;
         if (sb_drag) on_drag(ev.y);
+        else if (ev.type == GUI_EV_DRAG && g_dn_row >= 0 && !mn_kind && !dk) drag_move(ev.x, ev.y);
         if (mn_kind) {
           struct pg g;
           int h;
@@ -2707,6 +3051,10 @@ int main(int argc, char** argv) {
         }
       } else if (ev.type == GUI_EV_UP) {
         sb_drag = 0;
+        if (g_drag_on) drag_end(ev.x, ev.y);
+        g_dn_row = -1;
+      } else if (ev.type == GUI_EV_DROP) {
+        on_drop(ev.x, ev.y);
       } else if (ev.type == GUI_EV_DOWN) {
         g_mx = ev.x;
         g_my = ev.y;

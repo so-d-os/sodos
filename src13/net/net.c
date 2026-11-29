@@ -2490,7 +2490,14 @@ int net_tcp_pending(void) {
  * TCP (tcp_raw, tcp_input, tcp_rx_segment) e a mesma. Nada aqui espera: o
  * envio vai para uma fila, um segmento por vez (como a API bloqueante), e a
  * retransmissao anda em net_sock_pump, que quem faz poll chama. */
-#define KS_MAX 64            /* = SOCK_MAX do Firefox: o pool HTTP guarda varias conexoes ociosas */
+/* Vagas hibridas: as KS_FIXED primeiras sao estaticas e ficam com os buffers
+ * entre usos (alocados no primeiro connect, nunca devolvidos: no maximo
+ * KS_FIXED * 192 KB). Da KS_FIXED ate a KS_MAX, a vaga (struct e buffers)
+ * nasce no connect e volta para a arena quando o soquete termina. O Firefox
+ * guarda varias conexoes ociosas no pool HTTP, e o WINE divide as vagas com
+ * ele. KS_MAX <= SOCK_MAX do Firefox (fds 4000..4999). */
+#define KS_FIXED 100
+#define KS_MAX 1000
 #define KS_RX (128 * 1024)   /* potencia de 2: o anel usa mascara */
 #define KS_TXQ (64 * 1024)
 
@@ -2513,9 +2520,11 @@ struct tcb_ctx {
 
 struct ksock {
   int used;
+  int slot;            /* indice em ks_tab (handle = slot + 1) */
+  int dyn;             /* vaga dinamica: volta para a arena no ks_free */
   uint32_t owner;      /* programa que abriu (mod_current_pid) */
   struct tcb_ctx t;
-  uint8_t* rxbuf;      /* KS_RX, fica com o slot entre usos */
+  uint8_t* rxbuf;      /* KS_RX; nas vagas fixas fica com o slot entre usos */
   uint8_t* txq;        /* KS_TXQ: dados sem ACK + dados ainda nao enviados */
   int txq_off, txq_len;
   uint32_t txq_seq;    /* sequencia de txq[txq_off] (= snd_una enquanto ha dado) */
@@ -2529,7 +2538,23 @@ struct ksock {
   uint32_t close_ms;
 };
 
-static struct ksock ks[KS_MAX];
+static struct ksock ks_fixed[KS_FIXED];
+static struct ksock* ks_tab[KS_MAX];  /* 0 = vaga dinamica ainda nao alocada */
+static int ks_hi = KS_FIXED;          /* vagas KS_FIXED..ks_hi-1 podem existir */
+static int ks_dyn_n;                  /* vagas dinamicas vivas (para o log) */
+#define KS(i) (ks_tab[i])
+
+static void ks_tab_init(void) {
+  static int done;
+  int i;
+  if (done) return;
+  for (i = 0; i < KS_FIXED; i++) {
+    ks_fixed[i].slot = i;
+    ks_tab[i] = &ks_fixed[i];
+  }
+  done = 1;
+}
+
 static struct tcb_ctx ks_legacy;   /* o TCB da API bloqueante enquanto um soquete ocupa as globais */
 static struct ksock* ks_cur;
 
@@ -2591,14 +2616,18 @@ static int ks_rx(uint32_t src, const uint8_t* seg, int len) {
       tcp_input(src, seg, len);
       return 1;
     }
-    for (i = 0; i < KS_MAX; i++)
-      if (ks[i].used && ks[i].t.sport == dport && ks[i].t.dport == sport && ks[i].t.dip == src)
+    ks_tab_init();
+    for (i = 0; i < ks_hi; i++) {
+      struct ksock* s = KS(i);
+      if (s && s->used && s->t.sport == dport && s->t.dport == sport && s->t.dip == src)
         return 1;
+    }
     return 0;
   }
-  for (i = 0; i < KS_MAX; i++) {
-    struct ksock* s = &ks[i];
-    if (!s->used || s->t.state == ST_CLOSED) continue;
+  ks_tab_init();
+  for (i = 0; i < ks_hi; i++) {
+    struct ksock* s = KS(i);
+    if (!s || !s->used || s->t.state == ST_CLOSED) continue;
     if (s->t.sport != dport || s->t.dport != sport || s->t.dip != src) continue;
     ks_enter(s);
     tcp_input(src, seg, len);
@@ -2609,13 +2638,48 @@ static int ks_rx(uint32_t src, const uint8_t* seg, int len) {
 }
 
 static struct ksock* ks_get(int h) {
-  if (h < 1 || h > KS_MAX || !ks[h - 1].used) return 0;
-  return &ks[h - 1];
+  struct ksock* s;
+  ks_tab_init();
+  if (h < 1 || h > KS_MAX) return 0;
+  s = KS(h - 1);
+  return s && s->used ? s : 0;
 }
 
+/* Nunca com o soquete nas globais (ks_cur): tcp_rx apontaria para o anel
+ * liberado. Quem chama nao usa mais 's' depois de uma vaga dinamica. */
 static void ks_free(struct ksock* s) {
   s->used = 0;
   s->t.state = ST_CLOSED;
+  if (s->dyn && s != ks_cur) {
+    int slot = s->slot;
+    if (s->rxbuf) ufree(s->rxbuf);
+    if (s->txq) ufree(s->txq);
+    ks_tab[slot] = 0;
+    ufree(s);
+    ks_dyn_n--;
+    while (ks_hi > KS_FIXED && !ks_tab[ks_hi - 1]) ks_hi--;
+  }
+}
+
+/* Vaga dinamica nova (struct e buffers) em ks_tab[slot], ou 0 sem memoria. */
+static struct ksock* ks_new_dyn(int slot) {
+  struct ksock* s = (struct ksock*)umalloc_top((uint32_t)sizeof(struct ksock));
+  if (!s) return 0;
+  mem_set(s, 0, (int)sizeof(*s));
+  s->rxbuf = (uint8_t*)umalloc_top(KS_RX);
+  s->txq = (uint8_t*)umalloc_top(KS_TXQ);
+  if (!s->rxbuf || !s->txq) {
+    if (s->rxbuf) ufree(s->rxbuf);
+    if (s->txq) ufree(s->txq);
+    ufree(s);
+    return 0;
+  }
+  s->slot = slot;
+  s->dyn = 1;
+  ks_tab[slot] = s;
+  ks_dyn_n++;
+  if (slot + 1 > ks_hi) ks_hi = slot + 1;
+  return s;
 }
 
 /* Envio com janela deslizante: varios segmentos em transito, ate o menor
@@ -2712,10 +2776,11 @@ void net_sock_pump(void) {
   if (!nic_ok || ks_cur) return;
   nic_poll();
   time_poll();
-  for (i = 0; i < KS_MAX; i++) {
-    struct ksock* s = &ks[i];
+  ks_tab_init();
+  for (i = 0; i < ks_hi; i++) {
+    struct ksock* s = KS(i);
     int done = 0;
-    if (!s->used) continue;
+    if (!s || !s->used) continue;
     ks_enter(s);
     if (!s->est && (tcp_state == ST_EST || tcp_state == ST_CLOSEWAIT)) {
       uint32_t mss = tcp_snd_mss < 64 ? 536u : (uint32_t)tcp_snd_mss;
@@ -2758,32 +2823,52 @@ int net_sock_connect(uint32_t ip, int port, uint32_t owner) {
   uint32_t hop;
   int i;
   if (!nic_ok || ks_cur || port <= 0 || port > 65535) return -1;
-  for (i = 0; i < KS_MAX && !s; i++)
-    if (!ks[i].used) s = &ks[i];
-  /* Sem vaga: um soquete ja fechado pelo programa (so esperando o FIN/ACK)
-   * nao tem mais dono que o use; o par recebe RST e segue a vida. */
-  for (i = 0; i < KS_MAX && !s; i++)
-    if (ks[i].closing) {
-      ks_enter(&ks[i]);
+  ks_tab_init();
+  /* 1) vaga ja alocada e livre (as fixas primeiro) */
+  for (i = 0; i < ks_hi && !s; i++)
+    if (KS(i) && !KS(i)->used) s = KS(i);
+  /* 2) vaga dinamica nova, ate KS_MAX */
+  for (i = KS_FIXED; i < KS_MAX && !s; i++)
+    if (!ks_tab[i]) {
+      s = ks_new_dyn(i);
+      if (!s) {
+        serial_puts("[net] sem memoria para vaga de soquete\n");
+        break;
+      }
+    }
+  /* 3) Sem vaga: um soquete ja fechado pelo programa (so esperando o FIN/ACK)
+   * nao tem mais dono que o use; o par recebe RST e segue a vida. A vaga
+   * fica com os buffers (sem ks_free: a dinamica seria liberada). */
+  for (i = 0; i < ks_hi && !s; i++)
+    if (KS(i) && KS(i)->used && KS(i)->closing) {
+      struct ksock* c = KS(i);
+      ks_enter(c);
       if (tcp_state != ST_CLOSED) tcp_raw(0x14, 0, 0, tcp_snd_nxt, 0);
-      ks_leave(&ks[i]);
-      ks_free(&ks[i]);
-      s = &ks[i];
+      ks_leave(c);
+      c->used = 0;
+      c->t.state = ST_CLOSED;
+      s = c;
     }
-  /* Sem vaga: o que sobrou de um programa que ja saiu volta para a lista. */
-  for (i = 0; i < KS_MAX && !s; i++)
-    if (ks[i].owner != owner) {
-      ks_free(&ks[i]);
-      s = &ks[i];
-    }
-  if (!s) return -2;
-  /* Ficam com o slot para sempre: do fim da arena, longe dos programas. */
+  /* Sem vaga: falha. Nao toma o soquete de outro dono: o programa que saiu ja
+   * teve os dele fechados (kexp_release_pid), e o owner vem do cur_pid global,
+   * que nao e por CPU. Tomar um soquete vivo (do Firefox, do WINE) fazia o
+   * handle antigo ler o fluxo da conexao nova: no Firefox, TLS com
+   * SSL_ERROR_RX_RECORD_TOO_LONG. */
+  if (!s) {
+    serial_puts("[net] soquetes esgotados\n");
+    return -2;
+  }
+  /* Vaga fixa: os buffers ficam com o slot para sempre, do fim da arena,
+   * longe dos programas. A dinamica ja nasceu com eles. */
   if (!s->rxbuf) s->rxbuf = (uint8_t*)umalloc_top(KS_RX);
   if (!s->txq) s->txq = (uint8_t*)umalloc_top(KS_TXQ);
   if (!s->rxbuf || !s->txq) return -2;
   /* O ARP antes de carregar o TCB: ele le a placa e entrega segmentos. */
   hop = ((ip ^ our_ip) & our_mask) ? our_gw : ip;
-  if (arp_resolve(hop, mac) < 0) return -3;
+  if (arp_resolve(hop, mac) < 0) {
+    if (s->dyn) ks_free(s);
+    return -3;
+  }
   s->used = 1;
   s->owner = owner;
   s->txq_off = s->txq_len = 0;
@@ -2818,7 +2903,7 @@ int net_sock_connect(uint32_t ip, int port, uint32_t owner) {
   tcp_raw(0x02, 0, 0, tcp_snd_nxt, 1);
   s->tx_ms = ms_now;
   ks_leave(s);
-  return (int)(s - ks) + 1;
+  return s->slot + 1;
 }
 
 /* Bits: 1 ha o que ler (dado, fim ou erro), 2 cabe envio, 4 erro, 8 conectado. */
@@ -2912,7 +2997,7 @@ void net_sock_release_owner(uint32_t owner) {
   int i;
   if (!owner) return;
   for (i = 0; i < KS_MAX; i++)
-    if (ks[i].used && ks[i].owner == owner) net_sock_close(i + 1);
+    if (KS(i) && KS(i)->used && KS(i)->owner == owner) net_sock_close(i + 1);
 }
 
 /* Enderecos do soquete (ordem de host): local e remoto. */

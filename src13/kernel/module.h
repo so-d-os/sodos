@@ -93,7 +93,7 @@ struct mod_info {
   uint32_t pid;
   int is_dll;
   int refs;
-  uint32_t base;
+  uint64_t base;          /* SOX2 pode ficar acima de 4 GB */
   uint32_t size;
   uint32_t blk[3];
 };
@@ -118,6 +118,10 @@ int mod_kill(uint32_t pid);
 /* KILL <nome>: pids vivos de EXE do SODOS com esse nome; e se o pid e PE. */
 int mod_pids_named(const char* name, uint32_t* out, int max);
 int mod_pid_is_pe(uint32_t pid);
+/* Entrada de faltas da CPU do programa (k_fault_entry), guardada com ele na
+ * tabela de programas rodando. set: 0 ou -1 (pid nao roda); get: 0 = nenhuma. */
+int mod_fault_set(uint32_t pid, uint64_t entry);
+uint64_t mod_fault_get(uint32_t pid);
 /* Unidade de onde o .EXE atual foi carregado ('C', 'D', ...; 0 = nenhuma).
  * Programas usam para achar arquivos/log ao lado do proprio exe. */
 char mod_exe_drive(void);

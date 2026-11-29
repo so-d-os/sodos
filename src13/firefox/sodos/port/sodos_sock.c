@@ -1,6 +1,6 @@
 /* sodos_sock.c - soquetes TCP/IPv4 e getaddrinfo sobre os k_sock_* do kernel.
  *
- * Descritores 4000..4063 (pipes em 2000, memoria compartilhada em 3000; a
+ * Descritores 4000..4999 (pipes em 2000, memoria compartilhada em 3000; a
  * posix-lite manda tudo o que e >= 2000 para sodos_pipe.c, que chega aqui).
  * O kernel faz o TCP sem esperar: connect volta EINPROGRESS e o poll() diz
  * quando conectou, como o NSPR espera. Um soquete sem O_NONBLOCK espera
@@ -49,7 +49,7 @@
 #define SO_SNDBUF_K 7
 
 #define SOCK_BASE 4000
-#define SOCK_MAX 64
+#define SOCK_MAX 1000   /* = KS_MAX do kernel; fds 4000..4999 (SOCK_FD em sodos_pipe.c) */
 
 struct ssock {
   int used;
