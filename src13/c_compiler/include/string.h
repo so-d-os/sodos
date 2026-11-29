@@ -25,6 +25,7 @@ int strcasecmp(const char* a, const char* b);
 int strncasecmp(const char* a, const char* b, size_t n);
 char* strchr(const char* s, int c);
 char* strrchr(const char* s, int c);
+char* strchrnul(const char* s, int c); /* libsodos LP64 (sodos_mesa.c) */
 char* strstr(const char* h, const char* n);
 size_t strspn(const char* s, const char* accept);
 size_t strcspn(const char* s, const char* reject);
@@ -34,6 +35,7 @@ char* strtok_r(char* s, const char* delim, char** save);
 char* strdup(const char* s);
 char* strndup(const char* s, size_t n);
 char* strerror(int e);
+char* strsignal(int sig); /* libsodos LP64 (firefox/sodos/port/sodos_mesa.c) */
 int strerror_r(int e, char* buf, size_t n);
 int strcoll(const char* a, const char* b);
 size_t strxfrm(char* d, const char* s, size_t n);

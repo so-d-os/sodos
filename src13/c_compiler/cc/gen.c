@@ -1201,6 +1201,10 @@ static void gen_stmt(Node* n) {
     case ND_EXPR_STMT:
       gen_expr(n->lhs);
       return;
+    case ND_ASM:
+      error_tok(n->tok, "asm inline so com -m64");
+    case ND_BUILTIN:
+      error_tok(n->tok, "'%s' so com -m64", n->label);
   }
   error_tok(n->tok, "comando invalido");
 }

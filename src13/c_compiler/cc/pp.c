@@ -865,16 +865,38 @@ void pp_init(void) {
   builtin("__LINE__", line_macro);
   pp_define("__SOCC__");
   pp_define("__SO__");
-  pp_define("__i386__");
-  pp_define("__i386");
-  pp_define("i386");
+  if (opt_lp64) {
+    /* -m64: LP64 da ABI SysV (long e ponteiro de 8 bytes), como o gcc -m64 */
+    pp_define("__x86_64__");
+    pp_define("__x86_64");
+    pp_define("__amd64__");
+    pp_define("__LP64__");
+    pp_define("_LP64");
+    pp_define("__SODOS_CC64__");
+    pp_define("__SIZEOF_POINTER__=8");
+    pp_define("__SIZEOF_LONG__=8");
+    /* ordens de memoria dos __atomic_* (os valores do gcc) */
+    pp_define("__ATOMIC_RELAXED=0");
+    pp_define("__ATOMIC_CONSUME=1");
+    pp_define("__ATOMIC_ACQUIRE=2");
+    pp_define("__ATOMIC_RELEASE=3");
+    pp_define("__ATOMIC_ACQ_REL=4");
+    pp_define("__ATOMIC_SEQ_CST=5");
+  } else {
+    pp_define("__i386__");
+    pp_define("__i386");
+    pp_define("i386");
+    pp_define("__SIZEOF_POINTER__=4");
+    pp_define("__SIZEOF_LONG__=4");
+    pp_define("__ILP32__");
+  }
   pp_define("__STDC__");
   pp_define("__STDC_VERSION__=199901L");
-  pp_define("__SIZEOF_POINTER__=4");
   pp_define("__SIZEOF_INT__=4");
-  pp_define("__SIZEOF_LONG__=4");
   pp_define("__SIZEOF_LONG_LONG__=8");
-  pp_define("__ILP32__");
+  if (opt_no_sse) {
+    pp_define("__SODOS_NO_SSE__");
+  }
   pp_define("__DATE__=\"Jan  1 2026\"");
   pp_define("__TIME__=\"00:00:00\"");
   pp_define("__inline=inline");

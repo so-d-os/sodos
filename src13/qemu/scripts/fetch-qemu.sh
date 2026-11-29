@@ -21,7 +21,8 @@ else
 fi
 if [ ! -d "$T" ]; then
   echo "extraindo $T"
-  tar xJf "$T.tar.xz"
+  # roms/ sao as fontes do firmware (edk2, seabios...): o binario vem pronto
+  tar xJf "$T.tar.xz" --exclude="$T/roms/*"
   for p in "$S"/patches/*.patch; do
     [ -f "$p" ] || continue
     echo "aplicando $(basename "$p")"

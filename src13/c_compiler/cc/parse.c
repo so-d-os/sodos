@@ -47,6 +47,7 @@ struct Initializer {
   int is_flexible;
   Node* expr;
   Initializer** children;
+  int union_idx;   /* union: membro escolhido (.campo =); 0 sem designador */
 };
 
 static Obj* locals;
@@ -94,7 +95,7 @@ static char *k_void, *k_bool, *k_char, *k_short, *k_int, *k_long, *k_signed, *k_
     *k_goto, *k_return, *k_attribute, *k_noreturn, *k_extension, *k_func, *k_alignof,
     *k_builtin_va, *k_asm, *k_class, *k_public, *k_private, *k_protected, *k_new, *k_delete,
     *k_this, *k_namespace, *k_bool2, *k_nullptr, *k_template, *k_typename, *k_try, *k_catch,
-    *k_throw, *k_virtual, *k_operator, *k_friend, *k_constexpr;
+    *k_throw, *k_virtual, *k_operator, *k_friend, *k_constexpr, *k_static_assert;
 
 static char* K(const char* s) { return intern(s, (int)strlen(s)); }
 
@@ -117,6 +118,16 @@ static void init_keywords(void) {
   k_template = K("template"); k_typename = K("typename"); k_try = K("try"); k_catch = K("catch");
   k_throw = K("throw"); k_virtual = K("virtual"); k_operator = K("operator");
   k_friend = K("friend"); k_constexpr = K("constexpr");
+  k_static_assert = K("_Static_assert");
+  /* -std=c99/c11...: C puro, as palavras so de C++ voltam a ser nomes
+   * (o NASM usa class, new, this, private... como variaveis). "\1" nunca
+   * aparece num identificador, entao is_kw nunca casa. */
+  if (opt_c_only) {
+    char* none = K("\1");
+    k_class = k_public = k_private = k_protected = k_new = k_delete = k_this = none;
+    k_namespace = k_template = k_typename = k_try = k_catch = k_throw = none;
+    k_virtual = k_operator = k_friend = none;
+  }
 }
 
 static int is_kw(Token* t, char* k) { return t->kind == TK_IDENT && t->name == k; }
@@ -351,6 +362,7 @@ static Type* struct_decl(Token** rest, Token* tok, int is_union);
 static Type* class_decl(Token** rest, Token* tok);
 static Type* enum_specifier(Token** rest, Token* tok);
 static Obj* declare_function(Type* ty, VarAttr* attr, Token* name_tok);
+static Token* global_variable(Token* tok, Type* base, VarAttr* attr, int first);
 static Token* parse_fn_body(Token* tok, Obj* fn);
 static Member* find_special(Type* ty, int kind);
 static Node* funcall(Token** rest, Token* tok, Node* fn, Node* first);
@@ -372,17 +384,73 @@ static long long eval2(Node* n, Obj** label);
 static double eval_double(Node* n);
 static void initializer2(Token** rest, Token* tok, Initializer* init);
 
+/* Atributos que mudam o codigo: packed (layout da struct), aligned(N)
+ * (alinhamento do tipo/variavel) e weak. Ficam aqui ate quem precisa ler:
+ * struct_decl (packed/aligned da struct), declarator (aligned da variavel)
+ * e as declaracoes globais (weak). Os outros (noreturn, unused...) passam. */
+static int at_packed, at_aligned, at_weak, at_msabi;
+static char* at_section;
+
+static Token* skip_balanced(Token* tok) {
+  int depth = 0;
+  if (!tok_punct(tok, '(')) error_tok(tok, "esperava '('");
+  do {
+    if (tok_punct(tok, '(')) depth++;
+    else if (tok_punct(tok, ')')) depth--;
+    else if (tok->kind == TK_EOF) error_tok(tok, "fim inesperado em __attribute__");
+    tok = tok->next;
+  } while (depth > 0);
+  return tok;
+}
+
+static Node* conditional(Token** rest, Token* tok);
+static long long eval(Node* n);
+
 static Token* skip_attribute(Token* tok) {
   while (is_kw(tok, k_attribute) || is_kw(tok, k_asm)) {
-    int depth = 0;
-    tok = tok->next;
-    if (!tok_punct(tok, '(')) error_tok(tok, "esperava '('");
-    do {
-      if (tok_punct(tok, '(')) depth++;
-      else if (tok_punct(tok, ')')) depth--;
-      else if (tok->kind == TK_EOF) error_tok(tok, "fim inesperado em __attribute__");
-      tok = tok->next;
-    } while (depth > 0);
+    if (is_kw(tok, k_asm)) {
+      tok = skip_balanced(tok->next);
+      continue;
+    }
+    tok = skip(tok->next, '(');
+    tok = skip(tok, '(');
+    while (!tok_punct(tok, ')')) {
+      if (tok->kind == TK_IDENT) {
+        if (tok_is(tok, "packed") || tok_is(tok, "__packed__")) {
+          at_packed = 1;
+          tok = tok->next;
+        } else if (tok_is(tok, "aligned") || tok_is(tok, "__aligned__")) {
+          int al = 16;
+          tok = tok->next;
+          if (tok_punct(tok, '(')) {
+            Node* e = conditional(&tok, tok->next);
+            al = (int)eval(e);
+            tok = skip(tok, ')');
+          }
+          if (al > at_aligned) at_aligned = al;
+        } else if (tok_is(tok, "weak") || tok_is(tok, "__weak__")) {
+          at_weak = 1;
+          tok = tok->next;
+        } else if (tok_is(tok, "ms_abi") || tok_is(tok, "__ms_abi__")) {
+          at_msabi = 1;
+          tok = tok->next;
+        } else if (tok_is(tok, "section") || tok_is(tok, "__section__")) {
+          tok = skip(tok->next, '(');
+          if (tok->kind != TK_STR) error_tok(tok, "section precisa de um nome");
+          at_section = tok->str;
+          tok = skip(tok->next, ')');
+        } else {
+          tok = tok->next;
+          if (tok_punct(tok, '(')) tok = skip_balanced(tok);
+        }
+      } else if (tok->kind == TK_EOF) {
+        error_tok(tok, "fim inesperado em __attribute__");
+      } else {
+        tok = tok->next; /* const, virgulas... */
+      }
+    }
+    tok = skip(tok, ')');
+    tok = skip(tok, ')');
   }
   return tok;
 }
@@ -676,17 +744,50 @@ static Type* qualified_declarator(Token** rest, Token* tok, Type* ty, Type* cls,
   return ty;
 }
 
+/* "(" que abre um declarador aninhado, e nao a lista de parametros:
+ * (*f)(...), (nome), e (__attribute__((ms_abi)) *f)(...) do UEFI */
+static int nested_paren(Token* t) {
+  Token* x;
+  if (!tok_punct(t, '(')) return 0;
+  x = t->next;
+  while (is_kw(x, k_attribute)) {
+    int depth = 0;
+    x = x->next;
+    do {
+      if (tok_punct(x, '(')) depth++;
+      else if (tok_punct(x, ')')) depth--;
+      else if (x->kind == TK_EOF) return 0;
+      x = x->next;
+    } while (depth > 0);
+  }
+  if (x != t->next) return tok_punct(x, '*');
+  return !is_typename(x) && !tok_punct(x, ')');
+}
+
+/* ms_abi visto nos atributos: marca a funcao (ou a apontada) */
+static void apply_msabi(Type* ty) {
+  Type* t = ty;
+  if (!at_msabi) return;
+  while (t && t->kind == TY_PTR) t = t->base;
+  if (t && t->kind == TY_FUNC) {
+    t->is_msabi = 1;
+    at_msabi = 0;
+  }
+}
+
 static Type* declarator(Token** rest, Token* tok, Type* ty) {
   Token* name = NULL;
   int qualified = 0;
+  tok = skip_attribute(tok);   /* (EFIAPI* f)(...): atributo antes do '*' */
   tok = pointers(tok, &ty);
   tok = skip_attribute(tok);
+  apply_msabi(ty);
   if (tok_punct(tok, P_SCOPE)) {
     Type* cls = ty->is_class ? ty : (ty->origin && ty->origin->is_class ? ty->origin : NULL);
     if (!cls) error_tok(tok, "'::' sem classe");
     return qualified_declarator(rest, tok->next, ty, cls, NULL);
   }
-  if (tok_punct(tok, '(') && !is_typename(tok->next) && !tok_punct(tok->next, ')')) {
+  if (nested_paren(tok)) {
     Token* start = tok;
     Type dummy;
     Type* inner;
@@ -721,10 +822,15 @@ static Type* declarator(Token** rest, Token* tok, Type* ty) {
   }
   ty = type_suffix(&tok, tok, ty);
   tok = skip_attribute(tok);
+  apply_msabi(ty);
   /* struct/union/enum nao sao copiados: um typedef feito antes da definicao
    * completa ("typedef struct T T;") tem que ver os membros depois. O nome so
    * e lido logo em seguida por quem chamou. */
-  if (!is_struct(ty) && ty->kind != TY_ENUM) ty = copy_type(ty);
+  if ((!is_struct(ty) && ty->kind != TY_ENUM) || at_aligned) ty = copy_type(ty);
+  if (at_aligned) {
+    if (at_aligned > ty->align) ty->align = at_aligned;
+    at_aligned = 0;
+  }
   ty->name = name;
   raw_symbol = qualified;
   *rest = tok;
@@ -732,8 +838,11 @@ static Type* declarator(Token** rest, Token* tok, Type* ty) {
 }
 
 static Type* abstract_declarator(Token** rest, Token* tok, Type* ty) {
+  tok = skip_attribute(tok);
   tok = pointers(tok, &ty);
-  if (tok_punct(tok, '(') && !is_typename(tok->next) && !tok_punct(tok->next, ')')) {
+  tok = skip_attribute(tok);
+  apply_msabi(ty);
+  if (nested_paren(tok)) {
     Token* start = tok;
     Type dummy;
     memset(&dummy, 0, sizeof(dummy));
@@ -742,7 +851,9 @@ static Type* abstract_declarator(Token** rest, Token* tok, Type* ty) {
     ty = type_suffix(rest, tok, ty);
     return abstract_declarator(&tok, start->next, ty);
   }
-  return type_suffix(rest, tok, ty);
+  ty = type_suffix(rest, tok, ty);
+  apply_msabi(ty);
+  return ty;
 }
 
 static Type* type_name(Token** rest, Token* tok) {
@@ -788,7 +899,12 @@ static Type* struct_decl(Token** rest, Token* tok, int is_union) {
   Type* ty;
   Member* m;
   int offset = 0;
+  int packed, aligned;
+  at_packed = at_aligned = 0;
   tok = skip_attribute(tok);
+  packed = at_packed;
+  aligned = at_aligned;
+  at_packed = at_aligned = 0;
   if (tok->kind == TK_IDENT) {
     tag = tok;
     tok = tok->next;
@@ -820,23 +936,30 @@ static Type* struct_decl(Token** rest, Token* tok, int is_union) {
   }
   ty->kind = is_union ? TY_UNION : TY_STRUCT;
   struct_members(rest, tok, ty);
+  at_packed = 0;
   *rest = skip_attribute(*rest);
+  if (at_packed) packed = 1;
+  if (at_aligned > aligned) aligned = at_aligned;
+  at_packed = at_aligned = 0;
   ty->align = 1;
   ty->size = 0;
   for (m = ty->members; m; m = m->next) {
+    int mal;
     if (!mem_data(m)) continue;
     if (m->ty->size < 0 || (m->ty->kind == TY_ARRAY && m->ty->array_len < 0 && m->next))
       error_tok(m->name ? m->name : tok, "membro com tipo incompleto");
+    mal = packed ? 1 : m->ty->align;   /* packed: sem buracos, alinhamento 1 */
     if (is_union) {
       m->offset = 0;
       ty->size = MAX(ty->size, m->ty->size);
     } else {
-      offset = align_to(offset, m->ty->align);
+      offset = align_to(offset, mal);
       m->offset = offset;
       offset += m->ty->size;
     }
-    ty->align = MAX(ty->align, m->ty->align);
+    ty->align = MAX(ty->align, mal);
   }
+  if (aligned > ty->align) ty->align = aligned;
   if (!is_union) ty->size = offset;
   ty->size = align_to(ty->size, ty->align);
   ty->is_complete = 1;
@@ -1224,16 +1347,82 @@ static void string_initializer(Token** rest, Token* tok, Initializer* init) {
   *rest = t;
 }
 
+/* ---- designadores do C99: [i] = ..., [a ... b] = ..., .campo = ... ---- */
+static void array_designator(Token** rest, Token* tok, Type* ty, int* begin, int* end) {
+  Node* e = conditional(&tok, tok->next);
+  *begin = (int)eval(e);
+  *end = *begin;
+  if (tok_punct(tok, P_ELLIPSIS)) {
+    e = conditional(&tok, tok->next);
+    *end = (int)eval(e);
+  }
+  if (*begin < 0 || (ty->array_len >= 0 && *end >= ty->array_len) || *end < *begin)
+    error_tok(tok, "indice do designador fora do array");
+  *rest = skip(tok, ']');
+}
+
+/* .campo: devolve o indice entre os membros de dado */
+static int struct_designator(Token** rest, Token* tok, Type* ty) {
+  Member* m;
+  int i = 0;
+  char* name;
+  tok = skip(tok, '.');
+  if (tok->kind != TK_IDENT) error_tok(tok, "esperava o nome do campo");
+  name = tok->name;
+  for (m = ty->members; m; m = m->next) {
+    if (!mem_data(m)) continue;
+    if (m->name && m->name->name == name) {
+      *rest = tok->next;
+      return i;
+    }
+    i++;
+  }
+  error_tok(tok, "o campo '%s' nao existe", name);
+  return 0;
+}
+
+static void designation(Token** rest, Token* tok, Initializer* init) {
+  if (tok_punct(tok, '[')) {
+    int begin, end, j;
+    Token* t2 = tok;
+    if (init->ty->kind != TY_ARRAY) error_tok(tok, "designador [] em algo que nao e array");
+    array_designator(&tok, tok, init->ty, &begin, &end);
+    for (j = begin; j <= end; j++) designation(&t2, tok, init->children[j]);
+    *rest = t2;
+    return;
+  }
+  if (tok_punct(tok, '.') && is_struct(init->ty)) {
+    int idx = struct_designator(&tok, tok, init->ty);
+    if (init->ty->kind == TY_UNION) init->union_idx = idx;
+    designation(rest, tok, init->children[idx]);
+    return;
+  }
+  if (tok_punct(tok, '=')) tok = tok->next;
+  initializer2(rest, tok, init);
+}
+
 static int count_array_elems(Token* tok, Type* ty) {
   Initializer* dummy = new_initializer(ty->base, 0);
-  int i = 0;
+  int i = 0, max = 0;
   int first = 1;
   for (; !consume_end(&tok, tok); i++) {
     if (!first) tok = skip(tok, ',');
     first = 0;
-    initializer2(&tok, tok, dummy);
+    if (tok_punct(tok, '[')) {
+      Node* e = conditional(&tok, tok->next);
+      i = (int)eval(e);
+      if (tok_punct(tok, P_ELLIPSIS)) {
+        e = conditional(&tok, tok->next);
+        i = (int)eval(e);
+      }
+      tok = skip(tok, ']');
+      designation(&tok, tok, dummy);
+    } else {
+      initializer2(&tok, tok, dummy);
+    }
+    if (i + 1 > max) max = i + 1;
   }
-  return i;
+  return max;
 }
 
 static void array_initializer1(Token** rest, Token* tok, Initializer* init) {
@@ -1248,6 +1437,15 @@ static void array_initializer1(Token** rest, Token* tok, Initializer* init) {
   for (i = 0; !consume_end(rest, tok); i++) {
     if (!first) tok = skip(tok, ',');
     first = 0;
+    if (tok_punct(tok, '[')) {
+      int begin, end, j;
+      Token* t2 = tok;
+      array_designator(&tok, tok, init->ty, &begin, &end);
+      for (j = begin; j <= end; j++) designation(&t2, tok, init->children[j]);
+      tok = t2;
+      i = end;
+      continue;
+    }
     if (i < init->ty->array_len) initializer2(&tok, tok, init->children[i]);
     else tok = skip_excess(tok);
   }
@@ -1280,7 +1478,16 @@ static void struct_initializer1(Token** rest, Token* tok, Initializer* init) {
   while (!consume_end(rest, tok)) {
     if (!first) tok = skip(tok, ',');
     first = 0;
-    if (tok_punct(tok, '.')) error_tok(tok, "inicializador com .campo nao e suportado");
+    if (tok_punct(tok, '.')) {
+      int idx = struct_designator(&tok, tok, init->ty);
+      int k;
+      designation(&tok, tok, init->children[idx]);
+      /* segue do membro depois do designado */
+      m = next_data(init->ty->members);
+      for (k = 0; k <= idx && m; k++) m = next_data(m->next);
+      i = idx + 1;
+      continue;
+    }
     if (m) {
       initializer2(&tok, tok, init->children[i++]);
       m = next_data(m->next);
@@ -1301,6 +1508,14 @@ static void struct_initializer2(Token** rest, Token* tok, Initializer* init) {
 }
 
 static void union_initializer(Token** rest, Token* tok, Initializer* init) {
+  if (tok_punct(tok, '{') && tok_punct(tok->next, '.')) {
+    int idx = struct_designator(&tok, tok->next, init->ty);
+    init->union_idx = idx;
+    designation(&tok, tok, init->children[idx]);
+    consume(&tok, tok, ',');
+    *rest = skip(tok, '}');
+    return;
+  }
   if (tok_punct(tok, '{')) {
     initializer2(&tok, tok->next, init->children[0]);
     consume(&tok, tok, ',');
@@ -1412,6 +1627,10 @@ static Node* create_lvar_init(Initializer* init, Type* ty, Desig* d, Token* tok)
     for (m = ty->members; m; m = m->next) {
       Desig d2;
       if (!mem_data(m)) continue;
+      if (ty->kind == TY_UNION && i != init->union_idx) {
+        i++;
+        continue;
+      }
       d2.next = d;
       d2.idx = 0;
       d2.member = m;
@@ -1460,6 +1679,10 @@ static Reloc* write_gvar_data(Reloc* cur, Initializer* init, Type* ty, char* buf
     if (init->expr) error_tok(init->expr->tok, "inicializador de struct global precisa de { }");
     for (m = ty->members; m; m = m->next) {
       if (!mem_data(m)) continue;
+      if (ty->kind == TY_UNION && i != init->union_idx) {
+        i++;
+        continue;
+      }
       cur = write_gvar_data(cur, init->children[i], m->ty, buf, offset + m->offset);
       i++;
       if (ty->kind == TY_UNION) break;
@@ -1484,7 +1707,8 @@ static Reloc* write_gvar_data(Reloc* cur, Initializer* init, Type* ty, char* buf
       write_buf(buf + offset, v, ty->size);
       return cur;
     }
-    if (ty->size != 4) error_tok(init->expr->tok, "endereco precisa de 4 bytes");
+    if (ty->size != ptr_size())
+      error_tok(init->expr->tok, "endereco precisa de %d bytes", ptr_size());
     {
       Reloc* r = (Reloc*)xalloc((int)sizeof(Reloc));
       r->offset = offset;
@@ -1627,6 +1851,15 @@ static long long eval2(Node* n, Obj** label) {
       return eval_rval(n->lhs, label) + n->member->offset;
     case ND_VAR:
       if (!label) error_tok(n->tok, "nao e uma constante");
+      if (!n->var->is_local && is_integer(n->var->ty) && n->var->init_data && !n->var->rel) {
+        /* extensao do gcc: "static const int x = 204;" dentro de um
+         * inicializador estatico vale o valor */
+        long long v = 0;
+        int i;
+        for (i = n->var->ty->size - 1; i >= 0; i--)
+          v = (long long)(((unsigned long long)v << 8) | (unsigned char)n->var->init_data[i]);
+        return trunc_to(v, n->var->ty);
+      }
       if (n->var->ty->kind != TY_ARRAY && n->var->ty->kind != TY_FUNC)
         error_tok(n->tok, "inicializador invalido");
       if (n->var->is_local) error_tok(n->tok, "endereco de variavel local nao e constante");
@@ -1902,6 +2135,20 @@ static int is_label(Token* tok) {
   return tok->kind == TK_IDENT && !is_keyword(tok) && tok_punct(tok->next, ':');
 }
 
+/* _Static_assert(expr, "msg");  (C11) -- no topo do arquivo e em blocos */
+static Token* static_assert_decl(Token* tok) {
+  Token* start = tok;
+  Node* n;
+  tok = skip(tok->next, '(');
+  n = conditional(&tok, tok);
+  if (consume(&tok, tok, ','))
+    while (tok->kind == TK_STR) tok = tok->next;
+  tok = skip(tok, ')');
+  tok = skip(tok, ';');
+  if (!eval(n)) error_tok(start, "_Static_assert falhou");
+  return tok;
+}
+
 static Node* compound_stmt(Token** rest, Token* tok) {
   Node* n = new_node(ND_BLOCK, tok);
   Node head;
@@ -1912,6 +2159,10 @@ static Node* compound_stmt(Token** rest, Token* tok) {
   depth = scope_depth;
   while (!tok_punct(tok, '}')) {
     if (tok->kind == TK_EOF) error_tok(tok, "falta '}'");
+    if (is_kw(tok, k_static_assert)) {
+      tok = static_assert_decl(tok);
+      continue;
+    }
     if (is_typename(tok) && !is_label(tok)) {
       VarAttr attr;
       Type* base;
@@ -1966,7 +2217,115 @@ static Node* expr_stmt(Token** rest, Token* tok) {
   return n;
 }
 
+/* "::" sai do lexer como um token so (C++); no asm conta como dois ':' */
+static int asm_colons(Token** tok) {
+  if (tok_punct(*tok, P_SCOPE)) {
+    *tok = (*tok)->next;
+    return 2;
+  }
+  if (tok_punct(*tok, ':')) {
+    *tok = (*tok)->next;
+    return 1;
+  }
+  return 0;
+}
+
+static int is_asm_kw(Token* t) {
+  return t->kind == TK_IDENT && (is_kw(t, k_asm) || tok_is(t, "__asm") || tok_is(t, "asm")) &&
+         (tok_punct(t->next, '(') || is_kw(t->next, k_volatile) || tok_is(t->next, "goto") ||
+          is_kw(t->next, k_inline));
+}
+
+static AsmOp* asm_operands(Token** rest, Token* tok, int* count, int is_out) {
+  AsmOp* ops = NULL;
+  int n = 0, cap = 0;
+  while (!tok_punct(tok, ':') && !tok_punct(tok, P_SCOPE) && !tok_punct(tok, ')')) {
+    AsmOp* op;
+    if (n >= cap) {
+      AsmOp* no;
+      cap = cap ? cap * 2 : 8;
+      no = (AsmOp*)xalloc((int)sizeof(AsmOp) * cap);
+      if (n) memcpy(no, ops, sizeof(AsmOp) * (size_t)n);
+      ops = no;
+    }
+    op = &ops[n++];
+    memset(op, 0, sizeof(*op));
+    if (tok_punct(tok, '[')) {
+      op->name = get_ident(tok->next);
+      tok = skip(tok->next->next, ']');
+    }
+    if (tok->kind != TK_STR) error_tok(tok, "esperava a restricao do asm");
+    op->cons = tok->str;
+    tok = skip(tok->next, '(');
+    op->expr = expr(&tok, tok);
+    tok = skip(tok, ')');
+    add_type(op->expr);
+    if (!is_out && is_integer(op->expr->ty) && is_const_expr(op->expr)) {
+      op->is_const = 1;
+      op->cval = eval(op->expr);
+    }
+    if (!consume(&tok, tok, ',')) break;
+  }
+  *count = n;
+  *rest = tok;
+  return ops;
+}
+
+static Node* asm_stmt(Token** rest, Token* tok) {
+  Node* n = new_node(ND_ASM, tok);
+  AsmInfo* a = (AsmInfo*)xalloc((int)sizeof(AsmInfo));
+  Buf b;
+  int sec = 0;
+  n->asmi = a;
+  tok = tok->next;
+  while (is_kw(tok, k_volatile) || tok_is(tok, "goto") || is_kw(tok, k_inline)) {
+    if (tok_is(tok, "goto")) error_tok(tok, "asm goto nao e suportado");
+    tok = tok->next;
+  }
+  tok = skip(tok, '(');
+  memset(&b, 0, sizeof(b));
+  if (tok->kind != TK_STR) error_tok(tok, "esperava o texto do asm");
+  while (tok->kind == TK_STR) {
+    buf_add(&b, tok->str, tok->slen - 1);
+    tok = tok->next;
+  }
+  buf_byte(&b, 0);
+  a->tpl = b.p;
+  for (;;) {
+    int c = asm_colons(&tok);
+    if (!c) break;
+    sec += c;
+    if (c == 2) {
+      /* secao vazia antes desta */
+      if (sec == 2) a->outs = NULL;
+    }
+    if (sec == 1) a->outs = asm_operands(&tok, tok, &a->nout, 1);
+    else if (sec == 2) a->ins = asm_operands(&tok, tok, &a->nin, 0);
+    else if (sec == 3) {
+      int cap = 8;
+      a->clob = (char**)xalloc((int)sizeof(char*) * cap);
+      while (tok->kind == TK_STR) {
+        if (a->nclob >= cap) {
+          char** nc = (char**)xalloc((int)sizeof(char*) * cap * 2);
+          memcpy(nc, a->clob, sizeof(char*) * (size_t)cap);
+          a->clob = nc;
+          cap *= 2;
+        }
+        a->clob[a->nclob++] = tok->str;
+        tok = tok->next;
+        if (!consume(&tok, tok, ',')) break;
+      }
+    } else {
+      error_tok(tok, "asm com ':' demais");
+    }
+  }
+  tok = skip(tok, ')');
+  *rest = skip(tok, ';');
+  return n;
+}
+
 static Node* stmt(Token** rest, Token* tok) {
+  if (is_asm_kw(tok)) return asm_stmt(rest, tok);
   Node* n;
   if (is_kw(tok, k_return)) {
     n = new_node(ND_RETURN, tok);
@@ -2008,7 +2367,7 @@ static Node* stmt(Token** rest, Token* tok) {
     tok = skip(tok, ')');
     add_type(n->cond);
     if (!is_integer(n->cond->ty)) error_tok(n->cond->tok, "switch precisa de inteiro");
-    if (!is_64(n->cond->ty)) n->cond = new_cast(n->cond, ty_int);
+    if (opt_lp64 ? n->cond->ty->size < 8 : !is_64(n->cond->ty)) n->cond = new_cast(n->cond, ty_int);
     cur_switch = n;
     cur_brk = n;
     n->then = stmt(rest, tok);
@@ -2174,8 +2533,9 @@ static Node* new_add(Node* l, Node* r, Token* tok) {
   }
   if (!l->ty->base) error_tok(tok, "operandos invalidos para '+'");
   /* void* e ponteiro de funcao contam em bytes (sizeof == 1), como no gcc */
-  if (is_64(r->ty)) r = new_cast(r, ty_int);
-  r = new_binary(ND_MUL, r, new_typed_num(l->ty->base->size, ty_int, tok), tok);
+  if (opt_lp64) r = new_cast(r, ty_long); /* indice de 64 bits, com sinal */
+  else if (is_64(r->ty)) r = new_cast(r, ty_int);
+  r = new_binary(ND_MUL, r, new_typed_num(l->ty->base->size, ty_intptr, tok), tok);
   return new_binary(ND_ADD, l, r, tok);
 }
 
@@ -2184,16 +2544,17 @@ static Node* new_sub(Node* l, Node* r, Token* tok) {
   add_type(r);
   if (is_numeric(l->ty) && is_numeric(r->ty)) return new_binary(ND_SUB, l, r, tok);
   if (l->ty->base && is_integer(r->ty)) {
-    if (is_64(r->ty)) r = new_cast(r, ty_int);
-    r = new_binary(ND_MUL, r, new_typed_num(l->ty->base->size, ty_int, tok), tok);
+    if (opt_lp64) r = new_cast(r, ty_long);
+    else if (is_64(r->ty)) r = new_cast(r, ty_int);
+    r = new_binary(ND_MUL, r, new_typed_num(l->ty->base->size, ty_intptr, tok), tok);
     return new_binary(ND_SUB, l, r, tok);
   }
   if (l->ty->base && r->ty->base) {
     int sz = l->ty->base->size;
-    Node* n = new_binary(ND_SUB, new_cast(l, ty_int), new_cast(r, ty_int), tok);
-    n->ty = ty_int;
+    Node* n = new_binary(ND_SUB, new_cast(l, ty_intptr), new_cast(r, ty_intptr), tok);
+    n->ty = ty_intptr;
     if (sz <= 1) return n;
-    return new_binary(ND_DIV, n, new_typed_num(sz, ty_int, tok), tok);
+    return new_binary(ND_DIV, n, new_typed_num(sz, ty_intptr, tok), tok);
   }
   error_tok(tok, "operandos invalidos para '-'");
   return NULL;
@@ -2426,7 +2787,7 @@ static Node* unary(Token** rest, Token* tok) {
     }
     if (ty->size < 0 || (ty->kind == TY_ARRAY && ty->array_len < 0 && !al))
       error_tok(tok, "sizeof de tipo incompleto");
-    return new_typed_num(al ? ty->align : ty->size, ty_uint, tok);
+    return new_typed_num(al ? ty->align : ty->size, ty_size_t, tok);
   }
   return postfix(rest, tok);
 }
@@ -2572,6 +2933,144 @@ static Node* postfix(Token** rest, Token* tok) {
   }
 }
 
+/* ---- builtins do gcc (so -m64): o gen64.c gera cada um inline ---- */
+static const char* builtin_names[] = {
+  "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n", "__atomic_compare_exchange_n",
+  "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_or", "__atomic_fetch_and",
+  "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_or_fetch", "__atomic_and_fetch",
+  "__atomic_thread_fence", "__atomic_signal_fence", "__sync_synchronize",
+  "__sync_lock_test_and_set", "__sync_lock_release", "__sync_fetch_and_add",
+  "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
+  "__sync_val_compare_and_swap", "__sync_bool_compare_and_swap",
+  "__builtin_ia32_pause", "__builtin_return_address", "__builtin_frame_address",
+  "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl",
+  "__builtin_ctzll", "__builtin_expect", "__builtin_unreachable", "__builtin_trap",
+  "__builtin_offsetof", 0};
+
+static int is_builtin(char* name) {
+  int i;
+  if (name[0] != '_' || name[1] != '_') return 0;
+  for (i = 0; builtin_names[i]; i++)
+    if (!strcmp(name, builtin_names[i])) return 1;
+  return 0;
+}
+
+static int name_has(const char* s, const char* part) { return strstr(s, part) != NULL; }
+
+/* __builtin_offsetof(tipo, a.b[3].c) */
+static Node* builtin_offsetof(Token** rest, Token* tok) {
+  Token* start = tok;
+  Type* ty;
+  long long off = 0;
+  tok = skip(tok->next, '(');
+  ty = type_name(&tok, tok);
+  tok = skip(tok, ',');
+  for (;;) {
+    Member* m;
+    char* name;
+    if (tok->kind != TK_IDENT) error_tok(tok, "esperava o nome do campo");
+    if (!is_struct(ty)) error_tok(tok, "offsetof em algo que nao e struct");
+    name = tok->name;
+    for (m = ty->members; m; m = m->next)
+      if (mem_data(m) && m->name && m->name->name == name) break;
+    if (!m) error_tok(tok, "o campo '%s' nao existe", name);
+    off += m->offset;
+    ty = m->ty;
+    tok = tok->next;
+    while (tok_punct(tok, '[')) {
+      Node* e = expr(&tok, tok->next);
+      if (ty->kind != TY_ARRAY) error_tok(tok, "[] em algo que nao e array");
+      off += eval(e) * ty->base->size;
+      ty = ty->base;
+      tok = skip(tok, ']');
+    }
+    if (!tok_punct(tok, '.')) break;
+    tok = tok->next;
+  }
+  *rest = skip(tok, ')');
+  return new_typed_num(off, ty_size_t, start);
+}
+
+static Node* builtin_call(Token** rest, Token* tok) {
+  Node* n;
+  Node head;
+  Node* cur = &head;
+  char* name = tok->name;
+  Node* a;
+  if (!strcmp(name, "__builtin_offsetof")) return builtin_offsetof(rest, tok);
+  n = new_node(ND_BUILTIN, tok);
+  n->label = name;
+  head.next = NULL;
+  tok = skip(tok->next, '(');
+  while (!tok_punct(tok, ')')) {
+    Node* x;
+    if (cur != &head) tok = skip(tok, ',');
+    x = assign(&tok, tok);
+    add_type(x);
+    cur = cur->next = x;
+  }
+  *rest = skip(tok, ')');
+  n->args = head.next;
+  a = n->args;
+  if (name_has(name, "__atomic_") || name_has(name, "__sync_")) {
+    Type* base;
+    Node* x;
+    Node* prev;
+    if (name_has(name, "fence") || name_has(name, "synchronize")) {
+      n->ty = ty_void;
+      return n;
+    }
+    if (!a || !a->ty->base) error_tok(n->tok, "'%s' precisa de um ponteiro", name);
+    base = a->ty->base;
+    if (!is_integer(base) && base->kind != TY_PTR)
+      error_tok(n->tok, "'%s' so com inteiro ou ponteiro", name);
+    /* os valores (nao as ordens de memoria) viram o tipo apontado */
+    prev = a;
+    for (x = a->next; x; x = x->next) {
+      int is_val;
+      if (name_has(name, "compare_exchange_n"))
+        is_val = (x == a->next->next); /* (p, esperado*, desejado, ...) */
+      else if (name_has(name, "val_compare") || name_has(name, "bool_compare"))
+        is_val = 1;
+      else
+        is_val = (x == a->next) && !name_has(name, "load_n");
+      if (is_val) {
+        Node* c = new_cast(x, base);
+        add_type(c);
+        c->next = x->next;
+        prev->next = c;
+        x = c;
+      }
+      prev = x;
+    }
+    if (name_has(name, "store_n") || name_has(name, "lock_release")) n->ty = ty_void;
+    else if (name_has(name, "compare_exchange_n") || name_has(name, "bool_compare")) n->ty = ty_int;
+    else n->ty = base;
+    return n;
+  }
+  if (name_has(name, "return_address") || name_has(name, "frame_address")) {
+    n->ty = pointer_to(ty_void);
+    if (!a || !is_const_expr(a)) error_tok(n->tok, "'%s' precisa de uma constante", name);
+    n->val = eval(a);
+    return n;
+  }
+  if (name_has(name, "clz") || name_has(name, "ctz")) {
+    Type* t = (name[strlen(name) - 1] == 'l') ? ty_ulong : ty_uint;
+    if (!a) error_tok(n->tok, "'%s' precisa de um argumento", name);
+    n->args = new_cast(a, t);
+    add_type(n->args);
+    n->ty = ty_int;
+    return n;
+  }
+  if (!strcmp(name, "__builtin_expect")) {
+    if (!a) error_tok(n->tok, "__builtin_expect sem argumento");
+    a->next = NULL;
+    return a;
+  }
+  n->ty = ty_void; /* pause, unreachable, trap */
+  return n;
+}
+
 static Node* primary(Token** rest, Token* tok) {
   if (tok_punct(tok, '(')) {
     Node* n;
@@ -2602,6 +3101,32 @@ static Node* primary(Token** rest, Token* tok) {
     v = new_string_literal(b.p, b.len);
     *rest = t;
     return new_var_node(v, tok);
+  }
+  if (opt_lp64 && tok->kind == TK_IDENT && tok_is(tok, "__builtin_va_arg")) {
+    /* va_arg(ap, T) da ABI SysV: o stdarg.h traz __va_arg_gp/_fp/_mem, que
+     * devolvem o endereco do proximo argumento; aqui so se escolhe qual. */
+    Node* ap;
+    Node* call;
+    Type* ty;
+    const char* h;
+    tok = skip(tok->next, '(');
+    ap = assign(&tok, tok);
+    tok = skip(tok, ',');
+    ty = type_name(&tok, tok);
+    *rest = skip(tok, ')');
+    if (is_flonum(ty)) h = "__va_arg_fp";
+    else if (is_struct(ty) && ty->size > 16) h = "__va_arg_mem";
+    else h = "__va_arg_gp";
+    add_type(ap);
+    ap = new_cast(ap, pointer_to(ty_void));
+    ap->next = NULL;
+    call = call_mangle((char*)h, ap, tok);
+    {
+      Node* sz = new_typed_num(ty->size, ty_int, tok);
+      add_type(sz);
+      call->args->next = sz;
+    }
+    return new_unary(ND_DEREF, new_cast(call, pointer_to(ty)), tok);
   }
   if (is_kw(tok, k_func) && cur_fn) {
     Obj* v = new_string_literal(cur_fn->name, (int)strlen(cur_fn->name) + 1);
@@ -2635,6 +3160,9 @@ static Node* primary(Token** rest, Token* tok) {
     *rest = name->next;
     return new_var_node(g, name);
   }
+  if (opt_lp64 && tok->kind == TK_IDENT && tok_punct(tok->next, '(') && is_builtin(tok->name) &&
+      !find_var(tok))
+    return builtin_call(rest, tok);
   if (tok->kind == TK_IDENT && !is_keyword(tok)) {
     VarScope* sc = find_var(tok);
     *rest = tok->next;
@@ -2733,7 +3261,10 @@ static Obj* declare_function(Type* ty, VarAttr* attr, Token* name_tok) {
   char* name = take_symbol(name_tok->name);
   Obj* fn = find_global(name);
   Scope* save;
+  int weak = at_weak;
+  at_weak = 0;
   if (fn) {
+    if (weak) fn->is_weak = 1;
     if (!fn->is_function) error_tok(name_tok, "'%s' redeclarado como funcao", name);
     if (fn->ty->no_proto && !ty->no_proto) fn->ty = ty;
     if (attr->is_static) fn->is_static = 1;
@@ -2745,7 +3276,11 @@ static Obj* declare_function(Type* ty, VarAttr* attr, Token* name_tok) {
   fn = new_gvar(name, ty);
   scope = save;
   fn->is_function = 1;
-  fn->is_static = attr->is_static;
+  fn->is_weak = weak;
+  /* C99: "inline" sem extern (o caso dos headers) nao gera simbolo externo;
+   * cada arquivo fica com sua copia. Antes virava global em todo .obj e o
+   * link acusava simbolo duplicado (ilog2_32 do NASM). */
+  fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
   fn->is_export = attr->is_export;
   fn->tok = name_tok;
   return fn;
@@ -2874,14 +3409,15 @@ static Token* function(Token* tok, Type* base, VarAttr* attr) {
     fn->method_kind = kind;
   }
   if (consume(&tok, tok, ';')) return tok;
+  /* static expr *a(void), *b(void);  -- mais declaradores depois do 1o */
+  if (tok_punct(tok, ',') && !cls) return global_variable(tok, base, attr, 0);
   if (fn->is_definition) error_tok(ty->name, "funcao '%s' definida duas vezes", fn->name);
   fn->ty = ty;
   fn->tok = ty->name;
   return parse_fn_body(tok, fn);
 }
 
-static Token* global_variable(Token* tok, Type* base, VarAttr* attr) {
-  int first = 1;
+static Token* global_variable(Token* tok, Type* base, VarAttr* attr, int first) {
   while (!consume(&tok, tok, ';')) {
     Type* ty;
     Obj* v;
@@ -2892,6 +3428,9 @@ static Token* global_variable(Token* tok, Type* base, VarAttr* attr) {
     if (ty->kind == TY_FUNC) {
       declare_function(ty, attr, ty->name);
       continue;
+    }
+    if (at_weak) {
+      /* weak em variavel: marca depois de achar/criar */
     }
     {
       char* sym = take_symbol(ty->name->name);
@@ -2909,6 +3448,10 @@ static Token* global_variable(Token* tok, Type* base, VarAttr* attr) {
         v->is_export = attr->is_export;
         v->tok = ty->name;
       }
+      if (at_weak) v->is_weak = 1;
+      at_weak = 0;
+      if (at_section) v->section = at_section;
+      at_section = NULL;
     }
     if (tok_punct(tok, '=')) {
       if (v->is_definition && v->init_data) error_tok(ty->name, "'%s' inicializado duas vezes", v->name);
@@ -2966,6 +3509,10 @@ Obj* parse(Token* tok) {
       continue;
     }
     if (unsupported_kw(tok)) error_tok(tok, "'%s' ainda nao entra neste C++", tok->name);
+    if (is_kw(tok, k_static_assert)) {
+      tok = static_assert_decl(tok);
+      continue;
+    }
     if (is_kw(tok, k_namespace)) {
       char* name;
       if (ns_name) error_tok(tok, "namespace aninhado nao e suportado");
@@ -2985,7 +3532,40 @@ Obj* parse(Token* tok) {
       tok = function(tok, base, &attr);
       continue;
     }
-    tok = global_variable(tok, base, &attr);
+    tok = global_variable(tok, base, &attr, 1);
   }
   return globals;
+}
+
+/* -dump-layout: para cada struct/union do escopo do arquivo (tag ou typedef),
+ * escreve _Static_assert de sizeof, _Alignof e offsetof com os valores do cc.
+ * Colados depois do proprio fonte, o gcc confere se o layout bate. */
+static void dump_one(FILE* f, const char* ref, const char* label, Type* ty) {
+  Member* m;
+  if (!ty->is_complete || ty->is_class || ty->size < 0) return;
+  fprintf(f, "_Static_assert(sizeof(%s) == %d, \"sizeof %s\");\n", ref, ty->size, label);
+  fprintf(f, "_Static_assert(_Alignof(%s) == %d, \"align %s\");\n", ref, ty->align, label);
+  for (m = ty->members; m; m = m->next) {
+    if (!mem_data(m) || !m->name || m->ty->kind == TY_FUNC) continue;
+    fprintf(f, "_Static_assert(__builtin_offsetof(%s, %.*s) == %d, \"%s.%.*s\");\n", ref,
+            m->name->len, m->name->loc, m->offset, label, m->name->len, m->name->loc);
+  }
+}
+
+void dump_layouts(FILE* f) {
+  Scope* sc = scope;
+  TagScope* t;
+  int i;
+  char ref[300];
+  while (sc->next) sc = sc->next;
+  for (t = sc->tags; t; t = t->next) {
+    if (!is_struct(t->ty)) continue;
+    sprintf(ref, "%s %.250s", t->ty->kind == TY_UNION ? "union" : "struct", t->name);
+    dump_one(f, ref, t->name, t->ty);
+  }
+  for (i = 0; i < SHASH; i++) {
+    VarScope* v;
+    for (v = sc->vars[i]; v; v = v->next)
+      if (v->type_def && is_struct(v->type_def)) dump_one(f, v->name, v->name, v->type_def);
+  }
 }

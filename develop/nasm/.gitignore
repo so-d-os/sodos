@@ -1,0 +1,11 @@
+# Fonte do NASM baixada (dl/nasm-3.02.tar.gz, extraida em nasm-3.02/) e o
+# que o build gera: nada disso vai para o git (ver README.md).
+dl/
+nasm-3.02/
+obj/
+obj64/
+# saidas dos testes (teste/KASM.BAT, nasm da VM)
+teste/K/
+teste/R/
+teste/*.o
+teste/*.O

@@ -40,6 +40,23 @@ Type* ty_llong = &t_llong;
 Type* ty_ullong = &t_ullong;
 Type* ty_float = &t_float;
 Type* ty_double = &t_double;
+Type* ty_size_t = &t_uint;
+Type* ty_intptr = &t_int;
+
+int ptr_size(void) { return opt_lp64 ? 8 : 4; }
+
+/* -m64: long, ponteiro, long long e double com 8 bytes e alinhamento 8,
+ * como na ABI SysV x86-64 (o gcc -m64 que compilou a libc x64). */
+void type_init(void) {
+  if (!opt_lp64) return;
+  t_long.size = t_long.align = 8;
+  t_ulong.size = t_ulong.align = 8;
+  t_llong.align = 8;
+  t_ullong.align = 8;
+  t_double.align = 8;
+  ty_size_t = &t_ulong;
+  ty_intptr = &t_long;
+}
 
 int is_integer(Type* t) {
   int k = t->kind;
@@ -51,6 +68,7 @@ int is_ptr_like(Type* t) { return t->kind == TY_PTR || t->kind == TY_ARRAY; }
 int is_flonum(Type* t) { return t->kind == TY_FLOAT || t->kind == TY_DOUBLE; }
 int is_numeric(Type* t) { return is_integer(t) || is_flonum(t); }
 int is_scalar(Type* t) { return is_numeric(t) || t->kind == TY_PTR; }
+/* gen.c (x32): long long fica em edx:eax. No LP64 nao se usa. */
 int is_64(Type* t) { return t->kind == TY_LLONG; }
 int is_struct(Type* t) { return t->kind == TY_STRUCT || t->kind == TY_UNION; }
 
@@ -63,7 +81,7 @@ Type* copy_type(Type* t) {
 }
 
 Type* pointer_to(Type* base) {
-  Type* t = new_type(TY_PTR, 4, 4, 1);
+  Type* t = new_type(TY_PTR, ptr_size(), ptr_size(), 1);
   t->base = base;
   return t;
 }
@@ -91,8 +109,10 @@ int type_compatible(Type* a, Type* b) {
   if (b->origin) return type_compatible(a, b->origin);
   if (a->kind != b->kind) {
     /* int e long sao o mesmo aqui; enum e int tambem */
-    int ai = a->kind == TY_INT || a->kind == TY_LONG || a->kind == TY_ENUM;
-    int bi = b->kind == TY_INT || b->kind == TY_LONG || b->kind == TY_ENUM;
+    int ai = a->kind == TY_INT || a->kind == TY_LONG || a->kind == TY_ENUM || a->kind == TY_LLONG;
+    int bi = b->kind == TY_INT || b->kind == TY_LONG || b->kind == TY_ENUM || b->kind == TY_LLONG;
+    if (opt_lp64) return ai && bi && a->size == b->size && a->is_unsigned == b->is_unsigned;
+    if (a->kind == TY_LLONG || b->kind == TY_LLONG) return 0;
     return ai && bi && a->is_unsigned == b->is_unsigned;
   }
   switch (a->kind) {
@@ -121,6 +141,7 @@ static Node* cast_node(Node* n, Type* ty) {
 static Type* promote(Type* t) {
   if (is_flonum(t)) return t;
   if (t->kind == TY_LLONG) return t->is_unsigned ? ty_ullong : ty_llong;
+  if (opt_lp64 && t->kind == TY_LONG) return t->is_unsigned ? ty_ulong : ty_long;
   if (t->kind == TY_INT || t->kind == TY_LONG) return t->is_unsigned ? ty_uint : ty_int;
   return ty_int; /* bool, char, short, enum */
 }
@@ -133,6 +154,12 @@ static Type* common_type(Type* a, Type* b) {
   if (a->kind == TY_FLOAT || b->kind == TY_FLOAT) return ty_float;
   a = promote(a);
   b = promote(b);
+  if (opt_lp64 && (a->size == 8 || b->size == 8)) {
+    /* long e long long tem 64 bits: sem sinal se algum de 64 bits for */
+    int uns = (a->size == 8 && a->is_unsigned) || (b->size == 8 && b->is_unsigned);
+    if (a->kind == TY_LLONG || b->kind == TY_LLONG) return uns ? ty_ullong : ty_llong;
+    return uns ? ty_ulong : ty_long;
+  }
   if (a->kind == TY_LLONG || b->kind == TY_LLONG) {
     if ((a->kind == TY_LLONG && a->is_unsigned) || (b->kind == TY_LLONG && b->is_unsigned))
       return ty_ullong;

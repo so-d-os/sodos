@@ -121,6 +121,7 @@ struct Type {
   int is_ref;        /* ponteiro que e uma referencia T& */
   Type* parent;      /* classe base; subobjeto no offset 0 */
   char* tag_name;    /* nome internado da classe */
+  int is_msabi;      /* funcao __attribute__((ms_abi)): rcx, rdx, r8, r9 (UEFI) */
 };
 
 struct Member {
@@ -173,8 +174,28 @@ enum {
   ND_SHL, ND_SHR, ND_EQ, ND_NE, ND_LT, ND_LE, ND_ASSIGN, ND_COND, ND_COMMA,
   ND_MEMBER, ND_ADDR, ND_DEREF, ND_NOT, ND_BNOT, ND_NEG, ND_LOGAND, ND_LOGOR,
   ND_RETURN, ND_IF, ND_FOR, ND_DO, ND_SWITCH, ND_CASE, ND_BLOCK, ND_GOTO, ND_LABEL,
-  ND_FUNCALL, ND_EXPR_STMT, ND_VAR, ND_NUM, ND_CAST, ND_MEMZERO, ND_BREAK, ND_CONTINUE
+  ND_FUNCALL, ND_EXPR_STMT, ND_VAR, ND_NUM, ND_CAST, ND_MEMZERO, ND_BREAK, ND_CONTINUE,
+  ND_ASM, ND_BUILTIN /* __atomic_*, __sync_*, __builtin_*: nome em label */
 };
+
+/* asm inline do GNU C: __asm__ volatile("tpl" : saidas : entradas : clobbers) */
+typedef struct {
+  char* cons;        /* restricao, ex. "=a", "Nd", "+r", "m", "0" */
+  char* name;        /* %[nome], ou NULL */
+  Node* expr;        /* lvalue (saida) ou valor (entrada) */
+  int is_const;      /* entrada constante (para "i", "n", "N") */
+  long long cval;
+} AsmOp;
+
+typedef struct {
+  char* tpl;         /* template AT&T, com as escapes ja decodificadas */
+  AsmOp* outs;
+  int nout;
+  AsmOp* ins;
+  int nin;
+  char** clob;
+  int nclob;
+} AsmInfo;
 
 struct Node {
   int kind;
@@ -206,6 +227,7 @@ struct Node {
   Node* case_next;
   Node* default_case;
   Node* target;   /* break/continue: laco ou switch (fora da arvore) */
+  AsmInfo* asmi;  /* ND_ASM */
 };
 
 typedef struct InitData InitData;
@@ -230,6 +252,8 @@ struct Obj {
   int is_export;
   int is_tentative;
   int is_string;
+  int is_weak;         /* __attribute__((weak)) */
+  char* section;       /* __attribute__((section("..."))) */
   /* global */
   char* init_data;
   Reloc* rel;
@@ -250,13 +274,23 @@ struct Obj {
 };
 
 Obj* parse(Token* tok);
+void dump_layouts(FILE* f);   /* -dump-layout: _Static_assert para o gcc conferir */
 long long const_expr_value(Node* n);
 
 /* ---------- gen.c ---------- */
 void codegen(Obj* globals, const char* out_path);
+/* ---------- gen64.c ---------- */
+void codegen64(Obj* globals, FILE* out);
 
 /* ---------- main.c ---------- */
 extern int opt_warn;
+extern int opt_c_only;
+extern int opt_lp64;    /* -m64: LP64, gen64.c (texto NASM -> ELF64) */
+extern int opt_no_sse;  /* -mno-sse: sem xmm (kernel); float vira erro */
+extern Type* ty_size_t; /* unsigned int (x32) / unsigned long (LP64) */
+extern Type* ty_intptr; /* int (x32) / long (LP64): ptrdiff_t e indices */
+void type_init(void);
+int ptr_size(void);
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

@@ -2,6 +2,9 @@
 #include "cc.h"
 
 int opt_warn = 1;
+int opt_c_only;
+int opt_lp64;
+int opt_no_sse;
 
 void* xalloc(int n) {
   void* p = calloc(1, (size_t)n);

@@ -55,6 +55,7 @@ int setenv(const char* name, const char* value, int overwrite);
 int unsetenv(const char* name);
 int putenv(char* s);
 char* realpath(const char* path, char* out);
+char* ptsname(int fd);     /* libsodos LP64: ENOSYS */
 int mkstemp(char* tmpl);
 long random(void);
 void srandom(unsigned int seed);

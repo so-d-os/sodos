@@ -49,6 +49,8 @@ int putchar(int c);
 int getchar(void);
 int fseek(FILE* f, long off, int whence);
 int fileno(FILE* f);
+void flockfile(FILE* f);   /* libsodos LP64 (sodos_posix_extra.c) */
+void funlockfile(FILE* f);
 FILE* fdopen(int fd, const char* mode);
 int fseeko(FILE* f, off_t off, int whence);
 off_t ftello(FILE* f);

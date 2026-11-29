@@ -1,6 +1,8 @@
 # env.sh - variaveis comuns dos scripts de build (use com ". scripts/env.sh").
 S=${S:-$(cd "$(dirname "$0")/.." && pwd)}
-SRC13=$(dirname "$S")
+# SRC13 de fora: o port pode rodar numa copia no ext4 da VM (o 9p do D: nao
+# aceita links, e o venv e o tarball do QEMU tem links)
+SRC13=${SRC13:-$(dirname "$S")}
 SYSROOT=$S/sodos/sysroot
 TOOLS=$S/vendor/tools
 TC=$SRC13/firefox/toolchain/bin

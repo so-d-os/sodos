@@ -1,7 +1,7 @@
 /* main.c - cc: compila .c e .cpp em .OBJ e chama o link para gerar .EXE ou .DLL.
  *
  *   cc [-c] [-o saida] [-dll] [-I dir] [-D nome[=valor]] [-L dir] [-E] [-w] [-v]
- *      [-nostdlib] arquivos (.c .obj .lib .dll .imp)
+ *      [-nostdlib] [-std=c99] [-m64 [-mno-sse] [-S]] arquivos (.c .obj .lib .dll .imp)
  *
  * Sem -c: link /out:PROG.EXE CRT0.OBJ *.obj ... LIBC.DLL KERNEL.IMP
  * No SO os arquivos padrao (headers, CRT0.OBJ, LIBC.DLL, KERNEL.IMP) ficam em
@@ -14,7 +14,8 @@ static char* inputs[256];
 static int ninputs;
 static char* out_path;
 static char* lib_dir;
-static int opt_c, opt_E, opt_dll, opt_v, opt_nostdlib;
+static int opt_c, opt_E, opt_dll, opt_v, opt_nostdlib, opt_S, opt_dump_layout;
+static char* nasm_cmd; /* NASM.EXE ao lado do CC.EXE, ou o do PATH */
 
 static void usage(void) {
   fprintf(stderr,
@@ -92,7 +93,30 @@ static void compile(char* src, char* obj) {
     return;
   }
   prog = parse(tok);
-  codegen(prog, obj);
+  if (opt_dump_layout) {
+    dump_layouts(stdout);
+    return;
+  }
+  if (opt_lp64) {
+    /* -m64: gen64.c escreve NASM; o nasm -f elf64 faz o .o. Com -S fica
+     * so o .asm (o "obj" ja e o .asm). */
+    char* asm_path = opt_S ? obj : format("%s.asm", obj);
+    FILE* f = fopen(asm_path, "w");
+    if (!f) error("nao consegui criar %s", asm_path);
+    codegen64(prog, f);
+    if (fclose(f) != 0) error("erro gravando %s", asm_path);
+    if (!opt_S) {
+      char* cmd;
+      int rc;
+      cmd = format("%s -f elf64 -o %s %s", nasm_cmd, obj, asm_path);
+      if (opt_v) fprintf(stderr, "cc: %s\n", cmd);
+      rc = system(cmd);
+      if (rc != 0) error("nasm falhou (%d) em %s", rc, asm_path);
+      remove(asm_path);
+    }
+  } else {
+    codegen(prog, obj);
+  }
   if (opt_v) fprintf(stderr, "cc: %s -> %s\n", src, obj);
 }
 
@@ -111,6 +135,14 @@ int main(int argc, char** argv) {
     else if (strcmp(a, "-w") == 0) opt_warn = 0;
     else if (strcmp(a, "-dll") == 0 || strcmp(a, "-shared") == 0) opt_dll = 1;
     else if (strcmp(a, "-nostdlib") == 0) opt_nostdlib = 1;
+    else if (strcmp(a, "-m64") == 0) opt_lp64 = 1;
+    else if (strcmp(a, "-dump-layout") == 0) opt_dump_layout = opt_c = 1;
+    else if (strcmp(a, "-mno-sse") == 0) opt_no_sse = 1;
+    else if (strcmp(a, "-S") == 0) opt_S = opt_c = 1;
+    else if (strncmp(a, "-std=", 5) == 0) {
+      /* -std=c99, c11, gnu99...: C puro (sem class/new/this...); c++ mantem */
+      opt_c_only = strstr(a, "++") == NULL;
+    }
     else if (strcmp(a, "-o") == 0) {
       if (++i >= argc) usage();
       out_path = argv[i];
@@ -140,6 +172,22 @@ int main(int argc, char** argv) {
     }
   }
   if (ninputs == 0) usage();
+  type_init();
+  {
+    /* -m64: o NASM.EXE da mesma pasta do CC.EXE ganha do PATH */
+    char* p = format("%sNASM.EXE", self_dir);
+    FILE* t = self_dir[0] ? fopen(p, "rb") : NULL;
+#ifdef __SO__
+    nasm_cmd = "NASM";
+#else
+    nasm_cmd = "nasm";
+#endif
+    if (t) {
+      fclose(t);
+      nasm_cmd = p;
+    }
+  }
+  if (opt_lp64 && !opt_c && !opt_E) error("-m64: use -c (e ligue com o link64)");
 
   for (i = 0; i < extra_inc; i++) pp_add_include(inc_dirs[i]);
 #ifdef __SO__
@@ -166,7 +214,7 @@ int main(int argc, char** argv) {
         continue;
       }
       if (opt_c && out_path && ninputs == 1) obj = out_path;
-      else obj = replace_ext(in, ".obj");
+      else obj = replace_ext(in, opt_S ? ".asm" : opt_lp64 ? ".o" : ".obj");
       compile(in, obj);
       objs[nobjs++] = obj;
     } else {
