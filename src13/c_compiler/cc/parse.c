@@ -2505,6 +2505,14 @@ static Node* expr(Token** rest, Token* tok) {
 }
 
 /* A op= B  ->  tmp = &A, *tmp = *tmp op B */
+/* lvalue sem efeito colateral e barato de achar de novo: variavel, campo
+ * de variavel (a.b.c) ou *p com p variavel */
+static int simple_lvalue(Node* n) {
+  while (n->kind == ND_MEMBER && is_struct(n->lhs->ty)) n = n->lhs;
+  if (n->kind == ND_VAR) return 1;
+  return n->kind == ND_DEREF && n->lhs->kind == ND_VAR;
+}
+
 static Node* to_assign(Node* binary) {
   Token* tok = binary->tok;
   Obj* var;
@@ -2513,6 +2521,10 @@ static Node* to_assign(Node* binary) {
   Node* e3;
   add_type(binary->lhs);
   add_type(binary->rhs);
+  /* -m64: "x += y" com x simples vira "x = x + y", sem o ponteiro
+   * temporario (o x 32 bits continua como era) */
+  if (opt_lp64 && simple_lvalue(binary->lhs) && !is_struct(binary->lhs->ty))
+    return new_binary(ND_ASSIGN, binary->lhs, binary, tok);
   var = new_lvar("", pointer_to(binary->lhs->ty));
   e1 = new_binary(ND_ASSIGN, new_var_node(var, tok), new_unary(ND_ADDR, binary->lhs, tok), tok);
   e2 = new_unary(ND_DEREF, new_var_node(var, tok), tok);

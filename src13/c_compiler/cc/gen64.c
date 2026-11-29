@@ -68,12 +68,187 @@ static int reg_index(const char* s) {
 }
 
 
+/* As linhas de uma funcao ficam num buffer ate o fim dela, para o peephole
+ * (peep) olhar vizinhas antes de gravar; dados e cabecalho vao direto. */
+static char** fl;
+static int nfl, capfl;
+static int buffering;
+
+static void emit_line(const char* s) {
+  int n;
+  if (!buffering) {
+    fputs(s, out);
+    fputc('\n', out);
+    return;
+  }
+  if (nfl >= capfl) {
+    capfl = capfl ? capfl * 2 : 4096;
+    fl = (char**)realloc(fl, sizeof(char*) * (size_t)capfl);
+    if (!fl) error("sem memoria");
+  }
+  n = (int)strlen(s) + 1;
+  fl[nfl] = (char*)malloc((size_t)n);
+  if (!fl[nfl]) error("sem memoria");
+  memcpy(fl[nfl], s, (size_t)n);
+  nfl++;
+}
+
 static void P(const char* fmt, ...) {
+  char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(out, fmt, ap);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  fputc('\n', out);
+  emit_line(buf);
+}
+
+static int starts(const char* s, const char* p) { return strncmp(s, p, strlen(p)) == 0; }
+
+/* troca a 1a ocorrencia de "de" por "para" em s (linha nova) */
+static char* subst(const char* s, const char* de, const char* para) {
+  const char* at = strstr(s, de);
+  char* r;
+  int a, b, c;
+  if (!at) return NULL;
+  a = (int)(at - s);
+  b = (int)strlen(para);
+  c = (int)strlen(at + strlen(de));
+  r = (char*)malloc((size_t)(a + b + c + 1));
+  if (!r) error("sem memoria");
+  memcpy(r, s, (size_t)a);
+  memcpy(r + a, para, (size_t)b);
+  memcpy(r + a + b, at + strlen(de), (size_t)c + 1);
+  return r;
+}
+
+/* destino eax/rax (a carga troca o rax inteiro: o endereco antigo some) */
+static int loads_rax(const char* b) {
+  return starts(b, "  mov eax, ") || starts(b, "  mov rax, ") || starts(b, "  movzx eax, ") ||
+         starts(b, "  movsx eax, ") || starts(b, "  movsxd rax, ") || starts(b, "  movsx rax, ");
+}
+
+/* Pares vizinhos:
+ *  push rax / pop rdi            -> mov rdi, rax   (push rax / pop rax some)
+ *  add rax, N / carga de [rax]   -> carga de [rax+N]
+ *  mov [M], eax / carga de [M]   -> o valor ja esta no registrador
+ *  jmp/jcc .Lk / .Lk:            -> so o rotulo                              */
+static void peep(void) {
+  int changed = 1;
+  while (changed) {
+    int i, k = 0;
+    changed = 0;
+    for (i = 0; i + 1 < nfl; i++) {
+      char* a = fl[i];
+      char* b = fl[i + 1];
+      int n, len;
+      if (!a || !b) continue;
+      if (!strcmp(a, "  push rax") && !strcmp(b, "  pop rdi")) {
+        free(a);
+        fl[i] = subst("  pop rdi", "pop rdi", "mov rdi, rax");
+        free(b);
+        fl[i + 1] = NULL;
+        changed = 1;
+        continue;
+      }
+      /* movsxd rax, ... ja deixou o rax estendido */
+      if (starts(a, "  movsxd rax, ") && !strcmp(b, "  movsxd rax, eax")) {
+        free(b);
+        fl[i + 1] = NULL;
+        changed = 1;
+        continue;
+      }
+      if (!strcmp(a, "  push rax") && !strcmp(b, "  pop rax")) {
+        free(a);
+        free(b);
+        fl[i] = fl[i + 1] = NULL;
+        changed = 1;
+        continue;
+      }
+      if (sscanf(a, "  add rax, %d%n", &n, &len) == 1 && a[len] == 0 && loads_rax(b) &&
+          strstr(b, "[rax]") && !strstr(strstr(b, "[rax]") + 5, "rax")) {
+        char d[32];
+        char* nb;
+        sprintf(d, n >= 0 ? "[rax+%d]" : "[rax%d]", n);
+        nb = subst(b, "[rax]", d);
+        free(a);
+        free(b);
+        fl[i] = NULL;
+        fl[i + 1] = nb;
+        changed = 1;
+        continue;
+      }
+      if (starts(a, "  jmp .L") || (starts(a, "  j") && strstr(a, " .L"))) {
+        const char* t = strstr(a, " .L") + 1;
+        int tl = (int)strlen(t);
+        if (!strncmp(b, t, (size_t)tl) && b[tl] == ':' && b[tl + 1] == 0) {
+          free(a);
+          fl[i] = NULL;
+          changed = 1;
+          continue;
+        }
+      }
+      /* gravou o registrador em [M] e a proxima le [M]: usa o registrador */
+      if (starts(a, "  mov [") && !strstr(a, "rdi]") && !strstr(a, "rax]")) {
+        const char* c = strstr(a, "], ");
+        if (c) {
+          char m[300], r[16];
+          int ml = (int)(c + 1 - (a + 6));
+          if (ml < 290 && strlen(c + 3) < 15) {
+            char* nb = NULL;
+            memcpy(m, a + 6, (size_t)ml);
+            m[ml] = 0;          /* "[rbp-8]" */
+            strcpy(r, c + 3);   /* "eax" */
+            if (!strcmp(r, "eax") || !strcmp(r, "rax")) {
+              char want[340];
+              sprintf(want, "  mov %s, %s", r, m);
+              if (!strcmp(b, want)) {
+                free(b);
+                fl[i + 1] = NULL;
+                changed = 1;
+                continue;
+              }
+              if (!strcmp(r, "eax")) {
+                sprintf(want, "  movsxd rax, dword %s", m);
+                if (!strcmp(b, want)) nb = subst("  movsxd rax, eax", "", "");
+              }
+            } else if (!strcmp(r, "al")) {
+              char w1[340], w2[340];
+              sprintf(w1, "  movzx eax, byte %s", m);
+              sprintf(w2, "  movsx eax, byte %s", m);
+              if (!strcmp(b, w1)) nb = subst("  movzx eax, al", "", "");
+              else if (!strcmp(b, w2)) nb = subst("  movsx eax, al", "", "");
+            } else if (!strcmp(r, "ax")) {
+              char w1[340], w2[340];
+              sprintf(w1, "  movzx eax, word %s", m);
+              sprintf(w2, "  movsx eax, word %s", m);
+              if (!strcmp(b, w1)) nb = subst("  movzx eax, ax", "", "");
+              else if (!strcmp(b, w2)) nb = subst("  movsx eax, ax", "", "");
+            }
+            if (nb) {
+              free(b);
+              fl[i + 1] = nb;
+              changed = 1;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    for (i = 0; i < nfl; i++)
+      if (fl[i]) fl[k++] = fl[i];
+    nfl = k;
+  }
+}
+
+static void flush_fn(void) {
+  int i;
+  peep();
+  for (i = 0; i < nfl; i++) {
+    fputs(fl[i], out);
+    fputc('\n', out);
+    free(fl[i]);
+  }
+  nfl = 0;
 }
 
 static int new_lab(void) { return ++nlabel; }
@@ -132,21 +307,38 @@ static const char* DI(Type* ty) { return is_wide8(ty) ? "rdi" : "edi"; }
 static int uns(Type* ty) { return ty->is_unsigned || ty->kind == TY_PTR || ty->kind == TY_BOOL; }
 
 /* ---------- load / store ---------- */
-static void load(Type* ty) {
+static int is_scalar_val(Type* ty) {
+  return is_integer(ty) || ty->kind == TY_PTR || is_flonum(ty);
+}
+
+/* valor do tipo ty em m ("[rax]", "[rbp-8]", "[rel $x]") -> rax/xmm0 */
+static void load_mem(Type* ty, const char* m) {
   switch (ty->kind) {
     case TY_ARRAY: case TY_STRUCT: case TY_UNION: case TY_FUNC: case TY_VOID:
       return;
     case TY_FLOAT:
-      P("  movss xmm0, [rax]");
+      P("  movss xmm0, %s", m);
       return;
     case TY_DOUBLE:
-      P("  movsd xmm0, [rax]");
+      P("  movsd xmm0, %s", m);
       return;
   }
-  if (ty->size == 1) P(uns(ty) ? "  movzx eax, byte [rax]" : "  movsx eax, byte [rax]");
-  else if (ty->size == 2) P(uns(ty) ? "  movzx eax, word [rax]" : "  movsx eax, word [rax]");
-  else if (ty->size == 4) P(uns(ty) ? "  mov eax, [rax]" : "  movsxd rax, dword [rax]");
-  else P("  mov rax, [rax]");
+  if (ty->size == 1) P(uns(ty) ? "  movzx eax, byte %s" : "  movsx eax, byte %s", m);
+  else if (ty->size == 2) P(uns(ty) ? "  movzx eax, word %s" : "  movsx eax, word %s", m);
+  else if (ty->size == 4) P(uns(ty) ? "  mov eax, %s" : "  movsxd rax, dword %s", m);
+  else P("  mov rax, %s", m);
+}
+
+static void load(Type* ty) { load_mem(ty, "[rax]"); }
+
+/* rax/xmm0 -> m (escalar) */
+static void store_mem(Type* ty, const char* m) {
+  if (ty->kind == TY_FLOAT) P("  movss %s, xmm0", m);
+  else if (ty->kind == TY_DOUBLE) P("  movsd %s, xmm0", m);
+  else if (ty->size == 1) P("  mov %s, al", m);
+  else if (ty->size == 2) P("  mov %s, ax", m);
+  else if (ty->size == 4) P("  mov %s, eax", m);
+  else P("  mov %s, rax", m);
 }
 
 /* copia size bytes de [rax] para [rdi]; no fim rax = destino */
@@ -164,12 +356,7 @@ static void store(Type* ty) {
     copy_struct(ty->size);
     return;
   }
-  if (ty->kind == TY_FLOAT) P("  movss [rdi], xmm0");
-  else if (ty->kind == TY_DOUBLE) P("  movsd [rdi], xmm0");
-  else if (ty->size == 1) P("  mov [rdi], al");
-  else if (ty->size == 2) P("  mov [rdi], ax");
-  else if (ty->size == 4) P("  mov [rdi], eax");
-  else P("  mov [rdi], rax");
+  store_mem(ty, "[rdi]");
 }
 
 /* flags = valor comparado com zero */
@@ -273,8 +460,99 @@ static void cast(Type* from, Type* to) {
   else if (to->size == 1) P(uns(to) ? "  movzx eax, al" : "  movsx eax, al");
 }
 
+/* ---------- enderecos diretos e constantes ---------- */
+/* Endereco que cabe num operando: variavel local/global e campos dela
+ * (a.b.c). Escreve "[rbp-8]" ou "[rel $x+4]" em buf; 0 se for outra coisa. */
+static int mem_of(Node* n, char* buf) {
+  int off = 0;
+  while (n->kind == ND_MEMBER && is_struct(n->lhs->ty)) {
+    off += n->member->offset;
+    n = n->lhs;
+  }
+  if (n->kind != ND_VAR) return 0;
+  if (n->var->is_local) sprintf(buf, "[rbp%+d]", n->var->offset + off);
+  else if (off) sprintf(buf, "[rel %s%+d]", S(n->var->name), off);
+  else sprintf(buf, "[rel %s]", S(n->var->name));
+  return 1;
+}
+
+/* valor de x lido como o tipo t (trunca/estende como o cast) */
+static long long as_type(long long x, Type* t) {
+  if (t->kind == TY_BOOL) return x != 0;
+  if (t->size >= 8) return x;
+  if (t->size == 4) return uns(t) ? (long long)(unsigned)x : (long long)(int)x;
+  if (t->size == 2) return uns(t) ? (long long)(unsigned short)x : (long long)(short)x;
+  return uns(t) ? (long long)(unsigned char)x : (long long)(signed char)x;
+}
+
+static int int_like(Type* t) { return is_integer(t) || t->kind == TY_PTR; }
+
+/* constante inteira, atravessando casts entre inteiros */
+static int const_int(Node* n, long long* v) {
+  if (n->kind == ND_NUM && int_like(n->ty)) {
+    *v = as_type(n->val, n->ty);
+    return 1;
+  }
+  if (n->kind == ND_CAST && int_like(n->ty) && int_like(n->lhs->ty)) {
+    long long x;
+    if (!const_int(n->lhs, &x)) return 0;
+    *v = as_type(x, n->ty);
+    return 1;
+  }
+  return 0;
+}
+
+/* tira casts que nao mudam bits: inteiro/ponteiro do mesmo tamanho */
+static Node* strip_nop(Node* n) {
+  while (n->kind == ND_CAST && int_like(n->ty) && int_like(n->lhs->ty) &&
+         n->ty->kind != TY_BOOL && n->ty->size == n->lhs->ty->size)
+    n = n->lhs;
+  return n;
+}
+
+/* rhs que entra direto na instrucao: imediato de 32 bits com sinal ou uma
+ * variavel inteira do mesmo tamanho da operacao (4 ou 8). */
+static int simple_opnd(Node* n, int size, char* buf) {
+  long long v;
+  char m[320];
+  if (const_int(n, &v)) {
+    if (size == 8 && (v < -2147483647LL - 1 || v > 2147483647LL)) return 0;
+    sprintf(buf, "%d", (int)v);
+    return 1;
+  }
+  n = strip_nop(n);
+  if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && int_like(n->ty) && n->ty->size == size &&
+      mem_of(n, m)) {
+    sprintf(buf, "%s %s", size == 8 ? "qword" : "dword", m);
+    return 1;
+  }
+  return 0;
+}
+
+/* calcula n mexendo so no rax (constante, variavel, casts entre inteiros) */
+static int rax_only(Node* n) {
+  long long v;
+  char m[320];
+  if (const_int(n, &v)) return 1;
+  if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && int_like(n->ty) && mem_of(n, m)) return 1;
+  if (n->kind == ND_CAST && int_like(n->ty) && int_like(n->lhs->ty)) return rax_only(n->lhs);
+  return 0;
+}
+
+static int log2_exact(long long v) {
+  int k = 0;
+  if (v <= 0 || (v & (v - 1))) return -1;
+  while ((1LL << k) != v) k++;
+  return k;
+}
+
 /* ---------- enderecos ---------- */
 static void gen_addr(Node* n) {
+  char m[320];
+  if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && mem_of(n, m)) {
+    P("  lea rax, %s", m);
+    return;
+  }
   switch (n->kind) {
     case ND_VAR:
       if (n->var->is_local) P("  lea rax, [rbp%+d]", n->var->offset);
@@ -715,6 +993,205 @@ static void gen_builtin(Node* n) {
   error_tok(n->tok, "builtin '%s' nao suportado", nm);
 }
 
+/* ---------- operacoes inteiras ---------- */
+/* lhs em rax e o rhs como operando: imediato, memoria ou rdi. */
+static const char* bin_operands(Node* n, char* buf) {
+  Type* ty = n->lhs->ty;
+  if (simple_opnd(n->rhs, is_wide8(ty) ? 8 : 4, buf)) {
+    gen_expr(n->lhs);
+    return buf;
+  }
+  if (rax_only(n->lhs)) {
+    gen_expr(n->rhs);
+    P("  mov rdi, rax");
+    gen_expr(n->lhs);
+    return DI(ty);
+  }
+  gen_expr(n->rhs);
+  push();
+  gen_expr(n->lhs);
+  pop("rdi");
+  return DI(ty);
+}
+
+static int is_cmp(Node* n) {
+  return (n->kind == ND_EQ || n->kind == ND_NE || n->kind == ND_LT || n->kind == ND_LE) &&
+         !is_flonum(n->lhs->ty);
+}
+
+/* cmp/test da comparacao inteira; devolve o cc de "verdadeiro" */
+static const char* gen_cmp(Node* n) {
+  char buf[340];
+  Type* ty = n->lhs->ty;
+  int u = uns(ty);
+  long long v;
+  const char* ax = AX(ty);
+  if ((n->kind == ND_EQ || n->kind == ND_NE) && const_int(n->rhs, &v) &&
+      (is_wide8(ty) ? v : (long long)(int)v) == 0) {
+    gen_expr(n->lhs);
+    P("  test %s, %s", ax, ax);
+  } else {
+    const char* op = bin_operands(n, buf);
+    P("  cmp %s, %s", ax, op);
+  }
+  if (n->kind == ND_EQ) return "e";
+  if (n->kind == ND_NE) return "ne";
+  if (n->kind == ND_LT) return u ? "b" : "l";
+  return u ? "be" : "le";
+}
+
+static const char* cc_not(const char* cc) {
+  static const char* t[][2] = {{"e", "ne"}, {"ne", "e"}, {"l", "ge"}, {"ge", "l"}, {"le", "g"},
+                               {"g", "le"}, {"b", "ae"}, {"ae", "b"}, {"be", "a"}, {"a", "be"}};
+  int i;
+  for (i = 0; i < 10; i++)
+    if (!strcmp(cc, t[i][0])) return t[i][1];
+  error("gen64: cc %s", cc);
+  return cc;
+}
+
+/* salta para lab se o valor de verdade de c for "truth" */
+static void jump_if(Node* c, int truth, int lab) {
+  int skip;
+  switch (c->kind) {
+    case ND_NOT:
+      jump_if(c->lhs, !truth, lab);
+      return;
+    case ND_LOGAND:
+      if (!truth) {
+        jump_if(c->lhs, 0, lab);
+        jump_if(c->rhs, 0, lab);
+      } else {
+        skip = new_lab();
+        jump_if(c->lhs, 0, skip);
+        jump_if(c->rhs, 1, lab);
+        P(".L%d:", skip);
+      }
+      return;
+    case ND_LOGOR:
+      if (truth) {
+        jump_if(c->lhs, 1, lab);
+        jump_if(c->rhs, 1, lab);
+      } else {
+        skip = new_lab();
+        jump_if(c->lhs, 1, skip);
+        jump_if(c->rhs, 0, lab);
+        P(".L%d:", skip);
+      }
+      return;
+  }
+  if (is_cmp(c)) {
+    const char* cc = gen_cmp(c);
+    P("  j%s .L%d", truth ? cc : cc_not(cc), lab);
+    return;
+  }
+  gen_expr(c);
+  cmp_zero(c->ty);
+  P(truth ? "  jne .L%d" : "  je .L%d", lab);
+}
+
+static void gen_int_binary(Node* n) {
+  char buf[340];
+  Type* ty = n->lhs->ty;
+  const char* ax = AX(ty);
+  int w = is_wide8(ty);
+  long long v;
+  int k;
+  if (is_cmp(n)) {
+    const char* cc = gen_cmp(n);
+    P("  set%s al", cc);
+    P("  movzx eax, al");
+    return;
+  }
+  /* potencia de 2: shift no lugar de imul/div */
+  if (const_int(n->rhs, &v) && (k = log2_exact(w ? v : (long long)(unsigned)v)) >= 0) {
+    if (n->kind == ND_MUL) {
+      gen_expr(n->lhs);
+      if (k) P("  shl %s, %d", ax, k);
+      return;
+    }
+    if ((n->kind == ND_DIV || n->kind == ND_MOD) && uns(n->ty)) {
+      gen_expr(n->lhs);
+      if (n->kind == ND_DIV) {
+        if (k) P("  shr %s, %d", ax, k);
+      } else if (k < 31) {
+        P("  and %s, %d", ax, (int)((1LL << k) - 1));
+      } else {
+        P(w ? "  mov rdi, 0x%llx" : "  mov edi, 0x%llx", (unsigned long long)((1ULL << k) - 1));
+        P("  and %s, %s", ax, DI(ty));
+      }
+      return;
+    }
+    if (n->kind == ND_DIV && k >= 1 && (w ? v : (long long)(int)v) > 0) {
+      /* com sinal: soma 2^k-1 nos negativos antes do sar (arredonda para 0) */
+      const char* dx = w ? "rdx" : "edx";
+      gen_expr(n->lhs);
+      P("  mov %s, %s", dx, ax);
+      P("  sar %s, %d", dx, w ? 63 : 31);
+      P("  shr %s, %d", dx, (w ? 64 : 32) - k);
+      P("  add %s, %s", ax, dx);
+      P("  sar %s, %d", ax, k);
+      return;
+    }
+  }
+  if ((n->kind == ND_SHL || n->kind == ND_SHR) && const_int(n->rhs, &v)) {
+    gen_expr(n->lhs);
+    v &= w ? 63 : 31;
+    if (n->kind == ND_SHL) P("  shl %s, %d", ax, (int)v);
+    else P(uns(ty) ? "  shr %s, %d" : "  sar %s, %d", ax, (int)v);
+    return;
+  }
+  if (n->kind == ND_DIV || n->kind == ND_MOD || n->kind == ND_SHL || n->kind == ND_SHR) {
+    /* precisam do rhs em registrador (div/idiv aceitam memoria, mas nao imediato) */
+    const char* di;
+    gen_expr(n->rhs);
+    if (rax_only(n->lhs)) {
+      P("  mov rdi, rax");
+      gen_expr(n->lhs);
+    } else {
+      push();
+      gen_expr(n->lhs);
+      pop("rdi");
+    }
+    di = DI(ty);
+    if (n->kind == ND_SHL) {
+      P("  mov ecx, edi");
+      P("  shl %s, cl", ax);
+      return;
+    }
+    if (n->kind == ND_SHR) {
+      P("  mov ecx, edi");
+      P(uns(ty) ? "  shr %s, cl" : "  sar %s, cl", ax);
+      return;
+    }
+    if (uns(n->ty)) {
+      P("  xor edx, edx");
+      P("  div %s", di);
+    } else {
+      P(w ? "  cqo" : "  cdq");
+      P("  idiv %s", di);
+    }
+    if (n->kind == ND_MOD) P(w ? "  mov rax, rdx" : "  mov eax, edx");
+    return;
+  }
+  {
+    const char* op = bin_operands(n, buf);
+    switch (n->kind) {
+      case ND_ADD: P("  add %s, %s", ax, op); return;
+      case ND_SUB: P("  sub %s, %s", ax, op); return;
+      case ND_MUL:
+        /* imediato: forma de 3 operandos; constante grande foi para o rdi */
+        if (op[0] == '-' || (op[0] >= '0' && op[0] <= '9')) P("  imul %s, %s, %s", ax, ax, op);
+        else P("  imul %s, %s", ax, op);
+        return;
+      case ND_BAND: P("  and %s, %s", ax, op); return;
+      case ND_BOR: P("  or %s, %s", ax, op); return;
+      case ND_BXOR: P("  xor %s, %s", ax, op); return;
+    }
+  }
+  error_tok(n->tok, "expressao invalida");
+}
+
 /* ---------- expressoes ---------- */
 static void gen_expr(Node* n) {
   int l1, l2;
@@ -760,10 +1237,16 @@ static void gen_expr(Node* n) {
       }
       return;
     case ND_VAR:
-    case ND_MEMBER:
+    case ND_MEMBER: {
+      char m[320];
+      if (is_scalar_val(n->ty) && mem_of(n, m)) {
+        load_mem(n->ty, m);
+        return;
+      }
       gen_addr(n);
       load(n->ty);
       return;
+    }
     case ND_DEREF:
       gen_expr(n->lhs);
       load(n->ty);
@@ -771,24 +1254,47 @@ static void gen_expr(Node* n) {
     case ND_ADDR:
       gen_addr(n->lhs);
       return;
-    case ND_ASSIGN:
+    case ND_ASSIGN: {
+      char m[320];
+      if (is_scalar_val(n->ty) && mem_of(n->lhs, m)) {
+        gen_expr(n->rhs);
+        store_mem(n->ty, m);
+        return;
+      }
+      if (is_scalar_val(n->ty) && rax_only(n->rhs)) {
+        /* endereco primeiro, depois o valor (que so mexe no rax) */
+        gen_addr(n->lhs);
+        P("  mov rdi, rax");
+        gen_expr(n->rhs);
+        store_mem(n->ty, "[rdi]");
+        return;
+      }
       gen_addr(n->lhs);
       push();
       gen_expr(n->rhs);
       store(n->ty);
       return;
-    case ND_MEMZERO:
-      P("  lea rdi, [rbp%+d]", n->var->offset);
-      P("  mov ecx, %d", n->var->ty->size);
+    }
+    case ND_MEMZERO: {
+      /* ate 64 bytes: movs com imediato 0; maior: rep stosb */
+      int sz = n->var->ty->size, off = n->var->offset, k = 0;
+      if (sz <= 64) {
+        while (k + 8 <= sz) { P("  mov qword [rbp%+d], 0", off + k); k += 8; }
+        if (k + 4 <= sz) { P("  mov dword [rbp%+d], 0", off + k); k += 4; }
+        if (k + 2 <= sz) { P("  mov word [rbp%+d], 0", off + k); k += 2; }
+        if (k < sz) P("  mov byte [rbp%+d], 0", off + k);
+        return;
+      }
+      P("  lea rdi, [rbp%+d]", off);
+      P("  mov ecx, %d", sz);
       P("  xor eax, eax");
       P("  rep stosb");
       return;
+    }
     case ND_COND:
       l1 = new_lab();
       l2 = new_lab();
-      gen_expr(n->cond);
-      cmp_zero(n->cond->ty);
-      P("  je .L%d", l1);
+      jump_if(n->cond, 0, l1);
       gen_expr(n->then);
       P("  jmp .L%d", l2);
       P(".L%d:", l1);
@@ -796,6 +1302,11 @@ static void gen_expr(Node* n) {
       P(".L%d:", l2);
       return;
     case ND_NOT:
+      if (is_cmp(n->lhs)) {
+        P("  set%s al", cc_not(gen_cmp(n->lhs)));
+        P("  movzx eax, al");
+        return;
+      }
       gen_expr(n->lhs);
       cmp_zero(n->lhs->ty);
       P("  sete al");
@@ -808,12 +1319,8 @@ static void gen_expr(Node* n) {
     case ND_LOGAND:
       l1 = new_lab();
       l2 = new_lab();
-      gen_expr(n->lhs);
-      cmp_zero(n->lhs->ty);
-      P("  je .L%d", l1);
-      gen_expr(n->rhs);
-      cmp_zero(n->rhs->ty);
-      P("  je .L%d", l1);
+      jump_if(n->lhs, 0, l1);
+      jump_if(n->rhs, 0, l1);
       P("  mov eax, 1");
       P("  jmp .L%d", l2);
       P(".L%d:", l1);
@@ -823,12 +1330,8 @@ static void gen_expr(Node* n) {
     case ND_LOGOR:
       l1 = new_lab();
       l2 = new_lab();
-      gen_expr(n->lhs);
-      cmp_zero(n->lhs->ty);
-      P("  jne .L%d", l1);
-      gen_expr(n->rhs);
-      cmp_zero(n->rhs->ty);
-      P("  jne .L%d", l1);
+      jump_if(n->lhs, 1, l1);
+      jump_if(n->rhs, 1, l1);
       P("  xor eax, eax");
       P("  jmp .L%d", l2);
       P(".L%d:", l1);
@@ -889,55 +1392,7 @@ static void gen_expr(Node* n) {
     error_tok(n->tok, "expressao invalida");
   }
 
-  gen_expr(n->rhs);
-  push();
-  gen_expr(n->lhs);
-  pop("rdi");
-  {
-    Type* ty = n->lhs->ty;
-    const char* ax = AX(ty);
-    const char* di = DI(ty);
-    switch (n->kind) {
-      case ND_ADD: P("  add %s, %s", ax, di); return;
-      case ND_SUB: P("  sub %s, %s", ax, di); return;
-      case ND_MUL: P("  imul %s, %s", ax, di); return;
-      case ND_DIV:
-      case ND_MOD:
-        if (uns(n->ty)) {
-          P("  xor edx, edx");
-          P("  div %s", di);
-        } else {
-          P(is_wide8(ty) ? "  cqo" : "  cdq");
-          P("  idiv %s", di);
-        }
-        if (n->kind == ND_MOD) P(is_wide8(ty) ? "  mov rax, rdx" : "  mov eax, edx");
-        return;
-      case ND_BAND: P("  and %s, %s", ax, di); return;
-      case ND_BOR: P("  or %s, %s", ax, di); return;
-      case ND_BXOR: P("  xor %s, %s", ax, di); return;
-      case ND_SHL:
-        P("  mov ecx, edi");
-        P("  shl %s, cl", ax);
-        return;
-      case ND_SHR:
-        P("  mov ecx, edi");
-        P(uns(ty) ? "  shr %s, cl" : "  sar %s, cl", ax);
-        return;
-      case ND_EQ: case ND_NE: case ND_LT: case ND_LE: {
-        const char* cc;
-        int u = uns(ty);
-        P("  cmp %s, %s", ax, di);
-        if (n->kind == ND_EQ) cc = "e";
-        else if (n->kind == ND_NE) cc = "ne";
-        else if (n->kind == ND_LT) cc = u ? "b" : "l";
-        else cc = u ? "be" : "le";
-        P("  set%s al", cc);
-        P("  movzx eax, al");
-        return;
-      }
-    }
-  }
-  error_tok(n->tok, "expressao invalida");
+  gen_int_binary(n);
 }
 
 /* ---------- asm inline (GNU C, AT&T) ---------- */
@@ -1449,9 +1904,7 @@ static void gen_stmt(Node* n) {
     case ND_IF:
       l1 = new_lab();
       l2 = new_lab();
-      gen_expr(n->cond);
-      cmp_zero(n->cond->ty);
-      P("  je .L%d", l1);
+      jump_if(n->cond, 0, l1);
       gen_stmt(n->then);
       P("  jmp .L%d", l2);
       P(".L%d:", l1);
@@ -1464,11 +1917,7 @@ static void gen_stmt(Node* n) {
       n->cont = new_lab();
       if (n->init) gen_stmt(n->init);
       P(".L%d:", l1);
-      if (n->cond) {
-        gen_expr(n->cond);
-        cmp_zero(n->cond->ty);
-        P("  je .L%d", n->brk);
-      }
+      if (n->cond) jump_if(n->cond, 0, n->brk);
       gen_stmt(n->then);
       P(".L%d:", n->cont);
       if (n->inc) gen_expr(n->inc);
@@ -1482,9 +1931,7 @@ static void gen_stmt(Node* n) {
       P(".L%d:", l1);
       gen_stmt(n->then);
       P(".L%d:", n->cont);
-      gen_expr(n->cond);
-      cmp_zero(n->cond->ty);
-      P("  jne .L%d", l1);
+      jump_if(n->cond, 1, l1);
       P(".L%d:", n->brk);
       return;
     case ND_SWITCH: {
@@ -1630,6 +2077,7 @@ static void gen_function(Obj* fn) {
 
   cur_fn = fn;
   depth = 0;
+  buffering = 1;
   P("");
   P("section .text");
   if (!fn->is_static) P("global %s", S(fn->name));
@@ -1684,6 +2132,8 @@ static void gen_function(Obj* fn) {
   P("  mov rsp, rbp");
   P("  pop rbp");
   P("  ret");
+  flush_fn();
+  buffering = 0;
 }
 
 /* ---------- dados ---------- */

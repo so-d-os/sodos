@@ -29,7 +29,7 @@ gcc -O2 -o $T/kld $CCD/link/kld.c || exit 1
 gcc -c $CCD/tests64/linux_shim.c -o $T/shim.o || exit 1
 
 # ---- 1. testes de linguagem ----
-for t in t_basic t_asm; do
+for t in t_basic t_asm t_opt; do
   if $CC -m64 -std=c99 -c $CCD/tests64/$t.c -o $T/$t.o 2>$T/$t.err &&
      gcc -no-pie $T/$t.o $T/shim.o -o $T/$t 2>/dev/null && $T/$t > $T/$t.out; then
     ok "$t: $(tail -1 $T/$t.out)"
