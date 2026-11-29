@@ -6,7 +6,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$HERE/nasm-3.02
 OBJ=$HERE/obj
-HCC=/d/SOURCE/SODOS/src13/c_compiler/build/cc
+HCC=${HCC:-/d/SOURCE/SODOS/src13/c_compiler/build/cc}
 INC="-I$SRC -I$SRC/include -I$SRC/x86 -I$SRC/asm -I$SRC/output -I$SRC/disasm -I$SRC/nasmlib -I$SRC/config -I$SRC/zlib"
 DEFS="-std=c99 -DHAVE_CONFIG_H"
 EXT=obj

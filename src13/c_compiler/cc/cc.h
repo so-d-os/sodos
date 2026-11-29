@@ -254,6 +254,9 @@ struct Obj {
   int is_string;
   int is_weak;         /* __attribute__((weak)) */
   char* section;       /* __attribute__((section("..."))) */
+  int vreg;            /* gen64: local num registrador (indice + 1); 0 = memoria */
+  int noreg;           /* gen64: endereco tomado (&x, asm) */
+  int uses;            /* gen64: usos ponderados (laco pesa mais) */
   /* global */
   char* init_data;
   Reloc* rel;

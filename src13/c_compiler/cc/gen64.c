@@ -460,6 +460,29 @@ static void cast(Type* from, Type* to) {
   else if (to->size == 1) P(uns(to) ? "  movzx eax, al" : "  movsx eax, al");
 }
 
+/* ---------- locais em registrador ---------- */
+/* Local escalar (inteiro/ponteiro) sem endereco tomado mora num dos
+ * callee-saved da SysV; o prologo guarda e o epilogo devolve. */
+static const int VREGS[] = {RB, R12_, R13_, R14_, R15_};
+#define NVREG 5
+
+static int var_reg(Node* n) {
+  if (n->kind == ND_VAR && n->var->is_local && n->var->vreg) return n->var->vreg - 1;
+  return -1;
+}
+
+/* registrador da variavel -> rax, com a mesma extensao de load_mem */
+static void load_reg(Type* ty, int r) {
+  if (ty->size == 1) P(uns(ty) ? "  movzx eax, %s" : "  movsx eax, %s", reg_name(r, 1));
+  else if (ty->size == 2) P(uns(ty) ? "  movzx eax, %s" : "  movsx eax, %s", reg_name(r, 2));
+  else if (ty->size == 4) P(uns(ty) ? "  mov eax, %s" : "  movsxd rax, %s", reg_name(r, 4));
+  else P("  mov rax, %s", reg_name(r, 8));
+}
+
+static void store_reg(Type* ty, int r) {
+  P("  mov %s, %s", reg_name(r, ty->size >= 8 ? 8 : ty->size), reg_name(RA, ty->size >= 8 ? 8 : ty->size));
+}
+
 /* ---------- enderecos diretos e constantes ---------- */
 /* Endereco que cabe num operando: variavel local/global e campos dela
  * (a.b.c). Escreve "[rbp-8]" ou "[rel $x+4]" em buf; 0 se for outra coisa. */
@@ -470,6 +493,7 @@ static int mem_of(Node* n, char* buf) {
     n = n->lhs;
   }
   if (n->kind != ND_VAR) return 0;
+  if (n->var->is_local && n->var->vreg) return 0;
   if (n->var->is_local) sprintf(buf, "[rbp%+d]", n->var->offset + off);
   else if (off) sprintf(buf, "[rel %s%+d]", S(n->var->name), off);
   else sprintf(buf, "[rel %s]", S(n->var->name));
@@ -499,6 +523,16 @@ static int const_int(Node* n, long long* v) {
     *v = as_type(x, n->ty);
     return 1;
   }
+  /* p++ vira p + 1*tamanho: dobra soma/subtracao/produto de constantes */
+  if ((n->kind == ND_MUL || n->kind == ND_ADD || n->kind == ND_SUB) && int_like(n->ty)) {
+    long long a, b;
+    if (!const_int(n->lhs, &a) || !const_int(n->rhs, &b)) return 0;
+    *v = as_type(n->kind == ND_MUL ? (long long)((unsigned long long)a * (unsigned long long)b)
+                 : n->kind == ND_ADD ? (long long)((unsigned long long)a + (unsigned long long)b)
+                                     : (long long)((unsigned long long)a - (unsigned long long)b),
+                 n->ty);
+    return 1;
+  }
   return 0;
 }
 
@@ -521,6 +555,10 @@ static int simple_opnd(Node* n, int size, char* buf) {
     return 1;
   }
   n = strip_nop(n);
+  if (var_reg(n) >= 0 && n->ty->size == size) {
+    strcpy(buf, reg_name(var_reg(n), size));
+    return 1;
+  }
   if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && int_like(n->ty) && n->ty->size == size &&
       mem_of(n, m)) {
     sprintf(buf, "%s %s", size == 8 ? "qword" : "dword", m);
@@ -534,6 +572,7 @@ static int rax_only(Node* n) {
   long long v;
   char m[320];
   if (const_int(n, &v)) return 1;
+  if (var_reg(n) >= 0) return 1;
   if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && int_like(n->ty) && mem_of(n, m)) return 1;
   if (n->kind == ND_CAST && int_like(n->ty) && int_like(n->lhs->ty)) return rax_only(n->lhs);
   return 0;
@@ -546,9 +585,78 @@ static int log2_exact(long long v) {
   return k;
 }
 
+/* ---------- temporarios em registrador ---------- */
+/* O valor que esperaria na pilha (push rax) vai para r8..r11 quando o que
+ * vem depois nao chama funcao (a chamada usaria e estragaria esses). */
+static const char* TR[] = {"r8", "r9", "r10", "r11"};
+static int tdepth;
+
+static int has_call(Node* n) {
+  Node* x;
+  if (!n) return 0;
+  if (n->kind == ND_FUNCALL) return 1;
+  if (has_call(n->lhs) || has_call(n->rhs) || has_call(n->cond) || has_call(n->then) ||
+      has_call(n->els))
+    return 1;
+  for (x = n->args; x; x = x->next)
+    if (has_call(x)) return 1;
+  return 0;
+}
+
+/* guarda o rax enquanto "depois" e calculado; 1 = registrador, 0 = pilha */
+static int save_tmp(Node* depois) {
+  if (tdepth < 4 && !has_call(depois)) {
+    P("  mov %s, rax", TR[tdepth++]);
+    return 1;
+  }
+  push();
+  return 0;
+}
+
+/* devolve o valor guardado em reg */
+static void restore_tmp(int in_reg, const char* reg) {
+  if (in_reg) P("  mov %s, %s", reg, TR[--tdepth]);
+  else pop(reg);
+}
+
+/* p + i*S (S = 1, 2, 4, 8): base no rax e indice de 64 bits no rdi;
+ * escreve "[rax+rdi*S]" em buf. 0 se p nao tem essa forma. */
+static int scaled_addr(Node* p, char* buf) {
+  Node* add = strip_nop(p);
+  Node* off;
+  Node* idx;
+  long long sc = 1;
+  if (add->kind != ND_ADD || add->ty->kind != TY_PTR) return 0;
+  off = strip_nop(add->rhs);
+  idx = off;
+  if (off->kind == ND_MUL && const_int(off->rhs, &sc)) idx = off->lhs;
+  if (sc != 1 && sc != 2 && sc != 4 && sc != 8) return 0;
+  if (!is_wide8(idx->ty) || !is_wide8(add->lhs->ty)) return 0;
+  if (rax_only(add->lhs)) {
+    gen_expr(idx);
+    P("  mov rdi, rax");
+    gen_expr(add->lhs);
+    sprintf(buf, "[rax+rdi*%d]", (int)sc);
+  } else if (rax_only(idx)) {
+    gen_expr(add->lhs);
+    P("  mov rdi, rax");
+    gen_expr(idx);
+    sprintf(buf, "[rdi+rax*%d]", (int)sc);
+  } else {
+    int t;
+    gen_expr(idx);
+    t = save_tmp(add->lhs);
+    gen_expr(add->lhs);
+    restore_tmp(t, "rdi");
+    sprintf(buf, "[rax+rdi*%d]", (int)sc);
+  }
+  return 1;
+}
+
 /* ---------- enderecos ---------- */
 static void gen_addr(Node* n) {
   char m[320];
+  if (var_reg(n) >= 0) error_tok(n->tok, "gen64: endereco de '%s', que esta num registrador", n->var->name);
   if ((n->kind == ND_VAR || n->kind == ND_MEMBER) && mem_of(n, m)) {
     P("  lea rax, %s", m);
     return;
@@ -558,9 +666,15 @@ static void gen_addr(Node* n) {
       if (n->var->is_local) P("  lea rax, [rbp%+d]", n->var->offset);
       else P("  lea rax, [rel %s]", S(n->var->name));
       return;
-    case ND_DEREF:
+    case ND_DEREF: {
+      char b[64];
+      if (scaled_addr(n->lhs, b)) {
+        P("  lea rax, %s", b);
+        return;
+      }
       gen_expr(n->lhs);
       return;
+    }
     case ND_COMMA:
       gen_expr(n->lhs);
       gen_addr(n->rhs);
@@ -1007,10 +1121,13 @@ static const char* bin_operands(Node* n, char* buf) {
     gen_expr(n->lhs);
     return DI(ty);
   }
-  gen_expr(n->rhs);
-  push();
-  gen_expr(n->lhs);
-  pop("rdi");
+  {
+    int t;
+    gen_expr(n->rhs);
+    t = save_tmp(n->lhs);
+    gen_expr(n->lhs);
+    restore_tmp(t, "rdi");
+  }
   return DI(ty);
 }
 
@@ -1149,9 +1266,9 @@ static void gen_int_binary(Node* n) {
       P("  mov rdi, rax");
       gen_expr(n->lhs);
     } else {
-      push();
+      int t = save_tmp(n->lhs);
       gen_expr(n->lhs);
-      pop("rdi");
+      restore_tmp(t, "rdi");
     }
     di = DI(ty);
     if (n->kind == ND_SHL) {
@@ -1239,6 +1356,10 @@ static void gen_expr(Node* n) {
     case ND_VAR:
     case ND_MEMBER: {
       char m[320];
+      if (var_reg(n) >= 0) {
+        load_reg(n->ty, var_reg(n));
+        return;
+      }
       if (is_scalar_val(n->ty) && mem_of(n, m)) {
         load_mem(n->ty, m);
         return;
@@ -1247,15 +1368,26 @@ static void gen_expr(Node* n) {
       load(n->ty);
       return;
     }
-    case ND_DEREF:
+    case ND_DEREF: {
+      char b[64];
+      if (is_scalar_val(n->ty) && scaled_addr(n->lhs, b)) {
+        load_mem(n->ty, b);
+        return;
+      }
       gen_expr(n->lhs);
       load(n->ty);
       return;
+    }
     case ND_ADDR:
       gen_addr(n->lhs);
       return;
     case ND_ASSIGN: {
       char m[320];
+      if (var_reg(n->lhs) >= 0) {
+        gen_expr(n->rhs);
+        store_reg(n->ty, var_reg(n->lhs));
+        return;
+      }
       if (is_scalar_val(n->ty) && mem_of(n->lhs, m)) {
         gen_expr(n->rhs);
         store_mem(n->ty, m);
@@ -1269,6 +1401,15 @@ static void gen_expr(Node* n) {
         store_mem(n->ty, "[rdi]");
         return;
       }
+      if (is_scalar_val(n->ty)) {
+        int t;
+        gen_addr(n->lhs);
+        t = save_tmp(n->rhs);
+        gen_expr(n->rhs);
+        restore_tmp(t, "rdi");
+        store_mem(n->ty, "[rdi]");
+        return;
+      }
       gen_addr(n->lhs);
       push();
       gen_expr(n->rhs);
@@ -1278,6 +1419,10 @@ static void gen_expr(Node* n) {
     case ND_MEMZERO: {
       /* ate 64 bytes: movs com imediato 0; maior: rep stosb */
       int sz = n->var->ty->size, off = n->var->offset, k = 0;
+      if (n->var->vreg) {
+        P("  xor %s, %s", reg_name(n->var->vreg - 1, 4), reg_name(n->var->vreg - 1, 4));
+        return;
+      }
       if (sz <= 64) {
         while (k + 8 <= sz) { P("  mov qword [rbp%+d], 0", off + k); k += 8; }
         if (k + 4 <= sz) { P("  mov dword [rbp%+d], 0", off + k); k += 4; }
@@ -1859,6 +2004,66 @@ static void gen_asm(Node* n) {
 #undef SLOT
 }
 
+/* ---------- valor descartado ---------- */
+/* "x = x + c" / "x = x - c" com x em registrador ou memoria direta: uma
+ * instrucao (add/sub no lugar). O valor da expressao nao e usado. */
+static int same_place(Node* a, Node* b) {
+  char ma[320], mb[320];
+  a = strip_nop(a);
+  b = strip_nop(b);
+  if (var_reg(a) >= 0 || var_reg(b) >= 0) return var_reg(a) == var_reg(b) && var_reg(a) >= 0;
+  return mem_of(a, ma) && mem_of(b, mb) && !strcmp(ma, mb);
+}
+
+static int gen_update(Node* n) {
+  Node* op;
+  Node* x;
+  long long v;
+  char m[320];
+  const char* kw;
+  int sz;
+  if (n->kind != ND_ASSIGN || !int_like(n->ty)) return 0;
+  op = n->rhs;
+  while (op->kind == ND_CAST && int_like(op->ty) && op->ty->size == n->ty->size && int_like(op->lhs->ty))
+    op = op->lhs;
+  if (op->kind != ND_ADD && op->kind != ND_SUB) return 0;
+  x = op->lhs;
+  while (x->kind == ND_CAST && int_like(x->ty) && int_like(x->lhs->ty)) x = x->lhs;
+  if (x->ty->size != n->ty->size || !same_place(x, n->lhs) || !const_int(op->rhs, &v)) return 0;
+  sz = n->ty->size;
+  if (v < -2147483647LL - 1 || v > 2147483647LL) return 0;
+  if (sz == 1 || sz == 2) v = as_type(v, n->ty);
+  if (var_reg(n->lhs) >= 0) {
+    P("  %s %s, %d", op->kind == ND_ADD ? "add" : "sub", reg_name(var_reg(n->lhs), sz), (int)v);
+    return 1;
+  }
+  if (!mem_of(n->lhs, m)) return 0;
+  kw = sz == 1 ? "byte" : sz == 2 ? "word" : sz == 4 ? "dword" : "qword";
+  P("  %s %s %s, %d", op->kind == ND_ADD ? "add" : "sub", kw, m, (int)v);
+  return 1;
+}
+
+/* calcula n so pelos efeitos */
+static void gen_effect(Node* n) {
+  long long v;
+  if (n->kind == ND_CAST && n->ty->kind != TY_BOOL) {
+    gen_effect(n->lhs);
+    return;
+  }
+  /* i++ vira (i = i + 1) - 1: o "- 1" so serve ao valor */
+  if ((n->kind == ND_ADD || n->kind == ND_SUB) && int_like(n->ty) && const_int(n->rhs, &v)) {
+    gen_effect(n->lhs);
+    return;
+  }
+  if (n->kind == ND_COMMA) {
+    gen_effect(n->lhs);
+    gen_effect(n->rhs);
+    return;
+  }
+  if (gen_update(n)) return;
+  gen_expr(n);
+}
+
 /* ---------- comandos ---------- */
 static int find_label(char* name, Token* tok) {
   Node* l;
@@ -1920,7 +2125,7 @@ static void gen_stmt(Node* n) {
       if (n->cond) jump_if(n->cond, 0, n->brk);
       gen_stmt(n->then);
       P(".L%d:", n->cont);
-      if (n->inc) gen_expr(n->inc);
+      if (n->inc) gen_effect(n->inc);
       P("  jmp .L%d", l1);
       P(".L%d:", n->brk);
       return;
@@ -1986,7 +2191,7 @@ static void gen_stmt(Node* n) {
       P("  jmp .L%d", ret_lab);
       return;
     case ND_EXPR_STMT:
-      gen_expr(n->lhs);
+      gen_effect(n->lhs);
       return;
     case ND_ASM:
       gen_asm(n);
@@ -2012,11 +2217,96 @@ static void store_param(int reg, int off, int size) {
   else P("  mov [rbp%+d], %s", off, R64[reg]);
 }
 
+/* usos ponderados e enderecos tomados */
+static void mark_noreg(Node* n) {
+  while (n && n->kind == ND_MEMBER) n = n->lhs;
+  if (n && n->kind == ND_VAR) n->var->noreg = 1;
+}
+
+static void any_noreg(Node* n) {
+  Node* x;
+  if (!n) return;
+  if (n->kind == ND_VAR) n->var->noreg = 1;
+  any_noreg(n->lhs);
+  any_noreg(n->rhs);
+  for (x = n->args; x; x = x->next) any_noreg(x);
+}
+
+static void scan_vars(Node* n, int w) {
+  Node* x;
+  if (!n) return;
+  switch (n->kind) {
+    case ND_VAR:
+      if (n->var->is_local) n->var->uses += w;
+      return;
+    case ND_ADDR:
+      mark_noreg(n->lhs);
+      break;
+    case ND_ASM: {
+      int i;
+      for (i = 0; i < n->asmi->nout; i++) any_noreg(n->asmi->outs[i].expr);
+      for (i = 0; i < n->asmi->nin; i++) any_noreg(n->asmi->ins[i].expr);
+      return;
+    }
+    case ND_FOR:
+    case ND_DO:
+      if (w < (1 << 20)) {
+        scan_vars(n->init, w);
+        scan_vars(n->cond, w * 8);
+        scan_vars(n->inc, w * 8);
+        scan_vars(n->then, w * 8);
+        return;
+      }
+      break;
+  }
+  scan_vars(n->lhs, w);
+  scan_vars(n->rhs, w);
+  scan_vars(n->cond, w);
+  scan_vars(n->then, w);
+  scan_vars(n->els, w);
+  scan_vars(n->init, w);
+  scan_vars(n->inc, w);
+  for (x = n->body; x; x = x->next) scan_vars(x, w);
+  for (x = n->args; x; x = x->next) scan_vars(x, w);
+}
+
+static int reg_candidate(Obj* v) {
+  return !v->noreg && v->uses > 0 && (is_integer(v->ty) || v->ty->kind == TY_PTR) &&
+         v->ty->kind != TY_BOOL;
+}
+
+/* escolhe ate NVREG locais pelos usos; devolve quantos */
+static int pick_vregs(Obj* fn) {
+  Obj* v;
+  int n = 0;
+  for (v = fn->locals; v; v = v->next) v->vreg = v->noreg = v->uses = 0;
+  for (v = fn->params; v; v = v->next) v->vreg = v->noreg = v->uses = 0;
+  scan_vars(fn->body, 1);
+  while (n < NVREG) {
+    Obj* best = NULL;
+    for (v = fn->locals; v; v = v->next)
+      if (!v->vreg && reg_candidate(v) && (!best || v->uses > best->uses)) best = v;
+    for (v = fn->params; v; v = v->next)
+      if (!v->vreg && reg_candidate(v) && (!best || v->uses > best->uses)) best = v;
+    if (!best) break;
+    best->vreg = VREGS[n] + 1;
+    n++;
+  }
+  return n;
+}
+
 static void gen_function(Obj* fn) {
   Obj* v;
   Node* l;
   int bottom = 0, gp = 0, fp = 0, stack = 16;
   Type* rt = fn->ty->base;
+  int nvreg, save_off = 0, i;
+  /* 0. locais em registrador: guarda dos callee-saved no comeco do frame */
+  nvreg = pick_vregs(fn);
+  if (nvreg) {
+    bottom += 8 * nvreg;
+    save_off = -bottom;
+  }
   /* 1. espaco: ponteiro de retorno, area do va, locais e parametros */
   if (is_struct(rt) && rt->size > 16) {
     bottom += 8;
@@ -2086,6 +2376,7 @@ static void gen_function(Obj* fn) {
   P("  push rbp");
   P("  mov rbp, rsp");
   if (bottom) P("  sub rsp, %d", bottom);
+  for (i = 0; i < nvreg; i++) P("  mov [rbp%+d], %s", save_off + 8 * i, RN[VREGS[i]][3]);
 
   /* 3. registradores de entrada para as locais */
   gp = 0;
@@ -2107,6 +2398,15 @@ static void gen_function(Obj* fn) {
   }
   for (v = fn->params; v; v = v->next) {
     Type* ty = v->ty;
+    if (v->vreg) {
+      /* parametro que mora em registrador */
+      int r = v->vreg - 1, sz = ty->size >= 8 ? 8 : ty->size;
+      if (v->offset > 0) P("  mov %s, [rbp%+d]", RN[r][3], v->offset);
+      else P("  mov %s, %s", reg_name(r, sz),
+             sz == 1 ? R8[gp] : sz == 2 ? R16[gp] : sz == 4 ? R32[gp] : R64[gp]);
+      if (v->offset <= 0) gp++;
+      continue;
+    }
     if (v->offset > 0) continue; /* veio na pilha */
     if (is_flonum(ty)) {
       if (ty->kind == TY_FLOAT) P("  movss [rbp%+d], xmm%d", v->offset, fp++);
@@ -2129,6 +2429,7 @@ static void gen_function(Obj* fn) {
   if (strcmp(fn->name, "main") == 0) P("  xor eax, eax");
   P(".L%d:", ret_lab);
   if (is_struct(rt) && rt->size > 16) P("  mov rax, [rbp%+d]", ret_ptr_off);
+  for (i = 0; i < nvreg; i++) P("  mov %s, [rbp%+d]", RN[VREGS[i]][3], save_off + 8 * i);
   P("  mov rsp, rbp");
   P("  pop rbp");
   P("  ret");
