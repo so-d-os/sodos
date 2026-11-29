@@ -8,11 +8,18 @@
  *   SOMDIAG EC aa vv       grava um byte e mostra antes/depois
  *   SOMDIAG FCH            SMI, PM, PM2, IOMUX, MISC, GPIO remoto, GPIO, AOAC
  *   SOMDIAG PCI            configuracao (256 bytes) de todas as funcoes PCI
- *   SOMDIAG FOTO           EC + FCH + PCI (use com > arquivo)
+ *   SOMDIAG EXTRA          CMOS (72/73), roteamento de IRQ (C00/C01), SMN
+ *                          (NAPE, PGFSM do ACP, caixa do SMU) e os blocos do
+ *                          FCH que faltavam (BIOS RAM, CMOS RAM, ACPI, ASF,
+ *                          SMBus, WDT)
+ *   SOMDIAG FOTO           EC + FCH + PCI + EXTRA (use com > arquivo)
+ *   SOMDIAG Q              eventos pendentes do EC (so le o numero)
+ *   SOMDIAG SMI cc dd      SMI por software: dado dd em B3, comando cc em B2
  *   SOMDIAG REG            refaz as escritas do _REG do EC: SSD1/SSD2 (0x40)
  *                          a partir dos GPIOs 4 e 7
  *
- * So o "EC aa vv" e o "REG" gravam alguma coisa. Tudo roda em ring 0, e o cc
+ * So o "EC aa vv", o "REG" e o "SMI" gravam alguma coisa (o EXTRA troca e
+ * repoe os indices 72, C00 e o do SMN). Tudo roda em ring 0, e o cc
  * do SODOS nao tem asm embutido: as portas sao lidas por um trecho de codigo
  * de maquina com a porta e o valor gravados nele antes da chamada.
  */
@@ -254,6 +261,150 @@ static int pci_dump(void) {
   return 0;
 }
 
+/* ---------- EXTRA: o que as fotos de 26/11 nao tinham (so leitura) ---------- */
+
+/* Mapeia (se preciso) e confere a pagina de a. */
+static int mmio_ok(unsigned a, const char* nome) {
+  if (sizeof(void*) != 4) return 0;
+  if (!mapeado(a) && mapeia(a) != 0) {
+    printf("%s: %08X nao esta mapeado e nao deu para mapear\n", nome, a);
+    return 0;
+  }
+  if (!mapeado(a)) {
+    printf("%s: %08X nao esta mapeado neste boot\n", nome, a);
+    return 0;
+  }
+  return 1;
+}
+
+/* CMOS pelas portas 72/73 da AMD (256 bytes; o kernel usa 70/71, entao o
+ * indice nao e disputado). O 0C (estado do RTC) nao e lido: ler apaga as
+ * marcas de interrupcao. O relogio aparece no bloco "cmosram" do FCH, que
+ * por isso muda entre duas fotos, como o contador do PM em "acpi 008". */
+static void cmos_dump(void) {
+  unsigned i, v, w, n, idx = inb(0x72);
+  for (i = 0; i < 256; i++) {
+    if (i % 16 == 0) printf("cmos %03X:", i);
+    if (i == 0x0C) printf(" --");
+    else {
+      outb(0x72, i);
+      v = inb(0x73);
+      for (n = 0; n < 4; n++) {
+        outb(0x72, i);
+        w = inb(0x73);
+        if (w == v) break;
+        v = w;
+      }
+      printf(" %02X", v);
+    }
+    if (i % 16 == 15) printf("\n");
+  }
+  outb(0x72, idx);
+}
+
+/* Roteamento de IRQ do FCH (indice C00, dado C01): o que o DSPI do _PIC
+ * regrava (PIRA..PIRH 00-07, HDAD 13, USB 30/34, SATA 41, AIRA..AIRH 80-87). */
+static void pirq_dump(void) {
+  unsigned i, idx = inb(0xC00);
+  for (i = 0; i < 0x90; i++) {
+    if (i % 16 == 0) printf("pirq %03X:", i);
+    outb(0xC00, i);
+    printf(" %02X", inb(0xC01));
+    if (i % 16 == 15) printf("\n");
+  }
+  outb(0xC00, idx);
+}
+
+/* SMN pelo indice/dado 60/64 da ponte 00:00.0, o mesmo par do thermal.c do
+ * kernel (o B8/BC fica para o AML e o SMM). Vai pelo ECAM (F0000000, PEBS do
+ * DSDT) para a escrita do indice ser uma instrucao so: por CF8/CFC, outra CPU
+ * poderia trocar o CF8 no meio e a escrita cairia em outro registrador. O
+ * indice e conferido depois da leitura (o kernel pode ter usado o par) e o
+ * valor antigo e reposto. */
+#define ECAM00 0xF0000000u
+
+static int smn_rd(unsigned addr, unsigned* v) {
+  volatile unsigned* idx = (volatile unsigned*)(ECAM00 + 0x60);
+  volatile unsigned* dat = (volatile unsigned*)(ECAM00 + 0x64);
+  unsigned save = *idx, n, d = 0;
+  int ok = -1;
+  for (n = 0; n < 8 && ok; n++) {
+    *idx = addr;
+    d = *dat;
+    if (*idx == addr) ok = 0;
+  }
+  *idx = save;
+  *v = d;
+  return ok;
+}
+
+static void smn_dump(void) {
+  static const unsigned reg[] = {
+    0x14300000u,                             /* NAPE do _PIC limpa o bit 4 */
+    0x0900E784u, 0x0900E78Cu,                /* PGFSM do ACP: controle e estado */
+    0x03B10528u, 0x03B10564u, 0x03B10998u,   /* caixa do SMU: mensagem, resposta, argumento */
+  };
+  unsigned i, a, b, id;
+  if (!mmio_ok(ECAM00, "smn")) return;
+  id = *(volatile unsigned*)ECAM00;
+  if ((id & 0xFFFFu) != 0x1022u || id != pci_rd(0, 0, 0, 0)) {
+    printf("smn: ECAM em F0000000 nao e a ponte da AMD (%08X)\n", id);
+    return;
+  }
+  for (i = 0; i < sizeof(reg) / sizeof(reg[0]); i++) {
+    if (smn_rd(reg[i], &a) || smn_rd(reg[i], &b)) printf("smn %08X: indice disputado, nao leu\n", reg[i]);
+    else if (a == b) printf("smn %08X: %08X\n", reg[i], a);
+    else printf("smn %08X: %08X %08X (mudou entre duas leituras)\n", reg[i], a, b);
+  }
+}
+
+/* Blocos do FCH fora do "SOMDIAG FCH" (enderecos da documentacao do FCH). */
+static int extra_dump(void) {
+  cmos_dump();
+  pirq_dump();
+  smn_dump();
+  if (!fch_ok()) return 1;
+  fch_bytes("biosram", 0x500);
+  fch_bytes("cmosram", 0x700);
+  fch_bytes("acpi", 0x800);
+  fch_bytes("asf", 0x900);
+  fch_bytes("smbus", 0xA00);
+  fch_bytes("wdt", 0xB00);
+  return 0;
+}
+
+/* ---------- PM1 do ACPI: os registradores que o nucleo ACPI do Linux grava ---------- */
+
+/* mov dx, imm16 ; in ax, dx ; movzx eax, ax ; ret */
+static unsigned char cod_inw[] = { 0x66, 0xBA, 0, 0, 0x66, 0xED, 0x0F, 0xB7, 0xC0, 0xC3 };
+/* mov dx, imm16 ; mov ax, imm16 ; out dx, ax ; ret */
+static unsigned char cod_outw[] = { 0x66, 0xBA, 0, 0, 0x66, 0xB8, 0, 0, 0x66, 0xEF, 0xC3 };
+
+static unsigned inw(unsigned port) {
+  int (*f)(void) = (int (*)(void))cod_inw;
+  cod_inw[2] = (unsigned char)port;
+  cod_inw[3] = (unsigned char)(port >> 8);
+  return (unsigned)f() & 0xFFFFu;
+}
+
+static void outw(unsigned port, unsigned v) {
+  void (*f)(void) = (void (*)(void))cod_outw;
+  cod_outw[2] = (unsigned char)port;
+  cod_outw[3] = (unsigned char)(port >> 8);
+  cod_outw[6] = (unsigned char)v;
+  cod_outw[7] = (unsigned char)(v >> 8);
+  f();
+}
+
+/* As portas vem do bloco PM do FCH: 60 = PM1_EVT (estado, e +2 a habilitacao),
+ * 62 = PM1_CNT. Nas fotos de 29/11: EN 4000 e CNT 0000 no boot frio (mudo),
+ * EN 0000 e CNT 0002 (BM_RLD) vindo do Linux (tocando).
+ *   SOMDIAG PM1            mostra
+ *   SOMDIAG PM1 EN vvvv    grava a habilitacao
+ *   SOMDIAG PM1 CNT vvvv   grava o controle; recusa SLP_EN/SLP_TYP (bits 10-13),
+ *                          que poriam a maquina para dormir ou desligar */
+static int pm1(int argc, char** argv);
+
 static unsigned hex(const char* s) {
   unsigned v = 0;
   for (; *s; s++) {
@@ -277,8 +428,43 @@ static int igual(const char* a, const char* b) {
   return *a == *b;
 }
 
+static int pm1(int argc, char** argv) {
+  volatile unsigned char* pm = (volatile unsigned char*)(FCH + 0x300);
+  unsigned evt, cnt, v, antes;
+  if (!fch_ok()) return 1;
+  evt = pm[0x60] | (unsigned)pm[0x61] << 8;
+  cnt = pm[0x62] | (unsigned)pm[0x63] << 8;
+  if (evt < 0x400 || evt > 0xFFF0 || cnt < 0x400 || cnt > 0xFFF0) {
+    printf("pm1: portas estranhas (evt %04X cnt %04X), nao mexi\n", evt, cnt);
+    return 1;
+  }
+  if (argc >= 4 && igual(argv[2], "EN")) {
+    v = hex(argv[3]) & 0xFFFFu;
+    antes = inw(evt + 2);
+    outw(evt + 2, v);
+    printf("pm1 en (porta %04X): %04X -> gravou %04X -> %04X\n", evt + 2, antes, v, inw(evt + 2));
+    return 0;
+  }
+  if (argc >= 4 && igual(argv[2], "CNT")) {
+    v = hex(argv[3]) & 0xFFFFu;
+    if (v & 0x3C00u) {
+      printf("pm1: valor com SLP_TYP/SLP_EN (bits 10-13) recusado\n");
+      return 1;
+    }
+    antes = inw(cnt);
+    outw(cnt, v);
+    printf("pm1 cnt (porta %04X): %04X -> gravou %04X -> %04X\n", cnt, antes, v, inw(cnt));
+    return 0;
+  }
+  printf("pm1 sts (porta %04X): %04X\n", evt, inw(evt));
+  printf("pm1 en  (porta %04X): %04X\n", evt + 2, inw(evt + 2));
+  printf("pm1 cnt (porta %04X): %04X\n", cnt, inw(cnt));
+  return 0;
+}
+
 int main(int argc, char** argv) {
   unsigned a, v, antes, depois;
+  if (argc >= 2 && igual(argv[1], "PM1")) return pm1(argc, argv);
   if (argc >= 2 && igual(argv[1], "EC")) {
     if (argc == 2) return ec_dump();
     a = hex(argv[2]);
@@ -339,8 +525,10 @@ int main(int argc, char** argv) {
   if (argc >= 2 && igual(argv[1], "FOTO")) {
     int r = ec_dump();
     r |= fch_dump();
-    return pci_dump() | r;
+    r |= pci_dump();
+    return extra_dump() | r;   /* no fim: o comeco fica igual ao das fotos antigas */
   }
-  printf("Uso: SOMDIAG EC [aa [vv]] | FCH | PCI | FOTO | REG   (hexadecimal)\n");
+  if (argc >= 2 && igual(argv[1], "EXTRA")) return extra_dump();
+  printf("Uso: SOMDIAG EC [aa [vv]] | FCH | PCI | EXTRA | FOTO | REG | Q | SMI cc dd   (hexadecimal)\n");
   return 1;
 }

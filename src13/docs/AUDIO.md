@@ -115,6 +115,65 @@ No DSDT, fora o `_REG`, quem age no começo: `_PIC` (`DSPI`, `NAPE`), `_INI` do 
 
 Com isso, EC, FCH e PCI estão iguais no frio e no quente. O estado está dentro de algum dispositivo (parte analógica do codec, ACP, SMU, algo por I2C) ou no EC fora da RAM visível, e comparar fotos não acha mais nada: o que resta é dividir o boot do Linux (teste 2 acima e, conforme o resultado, a lista negra de `amdgpu` e dos `snd_*acp*`).
 
+### Revisão de 29/11 e roteiro
+
+Leitura das dez tabelas ACPI (`D:\TEMP\LINUX\acpi`), das coletas do Linux e do código, sem teste novo na máquina. Não existe manual de serviço público do VJFE69 nem datasheet do SN6180.
+
+**O que as tabelas dizem.** Nenhuma declara amplificador por I2C, GPIO de áudio, `PowerResource`, `_DSM` ou `_AEI` de áudio; o único AML de áudio (`_PS0`/`_PS3` do `AZAL` e do `ACP`, SSDT9) é inerte com `APGE`/`ACGE` em 0. O AML não tem comando privado ao EC (a caixa `RCMD`/`RCST`, bytes `0x20`/`0x21`, existe mas nenhuma tabela a usa). O que liga o alto-falante não está descrito em lugar nenhum.
+
+**A cerca "é o ACPI" é fraca.** Ela vem só do teste com `acpi=off`, feito às cegas. Sem ACPI o Linux pode reiniciar por outro reset (frio, pelo EFI), que apagaria o estado de qualquer jeito; o PM `0xC2` depois desse teste não foi anotado. Se a cerca cair, entra o que roda sem ACPI: os comandos de teclado ao 8042, que nesta máquina é o EC (o SODOS só lê e regrava o byte de configuração, `kernel/ps2in.c`; o Linux identifica, acende LEDs e habilita), e os drivers PCI.
+
+**O que o Linux faz cedo e o SODOS nunca fez** (nenhum com relação declarada com áudio):
+
+| # | O quê | Escritas |
+|---|---|---|
+| 1 | `_Q40`/`_Q41` do EC | `B3` ← `02` ou `01`, `B2` ← `C0` (`SOMTEST8.BAT`, pronto, sem resultado anotado) |
+| 2 | `ALIB(0x0C)` no `_REG` e no `_PSR` do EC | mensagens `14`/`15`/`16` (e `11`/`12`) ao SMU pela caixa `0x03B10528`/`0564`/`0998`, com `3A98`, `7530`, `61A8`; mais o `BACC` (CMOS `55`/`56` → EC `95`/`96`) |
+| 3 | `_PIC(1)` | `DSPI`: `C00`/`C01`, `1F` em 00–07, 13 (HDA), 30, 34, 41 e `10`..`17` em 80–87; `NAPE`: limpa o bit 4 do SMN `0x14300000` |
+| 4 | `_PTS(5)` no reboot | SMI do TPM (`B2` ← `35`, área PPI com `FLAG` = 9); as três escritas no FCH já aparecem iguais nas fotos |
+| 5 | 8042 | comandos de teclado `F2`, `ED 00`, `F4` (só se a cerca do ACPI cair) |
+
+**Foto nova.** O `SOMDIAG EXTRA` (dentro do `SOMDIAG FOTO`, no fim) lê o que faltava, sem gravar nada além de trocar e repor índices: CMOS pelas portas `72`/`73`, a tabela `C00`/`C01`, o SMN (`0x14300000`, PGFSM do ACP `0x0900E784`/`8C`, caixa do SMU) pelo par `60`/`64` do `00:00.0` via ECAM, e os blocos BIOS RAM, CMOS RAM, ACPI, ASF, SMBus e WDT do FCH. `D:\TEMP\SOMFOTOF.BAT` (frio) e `SOMFOTOQ.BAT` (vindo do Linux) gravam `FOTO4F.TXT`/`FOTO4Q.TXT` e uma segunda leitura do EXTRA 2 s depois (`FOTO4F2.TXT`/`FOTO4Q2.TXT`), para separar o que muda sozinho (o relógio em `cmosram 000` e o contador em `acpi 008` mudam sempre). O SOMDIAG anterior ficou em `D:\TEMP\SOMDIAG.OLD`.
+
+**Roteiro**, do mais barato ao mais invasivo. Nos testes com o Linux: sempre a frio, depois reboot para o SODOS, tom e leitura do PM `0xC2` (`SOMDIAG FCH`).
+
+1. No SODOS, sem escrever nada:
+   - fone a frio (passo D do `SOMTEST7.BAT`): se toca, falta só o amplificador do alto-falante; se não, é o lado analógico inteiro do codec;
+   - vindo do Linux, tocando: reiniciar pelo SODOS e ver se ainda toca (o `0xFE` do `reboot.c` vai para o EC);
+   - frio → SODOS sem `SET AUDIO` → reboot → `SET AUDIO=1` (o primeiro contato com o codec frio estraga algo?);
+   - `SOMFOTOF.BAT` a frio e `SOMFOTOQ.BAT` vindo do Linux.
+2. No Linux, sem boot novo: `journalctl -b -N` do boot com `acpi=off` de 26/11 (até onde chegou, como reiniciou); `cat /sys/firmware/acpi/interrupts/gpe03` (0 = nenhum evento do EC, a linha 1 da tabela cai); `/boot/config-*`; cópia de `/sys/firmware/acpi/tables/FACP`.
+3. Cortes no Linux:
+   - com ACPI, `module_blacklist=snd_hda_intel reboot=efi`: mudo com `C2` ≠ `08` prova que o reset frio apaga o estado;
+   - **o que mais separa:** `acpi=off module_blacklist=snd_hda_intel reboot=warm,pci`, sem contar com tela, exigindo `C2` = `08`. Mudo: a cerca do ACPI vale. Tocando: caem todas as linhas de AML e sobra a 5;
+   - com ACPI, `sync; echo b > /proc/sysrq-trigger`: se toca, o caminho de reboot (linha 4) sai;
+   - `module_blacklist=snd_hda_intel rdinit=/nonexistent panic=10`: só código embutido.
+4. Escritas no SODOS, uma por vez com um tom depois: `SOMTEST8.BAT` (linha 1; o tratador do SMI é código da BIOS que ninguém leu); depois, só no que a foto mostrar diferente, as linhas 3 e 2 (pedem comando novo no SOMDIAG). A sequência `0x0101` do `_PS3` no PGFSM, nunca.
+
+**Reboot do SODOS preserva o estado (29/11 à noite).** Linux → reboot quente → SODOS tocando → `reboot` do SODOS (16:55) → SODOS: **tocou** (`AUDIO TESTE 440 2000`, ouvido pelo dono). PM `0xC2` = `08` nos dois boots. O `0xFE` ao 8042 e o `0xCF9` do `reboot.c` são inocentes, e o controle "SODOS frio → reboot → SODOS mudo" de 26/11 vale: o reboot quente em si não liga nem desliga nada. A foto desse boot (`FOTO4S.TXT`) só difere da `FOTO4Q.TXT` no que muda sozinho, no comando PCI do HDA (áudio ainda desligado na hora da foto) e nos bytes `0x97`–`0x99` do EC (`05 05 02` vindo do Linux, `00 00 00` depois do reboot do SODOS, com som nos dois): descartados. O `START.BAT` passou a ligar o WSL e abrir o Claude no boot, para esses testes poderem ser feitos de longe.
+
+**Diagnóstico frio automático (29/11).** A primeira linha do `D:\START.BAT` chama `D:\TEMP\SOMFRIO.BAT`, que roda uma vez (no fim troca o próprio nome para `SOMFRIO.FEI`): `FOTO4F.TXT`, `FRIOQ.TXT` (eventos do EC), `FOTO4F2.TXT`, depois `SET AUDIO=1` e dois tons de 440 Hz, e o estado do driver em `FRIOAUD.TXT`. As leituras vêm antes dos tons porque, num BAT, depois de um `PLAY` ou `HDAVERB /T` a saída do `SOMDIAG` para arquivo sai cortada (defeito do sistema, não investigado). O `SOMFOTOF.BAT` e o `SOMFOTOQ.BAT` perderam a espera pelo mesmo motivo.
+
+**Foto fria de 29/11 às 21:14 (`FOTO4F.TXT`, desligado antes, PM `0xC2` = `20`, dois tons mudos): a primeira diferença firme fora do que muda sozinho é o PM1 do ACPI**, que nenhuma foto antiga lia (bloco `acpi` do FCH, espelho das portas `0800`–`0805`):
+
+| | PM1_EN (`0802`) | PM1_CNT (`0804`) |
+|---|---|---|
+| frio, mudo (`FOTO4F`, e `FOTO3F` regravada às 21:35 com o áudio ligado) | `4000` | `0000` |
+| vindo do Linux, tocando (`FOTO4Q`) | `0000` | `0002` (BM_RLD) |
+| SODOS reiniciado pelo SODOS, tocando (`FOTO4S`) | `0000` | `0002` |
+
+São registradores que só o núcleo ACPI do sistema grava (com `acpi=off` o Linux não toca neles), atravessam o reset quente e zeram sem energia: batem com todos os fatos. Podem ser a causa ou só a marca de que o ACPI rodou. `SOMDIAG PM1` lê; `SOMDIAG PM1 EN vvvv` e `SOMDIAG PM1 CNT vvvv` gravam (o CNT recusa os bits 10–13, de dormir e desligar). O resto da comparação: CMOS, `C00`/`C01`, SMN, BIOS RAM, ASF, SMBus e WDT iguais; EC `0xA7` = `09` só na `FOTO4F` (já era `00` na `FOTO3F` 20 minutos depois, mudo); `00:14.0` `0xF0` = `82` no frio e `80` no quente hoje, mas `80` no frio em 26/11; GPIO `4B` é o ruído de sempre. Sem eventos pendentes no EC (`FRIOQ.TXT`). A `FOTO3F.TXT` de 26/11 foi sobrescrita pelo `SOMFOTO.BAT` antigo.
+
+**PM1 descartado como causa (29/11 às 21:39).** No boot frio mudo: tom de controle, `SOMDIAG PM1 CNT 0002` e tom, `SOMDIAG PM1 EN 0000` e tom. Os registradores aceitaram os valores do boot quente e **nenhum tom saiu**. O PM1 é só a marca de que um sistema com ACPI rodou; serve para conferir, num teste às cegas, se o ACPI do Linux chegou a subir (ler `SOMDIAG PM1` no SODOS depois do reboot). Com a tabela `C00`/`C01` e o SMN `0x14300000` iguais no frio e no quente, o `_PIC` (linha 3 da tabela acima) também sai.
+
+**SMI `C0` descartado (29/11, ~21:50).** `SOMTEST8.BAT` no boot frio mudo, rodado pelo dono: nenhum dos três tons saiu (linha 1 da tabela acima).
+
+**Pista nova: o reset do ACPI desta máquina é um SMI.** A FADT (`D:\TEMP\ACPI\FACP0.BIN`) confirma `SMI_CMD` = `B2` e `ACPI_ENABLE` = `A0`, e diz que o registrador de reset é a porta `B2` com o valor `BE` (não o `0xCF9`). O Linux com ACPI reinicia por aí (`acpi_reboot`, o padrão); com `acpi=off` não, e o `reboot.c` do SODOS usa `0xFE` no 8042 e `0xCF9`. Isso explica os fatos sem precisar de nada do boot do Linux: quem liga o alto-falante pode ser o tratador SMM do reset `BE` (ou o POST que vem depois dele), e o reboot do SODOS só preserva o que já estava ligado. Ponto contra: o Linux toca no boot frio, sem reboot nenhum. Teste: no SODOS frio e mudo, `SOMDIAG SMI BE 00` (a máquina reinicia) e tom no boot seguinte; o `D:\TEMP\SOMFRIO.BAT` foi refeito para isso (`FOTO4B.TXT`, `BEPM1.TXT`, dois tons, vira `SOMFRIO.BE`).
+
+**Reset pelo ACPI descartado (29/11 às 21:46).** SODOS frio e mudo → `SOMDIAG SMI BE 00` → a máquina reiniciou (PM `0xC2` = `08`) → dois tons no boot: **mudo** (`FOTO4B.TXT`). O PM1 que eu tinha gravado (`0000`/`0002`) atravessou o reset: a marca só vale se ninguém escrever nela no SODOS. Sobra o boot do Linux com ACPI. A partir daqui o `START.BAT` chama `D:\TEMP\SOMBOOT.BAT` em todo boot (`BOOTPM1.TXT`, `BOOTFOTO.TXT`, `SET AUDIO=1` e um tom), para os cortes no Linux não dependerem de ninguém digitar nada no SODOS.
+
+Foto quente feita em 29/11 às 15:34 (`FOTO4Q.TXT`, boot vindo do Linux, PM `0xC2` = `08`); falta a fria (`SOMFOTOF.BAT`). O `D:\TEMP\HDAVERB.EXE` era de 25/11, sem o `/T` (mandava o verbo `2000` ao nó 0 e não esperava): recompilado em 29/11, o antigo em `HDAVERB.OLD`. Valores do EXTRA nessa foto, iguais aos de uma leitura 10 minutos antes: `pirq` 00–07 = `1F`, 13 = `00`, 80–83 = `10`..`13`, 84–87 = `1F`; SMN `14300000` = `00000214`, `0900E784` = `00000106`, `0900E78C` = `00003100`.
+
 ## Limites
 
 - Só saída; sem microfone (no Ryzen os microfones internos ficam no ACP, outro dispositivo).
