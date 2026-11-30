@@ -464,6 +464,66 @@ int kt_rsp_in(uint64_t lo, uint64_t hi, uint32_t* pid) {
   return 0;
 }
 
+/* on_cpu preso (HANG.LOG de 30/11/2026, build 275): a CPU2 ficou para sempre
+ * na espera do kt_schedule, com as IRQs desligadas, pela thread dona do BKL;
+ * nenhuma CPU rodava a thread, mas o on_cpu dela ficou 1 (alguma troca nao
+ * passou pelo finish_switch). O mundo parava no bkl_take e o WIN congelava.
+ * Agora a espera longa vai a serial com o estado da CPU de onde a thread veio.
+ * Se nenhuma CPU tem a thread como atual nem como anterior (c->last) por
+ * ONCPU_SPIN_FREE voltas, o on_cpu vazou: zera e segue. */
+#define ONCPU_SPIN_LOG  (1u << 24)  /* ~0,05-0,5 s de pause */
+#define ONCPU_SPIN_FREE (1u << 27)  /* ~0,4-4 s */
+static uint32_t oncpu_leaks;
+static __attribute__((noinline)) int oncpu_stuck(struct cpu* c, struct task* prev, struct task* next,
+                                                 int old_cpu, uint32_t n) {
+  int i, held = -1;
+  for (i = 0; i < KT_CPU_MAX; i++) {
+    if (&cpus[i] == c || !cpus[i].online) continue;
+    if (cpus[i].curr == next || cpus[i].last == next) held = i;
+  }
+  serial_puts("[kt] on_cpu preso: cpu");
+  put_dec((uint32_t)c->index);
+  serial_puts(" quer tid=");
+  put_dec((uint32_t)next->tid);
+  serial_puts(" pid=");
+  put_dec(next->pid);
+  serial_puts(" bkl=");
+  put_dec((uint32_t)next->bkl_depth);
+  serial_puts(" veio da cpu");
+  put_dec((uint32_t)old_cpu);
+  if (old_cpu >= 0 && old_cpu < KT_CPU_MAX) {
+    struct cpu* o = &cpus[old_cpu];
+    serial_puts(" (atual tid=");
+    put_dec(o->curr ? (uint32_t)o->curr->tid : 0u);
+    serial_puts(" anterior tid=");
+    put_dec(o->last ? (uint32_t)o->last->tid : 0u);
+    serial_puts(")");
+  }
+  serial_puts(" saindo tid=");
+  put_dec((uint32_t)prev->tid);
+  serial_puts(" migrate_to=");
+  put_dec((uint32_t)(next->migrate_to + 1));
+  serial_puts(" state=");
+  put_dec((uint32_t)next->state);
+  if (held < 0) serial_puts(" nenhuma CPU com ela");
+  else {
+    serial_puts(" ainda na cpu");
+    put_dec((uint32_t)held);
+  }
+  serial_puts(" voltas=");
+  put_dec(n);
+  serial_puts("\n");
+  if (held < 0 && n >= ONCPU_SPIN_FREE) {
+    oncpu_leaks++;
+    serial_puts("[kt] on_cpu vazou (nenhuma CPU tem a thread): zerado, vazamentos=");
+    put_dec(oncpu_leaks);
+    serial_puts("\n");
+    __atomic_store_n(&next->on_cpu, 0, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return 0;
+}
+
 static void kt_schedule(void) {
   uint64_t fl = irq_save();
   struct cpu* c = this_cpu();
@@ -498,6 +558,7 @@ static void kt_schedule(void) {
     irq_restore(fl);
     return;
   }
+  int old_cpu = next->cpu;
   next->state = T_RUNNING;
   next->cpu = c->index;
   next->slice_ms = 0;
@@ -507,7 +568,15 @@ static void kt_schedule(void) {
 
   fpu_save(prev);
   prev->fs = fs_read();
-  while (__atomic_load_n(&next->on_cpu, __ATOMIC_ACQUIRE)) cpu_pause();
+  {
+    uint32_t n = 0;
+    while (__atomic_load_n(&next->on_cpu, __ATOMIC_ACQUIRE)) {
+      cpu_pause();
+      if (++n >= ONCPU_SPIN_LOG && (n & (ONCPU_SPIN_LOG - 1)) == 0 &&
+          oncpu_stuck(c, prev, next, old_cpu, n))
+        break;
+    }
+  }
   next->on_cpu = 1;
   c->last = prev;
   ctx_switch(&prev->rsp, next->rsp);
