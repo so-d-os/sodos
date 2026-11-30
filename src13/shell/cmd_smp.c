@@ -178,6 +178,9 @@ int cmd_smp(int argc, char** argv) {
   if (argc >= 3 && seq(argv[1], "prof")) {
     if (seq(argv[2], "on")) {
       prof_i = 0;
+      /* o "off" anterior deixou 1: o gravador nao esperava os 60 s e gravava
+       * 1 MB sem parar, com o BKL (30/11/2026) */
+      prof_saver_word = 0;
       prof_on = 1;
       if (!prof_saver_on && kt_online_count() >= 2) {
         prof_saver_on = 1;

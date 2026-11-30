@@ -617,6 +617,13 @@ static volatile uint32_t st_bkl_sleep;
 static void bkl_sleep(struct task* t);
 #define BKL_SPINS 400   /* voltas girando antes de dormir */
 
+/* O mundo (laco do WIN: mouse, teclado, tela) esperando o BKL. Enquanto vale
+ * 1, as threads nao pegam o BKL: quem o tem solta e o mundo entra. Antes ele
+ * disputava de igual para igual com as threads das 7 APs (WINE) e perdia:
+ * 44% das amostras da CPU0 em bkl_take, mouse e teclado falhando
+ * (30/11/2026). */
+static volatile int world_bkl_want;
+
 static void bkl_take(struct task* t, int depth) {
   if (depth <= 0) return;
   int waiting = 0;
@@ -627,14 +634,17 @@ static void bkl_take(struct task* t, int depth) {
   }
   for (;;) {
     uint64_t fl = irq_save();
-    if (!bkl_lock && !__atomic_exchange_n(&bkl_lock, 1, __ATOMIC_ACQUIRE)) {
+    if (!bkl_lock && (t->kind == K_WORLD || !world_bkl_want) &&
+        !__atomic_exchange_n(&bkl_lock, 1, __ATOMIC_ACQUIRE)) {
       bkl_owner = t;
       t->bkl_depth = depth;
+      if (t->kind == K_WORLD) world_bkl_want = 0;
       if (t->kind == K_THREAD) mod_thread_enter(&t->msave, t->pid, t->drive);
       if (waiting) __atomic_sub_fetch(&bkl_waiters, 1, __ATOMIC_RELAXED);
       irq_restore(fl);
       return;
     }
+    if (t->kind == K_WORLD) world_bkl_want = 1;
     irq_restore(fl);
     if (!waiting && t->kind == K_THREAD) {
       waiting = 1;
@@ -824,6 +834,7 @@ void kt_bkl_steal(void) {
   __atomic_store_n(&bkl_lock, 1, __ATOMIC_SEQ_CST);
   bkl_owner = t;
   t->bkl_depth = 1;
+  world_bkl_want = 0;
 }
 
 int kt_bkl_try_world(void) {
@@ -1106,17 +1117,28 @@ int kt_hang_text(char* out, int max) {
 }
 
 /* ---------- acordar / balancear ---------- */
+/* A CPU0 so por ultimo: ela "parada" e o mundo emprestando 1 ms
+ * (kt_world_idle). Antes ela ganhava o empate (menor indice), enchia de
+ * threads do WINE com o BKL, e o laco do WIN (que le mouse e teclado)
+ * esperava: CPU0 a 96% e as APs a 20% (30/11/2026). */
 static struct cpu* find_idle(uint32_t mask, const struct cpu* not_this) {
   struct cpu* best = 0;
   int i;
-  for (i = 0; i < KT_CPU_MAX; i++) {
-    struct cpu* d = &cpus[i];
-    if (!d->online || d == not_this || !((mask >> i) & 1u) || parked(d)) continue;
+  for (i = 1; i <= KT_CPU_MAX; i++) {
+    int k = i % KT_CPU_MAX;
+    struct cpu* d = &cpus[k];
+    if (!d->online || d == not_this || !((mask >> k) & 1u) || parked(d)) continue;
     if (d->curr != d->idle || d->nr != 0) continue;
+    if (k == 0 && best) break;
     /* a preferida (gerente de processos) primeiro; empate: a de menor indice */
-    if (!best || ks.cpu_pref[i] > ks.cpu_pref[best->index]) best = d;
+    if (!best || ks.cpu_pref[k] > ks.cpu_pref[best->index]) best = d;
   }
   return best;
+}
+
+/* A thread pode rodar fora da CPU0? */
+static inline int off_cpu0(uint32_t mask) {
+  return (mask & online_mask & ~1u) != 0;
 }
 
 static void kt_wake(struct task* t) {
@@ -1136,8 +1158,11 @@ static void kt_wake(struct task* t) {
     return;
   }
   if (t->kind == K_THREAD && !t->rt && (parked(c) || c->curr != c->idle || c->nr > 0 || !((t->mask >> c->index) & 1u) ||
-                                        ks.cpu_pref[c->index] < 0)) {
+                                        ks.cpu_pref[c->index] < 0 || (c->index == 0 && off_cpu0(t->mask)))) {
     struct cpu* d = find_idle(t->mask, c);
+    /* dormiu na CPU0 e nenhuma AP esta parada: a menos carregada (pick_cpu
+     * conta o mundo como carga da CPU0) */
+    if (!d && c->index == 0 && off_cpu0(t->mask)) d = pick_cpu(t->mask);
     /* CPU evitada e parada: so sai dela para outra que nao seja evitada */
     if (d && ks.cpu_pref[c->index] < 0 && ks.cpu_pref[d->index] < 0 && !parked(c) && c->curr == c->idle &&
         c->nr == 0 && ((t->mask >> c->index) & 1u))
@@ -1185,7 +1210,9 @@ static int move_one(struct cpu* src, struct cpu* dst) {
 static int kt_pull(struct cpu* c) {
   struct cpu* busiest = 0;
   int bl = 1, i;
-  if (n_online < 2 || parked(c)) return 0;
+  /* A CPU0 nao puxa: ociosa ali e o mundo emprestando 1 ms, e a thread
+   * puxada ficava com a CPU (e o BKL) quando o WIN queria voltar. */
+  if (n_online < 2 || parked(c) || c->index == 0) return 0;
   for (i = 0; i < KT_CPU_MAX; i++) {
     struct cpu* d = &cpus[i];
     int l;
@@ -1527,6 +1554,9 @@ static struct cpu* pick_cpu(uint32_t mask) {
     int l;
     if (!d->online || !((mask >> k) & 1u) || parked(d)) continue;
     l = load_of(d) * 2 - ks.cpu_pref[k];   /* no empate, a preferida; a evitada por ultimo */
+    /* o mundo (WIN, teclado, mouse) conta como uma thread a mais na CPU0,
+     * mesmo emprestando a CPU (load_of ve so a tarefa ociosa) */
+    if (k == 0 && d->curr == d->idle) l += 2;
     if (l < bl) {
       best = d;
       bl = l;
@@ -2171,6 +2201,7 @@ void kt_tick_pit(void) {
   struct cpu* c;
   if (!kt_up) return;
   if (bkl_owner == &world) st_world_bkl_ms++;
+  serial_drain();
   c = this_cpu();
   if (c->curr == c->idle) c->idle_ms++;
   else c->busy_ms++;
