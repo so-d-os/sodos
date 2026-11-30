@@ -4,6 +4,7 @@
  *   git pull --rebase [--autostash]   refaz os commits daqui por cima do servidor
  *   git status [pasta]     o que mudou (staged, nao staged, nao rastreado)
  *   git add -u | -A | arquivo...   prepara o proximo commit
+ *   git mv [-f] [-n] [--cached] origem destino   renomeia (no disco e no git)
  *   git commit [-a] -m mensagem    grava o commit (objetos soltos em .git\objects)
  *   git push               manda os commits locais (sem login, chama o git login)
  *   git login | logout     entra no GitHub pelo navegador (codigo) | apaga o token
@@ -67,6 +68,17 @@
  *           (verde no stage, vermelho fora e nao rastreado) quando a saida
  *           vai para a tela (k_con_color do kernel; color.status/color.ui,
  *           --color, --no-color); nao rastreado sai com /.
+ *   1.0.18  Maiusculas e minusculas dos nomes. (1) git add de arquivo novo
+ *           leva o nome como o FAT guardou (k_dir_entry): antes um nome 8.3
+ *           todo maiusculo ia para o git em minusculas (src13/kernel/BUILD
+ *           virou src13/kernel/build e o mkversion.sh do Linux nao achava;
+ *           develop/kbuild/BUILDNUM.C virou buildnum.c). A regra antiga volta
+ *           com git config sodos.lower83 true. (2) git add de um rastreado
+ *           cujo nome no git difere do disco so na caixa avisa e mostra o
+ *           git mv que acerta. (3) git mv [-f] [-n] [--cached] origem
+ *           destino: renomeia no disco e no git; so a caixa passa por um nome
+ *           temporario (o FAT acha BUILD e build iguais); --cached muda so o
+ *           nome no git. (4) git status mostra "renomeado: a -> b".
  *
  * Repositorio no formato padrao, em .git:
  *   HEAD, config, refs\heads\<ramo>, refs\remotes\origin\<ramo>, logs\HEAD
@@ -87,7 +99,7 @@
  * O que e so do git do SODOS (estado, lista de nomes, o que vai no
  * commit) fica em .git\sodos. Repositorios antigos (_GIT) sao migrados
  * sozinhos no primeiro comando. */
-#define GIT_SODOS_VER "1.0.17"
+#define GIT_SODOS_VER "1.0.18"
 #define GITDIR ".git\\sodos"
 #define OLDDIR "_GIT"
 #define PATHMAX 260
@@ -1979,8 +1991,14 @@ static int rel_path(const char* root, const char* arg, char* rel) {
 }
 
 /* Nome longo de um arquivo novo: as pastas que ja existem no repositorio
- * ganham o nome longo delas; o resto fica como foi digitado (lower = minusculas). */
-static void long_for(struct list* idx, const char* rel, int lower, char* out) {
+ * ganham o nome longo delas; o resto fica com o nome do disco, com as
+ * maiusculas e minusculas que o FAT guardou (k_dir_entry). Antes um nome
+ * 8.3 todo maiusculo (BUILD, BUILDNUM.C) ia para o git em minusculas, como
+ * se fosse do FAT antigo: o src13/kernel/BUILD do SODOS virou
+ * src13/kernel/build, e no Linux o mkversion.sh nao o achava. A regra
+ * antiga volta com git config sodos.lower83 true. root 0 = sem disco (o
+ * nome fica como veio em rel). */
+static void long_for(const char* root, struct list* idx, const char* rel, int lower, char* out) {
   char comp[16][PATHMAX];
   int nc = 0, d, i, k;
   const char* p = rel;
@@ -2018,23 +2036,37 @@ static void long_for(struct list* idx, const char* rel, int lower, char* out) {
     }
     if (i < idx->n) break;
   }
-  for (i = d > 0 ? d : 0; i < nc; i++) {
-    char* q;
-    if (out[0]) strcat(out, "/");
-    q = out + strlen(out);
-    strcat(out, comp[i]);
-    /* NOVO.TXT (8.3 todo maiusculo, como o FAT antigo guardava) vira
-     * novo.txt; nome longo ou com minusculas fica como esta no disco */
-    {
-      const char* c;
-      int has_low = 0;
-      for (c = comp[i]; *c; c++)
-        if (*c >= 'a' && *c <= 'z') has_low = 1;
-      if (!has_low && is83(comp[i]))
-        for (; *q; q++) *q = (char)lowc((unsigned char)*q);
+  {
+    char v[16];
+    int lower83 = root && cfg_get(root, "sodos.lower83", v, sizeof(v)) && (ci_cmp(v, "true") == 0 || strcmp(v, "1") == 0);
+    char disk[PATHMAX * 2];
+    if (root) strcpy(disk, root);
+    for (i = 0; i < nc; i++) {
+      char* q;
+      const char* name = comp[i];
+      struct k_direntl de;
+      if (root) {
+        strcat(disk, "\\");
+        strcat(disk, comp[i]);
+        /* o nome como o FAT guardou (comp vem como foi digitado) */
+        if (k_dir_entry(disk, &de) == 0 && ci_cmp(de.name, comp[i]) == 0) name = de.name;
+      }
+      if (i < d) continue;   /* pasta que ja esta no repositorio: o nome dela */
+      if (out[0]) strcat(out, "/");
+      q = out + strlen(out);
+      strcat(out, name);
+      if (lower83) {
+        /* regra antiga: NOVO.TXT (8.3 todo maiusculo) vira novo.txt */
+        const char* c;
+        int has_low = 0;
+        for (c = name; *c; c++)
+          if (*c >= 'a' && *c <= 'z') has_low = 1;
+        if (!has_low && is83(name))
+          for (; *q; q++) *q = (char)lowc((unsigned char)*q);
+      }
     }
-    (void)lower;
   }
+  (void)lower;
 }
 
 /* ---------- add ---------- */
@@ -2119,7 +2151,7 @@ static int add_new(struct addst* a, const char* rel, int lower) {
     return -1;
   }
   free(b);
-  long_for(a->idx, rel, lower, lng);
+  long_for(a->root, a->idx, rel, lower, lng);
   e = list_find(a->idx, lng);
   if (!e) {
     e = list_push(a->idx);
@@ -2487,7 +2519,16 @@ static int cmd_add(int argc, char** argv) {
     }
     e = list_find_dos(&idx, rel);
     if (e) {
+      char disk[PATHMAX * 2];
       if (add_tracked(&a, e) != 0) goto fail;
+      /* o FAT nao diferencia maiusculas: BUILD no disco e build no git sao o
+       * mesmo arquivo aqui, mas nao num clone no Linux. O add nao troca o
+       * nome sozinho (como o git com core.ignorecase); avisa e diz como. */
+      long_for(root, &idx, rel, 0, disk);
+      if (strcmp(disk, e->lng) != 0 && ci_cmp(disk, e->lng) == 0)
+        printf("aviso: no git o nome e %s, no disco e %s (o FAT nao diferencia maiusculas).\n"
+               "       Para o git ficar com o nome do disco: git mv --cached %s %s\n",
+               e->lng, disk, e->lng, disk);
     } else if (k_fsize(path) >= 0) {
       if (add_new(&a, rel, 0) != 0) goto fail;
     } else {
@@ -2504,6 +2545,130 @@ static int cmd_add(int argc, char** argv) {
 fail:
   printf("erro: %s\n", err);
   return 1;
+}
+
+/* ---------- mv ----------
+ * git mv [-f] [-n] [--cached] origem destino
+ *   renomeia no disco e no git (o proximo commit leva o nome novo).
+ *   So maiusculas/minusculas (build -> BUILD): no FAT os dois sao o mesmo
+ *   nome, entao o disco passa por um nome temporario.
+ *   --cached: so o nome no git; o arquivo no disco fica como esta (serve
+ *   para acertar a caixa de um nome que entrou errado no git).
+ *   destino pasta existente: vai para dentro dela com o mesmo nome.
+ * O nome no git sai como foi digitado no destino (as pastas que ja estao no
+ * repositorio ficam com o nome delas). */
+static int cmd_mv(int argc, char** argv) {
+  char root[PATHMAX], rs[PATHMAX * 2], rd[PATHMAX * 2], fs[PATHMAX * 2], fd[PATHMAX * 2];
+  char tmp[PATHMAX * 2 + 16], lng[PATHMAX * 2], gs[PATHMAX * 2];
+  struct list idx;
+  struct nent* e;
+  struct nent* o;
+  const char* src = 0;
+  const char* dst = 0;
+  int i, k, cached = 0, force = 0, dry = 0, same, r;
+  for (i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--cached") == 0) cached = 1;
+    else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--force") == 0) force = 1;
+    else if (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--dry-run") == 0) dry = 1;
+    else if (argv[i][0] == '-' && argv[i][1]) {
+      printf("git mv: opcao desconhecida %s\n", argv[i]);
+      return 129;
+    } else if (!src) src = argv[i];
+    else if (!dst) dst = argv[i];
+    else {
+      printf("git mv: um arquivo por vez (origem destino)\n");
+      return 129;
+    }
+  }
+  if (!src || !dst) {
+    printf("uso: git mv [-f] [-n] [--cached] origem destino\n");
+    return 129;
+  }
+  if (find_root(0, root) != 0) {
+    printf("fatal: %s\n", err);
+    return 128;
+  }
+  index_load(root, &idx);
+  if (rel_path(root, src, rs) != 0 || rel_path(root, dst, rd) != 0) {
+    printf("fatal: %s\n", err);
+    return 128;
+  }
+  path_join(fs, root, rs);
+  path_join(fd, root, rd);
+  if (!cached && is_dir(fs)) {
+    printf("fatal: git mv de pasta ainda nao (um arquivo por vez)\n");
+    return 128;
+  }
+  /* destino e uma pasta que existe (e nao e a propria origem): para dentro */
+  if (ci_cmp(rs, rd) != 0 && is_dir(fd)) {
+    const char* b = strrchr(rs, '\\');
+    b = b ? b + 1 : rs;
+    if (rd[0]) strcat(rd, "\\");
+    strcat(rd, b);
+    path_join(fd, root, rd);
+  }
+  /* origem: pelo caminho no disco, ou pelo nome no git (com /) */
+  e = list_find_dos(&idx, rs);
+  if (!e) {
+    for (k = 0; src[k] && k < (int)sizeof(gs) - 1; k++) gs[k] = src[k] == '\\' ? '/' : src[k];
+    gs[k] = 0;
+    e = list_find(&idx, gs);
+  }
+  if (!e) {
+    printf("fatal: %s nao esta no git (git add antes)\n", src);
+    return 128;
+  }
+  same = ci_cmp(rs, rd) == 0;
+  long_for(0, &idx, rd, 0, lng); /* como foi digitado: e o nome que se quer */
+  if (strcmp(lng, e->lng) == 0) {
+    printf("nada a mudar: no git ja e %s\n", lng);
+    return 0;
+  }
+  o = list_find(&idx, lng);
+  if (!o && !same) o = list_find_dos(&idx, rd);
+  if (o && o != e && !force) {
+    printf("fatal: o destino ja esta no git: %s (git mv -f para trocar)\n", o->lng);
+    return 128;
+  }
+  if (!cached && !same && k_fsize(fd) >= 0 && !force) {
+    printf("fatal: o destino ja existe no disco: %s (git mv -f para trocar)\n", fd);
+    return 128;
+  }
+  if (dry) {
+    printf("renomearia: %s -> %s%s\n", e->lng, lng, cached ? " (so no git)" : "");
+    return 0;
+  }
+  if (!cached) {
+    if (same) {
+      /* so a caixa: o FAT acha que BUILD e build sao o mesmo nome */
+      sprintf(tmp, "%s.~gitmv", fs);
+      r = k_frename(fs, tmp);
+      if (r == 0) {
+        r = k_frename(tmp, fd);
+        if (r != 0) k_frename(tmp, fs); /* volta como estava */
+      }
+    } else {
+      make_parents(root, fd);
+      if (force && k_fsize(fd) >= 0) k_fdelete(fd);
+      r = k_frename(fs, fd);
+    }
+    if (r != 0) {
+      printf("fatal: nao consegui renomear %s para %s no disco (k_frename %d)\n", fs, fd, r);
+      return 128;
+    }
+  }
+  if (o && o != e) o->gone = 1;
+  printf("renomeado: %s -> %s%s\n", e->lng, lng, cached ? " (so no git; o disco nao mudou)" : "");
+  e->lng = xstrdup(lng);
+  if (!cached) {
+    e->dos = xstrdup(rd);
+    for (k = 0; e->dos[k]; k++) e->dos[k] = (char)up((unsigned char)e->dos[k]);
+  }
+  if (list_save(root, "INDEX.TXT", &idx) != 0) {
+    printf("nao gravou o INDEX.TXT\n");
+    return 1;
+  }
+  return 0;
 }
 
 /* ---------- restore e reset ---------- */
@@ -2768,11 +2933,24 @@ static int cmd_status(int argc, char** argv) {
         continue;
       }
       if (!staged++) printf("Para o commit (staged):\n");
+      if (!h) {
+        /* novo com o conteudo de um que saiu: renomeado (git mv) */
+        int k;
+        for (k = 0; k < head.n; k++) {
+          struct nent* x = &head.e[k];
+          if (!x->seen && memcmp(x->sha, e->sha, 20) == 0 && !list_find(&idx, x->lng)) {
+            x->seen = 1;
+            printf("  %srenomeado:  %s -> %s%s\n", c_add, x->lng, e->lng, c_end);
+            break;
+          }
+        }
+        if (k < head.n) continue;
+      }
       printf("  %s%s %s%s\n", c_add, h ? "modificado:" : "novo:      ", e->lng, c_end);
     }
   }
   for (i = 0; i < head.n; i++)
-    if (!list_find(&idx, head.e[i].lng)) {
+    if (!head.e[i].seen && !list_find(&idx, head.e[i].lng)) {
       if (g_porc) {
         staged++;
         porc_line('D', g_porc == 2 ? '.' : ' ', 0, &head.e[i]);
@@ -5469,6 +5647,7 @@ static void usage(void) {
   printf("  git add -u              poe no commit os rastreados mudados/apagados\n");
   printf("  git add -A              idem, mais os arquivos novos\n");
   printf("  git add arquivo|pasta   poe esse no commit\n");
+  printf("  git mv [--cached] a b   renomeia (so a caixa: build -> BUILD); --cached so no git\n");
   printf("  git diff [--cached] [arquivo]\n");
   printf("  git commit [-a] -m mensagem [-m paragrafo]   ou   -F arquivo (varias linhas)\n");
   printf("  git push                manda os commits (o primeiro pede o login)\n");
@@ -5621,6 +5800,7 @@ static int git_main(int argc, char** argv) {
   if (strcmp(argv[1], "status") == 0) return cmd_status(argc, argv);
   if (strcmp(argv[1], "log") == 0) return cmd_log(argc, argv);
   if (strcmp(argv[1], "add") == 0) return cmd_add(argc, argv);
+  if (strcmp(argv[1], "mv") == 0) return cmd_mv(argc, argv);
   if (strcmp(argv[1], "restore") == 0) return cmd_restore(argc, argv);
   if (strcmp(argv[1], "reset") == 0) return cmd_reset(argc, argv);
   if (strcmp(argv[1], "commit") == 0) return cmd_commit(argc, argv);
