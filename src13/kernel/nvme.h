@@ -4,8 +4,9 @@
  * GPT do namespace 1 e procura uma particao "Microsoft basic data" cujo
  * setor de boot seja FAT com o rotulo SODOSHD. So essa particao aparece:
  * o disco DISK_NVME comeca no setor 0 dela e termina no fim dela, entao o
- * SODOS nao consegue ler nem gravar as outras particoes do SSD (o Linux,
- * o /home, a ESP...). */
+ * D: nao alcanca as outras particoes do SSD (o Linux, o /home, a ESP...).
+ * Os outros SSDs NVMe do PC so sao lidos (nvme_disk_*), e so se grava neles
+ * por uma janela numa particao do Linux (nvme_part_*, o -b do WSL.EXE). */
 #pragma once
 #include <stdint.h>
 
@@ -48,6 +49,28 @@ int nvme_disk_count(void);
 int nvme_disk_read(int disk, uint64_t lba, uint32_t count, void* buf);
 /* 0 ok; -1 disco que nao existe; -2 existe mas nao ligou. */
 int nvme_disk_info(int disk, nvme_disk_info_t* out);
+
+/* Janela numa particao de um SSD que nao e o do D: (disco >= 1), para a VM
+ * do WSL usar como disco. A particao (1..) vem da GPT do SSD; rw so em
+ * particao do Linux (dados ou swap). Cada abertura tem a sua janela, com o
+ * pid do dono; a mesma particao so abre mais de uma vez se nenhuma grava.
+ * Devolve o numero da janela (>= 0) ou <0: -1 disco invalido ou o do D:,
+ * -2 sem a particao, -3 rw em particao que nao e do Linux, -4 sem janela
+ * livre, -5 particao ja aberta por outro e um dos dois grava. Os acessos
+ * sao relativos a particao e recusados (-1) se passam do fim dela; gravar
+ * numa janela ro da -4; numero que nao e de janela aberta, -2. As gravacoes
+ * so vao para a midia com certeza depois do nvme_part_flush. */
+typedef struct {
+  uint64_t lba;                /* inicio da particao no SSD */
+  uint64_t secs;               /* tamanho em setores de 512 bytes */
+} nvme_part_info_t;
+int nvme_part_open(int disk, int part, int rw, uint32_t pid, nvme_part_info_t* out);
+int nvme_part_io(int h, int write, uint64_t lba, uint32_t count, void* buf);
+int nvme_part_flush(int h);
+/* Fecha h se for de pid (0 = qualquer). Faz o flush antes. */
+void nvme_part_close(int h, uint32_t pid);
+/* Fecha as janelas do programa pid, que saiu (kexp_release_pid). */
+void nvme_part_release_pid(uint32_t pid);
 
 /* Temperatura do SSD em graus C (log SMART); -1000 sem leitura. Com o BKL. */
 int nvme_temp_c(void);

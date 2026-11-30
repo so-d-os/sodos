@@ -230,6 +230,81 @@ SSD NVMe (cru, só leitura: k_nvme_raw_read)
 | `-v` | | mostra portas/MMIO sem dispositivo e o total de saídas |
 | `-n` | | sem rede (sem a placa virtio-net) |
 | `-D PASTA` | `SET WSLDIR` ou `D:\WSL` | pasta da imagem própria só nesta VM |
+| `-b SSD:PART[r]` | | partição de outro SSD como `/dev/vdb`, gravando direto (veja abaixo); `r` no fim = só leitura |
+
+### Disco de verdade para a VM (`-b`)
+
+> **Experimental.** A leitura está testada; a gravação passou nos primeiros
+> testes, mas ainda não está validada para uso pesado. O documento completo,
+> com o caminho inteiro, os riscos e os testes que faltam, é o
+> [`docs/DISCOS.md`](../docs/DISCOS.md).
+
+A camada de escrita fica em RAM (512 MB por padrão) e o `/d` é FAT pelo 9p:
+nenhum dos dois serve para um build grande. Com `-b SSD:PARTICAO` uma
+partição do Linux de **outro** SSD NVMe vira o `/dev/vdb` da VM, e o que o
+Linux grava vai direto para o SSD, sem camada.
+
+**Listar.** Os números saem do `GPTLS` (`develop/DISCO`): o SSD 0 é o do
+`D:` e nunca pode ser ligado; 1, 2... são os outros NVMe, na ordem do PCI. O
+número da partição é o da GPT, entre colchetes na saída do `GPTLS`, que
+também mostra o tipo, o rótulo, o espaço livre e onde o ext4 foi montado por
+último. Discos SATA ainda não têm driver (aparecem só no `PCILS`).
+
+**Ligar.**
+
+```
+WSL run -b 1:4r          so leitura (o virtio-blk avisa o Linux: ro)
+WSL run -b 1:4           leitura e gravacao
+SET WSLOPT=-b 1:4        o mesmo no servico (antes do SET WSL=1)
+command WSL restart      religa o servico para valer o WSLOPT (ou um WSL.EXE novo)
+```
+
+O `WSL.EXE` procura os `k_nvme_part_*` com `k_dl_sym` (kernel build 286 em
+diante; sem eles só o `-b` falha) e abre uma **janela** no kernel. O kernel
+lê a GPT do próprio SSD, só aceita gravar em partição do tipo Linux (dados
+ou swap), recusa o que passa do fim dela e nunca abre o SSD do `D:`. A VM
+ganha um segundo virtio-blk (PCI 00:04, IRQ 9): leituras e gravações viram
+`k_nvme_part_read`/`_write`, o FLUSH do ext4 vira flush no SSD, e com `r` o
+dispositivo anuncia `VIRTIO_BLK_F_RO`. O driver NVMe tem uma trava própria
+(`nv_lk`): o `D:` e o SSD de fora nunca usam a fila um do outro.
+
+`WSL restart` roda no SODOS (por isso o `command`: o bash do Claude Code é a
+própria VM e cai junto): faz `SET WSL=0`, espera o serviço parar, faz
+`SET WSL=1` e espera o agente ficar pronto, tentando de novo se a tela velha
+ainda não tinha terminado. No serviço, um `-b` que falha não derruba a VM:
+ela sobe sem o `/dev/vdb`. O `SET WSLOPT` vale até o próximo boot; para
+ficar, vai no `AUTOEXEC.BAT` antes do `SET WSL=1`.
+
+**Montar** (na VM; some quando ela desliga, monte de novo a cada boot):
+
+```
+mkdir -p /mnt/linux && mount -t ext4 /dev/vdb /mnt/linux   # rw
+mount -t ext4 -o ro,noload /dev/vdb /mnt/linux             # so olhar, sem journal
+umount /mnt/linux                                          # antes de desligar a VM
+```
+
+**Riscos, em resumo** (detalhes no `docs/DISCOS.md`):
+
+- É a partição de verdade: neste PC, o `/` do Linux Mint. A VM roda como
+  root; trabalhe numa pasta própria (`/sodos-build`). Um `mkfs`/`fdisk`/`dd`
+  no `/dev/vdb` apaga o Mint.
+- `SET WSL=0`, `WSL restart`, `Ctrl+]`, `-t` e um travamento param a VM
+  **sem desmontar**: é como tirar da tomada. Desmonte antes.
+- **Uma VM por partição gravável.** Desde o build 287 cada VM tem a sua
+  janela, com dono: o kernel recusa abrir uma partição que outra VM já tem
+  quando uma das duas grava ("particao ja aberta por outra VM"), e fecha a
+  janela de uma VM que morreu sem fechar. Várias VMs só de leitura podem
+  dividir a partição.
+- Nunca ligue rw a partição de um Linux hibernado (swap com `S1SUSPEND`)
+  nem um ext4 montado em outro lugar.
+- Ainda não foram testados: volume grande, gravação no `D:` ao mesmo tempo,
+  quedas no meio da gravação, a ordem do FLUSH, `TROCA` com a VM montada e o
+  Mint bootando depois. Até lá, só dados que dá para refazer.
+
+Testado em 30/11/2026 com o `/` de um Linux Mint (SPCC 1 TB, partição 4):
+leitura com `-b 1:4r`, 64 MB gravados em `/sodos-build`, sha256 conferido
+numa VM nova e `e2fsck -fn` sem erros. Os scripts ficam em `D:\TEMP\TESTEB`
+(`TESTEBW` grava, `TESTEBV` confere numa VM nova).
 
 O serviço (`SET WSL=1`) sobe com a linha fixa `WSL.EXE run --service`; para
 dar opções a ele, `SET WSLOPT=-m 2048 -w 1024` antes do `SET WSL=1` (vão

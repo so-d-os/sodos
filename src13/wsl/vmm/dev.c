@@ -40,7 +40,8 @@ struct vq {
 #define VD_BLK 0
 #define VD_NET 1
 #define VD_9P 2  /* as unidades do SODOS (p9.c), tag "sodos" */
-#define NVDEV 3
+#define VD_BLK2 3 /* -b: particao de outro SSD, /dev/vdb (PCI 00:04, IRQ 9) */
+#define NVDEV 4
 
 /* Um dispositivo virtio-pci moderno: config PCI, BAR0 de 16 KB (common em
  * 0x0000, isr em 0x1000, config do dispositivo em 0x2000, notify em 0x3000) */
@@ -505,6 +506,62 @@ static int blk_write(struct vm* vm, uint64_t off, const uint8_t* buf, uint32_t l
   return 0;
 }
 
+/* ---- segundo disco (-b): particao de outro SSD, pelo kernel ----
+ * Sem camada em RAM: o que o Linux grava vai para o SSD. O kernel so aceita
+ * gravar em particao do Linux de um SSD que nao e o do D: e recusa o que
+ * passa do fim dela (nvme_part_*). Os k_nvme_part_* sao procurados com
+ * k_dl_sym: num kernel sem eles o WSL.EXE ainda carrega e so o -b falha. */
+typedef struct {
+  uint64_t lba, secs;
+} part_info;
+static int (*p_open)(int, int, int, part_info*);
+static int (*p_read)(int, uint32_t, uint32_t, uint32_t, void*);
+static int (*p_write)(int, uint32_t, uint32_t, uint32_t, const void*);
+static int (*p_flush)(int);
+static void (*p_close)(int);
+
+int dev_blk2_open(struct vm* vm, int disk, int part, int ro) {
+  part_info in;
+  int h;
+  vm->blk2_h = -1;
+  p_open = (int (*)(int, int, int, part_info*))k_dl_sym(0, "k_nvme_part_open", 0);
+  p_read = (int (*)(int, uint32_t, uint32_t, uint32_t, void*))k_dl_sym(0, "k_nvme_part_read", 0);
+  p_write = (int (*)(int, uint32_t, uint32_t, uint32_t, const void*))k_dl_sym(0, "k_nvme_part_write", 0);
+  p_flush = (int (*)(int))k_dl_sym(0, "k_nvme_part_flush", 0);
+  p_close = (void (*)(int))k_dl_sym(0, "k_nvme_part_close", 0);
+  if (!p_open || !p_read || !p_write || !p_flush || !p_close) {
+    printf("WSL: -b precisa do kernel com k_nvme_part_* (build 286 em diante)\n");
+    return -1;
+  }
+  memset(&in, 0, sizeof in);
+  h = p_open(disk, part, ro ? 0 : 1, &in);
+  if (h < 0) {
+    static const char* why[] = {"", "SSD invalido (o do D: nao pode)", "particao nao existe na GPT",
+                                "so particao do Linux pode ser gravada (use r no fim)",
+                                "sem janela livre no kernel",
+                                "particao ja aberta por outra VM, e uma das duas grava"};
+    printf("WSL: -b %d:%d: %s\n", disk, part, h >= -5 ? why[-h] : "erro");
+    return -1;
+  }
+  vm->blk2_h = h;
+  vm->blk2_ro = ro;
+  vm->blk2_bytes = in.secs * 512u;
+  return 0;
+}
+
+void dev_blk2_close(struct vm* vm) {
+  if (vm->blk2_h >= 0 && p_close) p_close(vm->blk2_h);
+  vm->blk2_h = -1;
+}
+
+static int blk2_io(struct vm* vm, int write, uint64_t off, uint8_t* buf, uint32_t len) {
+  uint64_t lba = off >> 9;
+  if ((off & 511u) || (len & 511u) || vm->blk2_h < 0) return -1;
+  if (write)
+    return p_write(vm->blk2_h, (uint32_t)lba, (uint32_t)(lba >> 32), len >> 9, buf) ? -1 : 0;
+  return p_read(vm->blk2_h, (uint32_t)lba, (uint32_t)(lba >> 32), len >> 9, buf) ? -1 : 0;
+}
+
 /* ================= virtio ================= */
 
 #define VIRTQ_SIZE 256
@@ -616,6 +673,8 @@ static void vblk_process(struct vm* vm, struct vdev* v) {
     uint8_t st = 0;
     uint32_t type;
     uint64_t pos;
+    int two = v->kind == VD_BLK2;
+    uint64_t lim = two ? vm->blk2_bytes : vm->disk_bytes;
     if (n < 0) {
       n = 0;
       st = 1;
@@ -641,7 +700,9 @@ static void vblk_process(struct vm* vm, struct vdev* v) {
       case 0: /* IN */
         for (k = 0; k < n && !st; k++) {
           if (!sg[k].w || !sg[k].len) continue;
-          if (pos + sg[k].len > vm->disk_bytes || blk_read(vm, pos, sg[k].p, sg[k].len)) st = 1;
+          if (pos + sg[k].len > lim ||
+              (two ? blk2_io(vm, 0, pos, sg[k].p, sg[k].len) : blk_read(vm, pos, sg[k].p, sg[k].len)))
+            st = 1;
           pos += sg[k].len;
           written += sg[k].len;
         }
@@ -649,16 +710,21 @@ static void vblk_process(struct vm* vm, struct vdev* v) {
       case 1: /* OUT */
         for (k = 0; k < n && !st; k++) {
           if (sg[k].w || !sg[k].len) continue;
-          if (pos + sg[k].len > vm->disk_bytes || blk_write(vm, pos, sg[k].p, sg[k].len)) st = 1;
+          if (two && vm->blk2_ro) st = 1;
+          else if (pos + sg[k].len > lim ||
+                   (two ? blk2_io(vm, 1, pos, sg[k].p, sg[k].len) : blk_write(vm, pos, sg[k].p, sg[k].len)))
+            st = 1;
           pos += sg[k].len;
         }
         break;
-      case 4: /* FLUSH: a camada esta em RAM */
+      case 4: /* FLUSH: a camada esta em RAM; o -b vai ao SSD */
+        if (two && !vm->blk2_ro && p_flush(vm->blk2_h) != 0) st = 1;
         break;
       case 8: /* GET_ID */
         for (k = 0; k < n; k++)
           if (sg[k].w && sg[k].len) {
-            static const char id[20] = "SODOS-WSL-VHDX";
+            static const char id1[20] = "SODOS-WSL-VHDX", id2[20] = "SODOS-NVME-PART";
+            const char* id = two ? id2 : id1;
             uint32_t t = sg[k].len < 20 ? sg[k].len : 20;
             memcpy(sg[k].p, id, t);
             written += t;
@@ -818,8 +884,8 @@ static void common_write(struct vm* vm, struct vdev* v, uint32_t off, int size, 
 
 static void dev_cfg_image(struct vm* vm, struct vdev* v, uint8_t* c) {
   memset(c, 0, 64);
-  if (v->kind == VD_BLK) {
-    uint64_t cap = vm->disk_bytes / 512;
+  if (v->kind == VD_BLK || v->kind == VD_BLK2) {
+    uint64_t cap = (v->kind == VD_BLK2 ? vm->blk2_bytes : vm->disk_bytes) / 512;
     memcpy(c, &cap, 8);
   } else if (v->kind == VD_9P) {
     c[0] = 5; /* tag_len */
@@ -864,7 +930,7 @@ int dev_mmio(struct vm* vm, uint64_t gpa, int size, int write, uint64_t* val) {
       }
     } else {
       if (!write) *val = 0;
-      else if (v->kind == VD_BLK) vblk_process(vm, v);
+      else if (v->kind == VD_BLK || v->kind == VD_BLK2) vblk_process(vm, v);
       else if (v->kind == VD_9P) v9p_process(vm, v);
       else if ((*val & 0xFFFF) == 1) vnet_tx(vm, v);
       else vnet_rx(vm, v);
@@ -920,7 +986,7 @@ static void vdev_pci(struct vdev* v, uint16_t devid, uint8_t cls, uint8_t sub, u
   v->irq = irq;
 }
 
-static void pci_init(struct devs* d) {
+static void pci_init(struct vm* vm, struct devs* d) {
   uint8_t* h = d->cfg_host;
   struct vdev* b = &d->vd[VD_BLK];
   struct vdev* n = &d->vd[VD_NET];
@@ -946,6 +1012,14 @@ static void pci_init(struct devs* d) {
     f->feat[1] = 1u << 0; /* VERSION_1 */
     vdev_pci(f, 0x1049, 0x00, 0x02, 9, 0xE0008000u, 10);
   }
+  if (vm->blk2_h >= 0) {
+    struct vdev* b2 = &d->vd[VD_BLK2];
+    b2->kind = VD_BLK2;
+    b2->nq = 1;
+    b2->feat[0] = (1u << 9) | (vm->blk2_ro ? 1u << 5 : 0); /* FLUSH, RO */
+    b2->feat[1] = 1u << 0;                                 /* VERSION_1 */
+    vdev_pci(b2, 0x1042, 0x01, 0x80, 2, 0xE000C000u, 9);
+  }
 }
 
 static uint8_t* pci_dev(struct devs* d) {
@@ -956,6 +1030,7 @@ static uint8_t* pci_dev(struct devs* d) {
   case 1: return d->vd[VD_BLK].cfg;
   case 2: return d->vd[VD_NET].cfg;
   case 3: return d->p9_on ? d->vd[VD_9P].cfg : 0;
+  case 4: return d->vd[VD_BLK2].kind == VD_BLK2 ? d->vd[VD_BLK2].cfg : 0;
   }
   return 0;
 }
@@ -1126,8 +1201,9 @@ void dev_init(struct vm* vm) {
   d->pic[0].base = 0x08;
   d->pic[1].base = 0x70;
   d->u.thre = 1;
-  pci_init(d);
+  pci_init(vm, d);
   vdev_reset(vm, &d->vd[VD_BLK]);
+  if (vm->blk2_h >= 0) vdev_reset(vm, &d->vd[VD_BLK2]);
   vdev_reset(vm, &d->vd[VD_NET]);
   vdev_reset(vm, &d->vd[VD_9P]);
   d->p9_on = p9_init() == 0;

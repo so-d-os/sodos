@@ -6,6 +6,7 @@
  *
  *   WSL list | info | ls /x | cat /x | cp /x D:\DEST
  *   WSL run [-m MB] [-w MB] [-i INIT] [-k KERNEL] [-c "params"] [-t s] [-x "texto"] [-v] [-D PASTA]
+ *           [-b SSD:PARTICAO[r]]   (particao de outro SSD como /dev/vdb)
  *
  * Sem Windows no PC (notebook so com Linux): a imagem propria em D:\WSL
  * (SET WSLDIR muda a pasta, -D so numa VM) - DEBIAN.IMG ou DEBIAN.000,
@@ -667,6 +668,20 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
       i++;
     }
     else if (!strcmp(a, "-w") && v) cfg.cow_mb = (uint32_t)atoi(v), i++;
+    else if (!strcmp(a, "-b") && v) {
+      /* -b SSD:PARTICAO[r]: particao de outro SSD como /dev/vdb (GPTLS mostra
+       * os numeros); com r no fim, so leitura */
+      const char* c = strchr(v, ':');
+      size_t l = strlen(v);
+      cfg.blk2_disk = atoi(v);
+      cfg.blk2_part = c ? atoi(c + 1) : 0;
+      cfg.blk2_ro = l && (v[l - 1] == 'r' || v[l - 1] == 'R');
+      if (cfg.blk2_disk < 1 || cfg.blk2_part < 1) {
+        printf("WSL: -b SSD:PARTICAO[r], ex.: -b 1:4 ou -b 1:4r (veja GPTLS)\n");
+        return 1;
+      }
+      i++;
+    }
     else if (!strcmp(a, "-i") && v) init = v, i++;
     else if (!strcmp(a, "-k") && v) kpath = v, i++;
     else if (!strcmp(a, "-c") && v) extra = v, i++;
@@ -881,6 +896,43 @@ int main(int argc, char** argv) {
     int rc = c ? client_run(c, n, 0) : 255;
     free(c);
     return rc;
+  }
+  if (argc >= 2 && !strcmp(argv[1], "restart")) {
+    /* Desliga e religa o servico (para valer um WSLOPT ou um WSL.EXE novo).
+     * Roda no SODOS (command WSL restart), nao no bash: o bash e a VM. O
+     * SET WSL=1 so sobe o servico se o valor mudou e a tela antiga ja
+     * terminou, e ela termina um pouco depois do alive cair: espera, e se
+     * nao subir tenta de novo. */
+    struct wslbox* b = box_get(0);
+    static int nap;
+    uint32_t t0 = k_ms();
+    int tent;
+    k_setenv("WSL", "0");
+    printf("WSL: desligando o servico...\n");
+    while (b && b->alive) {
+      if (k_ms() - t0 > 60000u) {
+        printf("WSL: o servico nao parou em 60 s\n");
+        return 1;
+      }
+      k_futex_wait(&nap, 0, 100);
+    }
+    for (tent = 0; tent < 3; tent++) {
+      k_futex_wait(&nap, 0, 2000);
+      k_setenv("WSL", "0");
+      k_setenv("WSL", "1");
+      printf("WSL: religando (tentativa %d)...\n", tent + 1);
+      t0 = k_ms();
+      while (!(b = box_get(0)) || !b->alive || !b->ready) {
+        if (k_ms() - t0 > 60000u) break;
+        k_futex_wait(&nap, 0, 100);
+      }
+      if (b && b->alive && b->ready) {
+        printf("WSL: servico religado, agente pronto\n");
+        return 0;
+      }
+    }
+    printf("WSL: o servico nao voltou (veja a tela Ctrl+F10)\n");
+    return 1;
   }
   if (argc >= 2 && !strcmp(argv[1], "status")) {
     struct wslbox* b = box_get(0);

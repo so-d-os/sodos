@@ -1107,10 +1107,17 @@ int vmm_run(const vmm_config* cfg) {
   vm->regs.gpr[4] = G_STACK;
   vm->regs.gpr[6] = G_BOOTP; /* rsi = boot_params */
 
+  vm->blk2_h = -1;
+  if (cfg->blk2_disk > 0 && dev_blk2_open(vm, cfg->blk2_disk, cfg->blk2_part, cfg->blk2_ro) != 0) {
+    /* No servico o bash do Claude Code depende da VM: sobe sem o /dev/vdb */
+    if (!cfg->service) return 1;
+    printf("WSL: servico segue sem o /dev/vdb\n");
+  }
   dev_init(vm);
   if (vm->dev && cfg->net) dev_net_enable(vm);
   if (!vm->dev) {
     printf("WSL: sem memoria para os dispositivos\n");
+    dev_blk2_close(vm);
     return 1;
   }
 
@@ -1121,6 +1128,10 @@ int vmm_run(const vmm_config* cfg) {
   vm_log(vm, "WSL: VM com %u MB, disco %llu MB, CPU %d do SODOS; Ctrl+] encerra\n", cfg->ram_mb,
          (unsigned long long)(vm->disk_bytes >> 20), rc.cpu);
   vm_log(vm, "WSL: linha de comando: %s\n", cfg->cmdline);
+  if (vm->blk2_h >= 0)
+    vm_log(vm, "WSL: /dev/vdb = SSD %d particao %d, %llu MB, %s (grava direto no SSD)\n",
+           cfg->blk2_disk, cfg->blk2_part, (unsigned long long)(vm->blk2_bytes >> 20),
+           vm->blk2_ro ? "so leitura" : "LEITURA E GRAVACAO");
   if (cfg->box) {
     /* WSL=1: a caixa de comandos vai pela segunda serial (chan.c) */
     cfg->box->wake = &g_wake;
@@ -1132,10 +1143,12 @@ int vmm_run(const vmm_config* cfg) {
   tid = k_thread_create(vcpu_thread, &rc, 1u << 20, 1u << rc.cpu);
   if (tid <= 0) {
     printf("WSL: nao consegui criar a thread da VM\n");
+    dev_blk2_close(vm);
     return 1;
   }
   console_loop(vm, cfg);
   k_thread_join(tid, 0);
+  dev_blk2_close(vm); /* flush e fecha a janela no kernel */
   if (cfg->box) {
     /* quem esperava um comando recebe 255 */
     int i;

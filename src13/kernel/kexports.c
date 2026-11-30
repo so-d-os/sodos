@@ -779,6 +779,19 @@ static int k_nvme_disk_read(int disk, uint32_t lba_lo, uint32_t lba_hi, uint32_t
   return nvme_disk_read(disk, ((uint64_t)lba_hi << 32) | lba_lo, count, buf);
 }
 static int k_nvme_disk_info(int disk, nvme_disk_info_t* out) { return nvme_disk_info(disk, out); }
+/* Janela numa particao do Linux de outro SSD (nvme_part_*): o disco da VM
+ * do WSL (-b). LBA relativo a particao, em duas metades como acima. */
+static int k_nvme_part_open(int disk, int part, int rw, nvme_part_info_t* out) {
+  return nvme_part_open(disk, part, rw, mod_current_pid(), out);
+}
+static int k_nvme_part_read(int h, uint32_t lba_lo, uint32_t lba_hi, uint32_t count, void* buf) {
+  return nvme_part_io(h, 0, ((uint64_t)lba_hi << 32) | lba_lo, count, buf);
+}
+static int k_nvme_part_write(int h, uint32_t lba_lo, uint32_t lba_hi, uint32_t count, const void* buf) {
+  return nvme_part_io(h, 1, ((uint64_t)lba_hi << 32) | lba_lo, count, (void*)(uintptr_t)buf);
+}
+static int k_nvme_part_flush(int h) { return nvme_part_flush(h); }
+static void k_nvme_part_close(int h) { nvme_part_close(h, mod_current_pid()); }
 
 /* NAT da VM do WSL.EXE (net_tap_*): fecha sozinho quando o programa sai. */
 static uint32_t tap_pid;
@@ -1121,6 +1134,7 @@ void kexp_release_pid(uint32_t pid) {
     if (!vt_bg()) vga_font_reset();
     font_pid = 0;
   }
+  nvme_part_release_pid(pid); /* janelas do -b do WSL.EXE que saiu sem fechar */
   if (tap_pid == pid) {
     net_tap_close();
     tap_pid = 0;
@@ -1811,6 +1825,11 @@ static const struct kexp table[] = {
   EXP(k_nvme_disk_count),
   EXP(k_nvme_disk_read),
   EXP(k_nvme_disk_info),
+  EXP(k_nvme_part_open),
+  EXP(k_nvme_part_read),
+  EXP(k_nvme_part_write),
+  EXP(k_nvme_part_flush),
+  EXP(k_nvme_part_close),
   EXP(k_kbd_raw),
   EXP(k_svc_set),
   EXP(k_svc_get),

@@ -5,11 +5,14 @@
  * ATA). Os dados passam por um buffer de 64 KB alinhado a 4 KB, entao o
  * buffer de quem chama pode estar em qualquer endereco.
  *
- * Seguranca: o SSD tem o Linux nas outras particoes. Todo acesso passa por
- * nvme_io(), que soma o inicio da particao e recusa o que passa do fim dela. */
+ * Seguranca: o SSD tem o Linux nas outras particoes. Todo acesso do D: passa
+ * por nvme_io(), que soma o inicio da particao e recusa o que passa do fim
+ * dela; os outros SSDs so gravam por uma janela (nvme_part_io), presa a uma
+ * particao do Linux. Toda entrada publica pega a trava nv_lk (ver lk_on). */
 #include "nvme.h"
 #include "mm.h"
 #include "serial.h"
+#include "drives.h"   /* fs_panic */
 
 extern int pci_mmio_map(uint64_t phys, uint64_t len);
 
@@ -380,7 +383,32 @@ static int find_part(void) {
   return -1;
 }
 
-int nvme_init(void) {
+/* ---- trava do driver ----
+ * O cn (o SSD que o codigo de baixo usa) e um so para todos. Uma CPU com o
+ * cn num SSD de fora (WSL.EXE gravando no Linux) e outra gravando o D: ao
+ * mesmo tempo mandariam os dados do D: para o disco errado. Toda entrada
+ * publica pega esta trava com as interrupcoes desligadas e devolve o cn ao
+ * nv antes de soltar. Na tela azul (fs_panic) a CPU que caiu pode ser a dona
+ * da trava e as outras estao paradas: grava sem ela, com o cn no nv. */
+static volatile int nv_lk;
+
+static uint64_t lk_on(void) {
+  uint64_t f;
+  __asm__ volatile ("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+  if (!fs_panic)
+    while (__atomic_exchange_n(&nv_lk, 1, __ATOMIC_ACQUIRE))
+      while (nv_lk) __asm__ volatile ("pause");
+  cn = &nv;
+  return f;
+}
+
+static void lk_off(uint64_t f) {
+  cn = &nv;
+  if (!fs_panic) __atomic_store_n(&nv_lk, 0, __ATOMIC_RELEASE);
+  if (f & 0x200u) __asm__ volatile ("sti" ::: "memory");
+}
+
+static int init_u(void) {
   int bus, dev, fun;
   if (N.state == 1) return 0;
   if (N.state < 0) return N.state;
@@ -423,6 +451,13 @@ int nvme_init(void) {
   return -1;
 }
 
+int nvme_init(void) {
+  uint64_t f = lk_on();
+  int r = init_u();
+  lk_off(f);
+  return r;
+}
+
 /* ---- leitura crua do namespace 1 inteiro (so leitura, nunca grava) ----
  * Para o WSL.EXE ler o NTFS do Windows. Inicializa o driver se preciso. */
 static int raw_read_cn(uint64_t lba, uint32_t count, uint8_t* p) {
@@ -440,24 +475,32 @@ static int raw_read_cn(uint64_t lba, uint32_t count, uint8_t* p) {
 }
 
 int nvme_raw_read(uint64_t lba, uint32_t count, void* buf) {
-  if (!N.raw && N.state == 0) nvme_init();
-  return raw_read_cn(lba, count, (uint8_t*)buf);
+  uint64_t f = lk_on();
+  int r;
+  if (!N.raw && N.state == 0) init_u();
+  r = raw_read_cn(lba, count, (uint8_t*)buf);
+  lk_off(f);
+  return r;
 }
 
 uint64_t nvme_raw_sectors(void) {
-  if (!N.raw && N.state == 0) nvme_init();
-  return N.raw ? N.ns_secs : 0;
+  uint64_t f = lk_on();
+  uint64_t r;
+  if (!N.raw && N.state == 0) init_u();
+  r = N.raw ? N.ns_secs : 0;
+  lk_off(f);
+  return r;
 }
 
-/* ---- os outros SSDs (so leitura) ----
+/* ---- os outros SSDs ----
  * Liga cada controlador NVMe que nao e o do nv (comparando o BAR, porque o
  * nv nao guarda o barramento) com a mesma ctrl_up. O ctrl_up desliga e
  * religa o controlador: so serve para SSDs que o SODOS nao usa, e e o caso,
- * porque o D: fica no nv. */
+ * porque o D: fica no nv. Chamar com a trava. */
 static void procura_outros(void) {
   int bus, dev, fun;
   if (n_outros >= 0) return;
-  if (!nv.raw && nv.state == 0) nvme_init();
+  if (!nv.raw && nv.state == 0) init_u();
   n_outros = 0;
   if (!mm_ready()) return;
   for (bus = 0; bus < 256; bus++) {
@@ -480,7 +523,7 @@ static void procura_outros(void) {
         }
         o = &outros[n_outros];
         zero(o, sizeof *o);
-        log_hex("[nvme] outro SSD (so leitura), PCI ", (uint32_t)((bus << 8) | (dev << 3) | fun));
+        log_hex("[nvme] outro SSD, PCI ", (uint32_t)((bus << 8) | (dev << 3) | fun));
         cn = o;
         if (ctrl_up(bus, dev, fun) == 0) {
           N.raw = 1;
@@ -498,32 +541,43 @@ static void procura_outros(void) {
 }
 
 int nvme_disk_count(void) {
+  uint64_t f = lk_on();
+  int r;
   procura_outros();
-  return 1 + n_outros;
+  r = 1 + n_outros;
+  lk_off(f);
+  return r;
 }
 
 int nvme_disk_read(int disk, uint64_t lba, uint32_t count, void* buf) {
-  int r;
-  if (disk == 0) return nvme_raw_read(lba, count, buf);
+  uint64_t f = lk_on();
+  int r = -2;
   procura_outros();
-  if (disk < 1 || disk > n_outros) return -2;
-  cn = &outros[disk - 1];
-  r = raw_read_cn(lba, count, (uint8_t*)buf);
-  cn = &nv;
+  if (disk == 0) {
+    if (!N.raw && N.state == 0) init_u();
+    r = raw_read_cn(lba, count, (uint8_t*)buf);
+  } else if (disk >= 1 && disk <= n_outros) {
+    cn = &outros[disk - 1];
+    r = raw_read_cn(lba, count, (uint8_t*)buf);
+  }
+  lk_off(f);
   return r;
 }
 
 int nvme_disk_info(int disk, nvme_disk_info_t* out) {
+  uint64_t f;
   struct nv* d;
-  int i;
+  int i, r;
   if (!out) return -1;
+  f = lk_on();
   procura_outros();
   if (disk == 0) {
-    if (!nv.raw && nv.state == 0) nvme_init();
+    if (!nv.raw && nv.state == 0) init_u();
     d = &nv;
   } else if (disk >= 1 && disk <= n_outros) {
     d = &outros[disk - 1];
   } else {
+    lk_off(f);
     return -1;
   }
   out->sectors = d->raw ? d->ns_secs : 0;
@@ -532,7 +586,215 @@ int nvme_disk_info(int disk, nvme_disk_info_t* out) {
   out->pci = d->first_bdf & 0xFFFFu;
   for (i = 0; i < 40; i++) out->name[i] = d->name[i];
   out->name[40] = 0;
-  return d->raw ? 0 : -2;
+  r = d->raw ? 0 : -2;
+  lk_off(f);
+  return r;
+}
+
+/* ---- janelas: uma particao de um SSD de fora, para a VM do WSL ----
+ * A particao vem da GPT do proprio SSD (o programa so diz o numero). Gravar
+ * so em particao do Linux (dados ou swap), nunca no SSD do D: (disco 0), e
+ * cada acesso e relativo a particao e recusado se passa do fim dela. As
+ * gravacoes nao fazem flush sozinhas: o virtio-blk manda o FLUSH dele, que
+ * vira nvme_part_flush. */
+/* Cada programa que abre ganha a sua janela, com o pid dele: uma VM nunca
+ * usa nem fecha a de outra. A mesma particao so pode estar aberta por mais
+ * de um se ninguem grava nela (duas montagens rw do mesmo ext4 o
+ * corrompem). O numero devolvido e slot + NV_GEN * geracao: um numero velho
+ * de um slot que foi reaproveitado nao vale mais. Quem sai sem fechar tem as
+ * janelas fechadas por nvme_part_release_pid (kexp_release_pid). Nome novo
+ * (janelas2) porque o layout mudou: o TROCA da memoria nova a ela. */
+#define NV_JANELAS 4
+#define NV_GEN 16
+struct janela {
+  int on, disk, part, rw;
+  uint64_t lba, secs;
+  uint32_t pid;                /* dono (mod_current_pid de quem abriu) */
+  uint32_t gen;                /* muda a cada abertura do slot */
+};
+static struct janela janelas2[NV_JANELAS];
+static uint32_t janela_gen;
+
+/* Slot da janela h, ou -1 se h nao e uma janela aberta agora. */
+static int jslot(int h) {
+  int i;
+  if (h < 0) return -1;
+  i = h % NV_GEN;
+  if (i >= NV_JANELAS || !janelas2[i].on || (uint32_t)(h / NV_GEN) != janelas2[i].gen) return -1;
+  return i;
+}
+
+static int guid_eq(const uint8_t* a, const uint8_t* b) {
+  int i;
+  for (i = 0; i < 16; i++)
+    if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+/* Linux filesystem data 0FC63DAF-8483-4772-8E79-3D69D8477DE4 e
+ * Linux swap 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, na ordem do disco. */
+static const uint8_t g_linux[16] = {0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+                                    0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4};
+static const uint8_t g_swap[16] = {0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43,
+                                   0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F};
+
+/* Acha a entrada part (1..) da GPT do SSD em cn. 0 ok. */
+static int gpt_part(int part, uint64_t* first, uint64_t* last, uint8_t* tipo) {
+  uint8_t h[512], s[512];
+  uint64_t el;
+  uint32_t n, esz, i;
+  if (part < 1 || raw_read_cn(1, 1, h) != 0) return -1;
+  if (h[0] != 'E' || h[1] != 'F' || h[2] != 'I' || h[3] != ' ' || h[4] != 'P' || h[5] != 'A' ||
+      h[6] != 'R' || h[7] != 'T')
+    return -1;
+  el = *(uint64_t*)(h + 72);
+  n = *(uint32_t*)(h + 80);
+  esz = *(uint32_t*)(h + 84);
+  if (esz < 128 || esz > 512 || (512u % esz) || (uint32_t)part > n) return -1;
+  i = (uint32_t)part - 1u;
+  if (raw_read_cn(el + (i * esz) / 512u, 1, s) != 0) return -1;
+  copy(tipo, s + (i * esz) % 512u, 16u);
+  *first = *(uint64_t*)(s + (i * esz) % 512u + 32);
+  *last = *(uint64_t*)(s + (i * esz) % 512u + 40);
+  if (!*first || *last < *first || *last >= N.ns_secs) return -1;
+  return 0;
+}
+
+int nvme_part_open(int disk, int part, int rw, uint32_t pid, nvme_part_info_t* out) {
+  uint64_t f = lk_on(), first = 0, last = 0;
+  uint8_t tipo[16];
+  int h, livre = -1, r;
+  struct janela* j;
+  procura_outros();
+  if (disk < 1 || disk > n_outros) {
+    r = -1;                            /* o SSD do D: nunca */
+    goto fim;
+  }
+  cn = &outros[disk - 1];
+  if (gpt_part(part, &first, &last, tipo) != 0) {
+    r = -2;
+    goto fim;
+  }
+  if (rw && !guid_eq(tipo, g_linux) && !guid_eq(tipo, g_swap)) {
+    r = -3;                            /* NTFS, EFI...: so leitura */
+    goto fim;
+  }
+  for (h = 0; h < NV_JANELAS; h++) {
+    j = &janelas2[h];
+    if (!j->on) {
+      if (livre < 0) livre = h;
+      continue;
+    }
+    /* mesma particao aberta por outro: so se ninguem grava */
+    if (j->disk == disk && j->part == part && (rw || j->rw)) {
+      log_hex("[nvme] janela recusada: particao em uso com gravacao, pid ", j->pid);
+      r = -5;
+      goto fim;
+    }
+  }
+  if (livre < 0) {
+    r = -4;
+    goto fim;
+  }
+  j = &janelas2[livre];
+  janela_gen = janela_gen % 0x7FFFFFu + 1u;
+  j->on = 1;
+  j->disk = disk;
+  j->part = part;
+  j->rw = rw ? 1 : 0;
+  j->lba = first;
+  j->secs = last - first + 1u;
+  j->pid = pid;
+  j->gen = janela_gen;
+  if (out) {
+    out->lba = first;
+    out->secs = last - first + 1u;
+  }
+  log_hex(rw ? "[nvme] janela de GRAVACAO, disco/particao " : "[nvme] janela so leitura, disco/particao ",
+          ((uint32_t)disk << 16) | (uint32_t)part);
+  r = livre + (int)(NV_GEN * j->gen);
+fim:
+  lk_off(f);
+  return r;
+}
+
+int nvme_part_io(int h, int write, uint64_t lba, uint32_t count, void* buf) {
+  uint64_t f;
+  uint8_t* p = (uint8_t*)buf;
+  struct janela* j;
+  int r = 0;
+  int i;
+  if (!p || count == 0) return -2;
+  f = lk_on();
+  i = jslot(h);
+  j = i >= 0 ? &janelas2[i] : 0;
+  if (!j || j->disk < 1 || j->disk > n_outros) {
+    r = -2;
+  } else if (write && !j->rw) {
+    r = -4;
+  } else if (lba >= j->secs || count > j->secs - lba) {
+    r = -1;
+  } else {
+    cn = &outros[j->disk - 1];
+    lba += j->lba;
+    while (count) {
+      uint32_t k = count > N.max_sec ? N.max_sec : count;
+      if (write) copy(N.buf, p, k * 512u);
+      if (raw_io(write, lba, k) != 0) {
+        r = -3;
+        break;
+      }
+      if (!write) copy(p, N.buf, k * 512u);
+      p += k * 512u;
+      lba += k;
+      count -= k;
+    }
+  }
+  lk_off(f);
+  return r;
+}
+
+/* Flush do SSD da janela no slot i. Chamar com a trava. */
+static int flush_slot(int i) {
+  struct janela* j = &janelas2[i];
+  if (!j->on || j->disk < 1 || j->disk > n_outros) return -2;
+  cn = &outros[j->disk - 1];
+  return flush() == 0 ? 0 : -3;
+}
+
+int nvme_part_flush(int h) {
+  uint64_t f = lk_on();
+  int i = jslot(h);
+  int r = i >= 0 ? flush_slot(i) : -2;
+  lk_off(f);
+  return r;
+}
+
+/* Fecha a janela h, so se for de pid (0 = qualquer dono). Grava o cache do
+ * SSD antes. */
+void nvme_part_close(int h, uint32_t pid) {
+  uint64_t f = lk_on();
+  int i = jslot(h);
+  if (i >= 0 && (!pid || janelas2[i].pid == pid)) {
+    if (janelas2[i].rw) flush_slot(i);
+    janelas2[i].on = 0;
+  }
+  lk_off(f);
+}
+
+/* O programa pid saiu: fecha as janelas dele (com flush). */
+void nvme_part_release_pid(uint32_t pid) {
+  uint64_t f;
+  int i;
+  if (!pid) return;
+  f = lk_on();
+  for (i = 0; i < NV_JANELAS; i++) {
+    if (!janelas2[i].on || janelas2[i].pid != pid) continue;
+    if (janelas2[i].rw) flush_slot(i);
+    janelas2[i].on = 0;
+    log_hex("[nvme] janela fechada na saida do pid ", pid);
+  }
+  lk_off(f);
 }
 
 /* Temperatura do SSD (log SMART 02h, bytes 1-2 em kelvin), graus C; -1000
@@ -540,36 +802,53 @@ int nvme_disk_info(int disk, nvme_disk_info_t* out) {
 int nvme_temp_c(void) {
   uint32_t c[16];
   unsigned k;
-  if (!N.raw && N.state != 1) return -1000;
+  uint64_t f = lk_on();
+  int r = -1000;
+  if (!N.raw && N.state != 1) goto fim;
   cmd_clear(c);
   c[0] = 0x02;                       /* Get Log Page */
   c[1] = 0xFFFFFFFFu;                /* todos os namespaces */
   set_prp(c, N.idb, 512u);
   c[10] = 0x02u | ((512u / 4u - 1u) << 16);
-  if (submit(0, c) != 0) return -1000;
+  if (submit(0, c) != 0) goto fim;
   k = (unsigned)N.idb[1] | ((unsigned)N.idb[2] << 8);
-  if (k < 200u || k > 400u) return -1000;
-  return (int)k - 273;
+  if (k >= 200u && k <= 400u) r = (int)k - 273;
+fim:
+  lk_off(f);
+  return r;
 }
 
-uint32_t nvme_sectors(void) { return N.state == 1 ? N.part_secs : 0; }
-uint64_t nvme_part_lba(void) { return N.part_lba; }
-const char* nvme_name(void) { return N.name; }
+/* Sem trava: so leem campos do nv que nao mudam depois do init. */
+uint32_t nvme_sectors(void) { return nv.state == 1 ? nv.part_secs : 0; }
+uint64_t nvme_part_lba(void) { return nv.part_lba; }
+const char* nvme_name(void) { return nv.name; }
 
 static int nvme_io(int write, uint32_t lba, uint32_t count, uint8_t* p) {
-  if (N.state != 1 || !p || count == 0) return -2;
-  if (lba >= N.part_secs || count > N.part_secs - lba) return -1;
-  while (count) {
-    uint32_t k = count > N.max_sec ? N.max_sec : count;
-    if (write) copy(N.buf, p, k * 512u);
-    if (raw_io(write, N.part_lba + lba, k) != 0) return -3;
-    if (!write) copy(p, N.buf, k * 512u);
-    p += k * 512u;
-    lba += k;
-    count -= k;
+  uint64_t f;
+  int r = 0;
+  if (!p || count == 0) return -2;
+  f = lk_on();
+  if (N.state != 1) {
+    r = -2;
+  } else if (lba >= N.part_secs || count > N.part_secs - lba) {
+    r = -1;
+  } else {
+    while (count) {
+      uint32_t k = count > N.max_sec ? N.max_sec : count;
+      if (write) copy(N.buf, p, k * 512u);
+      if (raw_io(write, N.part_lba + lba, k) != 0) {
+        r = -3;
+        break;
+      }
+      if (!write) copy(p, N.buf, k * 512u);
+      p += k * 512u;
+      lba += k;
+      count -= k;
+    }
+    if (!r && write && flush() != 0) r = -3;
   }
-  if (write && flush() != 0) return -3;
-  return 0;
+  lk_off(f);
+  return r;
 }
 
 int nvme_read(uint32_t lba, uint32_t count, void* buf) {

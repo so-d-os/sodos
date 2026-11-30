@@ -36,6 +36,9 @@ typedef struct {
   int net;               /* 1 = placa virtio-net com NAT (nat_init ja ligou) */
   struct wslbox* box;    /* WSL=1: caixa de comandos (segunda serial) */
   int service;           /* WSL=1: sai quando SET WSL=0; ao fundo nao prende a CPU0 */
+  int blk2_disk;         /* -b: SSD (1..) da particao que vira /dev/vdb; 0 = sem */
+  int blk2_part;         /* -b: particao (1..) na GPT desse SSD */
+  int blk2_ro;           /* -b ...r: so leitura */
 } vmm_config;
 
 /* Checa AMD-V. 0 ok; senao preenche why. */
@@ -100,6 +103,10 @@ struct vm {
   wsl_io disk;
   uint64_t disk_bytes;
   uint32_t cow_max_chunks;
+  /* segundo disco (-b): particao de outro SSD, direto pelo kernel, sem camada */
+  int blk2_h;            /* janela do k_nvme_part_open; -1 = sem */
+  int blk2_ro;
+  uint64_t blk2_bytes;
   void* dev; /* estado dos dispositivos (dev.c) */
 };
 
@@ -116,6 +123,9 @@ static inline uint8_t* gpa_ptr(struct vm* vm, uint64_t gpa, uint64_t len) {
 }
 
 void vm_log(struct vm* vm, const char* fmt, ...);
+/* -b: abre a particao no kernel (antes do dev_init). 0 ok; <0 erro ja dito. */
+int dev_blk2_open(struct vm* vm, int disk, int part, int ro);
+void dev_blk2_close(struct vm* vm);
 
 /* Segmento de uma cadeia do virtio (dev.c) */
 struct seg {
