@@ -587,6 +587,12 @@ const char* drives_kind_name(char letter) {
   return "RAM";
 }
 
+/* 1 se a letra e o ramdisk (Z:): FAT como os outros, mas some no reset. */
+int drives_is_ramdisk(char letter) {
+  int i = letter_idx(letter);
+  return i >= 0 && drv_kind[i] != DRV_NONE && drv_ata[i] == DISK_RAM;
+}
+
 int drives_mount_ram(char letter) {
   int i = letter_idx(letter);
   if (i < 0) return -1;

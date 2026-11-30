@@ -99,7 +99,8 @@ static void print_dec(uint32_t v, int row, int* col) {
 
 /* ---- CRASH.LOG -------------------------------------------------------
  * O notebook nao tem COM1: antes da tela azul o handler grava o que sabe em
- * X:\CRASH.LOG (X = unidade do .EXE, senao U:, senao D:). O disco funciona
+ * D:\CRASH.LOG (senao na unidade do .EXE, senao U:; o ramdisk Z: so se
+ * nenhum desses aceitar, ver crash_save). O disco funciona
  * com interrupcoes desligadas (IDE e xHCI por polling, relogio lido do PIT);
  * o sched_freeze impede o FAT de ceder a vez a outra tarefa. Tudo roda numa
  * pilha propria: a do programa pode ser justamente o que estourou. */
@@ -347,25 +348,35 @@ static void crash_build(void) {
   crash_txt[crash_n] = 0;
 }
 
+/* Ordem: D: (o disco do sistema), a unidade do .EXE, U:. O ramdisk Z: e FAT
+ * como os outros, mas some no reset: antes um programa rodando do Z: levava
+ * o log da tela azul para la (30/11/2026, "Log gravado em Z:\CRASH.LOG" e
+ * nada depois do boot). Ele fica para a segunda volta, so se nenhum disco
+ * de verdade aceitou: numa falta so do programa o sistema segue e o Z:
+ * ainda serve. */
 static void crash_save(int panic) {
   static char path[] = "?:\\CRASH.LOG";
-  char order[3] = { mod_exe_drive(), 'U', 'D' };
-  int i, k;
+  char order[3] = { 'D', mod_exe_drive(), 'U' };
+  int i, k, volta;
   crash_path = 0;
   fs_panic = panic; /* tela azul: o dono da trava pode ser quem caiu */
-  for (i = 0; i < 3; i++) {
-    char L = order[i];
-    if (!L) continue;
-    if (L >= 'a' && L <= 'z') L = (char)(L - 32);
-    for (k = 0; k < i; k++) if (order[k] == L) break;
-    if (k < i) continue;
-    /* So disco FAT ja montado: C: e RAM e some com o reset; U: sem pendrive
-     * faria o xHCI procurar de novo. */
-    if (drives_kind_name(L)[0] != 'F') continue;
-    path[0] = L;
-    if (file_save(path, crash_txt, crash_n) >= 0) {
-      crash_path = path;
-      break;
+  for (i = 0; i < 3; i++)
+    if (order[i] >= 'a' && order[i] <= 'z') order[i] = (char)(order[i] - 32);
+  for (volta = 0; volta < 2 && !crash_path; volta++) {
+    for (i = 0; i < 3; i++) {
+      char L = order[i];
+      if (!L) continue;
+      for (k = 0; k < i; k++) if (order[k] == L) break;
+      if (k < i) continue;
+      /* So disco FAT ja montado: C: e RAM e some com o reset; U: sem pendrive
+       * faria o xHCI procurar de novo. */
+      if (drives_kind_name(L)[0] != 'F') continue;
+      if (drives_is_ramdisk(L) != volta) continue;
+      path[0] = L;
+      if (file_save(path, crash_txt, crash_n) >= 0) {
+        crash_path = path;
+        break;
+      }
     }
   }
   fs_panic = 0;

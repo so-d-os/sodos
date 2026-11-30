@@ -3,7 +3,8 @@
  *   CRASHT ud    instrucao invalida (#UD)
  *   CRASHT gp    endereco nao canonico (#GP)
  *   CRASHT pf    endereco acima do que o kernel mapeia (#PF)
- * O SODOS para (tela azul) e grava X:\CRASH.LOG na unidade deste EXE. */
+ * O SODOS para (tela azul) e grava D:\CRASH.LOG (sem D:, na unidade deste
+ * EXE ou no U:; o ramdisk Z: so em ultimo caso). */
 #include <stdio.h>
 #include <string.h>
 

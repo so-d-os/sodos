@@ -33,6 +33,8 @@ char drives_current(void);
 int drives_set_current(char letter);
 int drives_is_mounted(char letter);
 const char* drives_kind_name(char letter);
+/* 1 se a letra e o ramdisk (Z:, FAT na RAM, some no reset). */
+int drives_is_ramdisk(char letter);
 int drives_mount_ram(char letter);
 int drives_mount_fat(uint32_t ata_drive, char letter, uint32_t partition_num);
 /* Pendrive USB (FAT12/16; FAT32 pelo FAT32.DLL) em U:. U: tambem monta sozinho no primeiro uso. */
