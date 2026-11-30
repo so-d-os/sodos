@@ -123,6 +123,7 @@ struct wgdi {
   int height;       /* fonte: altura pedida (px) */
   wchar16 face[32]; /* fonte: lfFaceName pedido (o GetObject devolve; o Chromium le o system-ui por ai) */
   struct surf s;    /* bitmap */
+  void* sec;        /* DIB sobre secao: referencia (map.c), solta no DeleteObject */
   int rl, rt, rr, rb; /* regiao (so retangulo: o que o Chromium/Skia usa) */
 };
 

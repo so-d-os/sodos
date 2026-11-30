@@ -82,7 +82,7 @@ static void build_params(struct wproc* p, const char* image) {
   *(uint32_t*)(p->peb + 0x11C) = 0;
   *(uint16_t*)(p->peb + 0x120) = 19045;
   *(uint32_t*)(p->peb + 0x124) = 2; /* VER_PLATFORM_WIN32_NT */
-  *(uint32_t*)(p->peb + 0xB8) = 1;  /* NumberOfProcessors */
+  *(uint32_t*)(p->peb + 0xB8) = (uint32_t)wcpu_count(); /* NumberOfProcessors */
 }
 
 /* Thread principal do Windows: callbacks de TLS do EXE e o ponto de entrada. */

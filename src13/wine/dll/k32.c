@@ -977,8 +977,8 @@ static WINAPI void GetSystemInfo(struct sysinfo* s) {
   s->page = 0x1000;
   s->minaddr = (void*)0x10000;
   s->maxaddr = (void*)0x7FFFFFFEFFFFull;
-  s->mask = 1;
-  s->ncpu = 1;
+  s->mask = (uintptr_t)wcpu_mask();
+  s->ncpu = (DWORD)wcpu_count();
   s->type = 8664;
   s->gran = 0x10000;
   s->level = 6;

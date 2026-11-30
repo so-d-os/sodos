@@ -87,12 +87,19 @@ struct wnet {
   struct wsock* socks;
   int started;
   int watcher;  /* thread vigia ja criada */
+  volatile int poll_busy; /* uma thread por vez anda os soquetes DESTE processo */
 };
 
 static struct wnet* net_get(void) {
   struct wproc* p = wp();
   if (!p->net) p->net = wzalloc(sizeof(struct wnet));
   return (struct wnet*)p->net;
+}
+/* trava dos soquetes do processo (wnet.poll_busy) */
+static volatile int net_nolock;
+static volatile int* net_lockw(void) {
+  struct wnet* n = net_get();
+  return n ? &n->poll_busy : &net_nolock;
 }
 
 /* rastro do fluxo (so programas sem WSAEventSelect/overlapped: o Bun): os
@@ -239,14 +246,18 @@ static void sock_events(struct wsock* s) {
   }
 }
 
-static volatile int poll_busy;
+/* A trava era uma static, que no WINE.DLL e de TODOS os processos: um KILL
+ * no processo de rede do Chrome no meio do poll (ele passa aqui a cada 5 ms)
+ * a deixava presa, e dai em diante nenhum processo daquela copia andava os
+ * soquetes. O YouTube abria do cache e o video ficava carregando para
+ * sempre (30/11/2026). Agora e do processo, e os soquetes sao dele. */
 void wnet_poll(void) {
   struct wnet* n = (struct wnet*)wp()->net;
   struct wsock* s;
   int pending = 0;
   if (!n || !n->socks) return;
   /* uma thread por vez mexe nos soquetes */
-  if (!wgtrylock(&poll_busy)) return;
+  if (!wgtrylock(&n->poll_busy)) return;
   /* sem operacao pendente nao ha o que conferir: nada de chamar o kernel */
   for (s = n->socks; s; s = s->next)
     if (s->c_ov || s->r_ov || s->s_ov || s->ev) pending = 1;
@@ -257,7 +268,7 @@ void wnet_poll(void) {
       sock_events(s);
     }
   }
-  wgunlock(&poll_busy);
+  wgunlock(&n->poll_busy);
 }
 
 static void poll_wait(int ms) {
@@ -341,12 +352,12 @@ static WINAPI int WSAEnumNetworkEvents(uintptr_t s, HANDLE ev, struct wsanet_eve
     wset_lasterr(WSAEFAULT);
     return SOCKET_ERROR;
   }
-  wglock(&poll_busy);
+  wglock(net_lockw());
   out->events = (int32_t)k->fired;
   if (wine_debug && k->fired) wlogx("rede: WSAEnumNetworkEvents (soquete<<8|FD_*) ", ((uint64_t)k->k << 8) | (uint64_t)k->fired);
   for (i = 0; i < 10; i++) out->err[i] = k->err[i];
   k->fired = 0;
-  wgunlock(&poll_busy);
+  wgunlock(net_lockw());
   if (ev) WSAResetEvent(ev);
   return 0;
 }
@@ -497,10 +508,10 @@ static uintptr_t new_socket(int af, int type) {
   o->p2 = s;
   s->obj = o;
   h = wh_new(o);
-  wglock(&poll_busy);
+  wglock(net_lockw());
   s->next = n->socks;
   n->socks = s;
-  wgunlock(&poll_busy);
+  wgunlock(net_lockw());
   return (uintptr_t)h;
 }
 static WINAPI uintptr_t WSASocketW(int af, int type, int proto, void* info, DWORD g, DWORD fl) {
@@ -517,14 +528,14 @@ void wsock_close(struct wobj* o) {
   struct wsock* s = (struct wsock*)o->p2;
   struct wsock** pp;
   if (!s) return;
-  wglock(&poll_busy);
+  wglock(net_lockw());
   if (n)
     for (pp = &n->socks; *pp; pp = &(*pp)->next)
       if (*pp == s) {
         *pp = s->next;
         break;
       }
-  wgunlock(&poll_busy);
+  wgunlock(net_lockw());
   /* operacoes pendentes terminam canceladas */
   if (s->c_ov) complete(s, s->c_ov, ST_CANCELLED, 0);
   if (s->r_ov) complete(s, s->r_ov, ST_CANCELLED, 0);
@@ -851,7 +862,7 @@ static WINAPI BOOL CancelIoEx(HANDLE h, struct overlapped* ov) {
     wset_lasterr(1168); /* ERROR_NOT_FOUND */
     return 0;
   }
-  wglock(&poll_busy);
+  wglock(net_lockw());
   if (k->c_ov && (!ov || k->c_ov == ov)) {
     struct overlapped* v = k->c_ov;
     k->c_ov = 0;
@@ -870,7 +881,7 @@ static WINAPI BOOL CancelIoEx(HANDLE h, struct overlapped* ov) {
     complete(k, v, ST_CANCELLED, 0);
     n++;
   }
-  wgunlock(&poll_busy);
+  wgunlock(net_lockw());
   if (!n) {
     wset_lasterr(1168);
     return 0;

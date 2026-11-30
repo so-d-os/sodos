@@ -1422,7 +1422,11 @@ static WINAPI DWORD GetCompressedFileSizeW(const wchar16* name, DWORD* hi) {
 }
 static WINAPI BOOL GetPhysicallyInstalledSystemMemory(uint64_t* kb) {
   if (!kb) return 0;
-  *kb = 4ull * 1024 * 1024; /* 4 GB, como o GlobalMemoryStatusEx informa */
+  {
+    uint64_t t = 0;
+    wmem_info(&t, 0);
+    *kb = t >> 10; /* a RAM da maquina, como o GlobalMemoryStatusEx */
+  }
   return 1;
 }
 struct cpinfoex {

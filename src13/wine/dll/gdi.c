@@ -422,6 +422,13 @@ static WINAPI BOOL DeleteObject(HANDLE obj) {
   struct wgdi* o = gdi_of(obj);
   if (!o || o->stock) return o != 0;
   if (o->s.px && !o->s.foreign) k_free(o->s.px);
+  if (o->sec) {
+    void wsection_release(void* ref); /* map.c */
+    void* r = o->sec;
+    o->sec = 0;
+    o->s.px = 0;
+    wsection_release(r);
+  }
   o->magic = 0;
   k_free(o);
   return 1;
@@ -859,9 +866,9 @@ static WINAPI HANDLE CreateDIBSection(HANDLE dc, const uint8_t* bmi, DWORD usage
   if (sec) {
     /* pixels dentro da secao (memoria compartilhada): o compositor do
      * Chromium desenha la e o BitBlt daqui le o mesmo lugar */
-    uint8_t* wsection_ptr(HANDLE sec, uint64_t off, uint64_t need); /* map.c */
+    uint8_t* wsection_ptr(HANDLE sec, uint64_t off, uint64_t need, void** ref); /* map.c */
     int ah = h < 0 ? -h : h;
-    uint8_t* px = wsection_ptr(sec, off, (uint64_t)w * (uint64_t)ah * 4u);
+    uint8_t* px = wsection_ptr(sec, off, (uint64_t)w * (uint64_t)ah * 4u, &b->sec);
     if (!px) {
       if (wine_debug) wlogx("CreateDIBSection: secao invalida ou pequena ", (uint64_t)(uintptr_t)sec);
       if (bits) *bits = 0;

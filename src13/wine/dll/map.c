@@ -319,12 +319,31 @@ HANDLE wsection_dup(struct wobj* o, int readonly) {
   return h;
 }
 
-/* gdi.c (CreateDIBSection com hSection): endereco dentro da secao */
-uint8_t* wsection_ptr(HANDLE sec, uint64_t off, uint64_t need) {
+/* gdi.c (CreateDIBSection com hSection): endereco dentro da secao. Com ref,
+ * o bitmap segura a secao (como no Windows, onde o GDI mapeia uma vista):
+ * antes o Chrome fechava o handle e desmapeava a vista ao trocar o tamanho
+ * do quadro, a secao era solta e o desenho seguinte no bitmap escrevia
+ * pixels em memoria livre; a cadeia do heap alto quebrou com F2F2F2FF
+ * (fundo do YouTube) no cabecalho e 45 GB sumiram ate o boot (30/11/2026). */
+uint8_t* wsection_ptr(HANDLE sec, uint64_t off, uint64_t need, void** ref) {
   struct wobj* o = wh_get(sec, OBJ_SECTION);
   struct section* s = o ? (struct section*)o->p1 : 0;
+  if (ref) *ref = 0;
   if (!s || !s->mem || off > s->size || need > s->size - off) return 0;
+  if (ref) {
+    mlock();
+    if (s->magic != SEC_MAGIC || s->refs <= 0) {
+      munlock();
+      return 0;
+    }
+    s->refs++;
+    munlock();
+    *ref = s;
+  }
   return s->mem + off;
+}
+void wsection_release(void* ref) {
+  if (ref) section_unref((struct section*)ref);
 }
 
 /* SectionBasicInformation: {BaseAddress, AllocationAttributes, MaximumSize} */

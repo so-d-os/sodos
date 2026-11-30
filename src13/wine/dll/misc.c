@@ -116,11 +116,11 @@ static WINAPI BOOL QueryFullProcessImageNameW(HANDLE h, DWORD fl, wchar16* buf, 
 }
 static WINAPI DWORD GetActiveProcessorCount(uint16_t g) {
   (void)g;
-  return 1;
+  return (DWORD)wcpu_count();
 }
 static WINAPI DWORD GetMaximumProcessorCount(uint16_t g) {
   (void)g;
-  return 1;
+  return (DWORD)wcpu_count();
 }
 static WINAPI DWORD GetPriorityClass(HANDLE h) {
   (void)h;

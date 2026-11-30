@@ -324,6 +324,44 @@ void wshared_free(void* p) {
   }
 }
 
+/* CPUs e RAM que os programas do Windows enxergam: as de verdade. Antes era
+ * 1 CPU e 4 GB fixos; o Chromium dimensiona os pools de thread (decodificacao
+ * de video, compositor, V8) por aqui. SET WINECPUS=n limita (1..64). */
+int wcpu_count(void) {
+  static volatile int n;
+  if (!n) {
+    int (*f)(void) = (int (*)(void))k_dl_sym(0, "k_cpu_count", 0);
+    char v[16];
+    int c = f ? f() : 1, lim = 0, i;
+    if (k_getenv("WINECPUS", v, (int)sizeof(v)) > 0)
+      for (i = 0; v[i] >= '0' && v[i] <= '9'; i++) lim = lim * 10 + (v[i] - '0');
+    if (lim > 0 && lim < c) c = lim;
+    if (c < 1) c = 1;
+    if (c > 64) c = 64;
+    n = c;
+  }
+  return n;
+}
+uint64_t wcpu_mask(void) {
+  int n = wcpu_count();
+  return n >= 64 ? ~0ull : ((1ull << n) - 1);
+}
+/* total: RAM da maquina. livre: o que ainda cabe na cota do SET HIMEM (acima
+ * de 4 GB) mais o livre da arena baixa. */
+void wmem_info(uint64_t* total, uint64_t* avail) {
+  void (*hm)(uint64_t*, uint64_t*, uint64_t*) =
+      (void (*)(uint64_t*, uint64_t*, uint64_t*))k_dl_sym(0, "k_hminfo", 0);
+  uint64_t q = 0, u = 0, t = 0, a;
+  unsigned lt = 0, lf = 0;
+  if (hm) hm(&q, &u, &t);
+  k_meminfo(&lt, &lf);
+  if (!t) t = (uint64_t)lt + (4ull << 30);
+  a = (q > u ? q - u : 0) + lf;
+  if (a > t) a = t;
+  if (total) *total = t;
+  if (avail) *avail = a;
+}
+
 void* wzalloc(size_t n) {
   void* p = k_malloc((unsigned)(n ? n : 1));
   if (p) memset(p, 0, n);
@@ -472,10 +510,119 @@ static void* wh_high_alloc(size_t n) {
   return h + 2;
 }
 static int wh_is_high(void* p) { return p && WH_HIGH(p) && ((uint64_t*)p)[-1] == WH_MAGIC; }
+
+/* ---------- blocos pequenos acima de 4 GB ----------
+ * Os pequenos (< 64 KB) iam para o k_malloc, na arena baixa de ~1,5 GB que
+ * todos os processos dividem: abrir o YouTube no Chrome levava ~420 MB dela
+ * em 20 s (30/11/2026), e sem arena nem thread nova nasce. O k_hmalloc nao
+ * serve bloco a bloco: percorre a cadeia de blocos com trava global, e com
+ * os milhoes de malloc do Chromium ficaria lento. Entao cada processo pega
+ * pedacos de 2 MB acima de 4 GB (o kernel os solta no fim do processo) e
+ * corta os blocos por classe de tamanho, com uma lista de livres por classe
+ * (alocar e soltar em O(1), sem chamar o kernel).
+ * Cabecalho de 16 bytes: [0] = kpid << 32 | tamanho pedido, [1] = marca.
+ * Bloco de outro processo nao entra na lista deste (o pedaco e dele).
+ * SET WINEHEAPLOW=1: o jeito antigo (k_malloc). */
+#define WS_MAGIC 0x4c4c4d5357454e49ull  /* "INEWSMLL" */
+#define WS_FREE 0x45455246534d4c4cull   /* solto: free duplo e ignorado */
+#define WS_CHUNK (2u << 20)
+#define WS_NCLASS 24
+static const uint32_t ws_size[WS_NCLASS] = {16,   32,   48,   64,    96,    128,   192,   256,
+                                            384,  512,  768,  1024,  1536,  2048,  3072,  4096,
+                                            6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536};
+struct wsheap {
+  int off;                          /* SET WINEHEAPLOW=1 */
+  uint32_t kpid;
+  volatile int lk[WS_NCLASS];       /* uma trava por classe */
+  void* freel[WS_NCLASS];           /* lista de livres (o proximo fica no comeco do bloco) */
+  volatile int chunk_lk;
+  uint8_t* cur;                     /* pedaco atual: daqui ate end ainda nao cortado */
+  uint8_t* end;
+};
+/* Sem trava global: o estado e do processo e entra por troca atomica (uma
+ * trava global presa por um processo morto pelo KILL parava o malloc de
+ * todos os outros). */
+static struct wsheap* ws_get(void) {
+  struct wproc* p = wp();
+  struct wsheap* s;
+  char v[8];
+  if (!p) return 0;
+  s = (struct wsheap*)p->sheap;
+  if (s) return s;
+  s = (struct wsheap*)k_malloc(sizeof(*s));
+  if (!s) return 0;
+  memset(s, 0, sizeof(*s));
+  s->kpid = p->kpid ? p->kpid : k_getpid();
+  s->off = k_getenv("WINEHEAPLOW", v, (int)sizeof(v)) > 0 && v[0] == '1';
+  if (!__sync_bool_compare_and_swap(&p->sheap, (void*)0, (void*)s)) {
+    k_free(s); /* outra thread instalou primeiro */
+    s = (struct wsheap*)p->sheap;
+  }
+  return s;
+}
+static int ws_class(size_t n) {
+  int c;
+  for (c = 0; c < WS_NCLASS; c++)
+    if (n <= ws_size[c]) return c;
+  return -1;
+}
+/* corta um bloco de sz bytes (cabecalho incluso) do pedaco atual */
+static uint8_t* ws_carve(struct wsheap* s, size_t sz) {
+  uint8_t* b = 0;
+  wglock(&s->chunk_lk);
+  if (!s->cur || (size_t)(s->end - s->cur) < sz) {
+    uint8_t* c = (uint8_t*)k_hmalloc(WS_CHUNK, 16);
+    if (c) {
+      s->cur = c;
+      s->end = c + WS_CHUNK;
+    }
+  }
+  if (s->cur && (size_t)(s->end - s->cur) >= sz) {
+    b = s->cur;
+    s->cur += sz;
+  }
+  wgunlock(&s->chunk_lk);
+  return b;
+}
+static void* ws_alloc(struct wsheap* s, size_t n) {
+  int c = ws_class(n);
+  uint64_t* h;
+  if (c < 0) return 0;
+  wglock(&s->lk[c]);
+  h = (uint64_t*)s->freel[c];
+  if (h) s->freel[c] = *(void**)h;
+  wgunlock(&s->lk[c]);
+  if (h) {
+    h -= 2;
+  } else {
+    h = (uint64_t*)ws_carve(s, (size_t)ws_size[c] + 16);
+    if (!h) return 0;
+  }
+  h[0] = ((uint64_t)s->kpid << 32) | (uint32_t)n;
+  h[1] = WS_MAGIC;
+  return h + 2;
+}
+static int ws_is(void* p) { return p && WH_HIGH(p) && (((uint64_t*)p)[-1] == WS_MAGIC); }
+static size_t ws_len(void* p) { return (size_t)(uint32_t)((uint64_t*)p)[-2]; }
+static void ws_free(void* p) {
+  uint64_t* h = (uint64_t*)p - 2;
+  struct wsheap* s = ws_get();
+  int c = ws_class(ws_len(p));
+  h[1] = WS_FREE;
+  if (!s || c < 0 || (uint32_t)(h[0] >> 32) != s->kpid) return; /* de outro processo: fica */
+  wglock(&s->lk[c]);
+  *(void**)p = s->freel[c];
+  s->freel[c] = p;
+  wgunlock(&s->lk[c]);
+}
+
 void* wheap_alloc(size_t n) {
   void* p = 0;
+  struct wsheap* s;
   if (!n) n = 1;
-  if (n < WH_BIG && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n);
+  s = n <= WH_BIG ? ws_get() : 0;
+  if (s && !s->off) p = ws_alloc(s, n);
+  if (!p && s && s->off && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n);
   if (!p) p = wh_high_alloc(n);
   if (!p && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n); /* sem HIMEM: tenta a arena baixa */
   if (!p && wine_debug) wlogx("heap: sem memoria para ", n);
@@ -483,14 +630,24 @@ void* wheap_alloc(size_t n) {
 }
 size_t wheap_size(void* p) {
   if (!p) return 0;
+  if (ws_is(p)) return ws_len(p);
   if (wh_is_high(p)) return (size_t)((uint64_t*)p)[-2];
+  if (WH_HIGH(p) && ((uint64_t*)p)[-1] == WS_FREE) return 0;
   return k_msize(p);
 }
 void wheap_free(void* p) {
   if (!p) return;
+  if (ws_is(p)) {
+    ws_free(p);
+    return;
+  }
   if (wh_is_high(p)) {
     ((uint64_t*)p)[-1] = 0;
     k_hfree((uint64_t*)p - 2);
+    return;
+  }
+  if (WH_HIGH(p) && ((uint64_t*)p)[-1] == WS_FREE) {
+    if (wine_debug) wlogx("heap: bloco solto duas vezes, ignorado ", (uint64_t)(uintptr_t)p);
     return;
   }
   k_free(p);
@@ -500,7 +657,14 @@ void* wheap_realloc(void* p, size_t n) {
   void* q;
   if (!p) return wheap_alloc(n);
   if (!n) n = 1;
-  if (!wh_is_high(p) && n < WH_BIG) {
+  if (ws_is(p)) { /* cabe na mesma classe: so muda o tamanho */
+    int c = ws_class(ws_len(p));
+    if (c >= 0 && n <= ws_size[c] && (c == 0 || n > ws_size[c - 1] / 2)) {
+      uint64_t* h = (uint64_t*)p - 2;
+      h[0] = (h[0] & 0xFFFFFFFF00000000ull) | (uint32_t)n;
+      return p;
+    }
+  } else if (!WH_HIGH(p) && n < WH_BIG) {
     q = k_realloc(p, (unsigned)n);
     if (q) return q;
   }
@@ -534,12 +698,23 @@ struct wtrk {
 };
 static struct wtrk wtrk[WTRK_MAX];
 static volatile int wtrk_lk;
+static volatile uint32_t wtrk_lk_kpid; /* dono, para o wine_pid_gone soltar */
+
+static void wtrk_lock(void) {
+  wnokill_up(); /* trava global: ver wine_int.h */
+  while (__sync_lock_test_and_set(&wtrk_lk, 1)) __builtin_ia32_pause();
+  wtrk_lk_kpid = wp() && wp()->kpid ? wp()->kpid : k_getpid();
+}
+static void wtrk_unlock(void) {
+  wtrk_lk_kpid = 0;
+  __sync_lock_release(&wtrk_lk);
+  wnokill_down();
+}
 
 void wtrack_thread(struct wobj* t) {
   int i;
   if (!t || t->wslot) return;
-  wnokill_up(); /* trava global: ver wine_int.h */
-  while (__sync_lock_test_and_set(&wtrk_lk, 1)) __builtin_ia32_pause();
+  wtrk_lock();
   for (i = 0; i < WTRK_MAX; i++) {
     if (wtrk[i].used) continue;
     wtrk[i].p = wp();
@@ -552,8 +727,25 @@ void wtrack_thread(struct wobj* t) {
     t->wslot = i + 1;
     break;
   }
-  __sync_lock_release(&wtrk_lk);
-  wnokill_down();
+  wtrk_unlock();
+}
+
+/* fn(teb, arg) para cada thread viva do processo p (pe.c: TLS estatica de uma
+ * DLL carregada depois, como o loader do Windows faz desde o Vista). */
+/* Os TEBs sao copiados com a trava e fn roda sem ela (fn aloca memoria): com
+ * fn dentro, um kill no meio deixava a wtrk_lk presa e toda thread nova
+ * girava em wtrack_thread (Chrome novo parado, uma CPU a 84%, 30/11/2026).
+ * TEB nao e solto quando a thread sai, entao a copia continua valida. */
+void wtrack_each_teb(struct wproc* p, void (*fn)(uint8_t* teb, void* arg), void* arg) {
+  uint8_t** tebs = (uint8_t**)wzalloc(sizeof(uint8_t*) * WTRK_MAX);
+  int i, n = 0;
+  if (!tebs) return;
+  wtrk_lock();
+  for (i = 0; i < WTRK_MAX; i++)
+    if (wtrk[i].used && wtrk[i].p == p && wtrk[i].teb) tebs[n++] = wtrk[i].teb;
+  wtrk_unlock();
+  for (i = 0; i < n; i++) fn(tebs[i], arg);
+  k_free(tebs);
 }
 
 void wtrack_exit(struct wobj* t) {
@@ -576,6 +768,12 @@ void wine_pid_gone(uint32_t kpid) {
   int i, j, ng = 0;
   if (!kpid) return;
   wlock_pid_gone(kpid); /* obj.c: a trava global nao fica com quem acabou */
+  if (wtrk_lk && wtrk_lk_kpid == kpid) { /* idem a do registro de threads */
+    wlogx("wtrk: trava presa por um processo que acabou; solta. pid ", kpid);
+    wtrk_lk_kpid = 0;
+    __sync_lock_release(&wtrk_lk);
+  }
+  waudio_pid_gone(kpid); /* wasapi.c: misturador de som do processo */
   for (i = 0; i < WTRK_MAX; i++) {
     if (!wtrk[i].used || wtrk[i].kpid != kpid) continue;
     for (j = 0; j < ng && gone[j] != wtrk[i].p; j++) {

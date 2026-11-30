@@ -52,16 +52,22 @@ uint64_t wnow_ms(void) { return k_ms(); }
  * trava de um processo que acabou com ela (wlock_pid_gone). */
 static volatile int wine_lock;
 static volatile uint32_t wine_lock_kpid, wine_lock_tid;
-static inline void wlock_owner(void) {
+static inline void wlock_me(uint32_t* kpid, uint32_t* tid) {
   uint8_t* t = wteb();
   if (t && *(uint8_t**)(t + TEB_SELF) == t) { /* thread ou tarefa do loader (TEB de carga) */
     struct wproc* p = *(struct wproc**)(t + TEB_PEB);
-    wine_lock_kpid = p ? p->kpid : 0;
-    wine_lock_tid = (uint32_t)*(uint64_t*)(t + TEB_TID);
+    *kpid = p ? p->kpid : 0;
+    *tid = (uint32_t)*(uint64_t*)(t + TEB_TID);
   } else {
-    wine_lock_kpid = 0;
-    wine_lock_tid = 0;
+    *kpid = 0;
+    *tid = 0;
   }
+}
+static inline void wlock_owner(void) {
+  uint32_t kpid, tid;
+  wlock_me(&kpid, &tid);
+  wine_lock_kpid = kpid;
+  wine_lock_tid = tid;
 }
 void wlock(void) {
   int c, spin;
@@ -110,6 +116,21 @@ void wlock_pid_gone(uint32_t kpid) {
   wine_lock_kpid = 0;
   wine_lock_tid = 0;
   __sync_lock_release(&wine_lock);
+}
+
+/* Excecao fatal (exc_fatal) na thread que esta com a trava: a falha foi
+ * dentro do WINE.DLL, no meio de uma funcao que pegou a trava. O wexit que
+ * vem depois pede a trava de novo (wspawn_exit...) e, como ela nao e
+ * reentrante, a thread esperava por ela mesma para sempre; o processo nunca
+ * acabava, o wlock_pid_gone nunca rodava e todos os EXEs do Windows paravam
+ * (renderer do Chrome com acesso invalido no WINE.DLL parou o Claude,
+ * 30/11/2026). O processo vai acabar: solta e segue. */
+void wlock_drop_mine(void) {
+  uint32_t kpid, tid;
+  wlock_me(&kpid, &tid);
+  if (!tid || !wine_lock || wine_lock_kpid != kpid || wine_lock_tid != tid) return;
+  wlogx("excecao fatal com a trava global na mao; solta. tid ", tid);
+  wunlock();
 }
 
 /* ---------- acordar quem espera ----------
@@ -1429,7 +1450,7 @@ static WINAPI int GetThreadPriority(HANDLE h) {
 static WINAPI uintptr_t SetThreadAffinityMask(HANDLE h, uintptr_t m) {
   (void)h;
   (void)m;
-  return 1;
+  return (uintptr_t)wcpu_mask(); /* mascara anterior: todas */
 }
 static WINAPI DWORD GetThreadId(HANDLE h) {
   struct wobj* t = wh_get(h, OBJ_THREAD);
@@ -1446,8 +1467,8 @@ static WINAPI BOOL SetThreadStackGuarantee(DWORD* sz) {
 }
 static WINAPI BOOL GetProcessAffinityMask(HANDLE h, uintptr_t* pm, uintptr_t* sm) {
   (void)h;
-  if (pm) *pm = 1;
-  if (sm) *sm = 1;
+  if (pm) *pm = (uintptr_t)wcpu_mask();
+  if (sm) *sm = (uintptr_t)wcpu_mask();
   return 1;
 }
 static WINAPI BOOL SetProcessPriorityBoost(HANDLE h, BOOL off) {

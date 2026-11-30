@@ -607,11 +607,11 @@ struct memstatusex {
   uint64_t total_phys, avail_phys, total_page, avail_page, total_virt, avail_virt, avail_ext;
 };
 static WINAPI BOOL GlobalMemoryStatusEx(struct memstatusex* s) {
-  unsigned total = 0, freeb = 0;
-  k_meminfo(&total, &freeb);
-  s->load = 50;
-  s->total_phys = (uint64_t)total + (4ull << 30);
-  s->avail_phys = (uint64_t)freeb + (2ull << 30);
+  uint64_t t = 0, a = 0;
+  wmem_info(&t, &a);
+  s->total_phys = t;
+  s->avail_phys = a;
+  s->load = t ? (DWORD)(100 - a * 100 / t) : 50;
   s->total_page = s->total_phys;
   s->avail_page = s->avail_phys;
   s->total_virt = 0x7FFFFFFE0000ull;

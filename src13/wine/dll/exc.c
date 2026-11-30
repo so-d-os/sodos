@@ -289,6 +289,7 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
 }
 
 static void exc_fatal(const struct exc_record* rec, const uint8_t* ctx) {
+  wlock_drop_mine(); /* obj.c: falha no WINE.DLL com a trava; o wexit a pede de novo */
   exc_report("excecao nao tratada, codigo ", rec, ctx);
   k_puts("wine: excecao do Windows nao tratada (detalhes na serial)\n");
   wterminate((int)rec->code);

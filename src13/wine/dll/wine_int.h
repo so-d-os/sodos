@@ -181,6 +181,7 @@ struct wproc {
   DWORD pid;                    /* pid do Windows (unico entre os processos do WINE) */
   struct spawnrec* spawn_rec;   /* processo filho iniciado em paralelo (proc.c) */
   void* dwrite;                 /* estado do DirectWrite deste processo (dwrite.c) */
+  void* sheap;                  /* blocos pequenos do HeapAlloc acima de 4 GB (util.c) */
   uint8_t* teb;                 /* thread principal */
   struct wmod* mods;
   struct wmod* exe;
@@ -374,6 +375,9 @@ void wlock(void);
 void wunlock(void);
 int wlock_state(uint32_t* kpid, uint32_t* tid);   /* [wine-dump]: 0 livre, 1/2 presa */
 void wlock_pid_gone(uint32_t kpid);                /* solta a trava de quem acabou */
+void wlock_drop_mine(void);                        /* exc_fatal: solta se esta comigo */
+int waudio_cocreate(const void* clsid, void** out); /* wasapi.c: CLSID_MMDeviceEnumerator */
+void waudio_pid_gone(uint32_t kpid);               /* wasapi.c: fim do processo */
 void wsignal(void);                               /* gen++ e acorda as esperas */
 HANDLE wh_new(struct wobj* o);
 HANDLE wh_self_process(void); /* obj.c: handle real do proprio processo */
@@ -429,6 +433,9 @@ int wutf8_to_16(const char* s, int n, wchar16* d, int max);
 char* wdup16to8(const wchar16* s);
 wchar16* wdup8to16(const char* s);
 void* wzalloc(size_t n);
+int wcpu_count(void);                              /* util.c: CPUs do SODOS (SET WINECPUS limita) */
+uint64_t wcpu_mask(void);                          /* util.c: mascara de afinidade com todas */
+void wmem_info(uint64_t* total, uint64_t* avail);  /* util.c: RAM total e livre (cota HIMEM + arena baixa) */
 /* heap do programa (util.c): blocos grandes acima de 4 GB */
 void* wheap_alloc(size_t n);
 void wprof_save(int force);   /* profsave.c: WINEAPPDATA -> WINEAPPSAVE, --user-data-dir -> WINEUDSAVE */

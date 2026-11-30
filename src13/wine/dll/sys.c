@@ -455,6 +455,7 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   *out = 0;
   if (wpicker_create(clsid, out)) return 0;
   if (wmf_cocreate(clsid, out)) return 0; /* webcam (mf.c) */
+  if (waudio_cocreate(clsid, out)) return 0; /* som (wasapi.c) */
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
 /* RO_INIT_SINGLETHREADED (0) = STA, RO_INIT_MULTITHREADED (1) = MTA */

@@ -939,7 +939,22 @@ void win_destroy(struct wwin* w) {
   }
   if (g->capture == w) g->capture = 0;
   if (g->active == w) g->active = active_after(g, w);
-  wunlock();
+  /* A superficie (largura x altura x 4 na arena baixa) ficava ate o fim do
+   * processo: o navegador do Chrome cria e destroi pop-ups o tempo todo
+   * (dicas, cartao da aba, balao de status, menus) e a arena acabava depois
+   * de um tempo de video; ai nem thread nova ele conseguia criar e fechava
+   * (30/11/2026). A estrutura da janela fica (HWND velho continua
+   * reconhecivel como destruido); sem px, dc_surf/surf_* nao desenham. */
+  {
+    uint8_t* px = w->s.foreign ? 0 : w->s.px;
+    if (px) {
+      w->s.px = 0;
+      w->s.w = 0;
+      w->s.h = 0;
+    }
+    wunlock();
+    if (px) k_free(px);
+  }
   if (!w->parent) {
     /* a dona volta a valer (modal) */
     canvas_update(g);

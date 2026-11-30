@@ -386,7 +386,7 @@ void pe_tls_attach(struct wmod* m, uint8_t* teb) {
   end = RD64(td + 8);
   zfill = RD32(td + 32);
   arr = *(void***)(teb + TEB_TLSPTR);
-  if (!arr) return;
+  if (!arr || arr[m->tls_index]) return; /* ja tem (tls_setup e a thread nova se cruzaram) */
   blk = (uint8_t*)wzalloc((size_t)(end - start + zfill + 16));
   if (!blk) return;
   memcpy(blk, (const void*)(uintptr_t)start, (size_t)(end - start));
@@ -402,6 +402,9 @@ void pe_call_tls_callbacks(struct wmod* m, uint32_t reason) {
     ((tls_cb)(uintptr_t)*cb)(m->base, reason, 0);
 }
 
+void wtrack_each_teb(struct wproc* p, void (*fn)(uint8_t* teb, void* arg), void* arg); /* util.c */
+static void tls_attach_cb(uint8_t* teb, void* arg) { pe_tls_attach((struct wmod*)arg, teb); }
+
 static void tls_setup(struct wmod* m) {
   const uint8_t* td = tls_dir(m);
   struct wproc* p = wp();
@@ -412,8 +415,14 @@ static void tls_setup(struct wmod* m) {
   }
   m->tls_index = p->tls_next++;
   if (RD64(td + 16)) *(uint32_t*)(uintptr_t)RD64(td + 16) = (uint32_t)m->tls_index;
-  /* A thread que esta carregando ja recebe o bloco; as novas, ao nascer. */
+  /* A thread que esta carregando ja recebe o bloco; as novas, ao nascer. As
+   * que ja existiam tambem precisam (o Windows faz isso no LoadLibrary desde
+   * o Vista): sem ele o chromecompaneros.dll, carregado com o navegador ja
+   * rodando, lia a variavel thread_local de outra thread em
+   * [TEB+0x58][_tls_index] = NULL e o Chrome fechava (30/11/2026). */
   pe_tls_attach(m, wteb());
+  if (p->teb) pe_tls_attach(m, p->teb);
+  wtrack_each_teb(p, tls_attach_cb, m);
 }
 
 void pe_tls_attach_all(uint8_t* teb) {
