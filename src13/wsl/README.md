@@ -311,6 +311,11 @@ dar opções a ele, `SET WSLOPT=-m 2048 -w 1024` antes do `SET WSL=1` (vão
 depois das da linha; aspas juntam um argumento: `-c "a b"`). A tela Ctrl+F10
 mostra `WSL: SET WSLOPT=...` quando elas valem.
 
+O `-m` vai até 65536 MB. Até 3 GB a RAM fica em 0-3 GB do espaço físico
+da VM; o resto vai para 4 GB em diante (os BARs ficam em 0xE0000000). No
+SODOS ela vem em pedaços de 1 GB, ou menores até 64 MB se o heap alto
+estiver fragmentado, e conta no `SET HIMEM`. Testado com `-m 8192`.
+
 ## Requisitos e limites
 
 - CPU AMD com SVM e NPT (Intel VT-x ainda não). Se o WSL2 roda no Windows, o

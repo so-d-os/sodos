@@ -161,6 +161,45 @@ static void* halloc(uint64_t n, uint64_t align) {
   return p;
 }
 
+/* RAM da VM em pedacos de 1 GB; se o heap alto nao tiver blocos assim
+ * (fragmentado), tenta pedacos menores, ate 64 MB. 0 ok. */
+static int vm_alloc_ram(struct vm* vm) {
+  uint32_t sh, i;
+  for (sh = 30; sh >= 26; sh--) {
+    uint64_t ch = 1ull << sh;
+    uint32_t n = (uint32_t)((vm->ram_size + ch - 1) >> sh);
+    if (n > VM_MAX_CHUNKS) break;
+    for (i = 0; i < n; i++) {
+      uint64_t sz = vm->ram_size - ((uint64_t)i << sh);
+      if (sz > ch) sz = ch;
+      if (!(vm->chunk[i] = (uint8_t*)halloc(sz, 0x200000))) break;
+    }
+    if (i == n) {
+      vm->ch_shift = sh;
+      vm->nch = n;
+      vm->ram = vm->chunk[0];
+      if (n > 1) printf("WSL: RAM da VM em %u pedacos de %u MB\n", n, (unsigned)(ch >> 20));
+      return 0;
+    }
+    while (i) k_hfree(vm->chunk[--i]);
+  }
+  return -1;
+}
+
+/* copia para a RAM da VM, atravessando pedacos */
+static void vm_copy_in(struct vm* vm, uint64_t gpa, const void* src, uint64_t len) {
+  const uint8_t* s = (const uint8_t*)src;
+  while (len) {
+    uint64_t got;
+    uint8_t* p = gpa_span(vm, gpa, len, &got);
+    if (!p || !got) return;
+    memcpy(p, s, (size_t)got);
+    s += got;
+    gpa += got;
+    len -= got;
+  }
+}
+
 /* ---------------- checagem ---------------- */
 static uint32_t g_svm_feat; /* CPUID 8000000A EDX */
 
@@ -248,7 +287,7 @@ static int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
     vm_log(vm, "WSL: RAM da VM pequena para o kernel\n");
     return -1;
   }
-  memcpy(vm->ram + load, k + pm_off, len - pm_off);
+  vm_copy_in(vm, load, k + pm_off, len - pm_off);
 
   bp = vm->ram + G_BOOTP;
   memset(bp, 0, 4096);
@@ -274,7 +313,7 @@ static int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
       vm_log(vm, "WSL: RAM da VM pequena para o initrd\n");
       return -1;
     }
-    memcpy(vm->ram + at, c->initrd, c->initrd_len);
+    vm_copy_in(vm, at, c->initrd, c->initrd_len);
     *(uint32_t*)(bp + 0x218) = (uint32_t)at;
     *(uint32_t*)(bp + 0x21C) = c->initrd_len;
     vm_log(vm, "WSL: initrd %u KB em %llx\n", c->initrd_len >> 10, (unsigned long long)at);
@@ -290,7 +329,8 @@ static int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
   e820_add(bp, 0, 0x9FC00, 1);
   e820_add(bp, 0x9FC00, 0x400, 2);
   e820_add(bp, 0xF0000, 0x10000, 2);
-  e820_add(bp, 0x100000, vm->ram_size - 0x100000, 1);
+  e820_add(bp, 0x100000, vm_low_size(vm) - 0x100000, 1);
+  if (vm_hi_size(vm)) e820_add(bp, VM_HI_BASE, vm_hi_size(vm), 1);
 
   /* GDT: 0x10 codigo 64, 0x18 dados */
   {
@@ -316,13 +356,15 @@ static int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
 
 /* ---------------- NPT ---------------- */
 static uint64_t build_npt(struct vm* vm) {
-  /* 4 GB fisicos da VM; so a RAM e mapeada (o resto vira NPF = MMIO) */
+  /* ate 512 GB fisicos da VM; so a RAM e mapeada (o resto vira NPF = MMIO).
+   * A RAM acima de 3 GB vai para gpa 4 GB+ (vm_hi_size). */
   uint64_t* pml4 = (uint64_t*)halloc(4096, 4096);
   uint64_t* pdpt = (uint64_t*)halloc(4096, 4096);
-  uint64_t gpa;
+  uint64_t off;
   if (!pml4 || !pdpt) return 0;
   pml4[0] = (uint64_t)(uintptr_t)pdpt | 7;
-  for (gpa = 0; gpa < vm->ram_size; gpa += 0x200000) {
+  for (off = 0; off < vm->ram_size; off += 0x200000) {
+    uint64_t gpa = off < VM_LOW_TOP ? off : off + (VM_HI_BASE - VM_LOW_TOP);
     uint32_t i = (uint32_t)(gpa >> 30), j = (uint32_t)((gpa >> 21) & 511);
     uint64_t* pd;
     if (!(pdpt[i] & 1)) {
@@ -331,7 +373,7 @@ static uint64_t build_npt(struct vm* vm) {
       pdpt[i] = (uint64_t)(uintptr_t)pd | 7;
     }
     pd = (uint64_t*)(uintptr_t)(pdpt[i] & ~0xFFFull);
-    pd[j] = ((uint64_t)(uintptr_t)vm->ram + gpa) | 0x87;
+    pd[j] = ((uint64_t)(uintptr_t)vm->chunk[off >> vm->ch_shift] + (off & ((1ull << vm->ch_shift) - 1))) | 0x87;
   }
   return (uint64_t)(uintptr_t)pml4;
 }
@@ -629,7 +671,7 @@ static int handle_npf(struct vm* vm) {
   struct insn d;
   int n;
   uint64_t val = 0;
-  if (gpa < vm->ram_size) {
+  if (gpa_off(vm, gpa) != ~0ull) {
     vm_log(vm, "WSL: NPF dentro da RAM em %llx (info %llx)\n", (unsigned long long)gpa,
            (unsigned long long)V64(vm, C_EXITINFO1));
     return -1;
@@ -1010,17 +1052,16 @@ int vmm_run(const vmm_config* cfg) {
   }
   vm->verbose = cfg->verbose;
   vm->ram_size = (uint64_t)cfg->ram_mb << 20;
-  if (vm->ram_size < (128ull << 20) || vm->ram_size > (3ull << 30)) {
-    printf("WSL: RAM da VM deve ficar entre 128 MB e 3072 MB\n");
+  if (vm->ram_size < (128ull << 20) || vm->ram_size > (64ull << 30)) {
+    printf("WSL: RAM da VM deve ficar entre 128 MB e 65536 MB\n");
     return 1;
   }
-  vm->ram = (uint8_t*)k_hmalloc(vm->ram_size, 0x200000);
-  if (!vm->ram) {
+  vm->ram_size &= ~0x1FFFFFull; /* o NPT mapeia de 2 MB em 2 MB */
+  if (vm_alloc_ram(vm)) {
     printf("WSL: nao consegui %u MB acima de 4 GB para a VM (use -m menor ou SET HIMEM=)\n",
            cfg->ram_mb);
     return 1;
   }
-  memset(vm->ram, 0, (size_t)vm->ram_size);
   vm->disk = cfg->disk;
   vm->disk_bytes = cfg->disk.size;
   vm->cow_max_chunks = cfg->cow_mb * 256u;

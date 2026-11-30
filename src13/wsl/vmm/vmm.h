@@ -82,10 +82,15 @@ void pic_ack(struct vm* vm, int vector);
 void pic_set_irq(struct vm* vm, int irq, int level);
 
 #define UART_RING 65536
+#define VM_MAX_CHUNKS 1024 /* 64 GB em pedacos de 64 MB */
 struct vm {
   /* memoria */
-  uint8_t* ram;   /* host (== fisico) */
+  uint8_t* ram;   /* host (== fisico): o pedaco 0 (gpa 0...) */
   uint64_t ram_size;
+  /* A RAM vem em pedacos de 2^ch_shift bytes (o heap alto nem sempre tem um
+   * bloco contiguo do tamanho todo); o NPT junta os pedacos. */
+  uint32_t ch_shift, nch;
+  uint8_t* chunk[VM_MAX_CHUNKS];
   uint64_t tsc_hz;
   /* SVM */
   uint8_t* vmcb;
@@ -116,10 +121,45 @@ static inline uint64_t rdtsc_(void) {
   return ((uint64_t)hi << 32) | lo;
 }
 
-/* RAM da VM: ponteiro do host para gpa (0 se fora). */
+/* RAM da VM no espaco fisico dela: ate 3 GB em [0, 3 GB); o resto em
+ * [4 GB, ...), pulando o buraco dos BARs (0xE0000000) e do APIC. No host e
+ * um bloco so: o gpa alto fica 1 GB abaixo dele (gpa - 1 GB). */
+#define VM_LOW_TOP (3ull << 30)
+#define VM_HI_BASE (4ull << 30)
+static inline uint64_t vm_low_size(const struct vm* vm) {
+  return vm->ram_size < VM_LOW_TOP ? vm->ram_size : VM_LOW_TOP;
+}
+static inline uint64_t vm_hi_size(const struct vm* vm) {
+  return vm->ram_size > VM_LOW_TOP ? vm->ram_size - VM_LOW_TOP : 0;
+}
+/* gpa -> deslocamento no bloco do host; ~0 se nao e RAM */
+static inline uint64_t gpa_off(const struct vm* vm, uint64_t gpa) {
+  if (gpa < vm_low_size(vm)) return gpa;
+  if (gpa >= VM_HI_BASE && gpa - VM_HI_BASE < vm_hi_size(vm)) return gpa - (VM_HI_BASE - VM_LOW_TOP);
+  return ~0ull;
+}
+
+/* Ponteiro do host para gpa e quantos bytes seguidos dali estao no mesmo
+ * pedaco (ate len). 0 se gpa nao e RAM. */
+static inline uint8_t* gpa_span(struct vm* vm, uint64_t gpa, uint64_t len, uint64_t* got) {
+  uint64_t lim, off, in, room;
+  if (gpa < vm_low_size(vm)) lim = vm_low_size(vm);
+  else if (gpa >= VM_HI_BASE && gpa - VM_HI_BASE < vm_hi_size(vm)) lim = VM_HI_BASE + vm_hi_size(vm);
+  else return 0;
+  off = gpa_off(vm, gpa);
+  in = off & ((1ull << vm->ch_shift) - 1);
+  room = (1ull << vm->ch_shift) - in;
+  if (room > lim - gpa) room = lim - gpa;
+  *got = len < room ? len : room;
+  return vm->chunk[off >> vm->ch_shift] + in;
+}
+
+/* RAM da VM: ponteiro do host para gpa (0 se fora, se cruza o buraco ou a
+ * divisa entre dois pedacos). */
 static inline uint8_t* gpa_ptr(struct vm* vm, uint64_t gpa, uint64_t len) {
-  if (gpa >= vm->ram_size || len > vm->ram_size - gpa) return 0;
-  return vm->ram + gpa;
+  uint64_t got;
+  uint8_t* p = gpa_span(vm, gpa, len, &got);
+  return p && got == len ? p : 0;
 }
 
 void vm_log(struct vm* vm, const char* fmt, ...);

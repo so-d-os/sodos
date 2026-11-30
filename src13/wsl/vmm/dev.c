@@ -603,12 +603,18 @@ static int vq_chain(struct vm* vm, struct vq* q, uint8_t* desc, uint16_t head, s
     uint64_t a = rd64(e);
     uint32_t l = rd32(e + 8);
     uint16_t f = rd16(e + 12);
-    uint8_t* p = gpa_ptr(vm, a, l);
-    if (!p || n >= VIRTQ_SIZE) return -1;
-    sg[n].p = p;
-    sg[n].len = l;
-    sg[n].w = (f & VRING_DESC_F_WRITE) != 0;
-    n++;
+    /* um descritor que cruza a divisa de dois pedacos da RAM vira dois segs */
+    do {
+      uint64_t got;
+      uint8_t* p = gpa_span(vm, a, l, &got);
+      if (!p || n >= VIRTQ_SIZE || (!got && l)) return -1;
+      sg[n].p = p;
+      sg[n].len = (uint32_t)got;
+      sg[n].w = (f & VRING_DESC_F_WRITE) != 0;
+      n++;
+      a += got;
+      l -= (uint32_t)got;
+    } while (l);
     if (!(f & VRING_DESC_F_NEXT)) return n;
     i = rd16(e + 14);
   }
