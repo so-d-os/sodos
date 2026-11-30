@@ -30,7 +30,7 @@ copia  src13/cmd/xcopy/BUILD.BAT  D:\SRC\CMD\XCOPY\
 copia  src13/cmd/xcopy/MAKEFILE   D:\SRC\CMD\XCOPY\
 
 # Ferramentas de develop/ (fora do src13): D:\DEVELOP\<FERRAMENTA>. O MAKE.EXE
-# e o CURL.EXE vao para a raiz do D: com os outros .EXE.
+# o CURL.EXE, o PCILS.EXE e o GPTLS.EXE vao para a raiz do D: com os outros .EXE.
 copia  develop/make/*.c        D:\DEVELOP\MAKE\
 copia  develop/make/*.h        D:\DEVELOP\MAKE\
 copia  develop/make/BUILD.BAT  D:\DEVELOP\MAKE\
@@ -41,3 +41,8 @@ copia  develop/CURL/CURL.C     D:\DEVELOP\CURL\
 copia  develop/CURL/BUILD.BAT  D:\DEVELOP\CURL\
 copia  develop/CURL/MAKEFILE   D:\DEVELOP\CURL\
 copia  develop/CURL/LEIA.TXT   D:\DEVELOP\CURL\
+copia  develop/DISCO/PCILS.C   D:\DEVELOP\DISCO\
+copia  develop/DISCO/GPTLS.C   D:\DEVELOP\DISCO\
+copia  develop/DISCO/BUILD.BAT D:\DEVELOP\DISCO\
+copia  develop/DISCO/MAKEFILE  D:\DEVELOP\DISCO\
+copia  develop/DISCO/LEIA.TXT  D:\DEVELOP\DISCO\

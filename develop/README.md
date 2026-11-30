@@ -15,6 +15,7 @@ Fica de fora tudo o que depende de uma versão específica (kernel, drivers, DLL
 |---|---|---|
 | `make/` | `MAKE.EXE`, port do [pdpmake](https://github.com/rmyorston/pdpmake) (domínio público). As receitas rodam no prompt do SODOS. Veja `make/LEIA.TXT`. | fontes em `D:\DEVELOP\MAKE`, `MAKE.EXE` na raiz do `D:` |
 | `CURL/` | `CURL.EXE`, cliente HTTP/HTTPS no estilo do curl (escrito para o SODOS, não é port), pela `TLS.DLL`: GET, HEAD, POST, `-o`/`-O`, `-L`, `-H`. Veja `CURL/LEIA.TXT`. | fontes em `D:\DEVELOP\CURL`, `CURL.EXE` na raiz do `D:` |
+| `DISCO/` | Utilitários de disco, só leitura: `PCILS.EXE` (controladores NVMe/SATA/USB no PCI) e `GPTLS.EXE` (partições do NVMe e o sistema de arquivos de cada uma: ext4, NTFS, FAT...). Veja `DISCO/LEIA.TXT`. | fontes em `D:\DEVELOP\DISCO`, os `.EXE` na raiz do `D:` |
 
 ## Regras para um programa ficar aqui
 

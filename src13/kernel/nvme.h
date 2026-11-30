@@ -34,5 +34,20 @@ int nvme_raw_read(uint64_t lba, uint32_t count, void* buf);
 /* Setores do namespace 1; 0 sem SSD. */
 uint64_t nvme_raw_sectors(void);
 
+/* Todos os SSDs NVMe do PC, so leitura. O disco 0 e o de cima (o da
+ * SODOSHD, ou o primeiro); 1.. sao os outros, ligados na primeira consulta.
+ * Nenhuma destas funcoes grava em disco nenhum. */
+typedef struct {
+  uint64_t sectors;            /* setores de 512 bytes do namespace 1; 0 sem SSD */
+  uint64_t part_lba;           /* disco 0: inicio da SODOSHD; 0 nos outros */
+  uint32_t part_secs;          /* disco 0: tamanho da SODOSHD; 0 nos outros */
+  uint32_t pci;                /* barramento << 8 | disp << 3 | funcao */
+  char name[44];               /* modelo, terminado em 0 */
+} nvme_disk_info_t;
+int nvme_disk_count(void);
+int nvme_disk_read(int disk, uint64_t lba, uint32_t count, void* buf);
+/* 0 ok; -1 disco que nao existe; -2 existe mas nao ligou. */
+int nvme_disk_info(int disk, nvme_disk_info_t* out);
+
 /* Temperatura do SSD em graus C (log SMART); -1000 sem leitura. Com o BKL. */
 int nvme_temp_c(void);

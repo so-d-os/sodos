@@ -1,0 +1,12 @@
+# Makefile dos utilitarios de disco, para o MAKE.EXE (so recompila o que mudou).
+#   cd \develop\disco   e depois   make
+# Sem o MAKE.EXE, ou se o make falhar: use o BUILD.BAT (compila tudo).
+# CC, CFLAGS, SYSINC e SYSLIB ja vem definidos pelo make.
+
+all: PCILS.EXE GPTLS.EXE
+
+PCILS.EXE: pcils.obj
+	$(CC) $(CFLAGS) -o $@ pcils.obj
+
+GPTLS.EXE: gptls.obj
+	$(CC) $(CFLAGS) -o $@ gptls.obj

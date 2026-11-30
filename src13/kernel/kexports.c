@@ -771,6 +771,14 @@ static int k_nvme_raw_read(uint64_t lba, uint32_t count, void* buf) {
   return nvme_raw_read(lba, count, buf);
 }
 static uint64_t k_nvme_raw_sectors(void) { return nvme_raw_sectors(); }
+/* Todos os SSDs NVMe, so leitura (nvme_disk_*). O LBA vem em duas metades
+ * de 32 bits para os programas do cc (x32), que so passam 32 bits por
+ * argumento aos k_*; o nvme_disk_info_t tem o mesmo layout nos dois ABIs. */
+static int k_nvme_disk_count(void) { return nvme_disk_count(); }
+static int k_nvme_disk_read(int disk, uint32_t lba_lo, uint32_t lba_hi, uint32_t count, void* buf) {
+  return nvme_disk_read(disk, ((uint64_t)lba_hi << 32) | lba_lo, count, buf);
+}
+static int k_nvme_disk_info(int disk, nvme_disk_info_t* out) { return nvme_disk_info(disk, out); }
 
 /* NAT da VM do WSL.EXE (net_tap_*): fecha sozinho quando o programa sai. */
 static uint32_t tap_pid;
@@ -1800,6 +1808,9 @@ static const struct kexp table[] = {
   EXP(k_hminfo),
   EXP(k_nvme_raw_read),
   EXP(k_nvme_raw_sectors),
+  EXP(k_nvme_disk_count),
+  EXP(k_nvme_disk_read),
+  EXP(k_nvme_disk_info),
   EXP(k_kbd_raw),
   EXP(k_svc_set),
   EXP(k_svc_get),

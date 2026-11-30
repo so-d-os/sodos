@@ -1,0 +1,37 @@
+DISCO - utilitarios para descobrir e analisar os discos do PC
+
+Programas escritos para o SODOS (nao sao ports). Todos so LEEM: nenhum grava
+no PCI nem nos discos.
+
+  PCILS          controladores de disco e USB no PCI: NVMe, SATA (AHCI),
+                 IDE, RAID e os USB (xHCI, EHCI), com barramento:disp.funcao,
+                 vendor:device e classe
+  PCILS TUDO     todas as funcoes PCI
+
+  GPTLS          todos os SSDs NVMe: modelo, PCI, tamanho, a tabela de
+                 particoes (GPT ou MBR) e o que tem em cada particao:
+                 ext2/3/4 (rotulo, tamanho, espaco livre, onde foi montado
+                 por ultimo), NTFS, FAT, exFAT, swap do Linux, LUKS, btrfs, xfs
+  GPTLS n        so o SSD n (0 = o do D:, 1.. = os outros)
+
+Exemplo:
+    PCILS
+    02:00.0   15B7:5030   010802  NVMe
+    0B:00.0   1022:43F6   010601  SATA AHCI
+    0C:00.0   1987:5012   010802  NVMe
+
+Limites
+  - Kernel de 2026-11-30 em diante (build 285, k_nvme_disk_*): o GPTLS ve
+    todos os SSDs NVMe; os que nao sao o do D: o kernel liga so para
+    leitura. Num kernel mais velho ve so o do D: (k_nvme_raw_read) e ate
+    2 TiB, porque o cc (x32) passa 32 bits por argumento aos k_*. Os
+    exports sao procurados com k_dl_sym: o programa roda nos dois.
+  - Discos SATA (AHCI) ainda nao: aparecem no PCILS, mas sem driver.
+  - O PCILS le as portas CF8/CFC por um trecho de codigo de maquina (o cc
+    nao tem asm embutido), como o SOMDIAG.
+
+Compilar
+  No SODOS:  cd \develop\disco  e  build  (ou  make  com o MAKE.EXE)
+  No Linux, em src13:  make -C c_compiler out/PCILS.EXE out/GPTLS.EXE
+
+Licenca: a mesma do SODOS.
