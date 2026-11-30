@@ -99,6 +99,13 @@ static void sistema(unsigned long long lba) {
   if (!memcmp(sb, "LUKS\xBA\xBE", 6)) { printf("    LUKS (criptografado)\n"); return; }
   if (!memcmp(sb, "XFSB", 4)) { printf("    xfs\n"); return; }
   if (!memcmp(sb + 4086, "SWAPSPACE2", 10)) { printf("    swap do Linux\n"); return; }
+  /* swsusp troca a assinatura ao hibernar: o Linux dono deste swap esta
+   * hibernado, e montar rw o ext4 dele estraga os dois */
+  if (!memcmp(sb + 4086, "S1SUSPEND", 9) || !memcmp(sb + 4086, "S2SUSPEND", 9) ||
+      !memcmp(sb + 4086, "ULSUSPEND", 9) || !memcmp(sb + 4086, "LINHIB0001", 10)) {
+    printf("    swap do Linux HIBERNADO: nao monte rw o ext4 deste Linux\n");
+    return;
+  }
   /* btrfs: superbloco em 64 KB */
   if (le(lba + 128, 1, sb) == 0 && !memcmp(sb + 64, "_BHRfS_M", 8)) {
     printf("    btrfs\n");

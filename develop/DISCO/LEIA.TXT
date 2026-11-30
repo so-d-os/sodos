@@ -20,12 +20,49 @@ Exemplo:
     0B:00.0   1022:43F6   010601  SATA AHCI
     0C:00.0   1987:5012   010802  NVMe
 
+    GPTLS 1
+    == NVMe 1: SPCC M.2 PCIe SSD  (PCI 0C:00.0)  2000409264 setores, 976762 MB
+    [4] Linux dados    setores 565743616..1975906303  688556 MB  ""
+        ext4 rotulo "": 688556 MB, livres 511261 MB, bloco 4096, ultima montagem "/"
+    [6] Linux swap     setores 1982742528..1999343615  8106 MB  ""
+        swap do Linux
+
+Como o GPTLS le os discos
+  - O kernel liga, so na primeira consulta, cada SSD NVMe que nao e o do
+    D: (k_nvme_disk_count). Ligar reinicia o controlador; o SSD do D: nao e
+    tocado. Os SSDs sao numerados: 0 = o do D:, 1.. = os outros, na ordem
+    do PCI.
+  - k_nvme_disk_info da modelo, PCI e tamanho; k_nvme_disk_read le setores
+    crus (LBA em duas metades de 32 bits, por causa do cc x32).
+  - O GPTLS le o cabecalho e as entradas da GPT (ou o MBR) e o comeco de
+    cada particao, e reconhece o sistema de arquivos pela assinatura. Do
+    ext4 ele le o superbloco (setor 2): tamanho, blocos livres, rotulo e o
+    ultimo ponto de montagem. Nada e gravado.
+
+Para que serve
+  O numero do SSD e o da particao (entre colchetes) sao os que o WSL.EXE
+  usa no -b, para a VM do WSL montar a particao como /dev/vdb:
+      WSL run -b 1:4r     (so leitura)
+      WSL run -b 1:4      (leitura e GRAVACAO direto no SSD)
+  O caminho inteiro (janela no kernel, virtio-blk, montagem) e os riscos
+  estao em src13/docs/DISCOS.md no repositorio. A gravacao e EXPERIMENTAL:
+  ainda faltam testes de volume, de concorrencia com o D: e de queda no
+  meio da gravacao. Antes de ligar rw a particao de um Linux, confira no
+  GPTLS que o swap dele aparece como "swap do Linux" e nao como "HIBERNADO"
+  (um Linux hibernado nao pode ser montado). Desde o kernel build 287 o
+  kernel recusa abrir uma particao que outra VM ja tem quando uma das duas
+  grava, e solta a particao de uma VM que morreu sem fechar.
+
 Limites
   - Kernel de 2026-11-30 em diante (build 285, k_nvme_disk_*): o GPTLS ve
     todos os SSDs NVMe; os que nao sao o do D: o kernel liga so para
     leitura. Num kernel mais velho ve so o do D: (k_nvme_raw_read) e ate
     2 TiB, porque o cc (x32) passa 32 bits por argumento aos k_*. Os
     exports sao procurados com k_dl_sym: o programa roda nos dois.
+  - Hibernacao: o GPTLS mostra "swap do Linux HIBERNADO" quando o swap tem
+    a assinatura de hibernacao (S1SUSPEND, S2SUSPEND, ULSUSPEND ou
+    LINHIB0001) em vez de SWAPSPACE2. Ele so olha o swap; um Linux que
+    hiberna num arquivo de swap (e nao numa particao) nao aparece.
   - Discos SATA (AHCI) ainda nao: aparecem no PCILS, mas sem driver.
   - O PCILS le as portas CF8/CFC por um trecho de codigo de maquina (o cc
     nao tem asm embutido), como o SOMDIAG.
