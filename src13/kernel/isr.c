@@ -173,8 +173,7 @@ static int where(uint64_t a) {
     lhex(a - troca_bloco_lo(i), 6);
     return 1;
   }
-  if (a >= 0x100000000ull) return 0;
-  for (i = 0; i < MOD_MAX; i++) {
+  for (i = 0; i < MOD_MAX; i++) { /* modulos acima de 4 GB tambem (SOX2) */
     if (!mod_get(i, &m) || !m.base) continue;
     if (a >= m.base && a < (uint64_t)m.base + m.size) {
       ls(m.name);
@@ -395,7 +394,9 @@ static volatile int prog_abort_busy;
 static int prog_owns(uint64_t a, uint32_t pid) {
   struct mod_info m;
   int i;
-  if (a >= 0x100000000ull) return 0;
+  /* sem o corte em 4 GB: o EXE SOX2 pode ficar acima (o FIREFOX.EXE em
+   * 0xBE2429000); com o corte, uma falha nele derrubava o sistema inteiro
+   * em vez de encerrar so o programa (CRASH.LOG de 30/11/2026) */
   for (i = 0; i < MOD_MAX; i++) {
     if (!mod_get(i, &m) || !m.base || m.pid != pid) continue;
     if (a >= m.base && a < (uint64_t)m.base + m.size) return 1;
