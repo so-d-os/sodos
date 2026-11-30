@@ -87,7 +87,11 @@ Num kernel com a troca a quente (`TROCA` sem argumentos responde), um kernel ou 
 
 Não use para mudanças de `struct` ou de tamanho de variável do kernel: aí, reinicie. Detalhes em `src13/docs/TROCA.md`.
 
-O número do build (`ver`, `TROCA`, `\LOG\BOOT.LOG`) é a contagem de commits do código, o mesmo em toda máquina para o mesmo commit. Um kernel compilado com mudanças não commitadas sai como `build N+K`, e o K sobe a cada kernel novo em cima do mesmo commit. O `make kernel_multiboot.elf` atualiza o número sozinho (não precisa de `make version`). Ao citar um kernel num commit ou numa mensagem, use esse número (ex.: `build 240+3`). No clone raso do GIT.EXE a contagem vem uma vez da API do GitHub, então o primeiro build depois de um clone ou pull precisa de rede; sem ela o kernel sai como `build ?`.
+O número do build (`ver`, `TROCA`, `\LOG\BOOT.LOG`) é sequencial e fica em `src13/kernel/BUILD`, que vai para o git: cada kernel compilado soma 1, no `make kernel_multiboot.elf` da VM ou no `KBUILD.BAT` do SODOS. Não depende do git nem de rede. O commit aparece na string só como informação, com `+` quando há mudanças não commitadas (`build 268 (..., 4dca5d0+)`). Ao citar um kernel num commit ou numa mensagem, use esse número (ex.: `build 268`). Commite o `BUILD` junto com o código, para o próximo build, em qualquer máquina, continuar a sequência.
+
+## Compilar o kernel dentro do SODOS
+
+`develop/kbuild` compila o kernel no próprio SODOS, com o cc (`-m64`), o NASM e o KLD compilados pelo cc; o `README.md` de lá explica como refazer as ferramentas. Rode `sh /d/WSL/SODOS command /d/SOURCE/SODOS/develop/kbuild/KBUILD.BAT` e acompanhe por `develop/kbuild/OUT`: a saída é `KERNEL.BIN`, `KERNEL.ELF` e `KERNELMB.ELF` (este para `TROCA KERNEL` e `D:\BOOT`). A janela do Command mostra o progresso (`[n/106] arquivo`), e o desktop, o mouse e a API continuam respondendo: a `LIBC.DLL` cede a vez ao WIN a cada 20 ms durante o `malloc` e a leitura e escrita de arquivos (`__so_coop`, `c_compiler/lib/stdlib.c`). Com uma `LIBC.DLL` antiga, o desktop congela enquanto o NASM roda, e um Ctrl+Alt+Del nessa hora derruba o build. Para pôr o kernel no ar, `TROCA KERNEL D:\TEMP\KRN.ELF /F /P:5`: se os testes do `utils/testkernel.c` passam, o TROCA grava o kernel em `D:\BOOT\KERNEL.ELF` e guarda o anterior como `D:\BOOT\KERNEL.<build>` (`src13/docs/TROCA.md`).
 
 ## Cuidados
 

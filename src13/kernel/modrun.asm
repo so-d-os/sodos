@@ -14,8 +14,8 @@ bits 64
 
 global mod_call_entry
 global mod_exit
-global mod_depth
-global cur_ctx
+global mod_depth:data 4
+global cur_ctx:data 8
 global ctx_switch
 
 section .bss

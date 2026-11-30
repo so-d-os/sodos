@@ -40,7 +40,14 @@ SET WINE=0          descarrega (ou no fim do ultimo EXE do Windows rodando)
 - **Processo**: loader PE32+ com relocações, imports/exports/forwarders, TLS,
   TEB/PEB reais (GS = TEB), `KUSER_SHARED_DATA`, linha de comando, ambiente,
   processos filhos (`CreateProcess`, `ShellExecuteEx`) com handle e código de
-  saída.
+  saída. Os filhos rodam em paralelo, cada um como tarefa do WIN
+  (`--wine-spawn=N`). Um programa do SODOS (o `GIT.EXE` como
+  `D:\WINE\BIN\git.exe`) vai num processo carregador com `k_exec_capture`, e
+  a saída chega no pipe do pai. Isso precisa do kernel com captura por tarefa
+  (export `k_capture_slots`, build 275); sem ele, ou com
+  `SET WINE_SODOS_SPAWN=0`, o programa roda aninhado na tarefa principal do
+  pai, e os outros `CreateProcess` esperam ele acabar. Teste:
+  `tests/sodospar.c` (`SODOSPAR.EXE`, usa o `D:\DORME.EXE` de `tests/dorme.c`).
 - **Memória**: `VirtualAlloc`/`Free`/`Query` com reserva e commit, heaps.
 - **Threads e sincronização**: `CreateThread` (k_threads em várias CPUs),
   eventos, mutex, semáforos, timers, `WaitFor*`, portas de conclusão (IOCP),

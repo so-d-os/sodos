@@ -22,7 +22,7 @@ CFLAGS = -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffree
 SRC = main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf
 OBJ = $(patsubst %,$(B)/%.o,$(SRC))
 
-TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR FSTEST
+TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
 
 all: $(B)/WINE.DLL tests
@@ -110,6 +110,10 @@ $(B)/tests/ARGV0TEST.EXE: tests/argv0test.c | $(B)/tests
 $(B)/tests/BASHPAR.EXE: tests/bashpar.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/BASHPAR.pdb
+
+$(B)/tests/SODOSPAR.EXE: tests/sodospar.c | $(B)/tests
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
+	rm -f $(B)/tests/SODOSPAR.pdb
 
 $(B)/tests/FSTEST.EXE: tests/fstest.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@

@@ -8,6 +8,8 @@
 #include <so.h>
 #include "unixdrv.h"
 
+void __so_coop(void); /* stdlib.c: cede a vez ao WIN de tempos em tempos */
+
 /* Lock do stdio (stdlib.c): as threads do Firefox (FFTHREADS) escrevem em
  * paralelo. Recursivo; some nos alvos de 32 bits. */
 #if defined(__GNUC__) && defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
@@ -419,6 +421,7 @@ static int fill_stdin(void) {
 }
 
 int fgetc(FILE* f) {
+  __so_coop();
   IO_GUARD;
   if (!f) return EOF;
   if (f->unget >= 0) {
@@ -466,6 +469,7 @@ int ungetc(int c, FILE* f) {
 }
 
 char* fgets(char* s, int n, FILE* f) {
+  __so_coop();
   IO_GUARD;
   int i = 0;
   if (n <= 0) return NULL;
@@ -481,6 +485,7 @@ char* fgets(char* s, int n, FILE* f) {
 }
 
 size_t fread(void* buf, size_t sz, size_t n, FILE* f) {
+  __so_coop();
   IO_GUARD;
   size_t total = sz * n;
   size_t got = 0;
@@ -524,6 +529,7 @@ static void out_char(char c) {
 }
 
 size_t fwrite(const void* buf, size_t sz, size_t n, FILE* f) {
+  __so_coop();
   IO_GUARD;
   size_t total = sz * n;
   const char* s = (const char*)buf;
@@ -559,6 +565,7 @@ size_t fwrite(const void* buf, size_t sz, size_t n, FILE* f) {
 }
 
 int fputc(int c, FILE* f) {
+  __so_coop();
   IO_GUARD;
   char ch = (char)c;
   if (f && f->kind == K_STDOUT) {
@@ -572,6 +579,7 @@ int putc(int c, FILE* f) { return fputc(c, f); }
 int putchar(int c) { return fputc(c, stdout); }
 
 int fputs(const char* s, FILE* f) {
+  __so_coop();
   IO_GUARD;
   size_t n = strlen(s);
   return fwrite(s, 1, n, f) == n || n == 0 ? 0 : EOF;

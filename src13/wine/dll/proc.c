@@ -8,6 +8,10 @@
  * processo, espera com WaitForSingleObject e le o codigo com
  * GetExitCodeProcess. O filho e outro processo Windows completo (pid do
  * SODOS, wproc e TEBs proprios) e herda a janela do pai no WIN.
+ * Filhos do Windows e programas do SODOS nao prendem a tarefa principal: o
+ * WIN abre cada um como tarefa propria (spawn_async). O programa do SODOS
+ * vai num carregador (wsodos_job), que precisa do kernel com captura por
+ * tarefa (k_capture_slots); sem ele, roda aninhado como antes.
  *
  * "runas" do ShellExecute e so um lancamento comum: no SODOS todo programa
  * ja e administrador.
@@ -346,6 +350,7 @@ struct spawnrec {
   uint32_t envlen;
   char* dir;                /* diretorio inicial (k_malloc_shared) */
   HANDLE std[3];            /* STARTF_USESTDHANDLES: stdin/out/err no filho */
+  int sodos;                /* filho e programa do SODOS: o carregador roda com k_exec_capture */
 };
 
 /* O Chromium fecha no pai, logo depois do CreateProcess, handles que so o
@@ -495,8 +500,10 @@ int wspawn_claim(int* argc, char*** argv) {
     av[n] = 0;
     /* argv[0] do pai pode ser so o nome; o caminho real fica o que o WIN abriu
      * (o main.c carrega por ele). O nome pedido pelo pai, se outro, vai para
-     * o argv[0] e a linha de comando que o programa ve. */
-    if (n > 0) av[0] = (*argv)[0];
+     * o argv[0] e a linha de comando que o programa ve. No carregador de um
+     * programa do SODOS (r->sodos) o argv[0] fica o programa pedido: o EXE
+     * que o WIN abriu e so o portador (wsodos_job). */
+    if (n > 0 && !r->sodos) av[0] = (*argv)[0];
     p->cmd_argv0 = a0 && a0[0] ? a0 : 0;
   }
   *argc = n;
@@ -630,7 +637,7 @@ void wspawn_exit(int code) {
 
 /* Pede ao WIN para abrir o filho. 1 = iniciado em paralelo, 0 = nao deu. */
 int k_win_launch_arg(const char* exe, const char* arg);
-static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const char* cmd) {
+static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const char* cmd, int sodos) {
   struct spawnrec* r = 0;
   char arg[32];
   int i, id;
@@ -655,6 +662,7 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
   r->obj = o;
   r->parent = p;
   r->pid = (DWORD)o->u2;
+  r->sodos = sodos;
   sp_unlock();
   r->inh = p->spawn_inh;
   p->spawn_inh = 0;
@@ -768,15 +776,17 @@ static int bash_route(const char* line, DWORD* err, const char* dir, const HANDL
   return 1;
 }
 
-static int run_sodos_child(struct wproc* p, const char* path, int argc, char** argv) {
+/* Roda o programa do SODOS na pasta dir com a saida capturada e entrega no
+ * stdout so (pipe ou arquivo; 0 = console). Da tarefa principal do processo:
+ * a do pai (aninhado) ou a do carregador (wsodos_job). */
+static int sodos_capture(const char* path, int argc, char** argv, const char* dir, struct wobj* so,
+                         HANDLE so_h) {
   char old[300];
   char* out;
   const int max = 4 << 20;
   int len = 0, rc;
-  struct wobj* so = spawn_std_obj(p, 1);
   k_pwd(old, (int)sizeof(old));
-  if (p->spawn_dir && p->spawn_dir[0]) k_chdir(p->spawn_dir);
-  else if (p->cwd[0]) k_chdir(p->cwd);
+  if (dir && dir[0]) k_chdir(dir);
   out = (char*)k_malloc((unsigned)max);
   if (!out) return 1;
   argv[0] = (char*)path;
@@ -822,7 +832,7 @@ static int run_sodos_child(struct wproc* p, const char* path, int argc, char** a
     if (so && so->type == OBJ_PIPE) wpipe_write(so, out, (DWORD)len, &done, 0);
     else if (!so) {
       /* sem stdout do pai (STARTUPINFO sem handles): vai ao console */
-      if (p->spawn_std[1]) wlogx("programa do SODOS: handle de stdout nao achado ", (uint64_t)(uintptr_t)p->spawn_std[1]);
+      if (so_h) wlogx("programa do SODOS: handle de stdout nao achado ", (uint64_t)(uintptr_t)so_h);
       wcon_write(out, (DWORD)len);
     } else if (so->type == OBJ_FILE) {
       /* Bash do Claude Code: stdout vai para tasks\*.output (arquivo) */
@@ -833,6 +843,77 @@ static int run_sodos_child(struct wproc* p, const char* path, int argc, char** a
   }
   k_free(out);
   return rc;
+}
+
+/* Aninhado, na tarefa principal do pai (sem WIN ou sem vaga para o carregador). */
+static int run_sodos_child(struct wproc* p, const char* path, int argc, char** argv) {
+  const char* dir = p->spawn_dir && p->spawn_dir[0] ? p->spawn_dir : p->cwd;
+  return sodos_capture(path, argc, argv, dir, spawn_std_obj(p, 1), p->spawn_std[1]);
+}
+
+/* Carregador de um programa do SODOS (main.c, logo depois do wspawn_claim).
+ * O pai nao roda mais o programa na tarefa principal dele, que ficava presa
+ * ate o programa sair: todo outro CreateProcess (git, rg, outro bash)
+ * esperava a vez e desistia em 60 s com ERROR_NOT_SUPPORTED. Agora o WIN
+ * abre o EXE do pai como portador ("--wine-spawn=N"), este processo acha o
+ * registro com r->sodos e roda o programa na tarefa principal dele, em
+ * paralelo com os outros. O EXE portador nem e carregado. Nao volta. */
+void wsodos_job(int argc, char** argv) {
+  struct wproc* p = wp();
+  char path[300];
+  int rc;
+  if (argc < 1) wexit(1);
+  wpath(argv[0], path, (int)sizeof(path));
+  wlog("carregador do programa do SODOS: ", path);
+  rc = sodos_capture(path, argc, argv, p->cwd, p->std[1] ? wh_get(p->std[1], 0) : 0, p->std[1]);
+  wlogx("carregador do programa do SODOS: codigo ", (uint32_t)rc);
+  wexit(rc);
+}
+/* 1 se este processo e o carregador de um programa do SODOS */
+int wsodos_is_job(void) {
+  struct spawnrec* r = wp()->spawn_rec;
+  return r && r->sodos;
+}
+
+/* O stdout/stdin/stderr do filho tem de chegar ao carregador mesmo com
+ * bInheritHandles=FALSE: entram na lista herdada, no mesmo numero. */
+static void inh_add_std(struct wproc* p) {
+  int i;
+  for (i = 0; i < 3; i++) {
+    uintptr_t v = (uintptr_t)p->spawn_std[i];
+    struct wobj* o;
+    int slot;
+    if (!v || v < 0x200 || (v & 3) || (v - 0x200) / 4 >= WHANDLE_MAX) continue;
+    slot = (int)((v - 0x200) / 4);
+    if (p->spawn_inh && p->spawn_inh[slot]) continue;
+    o = wh_get((HANDLE)v, 0);
+    if (!o) continue;
+    if (!p->spawn_inh) {
+      p->spawn_inh = (struct wobj**)k_malloc_shared(WHANDLE_MAX * sizeof(struct wobj*));
+      if (!p->spawn_inh) return;
+      memset(p->spawn_inh, 0, WHANDLE_MAX * sizeof(struct wobj*));
+    }
+    wlock();
+    o->refs++;
+    wunlock();
+    p->spawn_inh[slot] = o;
+  }
+}
+
+/* SET WINE_SODOS_SPAWN=0 volta o programa do SODOS a rodar aninhado no pai.
+ * Kernel sem k_capture_slots tem uma captura de saida so para o sistema:
+ * dois carregadores juntos misturariam a saida, entao fica aninhado.
+ * SET WINE_SODOS_SPAWN=1 usa o carregador mesmo sem o export: um kernel com
+ * a captura por tarefa posto no ar com TROCA /F fica com a tabela de exports
+ * antiga (o /F copia o conteudo velho), e o k_capture_slots so aparece no
+ * proximo boot. */
+static int sodos_wants_async(void) {
+  char v[4];
+  if (k_getenv("WINE_SODOS_SPAWN", v, (int)sizeof(v)) > 0) {
+    if (v[0] == '0') return 0;
+    if (v[0] == '1') return 1;
+  }
+  return k_dl_sym(0, "k_capture_slots", 0) != 0;
 }
 
 /* Na tarefa principal do processo (main.c). */
@@ -871,8 +952,22 @@ void wspawn_world_service(void) {
       rc = 0;
     } else if (is_sodos_exe(path)) {
       wlog("processo filho do SODOS: ", whole ? line_shown(whole) : path);
+      if (whole && wine_wants_async() && sodos_wants_async() && p->exe && p->exe->path[0]) {
+        inh_add_std(p);
+        /* o carregador e outra tarefa do WIN, com outra pasta: leva a do pai */
+        if (!p->spawn_dir && p->cwd[0]) {
+          p->spawn_dir = (char*)k_malloc_shared((uint32_t)strlen(p->cwd) + 1);
+          if (p->spawn_dir) strcpy(p->spawn_dir, p->cwd);
+        }
+        if (spawn_async(p, o, p->exe->path, whole, 1)) {
+          /* em paralelo: o carregador grava o codigo e acorda o pai ao sair */
+          wlog("processo filho do SODOS em paralelo (carregador): ", path);
+          __sync_lock_release(&p->spawn_req);
+          return;
+        }
+      }
       rc = run_sodos_child(p, path, argc, argv);
-    } else if (whole && wine_wants_async() && spawn_async(p, o, path, whole)) {
+    } else if (whole && wine_wants_async() && spawn_async(p, o, path, whole, 0)) {
       /* roda em paralelo: o filho grava o codigo e acorda o pai ao sair */
       wlog("processo filho iniciado em paralelo: ", path);
       __sync_lock_release(&p->spawn_req);

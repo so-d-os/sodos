@@ -2370,7 +2370,10 @@ static void gen_function(Obj* fn) {
   buffering = 1;
   P("");
   P("section .text");
-  if (!fn->is_static) P("global %s", S(fn->name));
+  /* tipo e tamanho no .symtab, como o gcc: o TROCA mede as funcoes e as
+   * variaveis por eles (sem tamanho, contaria o alinhamento ate o proximo) */
+  P("%s %s:function (%s.Lfim - %s)", fn->is_static ? "static" : "global", S(fn->name), S(fn->name),
+    S(fn->name));
   P("align 16");
   P("%s:", S(fn->name));
   P("  push rbp");
@@ -2433,6 +2436,7 @@ static void gen_function(Obj* fn) {
   P("  mov rsp, rbp");
   P("  pop rbp");
   P("  ret");
+  P("%s.Lfim:", S(fn->name));
   flush_fn();
   buffering = 0;
 }
@@ -2449,6 +2453,11 @@ static void emit_bytes(const char* p, int n) {
   }
 }
 
+/* global/static com tipo e tamanho (ver gen_function) */
+static void sym_data(Obj* v) {
+  P("%s %s:data %d", v->is_static ? "static" : "global", S(v->name), v->ty->size > 0 ? v->ty->size : 1);
+}
+
 static void emit_data(Obj* v) {
   int al = v->ty->align > 0 ? v->ty->align : 1;
   if (v->ty->size < 0) error_tok(v->tok, "'%s' tem tipo incompleto", v->name);
@@ -2457,7 +2466,7 @@ static void emit_data(Obj* v) {
     /* zerado, mas com section(".data"): vai inteiro para la */
     P("");
     P("section %s", v->section);
-    if (!v->is_static) P("global %s", S(v->name));
+    sym_data(v);
     P("align %d, db 0", al);
     P("%s:", S(v->name));
     P("  times %d db 0", v->ty->size > 0 ? v->ty->size : 1);
@@ -2469,7 +2478,7 @@ static void emit_data(Obj* v) {
     P("");
     if (v->section) P("section %s", v->section);
     else P(v->is_string ? "section .rodata" : "section .data");
-    if (!v->is_static) P("global %s", S(v->name));
+    sym_data(v);
     P("align %d, db 0", al);
     P("%s:", S(v->name));
     for (r = v->rel; r; r = r->next) {
@@ -2484,7 +2493,7 @@ static void emit_data(Obj* v) {
   }
   P("");
   P("section .bss");
-  if (!v->is_static) P("global %s", S(v->name));
+  sym_data(v);
   P("alignb %d", al);
   P("%s:", S(v->name));
   P("  resb %d", v->ty->size > 0 ? v->ty->size : 1);

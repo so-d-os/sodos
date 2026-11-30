@@ -83,6 +83,79 @@ static void setup_pp(void) {
   for (i = 0; i < ndefines; i++) pp_define(defines[i]);
 }
 
+/* O nasm grava no STT_FILE do .o o caminho do .asm que recebeu
+ * ("OUT\kernel_kernel.o.asm"); o gcc grava o nome do fonte ("kernel.c"). O
+ * TROCA chaveia as static por "arquivo:nome", entao o .o do cc passa a dizer
+ * o nome do fonte, como o gcc. Troca no lugar quando cabe (o nome novo e
+ * quase sempre mais curto); senao deixa como esta. */
+static unsigned long rd_le(const unsigned char* p, int n) {
+  unsigned long v = 0;
+  while (n-- > 0) v = (v << 8) | p[n];
+  return v;
+}
+
+static void elf_set_file(const char* obj, const char* src) {
+  const char* base = src;
+  const char* q;
+  unsigned char* b;
+  FILE* f;
+  long sz;
+  unsigned long shoff, shnum, shent, i;
+  for (q = src; *q; q++)
+    if (*q == '/' || *q == '\\') base = q + 1;
+  f = fopen(obj, "rb");
+  if (!f) return;
+  fseek(f, 0, SEEK_END);
+  sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz < 64) {
+    fclose(f);
+    return;
+  }
+  b = (unsigned char*)malloc((size_t)sz);
+  if (!b || (long)fread(b, 1, (size_t)sz, f) != sz) {
+    fclose(f);
+    free(b);
+    return;
+  }
+  fclose(f);
+  if (b[0] != 0x7F || b[1] != 'E' || b[4] != 2) goto fim; /* so ELF64 */
+  shoff = rd_le(b + 0x28, 4);
+  shent = rd_le(b + 0x3A, 2);
+  shnum = rd_le(b + 0x3C, 2);
+  if (shent < 64 || shoff + shnum * shent > (unsigned long)sz) goto fim;
+  for (i = 0; i < shnum; i++) {
+    const unsigned char* sh = b + shoff + i * shent;
+    unsigned long off, size, link, stroff, strsize, k;
+    if (rd_le(sh + 4, 4) != 2) continue; /* SHT_SYMTAB */
+    off = rd_le(sh + 0x18, 4);
+    size = rd_le(sh + 0x20, 4);
+    link = rd_le(sh + 0x28, 4);
+    if (link >= shnum || off + size > (unsigned long)sz) goto fim;
+    stroff = rd_le(b + shoff + link * shent + 0x18, 4);
+    strsize = rd_le(b + shoff + link * shent + 0x20, 4);
+    if (stroff + strsize > (unsigned long)sz) goto fim;
+    for (k = 0; k + 24 <= size; k += 24) {
+      const unsigned char* y = b + off + k;
+      unsigned long nm = rd_le(y, 4);
+      char* old;
+      if ((y[4] & 15) != 4 || nm >= strsize) continue; /* STT_FILE */
+      old = (char*)b + stroff + nm;
+      if (strnlen(old, strsize - nm) < strsize - nm && strlen(base) <= strlen(old)) {
+        strcpy(old, base);
+        f = fopen(obj, "wb");
+        if (f) {
+          fwrite(b, 1, (size_t)sz, f);
+          fclose(f);
+        }
+      }
+      goto fim;
+    }
+  }
+fim:
+  free(b);
+}
+
 static void compile(char* src, char* obj) {
   Token* tok;
   Obj* prog;
@@ -113,6 +186,7 @@ static void compile(char* src, char* obj) {
       rc = system(cmd);
       if (rc != 0) error("nasm falhou (%d) em %s", rc, asm_path);
       remove(asm_path);
+      elf_set_file(obj, src);
     }
   } else {
     codegen(prog, obj);

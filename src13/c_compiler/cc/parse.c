@@ -2049,9 +2049,10 @@ static Node* declaration(Token** rest, Token* tok, Type* base, VarAttr* attr) {
     if (!ty->name) error_tok(tok, "falta o nome da variavel");
     name = ty->name->name;
     if (attr && attr->is_static) {
-      /* static local: global com nome unico */
+      /* static local: global com nome unico "nome.N", como o gcc (o TROCA
+       * tira o ".N" e acha a mesma variavel no kernel do gcc) */
       Obj* g = new_anon_gvar(ty);
-      g->name = format("%s.%s.%d", cur_fn ? cur_fn->name : "", name, uniq++);
+      g->name = format("%s.%d", name, uniq++);
       push_scope(name)->var = g;
       g->tok = ty->name;
       if (tok_punct(tok, '=')) gvar_initializer(&tok, tok->next, g);

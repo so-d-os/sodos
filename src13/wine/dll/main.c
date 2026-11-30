@@ -16,6 +16,8 @@ void k_win_teb(void* teb);
 void wgui_world_service(void);
 void crt_set_process(struct wproc* p);
 void wexplorer_stub(void);
+int wsodos_is_job(void);                     /* proc.c */
+void wsodos_job(int argc, char** argv);       /* proc.c: nao volta */
 
 int wine_debug;
 
@@ -130,6 +132,9 @@ static int start(int argc, char** argv) {
   int is_child = wspawn_claim(&argc, &argv);
   wimg_cache_proc(1); /* antes de qualquer wexit, que desconta */
   if (is_child < 0) wexit(1); /* pedido orfao: nao roda como programa de cima */
+  /* carregador de um programa do SODOS pedido por CreateProcess (proc.c):
+   * roda o programa aqui, na tarefa principal deste processo, e sai */
+  if (is_child > 0 && wsodos_is_job()) wsodos_job(argc, argv);
   /* SET WINE_ARGS=...: opcoes acrescentadas a linha de comando (ex.: as do
    * Chromium). SET WINE_ARGS_EXE=claude.exe limita a um programa. */
   {

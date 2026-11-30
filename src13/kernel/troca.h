@@ -29,6 +29,23 @@
 #define TROCA_EOCUPADO -16        /* CPU ou thread no meio de uma entrada trocada */
 #define TROCA_ETEMPO   -110       /* uma CPU nao parou a tempo (50 ms) */
 
+/* Mapa de simbolos do kernel no ar depois de uma troca (k_troca_info.mapa):
+ * o TROCA.EXE monta, o kernel guarda. Funcoes no bloco novo, variaveis onde
+ * ficaram. O TESTKERNEL (utils/testkernel.c) acha nele o sodos_version. */
+#define MAPA_MAGIC "TROCAMP1"
+struct mapa_hdr {
+  char magic[8];
+  uint32_t n, nomes;
+  uint32_t geracao, build;
+  uint64_t text_lo, text_hi;
+};
+struct mapa_ent {
+  uint64_t addr, size;
+  uint32_t nome;                  /* deslocamento no bloco de nomes, depois das entradas */
+  char kind, sec;                 /* 'F' funcao, 'D' variavel; secao 't' 'r' 'd' 'b' */
+  uint16_t pad;
+};
+
 struct k_troca_patch {
   uint64_t at;                    /* comeco da funcao antiga */
   uint64_t to;                    /* a nova (dentro de text_lo..text_hi) */

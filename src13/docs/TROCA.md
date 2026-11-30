@@ -8,7 +8,7 @@ Fontes: `utils/troca.c` (o programa) e `kernel/troca.c` (a parte do kernel).
 
 ```
 TROCA                              o que está rodando: kernel, cópias do WINE.DLL, drivers
-TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F]
+TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F] [/N] [/P[:n]]
 TROCA WINE [caminho\WINE.DLL]
 TROCA DLL FAT32.DLL | LINKEXT.DLL
 TROCA arquivo.ELF | arquivo.DLL    o mesmo, pelo tipo do arquivo
@@ -20,6 +20,36 @@ TROCA arquivo.ELF | arquivo.DLL    o mesmo, pelo tipo do arquivo
 | `atual.elf` | ELF do kernel que o GRUB carregou. Só é preciso na primeira troca depois do boot, e o TROCA procura sozinho em `D:\BOOT`, `D:\TEMP`, `D:\` e `Z:\` o ELF cujo `.text` é igual ao da memória. |
 | `/T` | Só testa: monta tudo, mostra o que faria e não troca nada. |
 | `/F` | Aceita variáveis que mudaram de tamanho (veja Limites). |
+| `/N` | Só troca: não grava o kernel novo no `D:\BOOT` (veja "Testes e gravação"). |
+| `/P[:n]` | Passo a passo: cada etapa vira uma linha em `D:\LOG\TROCA.LOG`, gravada na hora, e o TROCA espera `n` segundos (padrão 5) antes da seguinte. Se o sistema cair, a última linha diz onde parou. |
+
+## Testes e gravação
+
+Depois da troca, com o kernel novo já no ar, o TROCA roda os testes de `utils/testkernel.c` (o `TESTKERNEL.EXE` é o mesmo código e roda sozinho: `TESTKERNEL [kernel.elf]`). Cada teste chama o kernel novo:
+
+| Teste | O que confere |
+|---|---|
+| `info` | `k_troca_info` responde, com a ABI e o build |
+| `arquivo` | o ELF é ELF64 x86-64 executável, com a entrada no kernel |
+| `grub` | cabeçalho multiboot2 válido nos primeiros 32 KB e nenhuma seção de relocação visível |
+| `versao` | a string "SODOS x build N (...)" do arquivo tem o build que está no ar |
+| `codigo` | o `sodos_version()` do kernel no ar, achado no mapa da troca, devolve a mesma string do arquivo |
+| `memoria` | `k_malloc` de 4 MB, escreve, confere, libera |
+| `disco` | grava, lê de volta e compara 64 KB em `D:\TEMP\TESTKERN.TMP` |
+| `tempo` | `k_ms` anda com `k_yield`; data e hora plausíveis |
+| `pasta` | `k_dir` de `D:\BOOT` lista o `KERNEL.ELF` |
+
+Se todos passam (e sem `/N`), o TROCA guarda o `D:\BOOT\KERNEL.ELF` atual como `D:\BOOT\KERNEL.<build dele>` (ou `KERNEL.<build>-2`... se já existe outro com esse nome), grava o kernel novo no lugar e lê os dois de volta para conferir. Se a cópia não confere, ele põe o anterior de volta. Se algum teste falha, nada é gravado: o kernel novo fica no ar até o próximo boot, que volta ao antigo.
+
+## Passo a passo (/P)
+
+O `SERIAL.LOG` só vai ao disco a cada 30 s, então uma queda durante a troca não deixa rastro nele. Com `/P`, o TROCA regrava o `D:\LOG\TROCA.LOG` inteiro a cada etapa e espera antes da seguinte:
+
+1. ELF novo lido; 2. símbolos do kernel rodando; 3. símbolos do kernel novo; 4. variáveis (novas, `/F`); 5. código novo copiado para o bloco; 6. relocações; 7. jmps e mapa; 8. "vai chamar k_troca_apply", com a lista das cópias do `/F`.
+
+Depois do `k_troca_apply` as funções do kernel já são as novas, e cada linha gravada é também um teste do código novo (o `k_fsave`). Com `/P`, o `troca_depois` do kernel novo não é chamado de dentro da troca: o TROCA o chama numa etapa própria, e em seguida testa o `k_troca_info`, o `k_troca_estado` e o `k_yield` do kernel novo, uma linha para cada.
+
+Leitura do log depois de uma queda: parou em "vai chamar k_troca_apply" = caiu com as CPUs paradas, ao pôr os jmps ou nas cópias, ou no primeiro uso do código novo (o próprio `k_fsave`); parou em "chamando troca_depois" = caiu no `shell_register_all` do kernel novo; e assim por diante.
 
 ## Primeira vez
 

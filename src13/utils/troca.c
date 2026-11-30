@@ -3,7 +3,7 @@
  * Lado do kernel: kernel/troca.c. Manual: docs/TROCA.md.
  *
  *   TROCA                              o que esta rodando (kernel, WINE.DLL, drivers)
- *   TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F]
+ *   TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F] [/N] [/P[:n]]
  *   TROCA WINE [caminho\WINE.DLL]
  *   TROCA DLL FAT32.DLL | LINKEXT.DLL
  *   TROCA arquivo.ELF | arquivo.DLL    o mesmo, pelo tipo do arquivo
@@ -466,19 +466,7 @@ struct velho {
   int geracao;
 };
 
-#define MAPA_MAGIC "TROCAMP1"
-struct mapa_hdr {
-  char magic[8];
-  uint32_t n, nomes;
-  uint32_t geracao, build;
-  uint64_t text_lo, text_hi;
-};
-struct mapa_ent {
-  uint64_t addr, size;
-  uint32_t nome;
-  char kind, sec;
-  uint16_t pad;
-};
+/* mapa_hdr/mapa_ent: kernel/troca.h */
 
 static int velho_do_mapa(struct velho* v, const void* blob, uint32_t size) {
   const struct mapa_hdr* h = (const struct mapa_hdr*)blob;
@@ -773,7 +761,7 @@ struct ctx {
   uint64_t fresca_n;
   struct k_troca_copy* copias;
   int ncopias;
-  int ambiguas, decodificadas, pelo_velho, pela_funcao, chutadas;
+  int ambiguas, decodificadas, pelo_velho, pela_funcao, chutadas, pelo_cc;
 };
 
 static int is_pc(uint32_t t) { return t == R_PC32 || t == R_PLT32 || t == R_PC16 || t == R_PC8 || t == R_PC64; }
@@ -885,6 +873,18 @@ static int cand(struct ctx* c, uint64_t T, int k, uint64_t* vals, int* objs) {
   struct sym* o;
   if (i < 0) return 0;
   o = ob(c, i);
+  /* t no buraco de alinhamento depois do fim de o (alem do "um depois do
+   * fim"): e o objeto seguinte com deslocamento negativo, como o "tab - 8"
+   * que o gcc gera para tab[i - 1] com i a partir de 1. Atribuir a o daria
+   * um endereco no meio de outra variavel (net_sock_release_owner, build
+   * 247 -> 270). */
+  if (o->size && t > o->addr + o->size && i + 1 < c->ndob && t < ob(c, i + 1)->addr) {
+    struct sym* b = ob(c, i + 1);
+    if (!b->ok) return 0;
+    vals[0] = b->rt - (b->addr - t) - (uint64_t)k;
+    objs[0] = i + 1;
+    return 1;
+  }
   if (!o->ok) return 0;
   vals[n] = o->rt + (t - o->addr) - (uint64_t)k;
   objs[n++] = i;
@@ -1086,6 +1086,47 @@ static int pela_funcao(struct ctx* c, uint64_t P, int oa, int obb) {
   return -1;
 }
 
+/* ELF ligado do gcc (".comment" com "GCC:")? O kernel do cc (develop/kbuild,
+ * cc -m64 + kld) nao tem .comment. */
+static int do_gcc(const struct elf* e) {
+  int i;
+  for (i = 0; i < e->eh->shnum; i++) {
+    const Shdr* h = &e->sh[i];
+    uint64_t k;
+    if (strcmp(sec_nome(e, i), ".comment") || h->offset + h->size > e->n) continue;
+    for (k = 0; k + 4 <= h->size; k++)
+      if (!memcmp(e->b + h->offset + k, "GCC:", 4)) return 1;
+  }
+  return 0;
+}
+
+/* Kernel novo do cc: o codigo dele nunca aponta para "um depois do fim" de
+ * uma variavel nem antes do comeco (sem -O2: sem ponteiro de fim de laco nem
+ * "tab - 8"). Na fronteira entre duas variaveis, e sempre o comeco da
+ * seguinte. */
+static int novo_cc;
+static int passo_s; /* definida com o /P, mais abaixo */
+
+/* /P: cada referencia ambigua e a decisao, para D:\LOG\TROCAREF.LOG */
+static char* reflog;
+static int reflog_n, reflog_cap;
+static void reflog_add(const char* onde_, uint64_t T, const char* met, uint64_t pick) {
+  char b[200];
+  int n = snprintf(b, sizeof(b), "%-48s T=0x%lx %-10s -> 0x%lx\r\n", onde_, (unsigned long)T, met, (unsigned long)pick);
+  if (n <= 0) return;
+  if (reflog_n + n > reflog_cap) {
+    int cap = reflog_cap ? reflog_cap * 2 : 65536;
+    char* nb;
+    while (cap < reflog_n + n) cap *= 2;
+    nb = (char*)realloc(reflog, (size_t)cap);
+    if (!nb) return;
+    reflog = nb;
+    reflog_cap = cap;
+  }
+  memcpy(reflog + reflog_n, b, (size_t)n);
+  reflog_n += n;
+}
+
 static void add_val(uint64_t* v, int* n, uint64_t x) {
   int i;
   for (i = 0; i < *n; i++)
@@ -1133,6 +1174,7 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
      * objs[1] = fim do i-1), 0 = nao deu para decodificar */
     uint64_t ov;
     int lea = 1;
+    const char* met = "?";
     c->ambiguas++;
     n = 0;
     if (pc) {
@@ -1145,12 +1187,19 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
       pick = cv[0];
       achou = 1;
       c->decodificadas++;
+      met = "instrucao";
+    } else if (n == 2 && novo_cc) {
+      pick = cv[0];
+      achou = 1;
+      c->pelo_cc++;
+      met = "cc";
     } else if (n == 2 && pc && !lea) {
       /* le ou grava a memoria: e o comeco da variavel seguinte, nunca o fim
        * da anterior (um mov/cmp nao acessa "um depois do fim") */
       pick = cv[0];
       achou = 1;
       c->decodificadas++;
+      met = "acesso";
     }
     if (!achou && campo_velho(c, P, tipo, &ov)) {
       /* a funcao nao mudou: a mesma instrucao no codigo antigo diz o alvo */
@@ -1161,6 +1210,7 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
           pick = ov;
           achou = 1;
           c->pelo_velho++;
+          met = "velho";
         }
     }
     if (!achou && n == 2 && objs[0] != objs[1]) {
@@ -1169,6 +1219,7 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
         pick = q == 0 ? cv[1] : cv[0];
         achou = 1;
         c->pela_funcao++;
+        met = q == 0 ? "funcao-fim" : "funcao";
       }
     }
     if (!achou) {
@@ -1178,6 +1229,7 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
         pick = n ? cv[0] : vals[0];
         achou = 1;
         c->chutadas++;
+        met = "chute";
         aviso("%s: referencia ambigua perto de %s, usei o comeco da variavel (/F)", onde(c, P), perto);
       } else {
         problema("%s: nao sei se aponta para o fim de uma variavel ou o comeco da seguinte "
@@ -1186,6 +1238,7 @@ static int ref_dado(struct ctx* c, const Sym* y, uint32_t si, uint64_t T, uint32
         return -1;
       }
     }
+    if (passo_s >= 0) reflog_add(onde(c, P), T, met, pick);
   }
   *v = pc ? (int64_t)(pick + 0 - Pr) : (int64_t)pick;
   return 0;
@@ -1321,6 +1374,7 @@ static int build_de(struct elf* e) {
     if (e->s[i].kind == 'F' && !strcmp(e->s[i].key, "sodos_build")) {
       const uint8_t* p = e->b + e->sh[e->text].offset + (e->s[i].addr - e->sh[e->text].addr);
       if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && p[3] == 0xFA) p += 4;   /* endbr64 */
+      if (p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 && p[3] == 0xE5) p += 4;   /* push rbp; mov rbp, rsp (cc -m64) */
       if (p[0] == 0xB8) return (int)(p[1] | p[2] << 8 | p[3] << 16 | (uint32_t)p[4] << 24);
     }
   return 0;
@@ -1338,6 +1392,149 @@ static void espera_ms(uint32_t ms) {
   while (k_ms() - t0 < ms) k_yield();
 }
 
+/* ---------- /P: passo a passo ----------
+ * Cada etapa vira uma linha em D:\LOG\TROCA.LOG, e o arquivo inteiro e
+ * regravado na hora (o SERIAL.LOG so vai ao disco a cada 30 s e se perde
+ * se o sistema cai). Depois de cada etapa, uma pausa de passo_s segundos:
+ * se o sistema cair, a ultima linha do log diz onde. */
+#define PLOG "D:\\LOG\\TROCA.LOG"
+#define PLOG_MAX 49152
+static int passo_s = -1; /* -1: sem /P */
+static int passo_n;
+static char plog[PLOG_MAX + 1024];
+static int plen;
+
+static void plog_grava(void) {
+  k_mkdir("D:\\LOG");
+  k_fsave(PLOG, plog, plen);
+}
+
+static void plog_linha(const char* s) {
+  int n = (int)strlen(s);
+  if (plen + n + 2 > PLOG_MAX) { /* guarda so o fim */
+    int cut = plen + n + 2 - PLOG_MAX;
+    while (cut < plen && plog[cut - 1] != '\n') cut++;
+    memmove(plog, plog + cut, (size_t)(plen - cut));
+    plen -= cut;
+  }
+  memcpy(plog + plen, s, (size_t)n);
+  plen += n;
+  plog[plen++] = '\r';
+  plog[plen++] = '\n';
+}
+
+static void passo_inicio(int argc, char** argv) {
+  char b[400];
+  int d = k_date(), t = k_time(), i, n;
+  if (passo_s < 0) return;
+  n = k_fload(PLOG, plog, PLOG_MAX);
+  plen = n > 0 ? n : 0;
+  n = snprintf(b, sizeof(b), "==== %04d-%02d-%02d %02d:%02d:%02d UTC  TROCA", d / 10000, d / 100 % 100, d % 100,
+               t / 10000, t / 100 % 100, t % 100);
+  for (i = 1; i < argc && n < (int)sizeof(b) - 2; i++) n += snprintf(b + n, sizeof(b) - (size_t)n, " %s", argv[i]);
+  plog_linha(b);
+  plog_grava();
+}
+
+/* Uma etapa: linha no log (no disco), na tela e a pausa. */
+static void passo(const char* fmt, ...) {
+  char b[400], m[340];
+  va_list ap;
+  int t = k_time();
+  if (passo_s < 0) return;
+  va_start(ap, fmt);
+  vsnprintf(m, sizeof(m), fmt, ap);
+  va_end(ap);
+  passo_n++;
+  snprintf(b, sizeof(b), "%02d:%02d:%02d  passo %2d  %s", t / 10000, t / 100 % 100, t % 100, passo_n, m);
+  plog_linha(b);
+  plog_grava();
+  printf("[passo %d] %s\n", passo_n, m);
+  if (passo_s > 0) espera_ms((uint32_t)passo_s * 1000u);
+}
+
+/* ---------- depois da troca: testes e gravacao no D:\BOOT ----------
+ * Os testes moram em utils/testkernel.c (o TESTKERNEL.EXE e o mesmo codigo).
+ * Se todos passam, o kernel novo vai para D:\BOOT\KERNEL.ELF, e o que estava
+ * la fica em D:\BOOT\KERNEL.<build dele>. /N: so troca, nao grava. */
+#define TESTKERNEL_DENTRO_DO_TROCA
+#include "testkernel.c"
+
+static int nao_grava;
+
+static void tk_troca_log(const char* linha) {
+  printf("%s\n", linha);
+  if (passo_s >= 0) {
+    plog_linha(linha);
+    plog_grava();
+  }
+}
+
+/* grava e le de volta; 1 = o disco tem exatamente os n bytes */
+static int grava_confere(const char* path, const uint8_t* b, uint32_t n) {
+  uint32_t m = 0;
+  uint8_t* r;
+  int ok;
+  if (k_fsave(path, (const char*)b, (int)n) < 0) return 0;
+  r = ler(path, &m);
+  ok = r && m == n && !memcmp(r, b, n);
+  free(r);
+  return ok;
+}
+
+static int grava_no_boot(const char* novo_path, int build_novo) {
+  static const char boot[] = "D:\\BOOT\\KERNEL.ELF";
+  char guarda[64], ver[160];
+  uint8_t *novo, *velho;
+  uint32_t nn = 0, nv = 0, ng = 0;
+  int bv, k;
+  if (ieq(novo_path, boot)) {
+    passo("o kernel novo ja e o %s: nada a gravar", boot);
+    return 0;
+  }
+  novo = ler(novo_path, &nn);
+  if (!novo) {
+    passo("NAO gravado: nao consegui ler %s de novo", novo_path);
+    return 1;
+  }
+  velho = ler(boot, &nv);
+  if (velho) {
+    uint8_t* g;
+    bv = tk_versao_em(velho, nv, ver, (int)sizeof(ver));
+    /* KERNEL.<build>; se ja existe outro arquivo com esse nome, KERNEL.<build>-2... */
+    for (k = 1; k < 10; k++) {
+      if (k == 1) snprintf(guarda, sizeof(guarda), "D:\\BOOT\\KERNEL.%d", bv > 0 ? bv : 0);
+      else snprintf(guarda, sizeof(guarda), "D:\\BOOT\\KERNEL.%d-%d", bv > 0 ? bv : 0, k);
+      g = ler(guarda, &ng);
+      if (!g) break;
+      if (ng == nv && !memcmp(g, velho, nv)) {
+        free(g);
+        break;
+      }
+      free(g);
+    }
+    if (k >= 10 || !grava_confere(guarda, velho, nv)) {
+      passo("NAO gravado: nao consegui guardar o kernel atual do boot em %s", guarda);
+      free(novo);
+      free(velho);
+      return 1;
+    }
+    passo("kernel do boot guardado: %s -> %s (build %d)", boot, guarda, bv);
+  }
+  if (!grava_confere(boot, novo, nn)) {
+    int volta = velho && grava_confere(boot, velho, nv);
+    passo("NAO gravado: a copia em %s nao conferiu; %s", boot,
+          volta ? "o kernel anterior foi posto de volta" : "ATENCAO: confira o D:\\BOOT antes de reiniciar");
+    free(novo);
+    free(velho);
+    return 1;
+  }
+  passo("gravado: %s (build %d, %u bytes) e o kernel do proximo boot", boot, build_novo, nn);
+  free(novo);
+  free(velho);
+  return 0;
+}
+
 static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, int forca) {
   static struct elf novo, boot;
   static struct velho vv;
@@ -1352,6 +1549,7 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   uint64_t mapa_n, nomes_n, txt_n;
   int i, np = 0, ruins = 0, novas_f = 0, sairam_f = 0, curtas = 0, mudou_tam = 0, frescas = 0, igual_mem = 0;
   int nmapa, tent, rc, build_novo;
+  uint64_t depois = 0;
   memset(&c, 0, sizeof(c));
   memset(&info, 0, sizeof(info));
   if (kt_info(&info) != 0 || info.abi != TROCA_ABI) {
@@ -1360,6 +1558,10 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   }
   /* kernel novo */
   if (!elf_abre(&novo, novo_path, 0)) return 1;
+  novo_cc = !do_gcc(&novo);
+  if (novo_cc) printf("Kernel novo sem marca do gcc (.comment): codigo do cc, referencias na fronteira = comeco da variavel.\n");
+  passo("kernel rodando: build %u (geracao %u); ELF novo lido: %s%s", info.build, info.geracao, novo_path,
+        novo_cc ? " (do cc)" : "");
   if (novo.rtext < 0) {
     printf("TROCA: %s nao tem as relocacoes (.rela.text).\n"
            "O kernel precisa ser ligado com ld -q (src13/Makefile, LDFLAGS).\n",
@@ -1392,6 +1594,7 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   }
   h_init(&vv.h, vv.s, vv.ns);
   for (i = 0; i < vv.ns; i++) h_put(&vv.h, i);
+  passo("simbolos do kernel rodando: %d (%s)", vv.ns, info.geracao ? "mapa da troca anterior" : boot.path);
   if (igual_mem) {
     printf("TROCA: %s ja e o kernel que esta rodando.\n", novo_path);
     return 1;
@@ -1399,6 +1602,7 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   elf_simbolos(&novo);
   build_novo = build_de(&novo);
   printf("Kernel novo:    build %d, %s\n", build_novo, novo_path);
+  passo("simbolos do kernel novo: %d, build %d", novo.ns, build_novo);
   c.e = &novo;
   c.v = &vv;
   c.forca = forca;
@@ -1420,6 +1624,28 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   }
   /* variaveis: as de mesmo tamanho ficam onde estao; as outras ganham memoria */
   printf("Variaveis...\n");
+  {
+    /* do kernel rodando e sem par no novo: o que ela guarda se perde (ex.: a
+     * tabela de soquetes ks virou ks_tab no build 270 e os soquetes abertos
+     * sumiriam para o codigo novo) */
+    int sem_par = 0;
+    uint64_t bytes = 0;
+    for (i = 0; i < vv.ns; i++) {
+      struct sym* o = &vv.s[i];
+      if (o->kind != 'D' || o->par >= 0 || o->size < 4 || strstr(o->key, ".L")) continue;
+      sem_par++;
+      bytes += o->size;
+      if (sem_par <= 12)
+        printf("  - %s (%lu bytes) nao existe no kernel novo: o que ela guarda se perde\n", o->key,
+               (unsigned long)o->size);
+    }
+    if (sem_par) {
+      printf("  %d variaveis do kernel rodando (%lu bytes) nao existem no novo. Se alguma guarda estado\n"
+             "  (tabela, lista, conexoes), a troca a quente perde esse estado: reinicie.\n",
+             sem_par, (unsigned long)bytes);
+      passo("%d variaveis do kernel rodando sem par no novo (%lu bytes)", sem_par, (unsigned long)bytes);
+    }
+  }
   {
     uint64_t tot = 0;
     for (i = 0; i < novo.ns; i++) {
@@ -1505,9 +1731,12 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
       s->run = run;
     }
   }
-  c.tob = ordena(novo.s, novo.ns, "FL", &c.ntob);
+
+  passo("variaveis: %d novas (%lu bytes em 0x%lx), %d mudaram de tamanho, %d copias /F", frescas,
+        (unsigned long)c.fresca_n, (unsigned long)(uintptr_t)c.fresca, mudou_tam, c.ncopias);  c.tob = ordena(novo.s, novo.ns, "FL", &c.ntob);
   c.rt_ = le_rels(&novo, novo.rtext, &c.nrt);
   if (nprob) {
+    passo("recusado: %d variaveis mudaram de tamanho", mudou_tam);
     printf("Kernel NAO trocado: variaveis mudaram de tamanho (%d). Reinicie, ou TROCA ... /F\n"
            "para copiar o que cabe (por sua conta: codigo antigo ainda rodando usa a variavel velha).\n",
            mudou_tam);
@@ -1531,6 +1760,8 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   }
   printf("Codigo novo: %lu KB em 0x%lx\nRelocacoes...\n", (unsigned long)(txt_n / 1024),
          (unsigned long)(uintptr_t)c.bloco);
+  passo("codigo novo copiado: %lu KB em 0x%lx (delta 0x%lx)", (unsigned long)(txt_n / 1024),
+        (unsigned long)(uintptr_t)c.bloco, (unsigned long)c.delta);
   ruins += relocar(&c, c.rt_, c.nrt, 't');
   {
     int n;
@@ -1541,6 +1772,15 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
     ruins += relocar(&c, r, n, 'd');
     free(r);
   }
+  if (passo_s >= 0 && reflog_n) {
+    k_fsave("D:\\LOG\\TROCAREF.LOG", reflog, reflog_n);
+    free(reflog);
+    reflog = 0;
+    reflog_n = reflog_cap = 0;
+  }
+  passo("relocacoes feitas: %d ruins, %d ambiguas (%d instrucao, %d cc, %d codigo antigo, %d funcao, %d chutadas); "
+        "decisoes em D:\\LOG\\TROCAREF.LOG", ruins, c.ambiguas, c.decodificadas, c.pelo_cc, c.pelo_velho,
+        c.pela_funcao, c.chutadas);
   /* jmps: cada funcao do kernel atual que tem a mesma no novo */
   pt = (struct k_troca_patch*)xmalloc(sizeof(struct k_troca_patch) * (size_t)(vv.ns + 1));
   {
@@ -1624,20 +1864,25 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
       k++;
     }
   }
-  printf("  %d funcoes trocadas, %d novas, %d que sairam (ficam onde estao), %d curtas demais para o jmp\n", np,
+
+  passo("jmps: %d funcoes, %d novas, %d sairam, %d curtas; mapa %lu bytes em 0x%lx", np, novas_f, sairam_f, curtas,
+        (unsigned long)mapa_n, (unsigned long)(uintptr_t)mapa);  printf("  %d funcoes trocadas, %d novas, %d que sairam (ficam onde estao), %d curtas demais para o jmp\n", np,
          novas_f, sairam_f, curtas);
   printf("  %d variaveis novas", frescas);
   if (c.ambiguas)
-    printf(", %d referencias perto de variaveis que mudaram de lugar (%d pelo tamanho da instrucao, %d pelo codigo antigo, %d pela funcao%s)",
-           c.ambiguas, c.decodificadas, c.pelo_velho, c.pela_funcao, c.chutadas ? ", algumas chutadas por /F" : "");
+    printf(", %d referencias perto de variaveis que mudaram de lugar (%d pelo tamanho da instrucao, %d pela regra do cc, "
+           "%d pelo codigo antigo, %d pela funcao, %d chutadas por /F)",
+           c.ambiguas, c.decodificadas, c.pelo_cc, c.pelo_velho, c.pela_funcao, c.chutadas);
   printf("\n");
   if (ruins || nprob) {
+    passo("recusado: %d problemas, %d relocacoes ruins", nprob, ruins);
     printf("Kernel NAO trocado: %d problema%s acima. Nada mudou.\n", nprob, nprob == 1 ? "" : "s");
     kt_free(mapa);
     libera(&c);
     return 1;
   }
   if (teste) {
+    passo("teste (/T): tudo pronto, nada foi trocado");
     printf("Teste (/T): tudo pronto, nada foi trocado.\n");
     kt_free(mapa);
     libera(&c);
@@ -1657,6 +1902,20 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
   for (i = 0; i < novo.ns; i++)
     if (novo.s[i].kind == 'F' && !strcmp(novo.s[i].key, "troca_depois")) req.depois = novo.s[i].addr + c.delta;
   snprintf(req.origem, sizeof(req.origem), "%s", novo_path);
+  if (passo_s >= 0) {
+    char b[160];
+    uint32_t k;
+    /* /P: o troca_depois do kernel novo vira uma etapa separada, chamada daqui */
+    depois = req.depois;
+    req.depois = 0;
+    for (k = 0; k < req.ncopy; k++) {
+      snprintf(b, sizeof(b), "          copia %u: 0x%lx <- 0x%lx, %lu bytes", k, (unsigned long)req.copy[k].dst,
+               (unsigned long)req.copy[k].src, (unsigned long)req.copy[k].len);
+      plog_linha(b);
+    }
+    passo("vai chamar k_troca_apply: %u jmps, %u copias, bloco 0x%lx-0x%lx, troca_depois em 0x%lx", req.npatch,
+          req.ncopy, (unsigned long)req.text_lo, (unsigned long)req.text_hi, (unsigned long)depois);
+  }
   rc = TROCA_EOCUPADO;
   for (tent = 1; tent <= 50; tent++) {
     rc = kt_apply(&req);
@@ -1664,6 +1923,8 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
     espera_ms(20);
   }
   if (rc != 0) {
+    passo("k_troca_apply recusou: rc %d, %d tentativas, cpu %d, rip 0x%lx", rc, tent, req.cpu,
+          (unsigned long)req.rip);
     if (rc == TROCA_EOCUPADO)
       printf("Kernel NAO trocado: em %d tentativas sempre havia %s no comeco de uma funcao (rip 0x%lx).\n",
              tent - 1, req.cpu >= 0 ? "uma CPU" : "uma thread", (unsigned long)req.rip);
@@ -1675,9 +1936,50 @@ static int cmd_kernel(const char* novo_path, const char* atual_path, int teste, 
     libera(&c);
     return 1;
   }
+  /* daqui em diante as funcoes do kernel ja sao as novas: o proprio
+   * k_fsave do passo seguinte e o primeiro uso do codigo novo */
+  passo("k_troca_apply voltou: jmps postos, CPUs paradas %u us, %d tentativa%s", req.us, tent, tent == 1 ? "" : "s");
+  if (passo_s >= 0) {
+    struct k_troca_info i2;
+    char* est;
+    if (depois) {
+      passo("chamando troca_depois do kernel novo (0x%lx)", (unsigned long)depois);
+      ((void (*)(uint32_t, uint32_t))(uintptr_t)depois)(info.build, info.geracao + 1);
+      passo("troca_depois voltou (comandos do shell registrados de novo)");
+    }
+    memset(&i2, 0, sizeof(i2));
+    rc = kt_info(&i2);
+    passo("k_troca_info do kernel novo: rc %d, build %u, geracao %u", rc, i2.build, i2.geracao);
+    est = (char*)xmalloc(8192);
+    est[0] = 0;
+    kt_estado(est, 8192);
+    passo("k_troca_estado do kernel novo: %d bytes de texto", (int)strlen(est));
+    free(est);
+    k_yield();
+    passo("k_yield e k_ms do kernel novo: ok (%u ms)", k_ms());
+  }
   printf("Kernel trocado: build %u -> %d, sem reiniciar (CPUs paradas %u us%s).\n", info.build, build_novo, req.us,
          tent > 1 ? ", depois de esperar uma thread sair do caminho" : "");
-  printf("Para o proximo boot usar este kernel, ele precisa estar em D:\\BOOT\\KERNEL.ELF.\n");
+  /* testes com o kernel novo no ar; se passam, ele vira o kernel do boot */
+  printf("Testes do kernel novo (utils/testkernel.c):\n");
+  rc = testkernel(novo_path, tk_troca_log);
+  if (rc) {
+    passo("%d teste%s do kernel novo falh%s: NAO gravado no D:\\BOOT (o proximo boot usa o kernel antigo)", rc,
+          rc == 1 ? "" : "s", rc == 1 ? "ou" : "aram");
+    printf("Kernel NAO gravado no D:\\BOOT: %d teste%s falh%s. Ele fica no ar ate o proximo boot.\n", rc,
+           rc == 1 ? "" : "s", rc == 1 ? "ou" : "aram");
+    return 1;
+  }
+  passo("testes do kernel novo: todos passaram");
+  if (nao_grava) {
+    printf("/N: o kernel novo nao foi gravado; o proximo boot usa o D:\\BOOT\\KERNEL.ELF de antes.\n");
+  } else if (grava_no_boot(novo_path, build_novo)) {
+    printf("Kernel NAO gravado no D:\\BOOT (veja acima). Ele fica no ar ate o proximo boot.\n");
+    return 1;
+  } else {
+    printf("Kernel gravado em D:\\BOOT\\KERNEL.ELF: o proximo boot ja usa o build %d.\n", build_novo);
+  }
+  passo("fim: TROCA terminando");
   /* o bloco, as variaveis e o mapa agora sao do kernel */
   (void)mudou_tam;
   return 0;
@@ -1732,11 +2034,15 @@ static int cmd_estado(void) {
 static void uso(void) {
   printf("TROCA - troca o kernel e os DLLs do sistema sem reiniciar\n\n"
          "  TROCA                            mostra o que esta rodando\n"
-         "  TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F]\n"
+         "  TROCA KERNEL [novo.elf] [atual.elf] [/T] [/F] [/N] [/P[:n]]\n"
          "      novo.elf   kernel ligado com ld -q (padrao D:\\BOOT\\KERNEL.ELF)\n"
          "      atual.elf  ELF do kernel do boot (so na primeira troca; o TROCA procura)\n"
          "      /T         so testa: monta tudo e diz o que faria\n"
          "      /F         aceita variaveis que mudaram de tamanho (por sua conta)\n"
+         "      /N         so troca: nao grava o kernel novo no D:\\BOOT (sem /N, ele e gravado\n"
+         "                 la se os testes do utils/testkernel.c passarem com ele no ar)\n"
+         "      /P[:n]     passo a passo: cada etapa vai para D:\\LOG\\TROCA.LOG (gravado\n"
+         "                 na hora) e espera n segundos (padrao 5) antes da seguinte\n"
          "  TROCA WINE [caminho\\WINE.DLL]     os proximos EXEs do Windows usam o WINE.DLL\n"
          "                                   novo; os abertos ficam no antigo ate fechar\n"
          "  TROCA DLL FAT32.DLL | LINKEXT.DLL\n"
@@ -1750,12 +2056,17 @@ int main(int argc, char** argv) {
   for (i = 1; i < argc; i++) {
     if (ieq(argv[i], "/T") || ieq(argv[i], "-t")) teste = 1;
     else if (ieq(argv[i], "/F") || ieq(argv[i], "-f")) forca = 1;
+    else if (ieq(argv[i], "/P") || ieq(argv[i], "-p")) passo_s = 5;
+    else if (ieq(argv[i], "/N") || ieq(argv[i], "-n")) nao_grava = 1;
+    else if ((argv[i][0] == '/' || argv[i][0] == '-') && (argv[i][1] == 'P' || argv[i][1] == 'p') && argv[i][2] == ':')
+      passo_s = atoi(argv[i] + 3) < 0 ? 0 : atoi(argv[i] + 3);
     else if (ieq(argv[i], "/?") || ieq(argv[i], "-h") || ieq(argv[i], "--help")) {
       uso();
       return 0;
     } else if (na < 3) arqs[na++] = argv[i];
   }
   if (!api()) return 1;
+  passo_inicio(argc, argv);
   if (!na) return cmd_estado();
   if (ieq(arqs[0], "KERNEL")) return cmd_kernel(na > 1 ? arqs[1] : "D:\\BOOT\\KERNEL.ELF", na > 2 ? arqs[2] : 0, teste, forca);
   if (ieq(arqs[0], "WINE")) return cmd_wine(na > 1 ? arqs[1] : 0);

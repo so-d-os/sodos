@@ -54,19 +54,33 @@ KLD = K + BS + 'KLD.EXE'
 DEFS = '-D format_buf_region=0x80800 -D KERNEL_LOAD=0x01000000 -D FORMAT_BUF_ADDR=0x00080800'
 
 lines = ['D:', 'cd ' + BS + 'SOURCE' + BS + 'SODOS' + BS + 'src13']
+# numero de build sequencial: kernel\BUILD + 1 e kernel\version.h novo
+lines.append(K + BS + 'BUILDNUM.EXE')
 # o ap_blob.asm faz incbin "kernel/ap_tramp.bin": monta antes, no lugar dele
 lines.append(NASM + ' -f bin -o kernel' + BS + 'ap_tramp.bin kernel' + BS + 'ap_tramp.asm')
 objs = []
-for o in order + ['kernel/multiboot_header.o', 'kernel/efistub.o']:
+# progresso na janela do Command: "[n/total] fonte" antes de cada etapa (a
+# LIBC.DLL cede a vez ao WIN durante o build, entao a janela anda)
+todos = order + ['kernel/multiboot_header.o', 'kernel/efistub.o']
+total = len(todos) + 2
+lines.insert(2, 'echo KBUILD: kernel do SODOS compilado no SODOS (' + str(total) + ' etapas; o visual.c leva uns 3 min)')
+for n, o in enumerate(todos, 1):
+    src = ASM[o] if o in ASM else o[:-2] + '.c'
+    lines.append('echo [%d/%d] %s' % (n, total, src))
     if o in ASM:
-        lines.append(NASM + ' -f elf64 ' + win(ASM[o]) + ' -o ' + objname(o))
+        # fonte com '/', como no make da VM: o NASM grava o caminho no
+        # STT_FILE, e o TROCA chaveia as static por ele (kernel/x.asm#0:nome)
+        lines.append(NASM + ' -f elf64 ' + ASM[o] + ' -o ' + objname(o))
     else:
         c = o[:-2] + '.c'
         if not os.path.exists(SRC + '/' + c):
             raise SystemExit('sem fonte para ' + o)
         lines.append(CC + ' -c ' + win(c) + ' -o ' + objname(o))
+lines.append('echo [%d/%d] KLD: kernel.elf e kernel.bin' % (total - 1, total))
 lines.append(KLD + ' @' + K + BS + 'KLD1.TXT')
+lines.append('echo [%d/%d] KLD: kernel multiboot (OUT' % (total, total) + BS + 'KERNELMB.ELF)')
 lines.append(KLD + ' @' + K + BS + 'KLD2.TXT')
+lines.append('echo KBUILD: pronto')
 
 with open(HERE + '/KBUILD.BAT', 'w', newline='\r\n') as f:
     f.write('\n'.join(lines) + '\n')

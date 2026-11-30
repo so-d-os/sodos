@@ -64,14 +64,70 @@ static int con_alheio(void) {
  * troca o con_hook a cada volta da tarefa (console_attach), entao um
  * programa preemptado no meio da captura voltava escrevendo na janela e a
  * saida sumia (git --version do Claude Desktop: 25 bytes numa vez, 0 na
- * outra). -2 = nenhuma captura. */
+ * outra).
+ * Uma captura por tarefa: antes era uma so para o sistema (cap_buf global) e
+ * duas tarefas capturando ao mesmo tempo (dois git do WINE.DLL, cada um no
+ * seu processo carregador) trocavam o buffer uma da outra. Agora cada tarefa
+ * do WIN (e o mundo, -1) tem a sua vaga; captura dentro de captura na mesma
+ * tarefa guarda a de fora e devolve no fim, como antes. */
 int win_task_current(void);
 static void cap_out(char c);
-static char* cap_buf;
-static int cap_task = -2;
+#define CAP_SLOTS 64
+struct capst {
+  volatile int used;
+  int task;
+  char* buf;
+  int len, max, cut;
+};
+static struct capst caps[CAP_SLOTS];
+/* captura da tarefa corrente (0 = nenhuma) */
+static struct capst* cap_cur(void) {
+  int t = win_task_current(), i;
+  for (i = 0; i < CAP_SLOTS; i++)
+    if (caps[i].used && caps[i].buf && caps[i].task == t) return &caps[i];
+  return 0;
+}
+/* Comeca a captura da tarefa corrente em out. *saved recebe a de fora (se a
+ * tarefa ja capturava). 0 = sem vaga. */
+static struct capst* cap_begin(char* out, int max, struct capst* saved) {
+  struct capst* c = cap_cur();
+  int i;
+  saved->used = 0;
+  if (c) {
+    *saved = *c;
+  } else {
+    for (i = 0; i < CAP_SLOTS; i++)
+      if (__sync_bool_compare_and_swap(&caps[i].used, 0, 1)) {
+        c = &caps[i];
+        break;
+      }
+    if (!c) return 0;
+    c->buf = 0;
+    c->task = win_task_current();
+  }
+  c->len = 0;
+  c->max = max;
+  c->cut = 0;
+  c->buf = out;
+  return c;
+}
+/* Fecha a captura c: escreve o 0 e *len; volta a de fora ou solta a vaga. */
+static void cap_end(struct capst* c, const struct capst* saved, int* len) {
+  c->buf[c->len] = 0;
+  if (len) *len = c->cut ? -c->len : c->len;
+  if (saved->used) {
+    c->buf = saved->buf;
+    c->len = saved->len;
+    c->max = saved->max;
+    c->cut = saved->cut;
+  } else {
+    c->buf = 0;
+    __sync_lock_release(&c->used);
+  }
+}
 /* Cada chamada de console e um ponto de Ctrl+C (con_break_poll). */
 static void con_out(int c) {
-  if (cap_task != -2 && cap_buf && win_task_current() == cap_task) {
+  if (cap_cur()) {
     /* Um | ou > dentro da linha capturada (git status | grep pela API ou
      * pela PONTE): o shell trocou a saida; o .EXE escreve nela, e o que sair
      * do lado direito volta para a captura. */
@@ -114,7 +170,7 @@ static void k_write(const char* s, int n) {
  * k_dl_sym(0, "k_con_color", 0); kernel antigo = sem cor. */
 int cons_hook_is_cmd(void (*h)(char c));   /* video/visual.c */
 static int k_con_color(void) {
-  if (cap_task != -2 && cap_buf && win_task_current() == cap_task) return 0;
+  if (cap_cur()) return 0;
   if (shell_get_out()) return 0;
   if (!con_hook) return 1;
   return cons_hook_is_cmd(con_hook);
@@ -818,40 +874,39 @@ static int k_shell(char* line) {
 /* Como k_shell, mas a saida (comando interno ou .EXE) vai para out, com 0
  * no fim. *len recebe quantos bytes vieram; o que passar de max-1 e cortado
  * e *len fica negativo. Devolve o codigo do comando. */
-static int cap_len, cap_max, cap_cut;
-
 static void cap_out(char c) {
+  struct capst* k;
   if (c == '\f') return;
-  if (cap_len < cap_max - 1) cap_buf[cap_len++] = c;
-  else cap_cut = 1;
+  k = cap_cur();
+  if (!k) {
+    putc(c);
+    return;
+  }
+  if (k->len < k->max - 1) k->buf[k->len++] = c;
+  else k->cut = 1;
 }
 
+/* Quantas capturas podem correr juntas (uma por tarefa do WIN). O WINE.DLL
+ * procura com k_dl_sym(0, "k_capture_slots", 0): kernel antigo (sem esta
+ * funcao) tem uma captura so, e ele roda os programas do SODOS aninhados. */
+static int k_capture_slots(void) { return CAP_SLOTS; }
+
 static int k_shell_capture(char* line, char* out, int max, int* len) {
-  char* sbuf = cap_buf;
-  int slen = cap_len, smax = cap_max, scut = cap_cut, stask = cap_task;
+  struct capst saved, *c;
   void (*prev)(char) = shell_get_out();
   void (*hook)(char) = con_hook;
   int rc;
   if (len) *len = 0;
   if (kt_in_thread()) return -1;
   if (!out || max < 1) return k_shell(line);
-  cap_task = win_task_current();
-  cap_buf = out;
-  cap_len = 0;
-  cap_max = max;
-  cap_cut = 0;
+  c = cap_begin(out, max, &saved);
+  if (!c) return -1;
   con_hook = 0;
   shell_set_out(cap_out);
   rc = k_shell(line);
   shell_set_out(prev);
   con_hook = hook;
-  out[cap_len] = 0;
-  if (len) *len = cap_cut ? -cap_len : cap_len;
-  cap_task = stask;
-  cap_buf = sbuf;
-  cap_len = slen;
-  cap_max = smax;
-  cap_cut = scut;
+  cap_end(c, &saved, len);
   return rc;
 }
 
@@ -879,8 +934,7 @@ static int k_exec(const char* path, int argc, char** argv) {
  * limite de 255 caracteres da linha do k_shell e sem as regras de aspas do
  * shell (cada argumento vai como veio). */
 static int k_exec_capture(const char* path, int argc, char** argv, char* out, int max, int* len) {
-  char* sbuf = cap_buf;
-  int slen = cap_len, smax = cap_max, scut = cap_cut, stask = cap_task;
+  struct capst saved, *c;
   void (*prev)(char) = shell_get_out();
   void (*hook)(char) = con_hook;
   char full[DRV_PATH];
@@ -892,23 +946,14 @@ static int k_exec_capture(const char* path, int argc, char** argv, char* out, in
   n = argc < 0 ? 0 : (argc > 31 ? 31 : argc);
   for (i = 0; i < n; i++) wide[i] = argv && argv[i] ? argv[i] : "";
   wide[n] = 0;
-  cap_task = win_task_current();
-  cap_buf = out;
-  cap_len = 0;
-  cap_max = max;
-  cap_cut = 0;
+  c = cap_begin(out, max, &saved);
+  if (!c) return MOD_ERR_DEPTH;
   con_hook = 0;
   shell_set_out(cap_out);
   rc = mod_exec(full, n, wide);
   shell_set_out(prev);
   con_hook = hook;
-  out[cap_len] = 0;
-  if (len) *len = cap_cut ? -cap_len : cap_len;
-  cap_task = stask;
-  cap_buf = sbuf;
-  cap_len = slen;
-  cap_max = smax;
-  cap_cut = scut;
+  cap_end(c, &saved, len);
   return rc;
 }
 static const char* k_last_error(void) { return mod_last_error(); }
@@ -1875,6 +1920,7 @@ static const struct kexp table[] = {
   EXP(k_win_size),
   EXP(k_gui_panel),
   EXP(k_exec_capture),
+  EXP_NOLOCK(k_capture_slots),
   EXP(k_alttab_wait),
   EXP(k_troca_info),
   EXP(k_troca_alloc),

@@ -158,10 +158,8 @@ DISKS_CMD_O = $(DISKS_CMD_C:.c=.o)
 
 CMD_O = $(SHELL_CMD_O) $(DISKS_CMD_O)
 
-# Numero de build = commits ate o HEAD, igual em toda maquina (tools/mkversion.sh).
-# O version.h e conferido a cada make e so e regravado quando o commit muda (o
-# kernel recompila entao). Com mudancas nao commitadas, cada kernel.elf novo
-# ganha +K: "build 239+2".
+# Numero de build sequencial em kernel/BUILD (tools/mkversion.sh): cada
+# kernel.elf religado soma 1. O version.h so e criado aqui quando falta.
 .PHONY: FORCE
 FORCE:
 kernel/version.h: FORCE

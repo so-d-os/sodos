@@ -138,9 +138,28 @@ int* __so_errno(void) { return &err_value; }
 
 #define class_size(c) (16u << (c))
 
+/* Cooperacao: os programas do SODOS abertos no WIN rodam no "mundo" (a
+ * CPU0 que tambem le o teclado, move o mouse e desenha o WIN), e o WIN so
+ * anda quando o programa chama k_yield. Um programa que so calcula (o NASM
+ * montando o visual.c: minutos) congelava tudo, e teclas nessa hora faziam
+ * o guarda acusar travamento. malloc/free e a leitura e escrita de arquivos
+ * chamam isto: a cada 256 chamadas olha o relogio e, passados 20 ms desde a
+ * ultima vez, cede a vez ao WIN. Fora do mundo (thread de programa) o
+ * k_yield so cede a CPU da thread. */
+void __so_coop(void) {
+  static unsigned n, t0;
+  unsigned t;
+  if (++n & 255u) return;
+  t = k_ms();
+  if (t - t0 < 20u) return;
+  t0 = t;
+  k_yield();
+}
+
 void* malloc(size_t n) {
   struct hdr* h;
   int c = 0;
+  __so_coop();
   if (n == 0) n = 1;
   while (c < NCLASS && class_size(c) < n) c++;
   if (c == NCLASS) {
@@ -262,6 +281,7 @@ int mblen(const char* s, size_t n) {
 
 void free(void* p) {
   struct hdr* h;
+  __so_coop();
   if (!p) return;
   h = (struct hdr*)p - 1;
   if (h->magic != HDR_MAGIC) return; /* ponteiro invalido ou free duplo */

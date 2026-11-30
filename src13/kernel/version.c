@@ -1,11 +1,12 @@
 /* version.c - versao do kernel (comando VER, banner, Gerenciador) e o
  * \LOG\BOOT.LOG, que diz a cada boot se o kernel mudou desde o anterior.
  *
- * A string vem de kernel/version.h, gerado por tools/mkversion.sh. O numero
- * de build e a contagem de commits do codigo (o mesmo em toda maquina); um
- * kernel compilado com mudancas nao commitadas ganha +K ("build 239+2"), que
- * sobe a cada kernel novo em cima do mesmo commit. Assim da para ver no PC
- * real se o KERNEL.ELF que o GRUB carregou e mesmo o ultimo enviado.
+ * A string vem de kernel/version.h, gerado por tools/mkversion.sh (ou pelo
+ * BUILDNUM.EXE do kbuild). O numero de build e sequencial, guardado em
+ * kernel/BUILD: cada kernel compilado soma 1. Assim da para ver no PC real
+ * se o KERNEL.ELF que o GRUB carregou e mesmo o ultimo enviado. O +K
+ * (SODOS_VER_LOCAL) e do esquema antigo e fica 0; os BOOT.LOG velhos com
+ * "239+2" continuam sendo lidos.
  */
 #include <stdint.h>
 #include "version.h"
