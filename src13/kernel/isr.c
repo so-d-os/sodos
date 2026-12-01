@@ -257,6 +257,26 @@ static void crash_build(void) {
   lh64(f->rsi);
   ls(" RDI=");
   lh64(f->rdi);
+  ls("\r\nR8 =");
+  lh64(f->r8);
+  ls(" R9 =");
+  lh64(f->r9);
+  ls(" R10=");
+  lh64(f->r10);
+  ls(" R11=");
+  lh64(f->r11);
+  {
+    /* isr_stubs.asm: r12-r15 no momento da excecao (a ultima, de qualquer CPU) */
+    extern volatile uint64_t isr_exc_r12[4];
+    ls("\r\nR12=");
+    lh64(isr_exc_r12[0]);
+    ls(" R13=");
+    lh64(isr_exc_r12[1]);
+    ls(" R14=");
+    lh64(isr_exc_r12[2]);
+    ls(" R15=");
+    lh64(isr_exc_r12[3]);
+  }
   ls("\r\nCS=");
   lhex(f->cs, 4);
   ls(" SS=");

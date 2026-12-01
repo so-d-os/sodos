@@ -4,6 +4,9 @@
 ; Excecoes COM error code: 8, 10, 11, 12, 13, 14, 17.
 
 bits 64
+section .bss
+global isr_exc_r12
+isr_exc_r12: resq 4   ; r12, r13, r14, r15 da ultima excecao
 section .text
 extern isr_dispatch
 
@@ -70,6 +73,13 @@ isr_common:
   push r9
   push r10
   push r11
+  ; r12-r15 nao vao no frame (o C os preserva), mas o CRASH.LOG precisa
+  ; deles: o codigo que falhou costuma guardar ali o ponteiro da vez (o
+  ; t do kt_futex_wait em r14, CRASH.LOG de 30/11/2026).
+  mov [rel isr_exc_r12], r12
+  mov [rel isr_exc_r12 + 8], r13
+  mov [rel isr_exc_r12 + 16], r14
+  mov [rel isr_exc_r12 + 24], r15
   mov rdi, rsp
   mov rbx, rsp
   and rsp, -16

@@ -742,15 +742,22 @@ void kx_clear(void) { k_clear(); }
 void kx_puts(const char* s) { k_puts(s); }
 
 /* ---------- memoria ---------- */
-static void* k_malloc(uint32_t n) { return umalloc(n); }
-static void* k_malloc_aligned(uint32_t n, uint32_t align) { return umalloc_aligned(n, align); }
+/* Dono da memoria que um programa pede: numa k_thread, o pid dela. O
+ * um_owner() e o do programa que o mundo roda, outro processo quando a thread
+ * e do Claude: o TEB de uma thread do Claude saia com o dono de um rg que
+ * rodava em paralelo, o fim do rg (ufree_owner) o soltava com a thread viva e
+ * o gs_load seguia gravando nele (listas de livres em ciclo, WIN parado no
+ * umalloc_top; e o #GP no must_die de 30/11/2026). */
+static uint32_t exp_owner(void) { return kt_in_thread() ? kt_cur_pid() : um_owner(); }
+static void* k_malloc(uint32_t n) { return umalloc_owned(n, exp_owner()); }
+static void* k_malloc_aligned(uint32_t n, uint32_t align) { return umalloc_aligned_owned(n, align, exp_owner()); }
 static void k_free(void* p) { ufree(p); }
 /* Memoria sem dono (do kernel): sobrevive ao processo que pediu. Para o que
  * dois processos dividem (pipes do WINE.DLL); quem pediu tem de soltar. */
 static void* k_malloc_shared(uint32_t n) { return umalloc_owned(n, WINE_SHARED_OWNER); }
 static void k_free_shared(void* p) { ufree(p); }
 /* RAM acima de 4 GB (so programas de 64 bits enxergam). Teto: SET HIMEM. */
-static void* k_hmalloc(uint64_t n, uint64_t align) { return hm_user_alloc(n, align, um_owner()); }
+static void* k_hmalloc(uint64_t n, uint64_t align) { return hm_user_alloc(n, align, exp_owner()); }
 static void k_hfree(void* p) { hm_user_free(p); }
 /* RAM acima de 4 GB sem dono (WINE_SHARED_OWNER), como o k_malloc_shared: o
  * cache de imagens e as secoes do WINE.DLL, que sobrevivem ao processo que
@@ -831,12 +838,12 @@ static uint32_t k_getpid(void) {
 static void* k_win_lowmem(uint32_t addr, uint32_t size) { return wine_low_alloc(addr, size); }
 /* Memoria virtual dos programas do Windows (kernel/vmem.c). */
 static uint64_t k_vm_reserve(uint64_t size, uint64_t align, uint64_t at) {
-  return at ? vmem_reserve_at(at, size, um_owner()) : vmem_reserve(size, align, um_owner());
+  return at ? vmem_reserve_at(at, size, exp_owner()) : vmem_reserve(size, align, exp_owner());
 }
 static int k_vm_commit(uint64_t va, uint64_t size, int prot) { return vmem_commit(va, size, prot); }
 static int k_vm_decommit(uint64_t va, uint64_t size) { return vmem_decommit(va, size); }
 static int k_vm_release(uint64_t va) {
-  uint32_t o = vmem_owner(va), me = um_owner();
+  uint32_t o = vmem_owner(va), me = exp_owner();
   if (o && o != me) { /* reserva de outro processo: quem e? (vista repetida do Claude sumindo) */
     serial_puts("[vmem] release de reserva alheia va=");
     serial_hex32((uint32_t)(va >> 32));

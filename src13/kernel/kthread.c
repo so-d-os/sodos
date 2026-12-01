@@ -150,8 +150,29 @@ static inline int boosted(const struct task* t) {
  * pontos implicitos (tique, BKL, futex) e morre no primeiro deles depois de
  * soltar. kt_thread_exit e a falha (kt_thread_fault_exit) matam do mesmo jeito. */
 #define KT_TEB_NOKILL 0x1900
+/* TEB estragado: em 30/11/2026 (build 287+) uma thread do WINE que acordava
+ * de um futex com killed=1 achou t->teb = 4C00000B72850FC0 (nao canonico) e
+ * o #GP na leitura do NOKILL derrubou o SODOS inteiro (CRASH.LOG). Quem ja
+ * vai morrer, morre: o kt_die nao carrega mais o GS dela. Fica no serial. */
+static int teb_bad(const struct task* t) {
+  static int told;
+  uint64_t v = t->teb;
+  if (v >= 0x1000u && (uint64_t)((int64_t)(v << 16) >> 16) == v && v < (1ull << 47)) return 0;
+  if (told++ < 8) {
+    serial_puts("[kt] TEB estragado: pid ");
+    serial_hex32(t->pid);
+    serial_puts(" task ");
+    serial_hex32((uint32_t)((uint64_t)(uintptr_t)t >> 32));
+    serial_hex32((uint32_t)(uintptr_t)t);
+    serial_puts(" teb ");
+    serial_hex32((uint32_t)(v >> 32));
+    serial_hex32((uint32_t)v);
+    serial_puts("\n");
+  }
+  return 1;
+}
 static inline int may_die(const struct task* t) {
-  return !t->teb || *(volatile const int*)(uintptr_t)(t->teb + KT_TEB_NOKILL) <= 0;
+  return !t->teb || teb_bad(t) || *(volatile const int*)(uintptr_t)(t->teb + KT_TEB_NOKILL) <= 0;
 }
 static inline int must_die(const struct task* t) { return t->killed && may_die(t); }
 static struct cpu* pick_cpu(uint32_t mask);
@@ -1862,7 +1883,14 @@ int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t 
    * dono do programa que chamou, o fim dele (ufree_owner) liberava a pilha
    * com a thread ainda rodando nela; a memoria voltava para outro e o
    * agendador caia com a tarefa corrompida (webcam, 26/11/2026). */
-  t->pid = kt_create_kernel ? 0 : mod_current_pid();
+  /* Criada por outra k_thread: o pid de quem criou. O mod_current_pid() e o
+   * do programa que o mundo roda, de outro processo quando uma thread do
+   * Claude cria outra: ela morria no fim desse outro processo e o TEB dela
+   * (dono errado no k_malloc) ia embora com ela ainda rodando (01/12/2026). */
+  {
+    struct task* me = cur();
+    t->pid = kt_create_kernel ? 0 : me->kind == K_THREAD ? me->pid : mod_current_pid();
+  }
   /* Acima da pilha principal do programa: o bloco livre mais baixo acima
    * dela; depois o fim da arena; por ultimo qualquer um. O port do Firefox
    * devolve a pilha principal no pthread_attr_getstack de qualquer thread e o

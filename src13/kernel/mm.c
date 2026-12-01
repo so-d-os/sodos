@@ -1320,11 +1320,14 @@ void* umalloc_top(uint32_t nbytes) {
  * chunk de 1 MB do GC custava 3 MB e o heap acabava (OOM no Nursery). Aqui a
  * folga antes do endereco alinhado volta a ser um bloco livre. */
 void* umalloc_aligned(uint32_t nbytes, uint32_t align) {
+  return umalloc_aligned_owned(nbytes, align, cur_owner);
+}
+void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
   struct arena* a = &high;
   uint32_t need;
   const uint32_t hs = (uint32_t)sizeof(struct mm_hdr);
   int b;
-  if (align <= MM_ALIGN) return umalloc(nbytes);
+  if (align <= MM_ALIGN) return umalloc_owned(nbytes, owner);
   if (!a->ready || nbytes == 0 || (align & (align - 1u))) return 0;
   need = blk_need(nbytes);
   if (!need) return 0;
@@ -1351,7 +1354,7 @@ void* umalloc_aligned(uint32_t nbytes, uint32_t align) {
         fl_insert(a, h);
       }
       n->free = 0;
-      n->owner = cur_owner;
+      n->owner = owner;
       split(a, n, need);
       fl_conserta(a);
       return (uint8_t*)n + hs;
