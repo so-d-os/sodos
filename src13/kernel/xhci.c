@@ -2870,6 +2870,771 @@ static int cam_close_u(void) {
   return cam.s.run ? -1 : 0;
 }
 
+/* ---------- microfone (USB Audio) ----------
+ *
+ * USB Audio Class 1 e 2 (classe 01): uma interface AudioControl (01/01) com
+ * os terminais e unidades, e AudioStreaming (01/02) com o formato na
+ * alternativa > 0 e um endpoint isocrono IN. Para gravar:
+ *   1. SET_CONFIGURATION (menos se a webcam do mesmo aparelho transmite);
+ *   2. Configure Endpoint (isocrono IN) e SET_INTERFACE na alternativa;
+ *   3. taxa: UAC1 SET_CUR no endpoint (3 bytes), UAC2 SET_CUR no Clock
+ *      Source (4 bytes);
+ *   4. tira o mudo da Feature Unit no caminho Output Terminal -> microfone;
+ *   5. um TD por intervalo (1 ms em FS), MISO_Q na fila; os eventos vao para
+ *      o interruptor 2 (o 1 e da webcam) e a thread do microfone converte os
+ *      pacotes para 16 bits no anel mic.src (lido por kernel/mic.c).
+ * Desligar: Stop Endpoint, alternativa 0, endpoint fora do contexto. */
+
+#define MIC_ALT_MAX 12
+#define MIC_RATE_MAX 6
+#define MIC_ENT_MAX 24
+#define MISO_N 128             /* TRBs no anel isocrono (o ultimo e o Link) */
+#define MISO_Q 64              /* TDs na fila: 64 ms em FS */
+#define MSLOT 4096u
+#define MEV_N 256
+
+struct mic_alt {
+  uint8_t ifn, alt, ep, ch, sub, bits, nrates, cont, sfc, ival, link, mult;
+  uint16_t mps;
+  uint32_t rate[MIC_RATE_MAX];
+};
+
+struct mic_ent {
+  uint8_t id, sub, src, csrc;
+  uint16_t ttype;
+  uint32_t ctl0, ctl1;         /* Feature Unit: controles do mestre e do canal 1 */
+};
+
+struct mic_desc {
+  int cfg_val, ac_if, uac2;
+  uint16_t vid, pid;
+  int nalt;
+  struct mic_alt alt[MIC_ALT_MAX];
+  int nent;
+  struct mic_ent ent[MIC_ENT_MAX];
+  char name[48];
+};
+
+/* Numa struct so, com guardas (TROCA). */
+static struct {
+  uint32_t g0;
+  int dev;                     /* devs[] transmitindo, -1 = nenhum */
+  volatile uint8_t* cfg;       /* 4 KB: descritor de configuracao */
+  struct mic_desc ds;          /* do aparelho ligado */
+  int ai;                      /* ds.alt[] em uso */
+  uint32_t rate;
+  int fu, fu_ch, vmin, vmax, vol_want;
+  struct mic_src src;
+  volatile int stop_req, wake;
+  int tid, dci;
+  uint32_t tdlen, next;
+  struct ring r;
+  struct trb* iso;
+  uint8_t* pk;
+  struct xc* x;
+  struct udev* d;
+  struct trb* ev;
+  volatile uint32_t* erst;
+  uint32_t ev_idx, ev_ccs;
+  uint32_t pkts, bytes, lost, errs, empty;
+  uint32_t g1;
+} mic = { .g0 = 0x4D494330u, .dev = -1, .vol_want = -1, .g1 = 0x4D494331u };
+
+static uint32_t le24(const volatile uint8_t* b) {
+  return b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
+}
+
+static int mic_is(const struct udev* d) {
+  int q;
+  if (d->kind != UD_OTHER || !d->slot) return 0;
+  for (q = 0; q < d->nifc; q++)
+    if (d->ifc[q][0] == 0x01) return 1;
+  return 0;
+}
+
+/* Aparelhos de audio em devs[], na mesma ordem estavel da webcam. */
+static int mic_devlist(int* out, int max) {
+  uint32_t key[UDEV_MAX];
+  int i, n = 0, j;
+  for (i = 0; i < UDEV_MAX && n < max; i++) {
+    uint32_t k;
+    if (!mic_is(&devs[i])) continue;
+    k = ((uint32_t)(devs[i].x - xcs) << 28) | ((uint32_t)(devs[i].port & 0xFF) << 20) | (devs[i].route & 0xFFFFFu);
+    for (j = n; j > 0 && key[j - 1] > k; j--) {
+      key[j] = key[j - 1];
+      out[j] = out[j - 1];
+    }
+    key[j] = k;
+    out[j] = i;
+    n++;
+  }
+  return n;
+}
+
+static void mic_flush(struct mic_desc* m, const struct mic_alt* a, int bad) {
+  if (bad || !a->ep || !a->ch || a->sub < 1 || a->sub > 4 || m->nalt >= MIC_ALT_MAX) return;
+  m->alt[m->nalt++] = *a;
+}
+
+/* Descritor de configuracao -> alternativas de captura e entidades. */
+static void mic_parse(const volatile uint8_t* b, int n, struct mic_desc* m) {
+  struct mic_alt cur;
+  int k, l, t, i, cif = -1, calt = 0, ccls = -1, csub = -1, cproto = 0, have = 0, bad = 0, u2 = 0;
+  m->cfg_val = b[5];
+  m->ac_if = -1;
+  m->uac2 = 0;
+  m->nalt = 0;
+  m->nent = 0;
+  zero(&cur, sizeof(cur));
+  for (k = 0; k + 1 < n; k += l) {
+    l = b[k];
+    t = b[k + 1];
+    if (l < 2 || k + l > n) break;
+    if (t == 4 && l >= 9) {
+      if (have) mic_flush(m, &cur, bad);
+      cif = b[k + 2];
+      calt = b[k + 3];
+      ccls = b[k + 5];
+      csub = b[k + 6];
+      cproto = b[k + 7];
+      if (ccls == 1 && csub == 1 && m->ac_if < 0) {
+        m->ac_if = cif;
+        m->uac2 = cproto == 0x20;
+      }
+      have = ccls == 1 && csub == 2 && calt > 0;
+      bad = 0;
+      u2 = cproto == 0x20;
+      zero(&cur, sizeof(cur));
+      cur.ifn = (uint8_t)cif;
+      cur.alt = (uint8_t)calt;
+      continue;
+    }
+    if (t == 0x24 && ccls == 1 && csub == 1 && cif == m->ac_if && l >= 5 && m->nent < MIC_ENT_MAX) {
+      struct mic_ent* e = &m->ent[m->nent];
+      int st = b[k + 2];
+      zero(e, sizeof(*e));
+      e->sub = (uint8_t)st;
+      e->id = b[k + 3];
+      if (st == 2 && l >= 8) {                       /* Input Terminal */
+        e->ttype = (uint16_t)le16(b + k + 4);
+        if (m->uac2) e->csrc = b[k + 7];
+      } else if (st == 3 && l >= 8) {                /* Output Terminal */
+        e->ttype = (uint16_t)le16(b + k + 4);
+        e->src = b[k + 7];
+        if (m->uac2 && l >= 9) e->csrc = b[k + 8];
+      } else if ((st == 4 || st == 5) && l >= 6) {   /* Mixer, Selector: 1a entrada */
+        e->src = b[k + 5];
+      } else if (st == 6 && l >= 6) {                /* Feature Unit */
+        e->src = b[k + 4];
+        if (!m->uac2) {
+          int cs = b[k + 5];
+          for (i = 0; i < cs && i < 4 && 6 + i < l; i++) e->ctl0 |= (uint32_t)b[k + 6 + i] << (8 * i);
+          for (i = 0; i < cs && i < 4 && 6 + cs + i < l; i++) e->ctl1 |= (uint32_t)b[k + 6 + cs + i] << (8 * i);
+        } else {
+          if (l >= 9) e->ctl0 = le32(b + k + 5);
+          if (l >= 13) e->ctl1 = le32(b + k + 9);
+        }
+      } else if (st == 0x0B && m->uac2 && l >= 6) {  /* Clock Selector */
+        e->src = b[k + 5];
+      } else if (st == 0x0C && m->uac2 && l >= 5) {  /* Clock Multiplier */
+        e->src = b[k + 4];
+      } else if (st != 0x0A) {
+        continue;
+      }
+      m->nent++;
+      continue;
+    }
+    if (!have) continue;
+    if (t == 0x24 && l >= 4) {
+      int st = b[k + 2];
+      if (st == 1) {                                 /* AS_GENERAL */
+        cur.link = b[k + 3];
+        if (!u2 && l >= 7 && le16(b + k + 5) != 1) bad = 1;          /* so PCM */
+        if (u2 && l >= 11) {
+          if (!(b[k + 6] & 1)) bad = 1;
+          cur.ch = b[k + 10];
+        }
+      } else if (st == 2 && b[k + 3] == 1) {         /* FORMAT_TYPE_I */
+        if (!u2 && l >= 8) {
+          int nr = b[k + 7];
+          cur.ch = b[k + 4];
+          cur.sub = b[k + 5];
+          cur.bits = b[k + 6];
+          if (nr == 0 && l >= 14) {
+            cur.cont = 1;
+            cur.rate[0] = le24(b + k + 8);
+            cur.rate[1] = le24(b + k + 11);
+            cur.nrates = 2;
+          } else {
+            for (i = 0; i < nr && i < MIC_RATE_MAX && 8 + 3 * i + 3 <= l; i++) cur.rate[i] = le24(b + k + 8 + 3 * i);
+            cur.nrates = (uint8_t)i;
+          }
+        } else if (u2 && l >= 6) {
+          cur.sub = b[k + 4];
+          cur.bits = b[k + 5];
+        }
+      }
+    }
+    if (t == 5 && l >= 7 && (b[k + 3] & 3) == 1) {
+      if (b[k + 2] & 0x80) {
+        uint32_t raw = le16(b + k + 4);
+        cur.ep = b[k + 2];
+        cur.mps = (uint16_t)(raw & 0x7FFu);
+        cur.mult = (uint8_t)(((raw >> 11) & 3u) + 1u);
+        cur.ival = b[k + 6];
+      } else {
+        bad = 1;                                     /* alto-falante (OUT) */
+      }
+    }
+    if (t == 0x25 && l >= 4 && b[k + 2] == 1 && !u2) cur.sfc = b[k + 3] & 1;
+  }
+  if (have) mic_flush(m, &cur, bad);
+}
+
+static const uint32_t mic_pref[] = { 48000, 44100, 32000, 96000, 16000, 24000, 22050, 8000 };
+
+static int mic_rate_ok(const struct mic_alt* a, uint32_t r) {
+  int i;
+  if (a->cont) return r >= a->rate[0] && r <= a->rate[1];
+  for (i = 0; i < a->nrates; i++)
+    if (a->rate[i] == r) return 1;
+  return 0;
+}
+
+/* Taxa da alternativa (0 = UAC2: decide-se pelo Clock Source). */
+static uint32_t mic_rate_for(const struct mic_alt* a) {
+  unsigned i;
+  for (i = 0; i < sizeof(mic_pref) / sizeof(mic_pref[0]); i++)
+    if (mic_rate_ok(a, mic_pref[i])) return mic_pref[i];
+  return a->nrates ? a->rate[0] : 0;
+}
+
+static int mic_pick(const struct mic_desc* m) {
+  int i, best = -1, bs = -1;
+  for (i = 0; i < m->nalt; i++) {
+    const struct mic_alt* a = &m->alt[i];
+    uint32_t r = mic_rate_for(a);
+    int s = 0;
+    unsigned j;
+    for (j = 0; j < sizeof(mic_pref) / sizeof(mic_pref[0]); j++)
+      if (r == mic_pref[j]) s = (int)(20 - j) * 100;
+    if (!r) s = 1500;
+    s += a->sub == 2 ? 40 : a->sub == 3 ? 30 : a->sub == 4 ? 20 : 0;
+    s += a->ch <= 2 ? 5 : 0;
+    if (s > bs) {
+      bs = s;
+      best = i;
+    }
+  }
+  return best;
+}
+
+static const struct mic_ent* mic_ent(const struct mic_desc* m, int id) {
+  int i;
+  for (i = 0; i < m->nent; i++)
+    if (m->ent[i].id == id) return &m->ent[i];
+  return 0;
+}
+
+/* Nome do aparelho (iProduct) e VID:PID. Usa o EP0 (d->buf). */
+static void mic_name(struct udev* d, struct mic_desc* m) {
+  int iprod, n, i, k = 0;
+  m->name[0] = 0;
+  m->vid = m->pid = 0;
+  if (ctrl(d, 0x80, 6, 0x0100, 0, 18) != 0) return;
+  m->vid = (uint16_t)le16(d->buf + 8);
+  m->pid = (uint16_t)le16(d->buf + 10);
+  iprod = d->buf[15];
+  if (!iprod) return;
+  zero(d->buf, 256u);
+  if (ctrl(d, 0x80, 6, (uint16_t)(0x0300 | iprod), 0x0409, 254) != 0) return;
+  n = d->buf[0];
+  for (i = 2; i + 1 < n && k < (int)sizeof(m->name) - 1; i += 2) {
+    uint32_t c = d->buf[i] | ((uint32_t)d->buf[i + 1] << 8);
+    m->name[k++] = (c >= 32 && c < 127) ? (char)c : '?';
+  }
+  while (k > 0 && m->name[k - 1] == ' ') k--;
+  m->name[k] = 0;
+}
+
+/* Le e interpreta os descritores do aparelho. 0 = ok. */
+static int mic_load(struct udev* d, struct mic_desc* m) {
+  int total;
+  if (!mic.cfg) mic.cfg = (volatile uint8_t*)xmem(4096u, 64u);
+  if (!mic.cfg) return -1;
+  if (ctrl_to(d, 0x80, 6, 0x0200, 0, 9, mic.cfg) != 0) return -1;
+  total = (int)le16(mic.cfg + 2);
+  if (total < 9) total = 9;
+  if (total > 4096) total = 4096;
+  if (ctrl_to(d, 0x80, 6, 0x0200, 0, (uint16_t)total, mic.cfg) != 0) return -1;
+  mic_parse(mic.cfg, total, m);
+  mic_name(d, m);
+  return 0;
+}
+
+/* Interruptor 2: anel de eventos so do microfone, por polling. */
+static volatile uint8_t* mic_ir(void) {
+  return mic.x->rt + 0x20 + 64;
+}
+
+static int mev_take(uint32_t e[4]) {
+  struct trb* t = &mic.ev[mic.ev_idx];
+  if ((t->d[3] & 1u) != mic.ev_ccs) return 0;
+  __asm__ volatile ("" : : : "memory");
+  e[0] = t->d[0];
+  e[1] = t->d[1];
+  e[2] = t->d[2];
+  e[3] = t->d[3];
+  if (++mic.ev_idx == MEV_N) {
+    mic.ev_idx = 0;
+    mic.ev_ccs ^= 1u;
+  }
+  w64(mic_ir(), 0x18, pa(&mic.ev[mic.ev_idx]) | 8u);
+  return 1;
+}
+
+static int mic_ir_setup(struct xc* x) {
+  uint32_t maxi = (r32(x->cap, 0x04) >> 8) & 0x7FFu;
+  volatile uint8_t* ir;
+  if (maxi < 3) return -1;
+  if (!mic.ev) mic.ev = (struct trb*)xmem(MEV_N * 16u, MEV_N * 16u);
+  if (!mic.erst) mic.erst = (volatile uint32_t*)xmem(64u, 64u);
+  if (!mic.ev || !mic.erst) return -2;
+  zero(mic.ev, MEV_N * 16u);
+  mic.ev_idx = 0;
+  mic.ev_ccs = 1;
+  mic.erst[0] = (uint32_t)pa(mic.ev);
+  mic.erst[1] = (uint32_t)(pa(mic.ev) >> 32);
+  mic.erst[2] = MEV_N;
+  mic.erst[3] = 0;
+  mic.x = x;
+  ir = mic_ir();
+  w32(ir, 0x00, 1u);
+  w32(ir, 0x04, 0);
+  w32(ir, 0x08, 1u);
+  w64(ir, 0x18, pa(mic.ev));
+  w64(ir, 0x10, pa(mic.erst));
+  return 0;
+}
+
+static void mic_td(void) {
+  struct ring* r = &mic.r;
+  struct trb* t = &r->t[r->idx];
+  uint64_t buf = pa(mic.pk + r->idx * MSLOT);
+  t->d[0] = (uint32_t)buf;
+  t->d[1] = (uint32_t)(buf >> 32);
+  t->d[2] = mic.tdlen | (2u << 22);                /* interruptor 2 */
+  __asm__ volatile ("" : : : "memory");
+  t->d[3] = (TRB_ISOCH << 10) | (1u << 5) | (1u << 2) | ((uint32_t)(mic.ds.alt[mic.ai].mult - 1u) << 16) |
+            (1u << 31) | r->pcs;
+  if (++r->idx == MISO_N - 1) {
+    struct trb* l = &r->t[MISO_N - 1];
+    l->d[3] = (TRB_LINK << 10) | 2u | r->pcs;
+    r->idx = 0;
+    r->pcs ^= 1u;
+  }
+}
+
+/* Um pacote: amostras do aparelho -> 16 bits, ate 2 canais, no anel. */
+static void mic_packet(const volatile uint8_t* p, uint32_t n) {
+  const struct mic_alt* a = &mic.ds.alt[mic.ai];
+  struct mic_src* s = &mic.src;
+  uint32_t sub = a->sub, dch = a->ch, fb = sub * dch, nf, f, c, rch = (uint32_t)s->ch, pk = s->peak;
+  uint64_t w = s->wpos;
+  if (!fb) return;
+  nf = n / fb;
+  if (!nf) {
+    mic.empty++;
+    return;
+  }
+  mic.pkts++;
+  mic.bytes += n;
+  for (f = 0; f < nf; f++) {
+    int16_t* o = s->ring + (uint32_t)(w % s->cap) * rch;
+    const volatile uint8_t* q = p + f * fb;
+    for (c = 0; c < rch; c++) {
+      const volatile uint8_t* x = q + c * sub;
+      int v;
+      if (sub == 2) v = (int16_t)(x[0] | (x[1] << 8));
+      else if (sub == 3) v = (int16_t)(x[1] | (x[2] << 8));
+      else if (sub == 4) v = (int16_t)(x[2] | (x[3] << 8));
+      else v = (int)(int8_t)x[0] * 256;
+      o[c] = (int16_t)v;
+      if (v < 0) v = -v;
+      if ((uint32_t)v > pk) pk = (uint32_t)v;
+    }
+    w++;
+  }
+  s->peak = pk;
+  __asm__ volatile ("" : : : "memory");
+  s->wpos = w;
+}
+
+static void mic_hw_stop(void) {
+  struct udev* d = mic.d;
+  struct xc* x = mic.x;
+  int dci = mic.dci;
+  uint32_t e[4];
+  busy = 1;
+  if (!(r32(x->op, 0x04) & 0x1005u)) {
+    (void)cmd_run(x, 0, 0, (TRB_STOP_EP << 10) | ((uint32_t)dci << 16) | ((uint32_t)d->slot << 24), 0);
+    (void)ctrl(d, 0x01, 11, 0, mic.ds.alt[mic.ai].ifn, 0);
+    (void)cfg_begin(d, 0, 0);
+    ictx_at(d, 0)[0] = 1u << dci;
+    (void)cfg_run(d);
+    while (evt_take(x, e)) evt_other(x, e);
+  }
+  busy = 0;
+  mic.src.run = 0;
+  mic.stop_req = 0;
+  mic.dev = -1;
+  xlog("[xhci] microfone: parou; pacotes ");
+  xlog_hex(mic.pkts);
+  xlog(" perdidos ");
+  xlog_hex(mic.lost);
+  log_hex(" erros ", mic.errs);
+  mic.src.seq++;
+  (void)kt_futex_wake(&mic.src.seq, 64);
+}
+
+__attribute__((noinline)) static void mic_step(void) {
+  struct xc* x = mic.x;
+  uint32_t e[4];
+  int ring = 0, got_any = 0;
+  if (r32(x->op, 0x04) & 0x1005u) {
+    log_hex("[xhci] microfone: controlador parou, USBSTS ", r32(x->op, 0x04));
+    xl_enter();
+    mic_hw_stop();
+    xl_leave();
+    return;
+  }
+  if (mic.stop_req || net_ms_fast() - mic.src.last_read > 5000u) {
+    if (!mic.stop_req) xlog("[xhci] microfone: ninguem lendo ha 5 s, desligando\n");
+    xl_enter();
+    mic_hw_stop();
+    xl_leave();
+    return;
+  }
+  while (mev_take(e)) {
+    uint64_t p;
+    uint32_t code, s, nd;
+    if (((e[3] >> 10) & 0x3Fu) != EV_XFER || (int)(e[3] >> 24) != mic.d->slot ||
+        (int)((e[3] >> 16) & 0x1Fu) != mic.dci)
+      continue;
+    p = e[0] | ((uint64_t)e[1] << 32);
+    code = e[2] >> 24;
+    if (p < pa(mic.iso) || p >= pa(mic.iso) + (MISO_N - 1) * 16u) {
+      mic.lost++;
+      if (code == 14 || code == 15) ring = 1;
+      continue;
+    }
+    s = (uint32_t)((p - pa(mic.iso)) / 16u);
+    nd = (s + (MISO_N - 1) - mic.next) % (MISO_N - 1) + 1;
+    if (nd > 1) mic.lost += nd - 1;
+    mic.next = (s + 1) % (MISO_N - 1);
+    if (code == CC_OK || code == CC_SHORT) {
+      uint32_t got = mic.tdlen - (e[2] & 0xFFFFFFu);
+      if (got > mic.tdlen) got = 0;
+      mic_packet(mic.pk + s * MSLOT, got);
+      got_any = 1;
+    } else {
+      mic.errs++;
+    }
+    while (nd--) mic_td();
+    ring = 1;
+  }
+  if (ring) x->db[mic.d->slot] = (uint32_t)mic.dci;
+  if (got_any) {
+    mic.src.seq++;
+    (void)kt_futex_wake(&mic.src.seq, 16);
+  }
+}
+
+static int mic_thread(void* arg) {
+  (void)arg;
+  for (;;) {
+    if (!mic.src.run) {
+      (void)kt_futex_wait(&mic.wake, 0, 200);
+      continue;
+    }
+    mic_step();
+    (void)kt_futex_wait(&mic.wake, 0, 3);
+  }
+  return 0;
+}
+
+static int mic_fail(char* err, int emax, const char* s, int rc) {
+  if (err && emax > 0) (void)put_s(err, 0, emax, s);
+  xlog("[xhci] microfone: ");
+  xlog(s);
+  xlog("\n");
+  return rc;
+}
+
+/* Feature Unit: pedidos de classe. UAC1: GET_xxx 0x81..0x84; UAC2: CUR 1 e
+ * RANGE 2. */
+static int mic_fu_get(int req, int cs, int ch, int len) {
+  return ctrl(mic.d, 0xA1, (uint8_t)req, (uint16_t)((cs << 8) | ch), (uint16_t)((mic.fu << 8) | mic.ds.ac_if),
+              (uint16_t)len);
+}
+static int mic_fu_set(int cs, int ch, int len) {
+  return ctrl(mic.d, 0x21, 0x01, (uint16_t)((cs << 8) | ch), (uint16_t)((mic.fu << 8) | mic.ds.ac_if),
+              (uint16_t)len);
+}
+
+static void mic_vol_apply(int pct) {
+  int v;
+  if (!mic.fu || mic.vmax <= mic.vmin) return;
+  if (pct > 100) pct = 100;
+  v = mic.vmin + (int)((int64_t)(mic.vmax - mic.vmin) * pct / 100);
+  mic.d->buf[0] = (uint8_t)v;
+  mic.d->buf[1] = (uint8_t)(v >> 8);
+  (void)mic_fu_set(2, mic.fu_ch, 2);
+}
+
+static int mic_vol_read(void) {
+  int v;
+  if (!mic.fu || mic.vmax <= mic.vmin) return -1;
+  if (mic_fu_get(mic.ds.uac2 ? 0x01 : 0x81, 2, mic.fu_ch, 2) != 0) return -1;
+  v = (int16_t)le16(mic.d->buf);
+  return (int)((int64_t)(v - mic.vmin) * 100 / (mic.vmax - mic.vmin));
+}
+
+/* Caminho do Output Terminal da alternativa ate o microfone: tira o mudo de
+ * cada Feature Unit e guarda a primeira que tem volume. */
+static void mic_controls(const struct mic_alt* a) {
+  const struct mic_desc* m = &mic.ds;
+  const struct mic_ent* e = mic_ent(m, a->link);
+  int hops = 0;
+  mic.fu = 0;
+  while (e && hops++ < 8) {
+    if (e->sub == 6) {
+      int ch;
+      for (ch = 0; ch <= 2; ch++) {
+        uint32_t c = ch == 0 ? e->ctl0 : e->ctl1;
+        int has_mute = m->uac2 ? (c & 3u) == 3u : (c & 1u);
+        int has_vol = m->uac2 ? ((c >> 2) & 3u) == 3u : ((c >> 1) & 1u);
+        if (ch == 2) has_mute = has_vol = (e->ctl1 != 0);   /* canal 2: como o 1 */
+        if (has_mute) {
+          int fu0 = mic.fu;
+          mic.fu = e->id;
+          mic.d->buf[0] = 0;
+          (void)mic_fu_set(1, ch, 1);
+          mic.fu = fu0;
+        }
+        if (has_vol && !mic.fu && ch < 2) {
+          mic.fu = e->id;
+          mic.fu_ch = ch;
+          if (m->uac2) {
+            if (mic_fu_get(0x02, 2, ch, 8) == 0) {
+              mic.vmin = (int16_t)le16(mic.d->buf + 2);
+              mic.vmax = (int16_t)le16(mic.d->buf + 4);
+            } else {
+              mic.vmin = mic.vmax = 0;
+            }
+          } else {
+            mic.vmin = mic_fu_get(0x82, 2, ch, 2) == 0 ? (int16_t)le16(mic.d->buf) : 0;
+            mic.vmax = mic_fu_get(0x83, 2, ch, 2) == 0 ? (int16_t)le16(mic.d->buf) : 0;
+          }
+        }
+      }
+    }
+    if (e->sub == 2) break;                          /* chegou ao Input Terminal */
+    e = mic_ent(m, e->src);
+  }
+  if (mic.fu && mic.vol_want >= 0) mic_vol_apply(mic.vol_want);
+}
+
+/* UAC2: taxa no Clock Source. Devolve a taxa ou 0. */
+static uint32_t mic_clock(const struct mic_alt* a) {
+  const struct mic_desc* m = &mic.ds;
+  const struct mic_ent* ot = mic_ent(m, a->link);
+  const struct mic_ent* e;
+  int clk = ot ? ot->csrc : 0, i, hops = 0, ns;
+  uint32_t best = 0;
+  unsigned j;
+  e = clk ? mic_ent(m, clk) : 0;
+  while (e && e->sub != 0x0A && hops++ < 4) e = mic_ent(m, e->src);
+  if (!e)
+    for (i = 0; i < m->nent; i++)
+      if (m->ent[i].sub == 0x0A) {
+        e = &m->ent[i];
+        break;
+      }
+  if (!e) return 0;
+  clk = e->id;
+  zero(mic.d->buf, 256u);
+  if (ctrl(mic.d, 0xA1, 0x02, 0x0100, (uint16_t)((clk << 8) | m->ac_if), 2 + 12 * 8) == 0) {
+    ns = (int)le16(mic.d->buf);
+    for (j = 0; j < sizeof(mic_pref) / sizeof(mic_pref[0]) && !best; j++)
+      for (i = 0; i < ns && i < 8; i++) {
+        uint32_t lo = le32(mic.d->buf + 2 + 12 * i), hi = le32(mic.d->buf + 6 + 12 * i);
+        if (mic_pref[j] >= lo && mic_pref[j] <= hi) {
+          best = mic_pref[j];
+          break;
+        }
+      }
+    if (!best && ns > 0) best = le32(mic.d->buf + 2);
+  }
+  if (!best) best = 48000;
+  put_le32(mic.d->buf, best);
+  if (ctrl(mic.d, 0x21, 0x01, 0x0100, (uint16_t)((clk << 8) | m->ac_if), 4) != 0)
+    xlog("[xhci] microfone: o Clock Source recusou a taxa\n");
+  if (ctrl(mic.d, 0xA1, 0x01, 0x0100, (uint16_t)((clk << 8) | m->ac_if), 4) == 0 && le32(mic.d->buf))
+    best = le32(mic.d->buf);
+  return best;
+}
+
+static void mic_check_thread(void) {
+  if (!mic.src.run || mic.tid <= 0 || kt_thread_alive(mic.tid)) return;
+  xlog("[xhci] microfone: a thread morreu; desligando\n");
+  xl_enter();
+  if (mic.src.run) mic_hw_stop();
+  xl_leave();
+  mic.tid = 0;
+}
+
+static int mic_start_u(int n, char* err, int emax) {
+  int l[UDEV_MAX], cnt, i, rc, dci;
+  struct udev* d;
+  struct xc* x;
+  const struct mic_alt* a;
+  volatile uint32_t* c;
+  uint32_t rate, cap;
+  int rch;
+  mic_check_thread();
+  if (mic.src.run) return 0;
+  if (!xc_n) (void)xc_up(0);
+  if (busy) return mic_fail(err, emax, "USB ocupado", -6);
+  cnt = mic_devlist(l, UDEV_MAX);
+  if (n < 1 || n > cnt) return mic_fail(err, emax, "nao ha esse microfone (MIC /L)", -5);
+  d = &devs[l[n - 1]];
+  x = d->x;
+  if (r32(x->op, 0x04) & 0x1005u) {
+    xc_recover(x);
+    cnt = mic_devlist(l, UDEV_MAX);
+    if (n > cnt) return mic_fail(err, emax, "o aparelho sumiu", -5);
+    d = &devs[l[n - 1]];
+    x = d->x;
+  }
+  if (d->speed != 1 && d->speed != 3) return mic_fail(err, emax, "so aparelho USB 2 (FS ou HS)", -3);
+  if (mic_load(d, &mic.ds) != 0) return mic_fail(err, emax, "descritores ilegiveis", -3);
+  mic.ai = mic_pick(&mic.ds);
+  if (mic.ai < 0) return mic_fail(err, emax, "esse aparelho nao tem entrada de audio", -5);
+  a = &mic.ds.alt[mic.ai];
+  if ((uint32_t)a->mps * a->mult > MSLOT) return mic_fail(err, emax, "pacote grande demais", -3);
+  if (mic_ir_setup(x) != 0) return mic_fail(err, emax, "controlador sem interruptor livre", -3);
+  if (!mic.iso) mic.iso = (struct trb*)xmem(MISO_N * 16u, 4096u);
+  if (!mic.pk) {
+    uint8_t* raw = (uint8_t*)umalloc_owned(MISO_N * MSLOT + 4096u, 0);
+    if (raw) mic.pk = (uint8_t*)(uintptr_t)((pa(raw) + 4095u) & ~4095ull);
+  }
+  if (!mic.iso || !mic.pk) return mic_fail(err, emax, "sem memoria", -3);
+  mic.d = d;
+  busy = 1;
+  if (!(cam.s.run && cam.s.d == d) && ctrl(d, 0x00, 9, (uint16_t)mic.ds.cfg_val, 0, 0) != 0) {
+    busy = 0;
+    return mic_fail(err, emax, "SET_CONFIGURATION recusado", -3);
+  }
+  (void)ctrl(d, 0x01, 11, 0, a->ifn, 0);
+  dci = (a->ep & 0x0F) * 2 + 1;
+  zero(mic.iso, MISO_N * 16u);
+  mic.r.t = mic.iso;
+  mic.r.idx = 0;
+  mic.r.pcs = 1;
+  mic.iso[MISO_N - 1].d[0] = (uint32_t)pa(mic.iso);
+  mic.iso[MISO_N - 1].d[1] = (uint32_t)(pa(mic.iso) >> 32);
+  mic.iso[MISO_N - 1].d[3] = (TRB_LINK << 10) | 2u;
+  (void)cfg_begin(d, 1u << dci, dci);
+  c = ictx_at(d, dci + 1);
+  c[0] = (d->speed == 3 ? (uint32_t)(a->ival ? a->ival - 1 : 0) : (uint32_t)(a->ival ? a->ival + 2 : 3)) << 16;
+  c[1] = (5u << 3) | ((uint32_t)(a->mult - 1) << 8) | ((uint32_t)a->mps << 16);
+  c[2] = (uint32_t)pa(mic.iso) | 1u;
+  c[3] = (uint32_t)(pa(mic.iso) >> 32);
+  c[4] = ((uint32_t)a->mps * a->mult) | (((uint32_t)a->mps * a->mult) << 16);
+  rc = cfg_run(d);
+  if (rc != 0) {
+    log_hex("[xhci] microfone: Configure Endpoint cc=", (uint32_t)-rc);
+    busy = 0;
+    return mic_fail(err, emax, "Configure Endpoint recusado (banda?)", -3);
+  }
+  if (ctrl(d, 0x01, 11, a->alt, a->ifn, 0) != 0) {
+    (void)cfg_begin(d, 0, 0);
+    ictx_at(d, 0)[0] = 1u << dci;
+    (void)cfg_run(d);
+    busy = 0;
+    return mic_fail(err, emax, "SET_INTERFACE recusado", -3);
+  }
+  if (mic.ds.uac2) {
+    rate = mic_clock(a);
+  } else {
+    rate = mic_rate_for(a);
+    if (a->sfc || a->nrates > 1 || a->cont) {
+      d->buf[0] = (uint8_t)rate;
+      d->buf[1] = (uint8_t)(rate >> 8);
+      d->buf[2] = (uint8_t)(rate >> 16);
+      if (ctrl(d, 0x22, 0x01, 0x0100, a->ep, 3) != 0) xlog("[xhci] microfone: o endpoint recusou a taxa\n");
+    }
+  }
+  if (!rate) rate = 48000;
+  mic_controls(a);
+
+  rch = a->ch >= 2 ? 2 : 1;
+  cap = rate;                                         /* 1 s */
+  if (!mic.src.ring || mic.src.cap * (uint32_t)mic.src.ch < cap * (uint32_t)rch) {
+    if (mic.src.ring) ufree(mic.src.ring);
+    mic.src.ring = (int16_t*)umalloc_owned(cap * (uint32_t)rch * 2u, 0);
+    if (!mic.src.ring) {
+      mic.src.cap = 0;
+      mic_hw_stop();
+      return mic_fail(err, emax, "sem memoria", -3);
+    }
+  }
+  mic.src.cap = cap;
+  mic.src.ch = rch;
+  mic.src.rate = rate;
+  mic.src.wpos = 0;
+  mic.src.peak = 0;
+  mic.src.last_read = net_ms();
+  mic.rate = rate;
+  mic.dci = dci;
+  mic.tdlen = (uint32_t)a->mps * a->mult;
+  mic.next = 0;
+  mic.pkts = mic.bytes = mic.lost = mic.errs = mic.empty = 0;
+  mic.stop_req = 0;
+  mic.dev = l[n - 1];
+  for (i = 0; i < MISO_Q; i++) mic_td();
+  x->db[d->slot] = (uint32_t)dci;
+  mic.src.run = 1;
+  busy = 0;
+
+  xlog("[xhci] microfone: ");
+  xlog(mic.ds.name[0] ? mic.ds.name : "?");
+  xlog(" alt ");
+  xlog_hex(a->alt);
+  xlog(" taxa ");
+  xlog_hex(rate);
+  xlog(" canais ");
+  xlog_hex(a->ch);
+  xlog(" bytes ");
+  xlog_hex(a->sub);
+  log_hex(" pacote ", mic.tdlen);
+
+  if (mic.tid <= 0 || !kt_thread_alive(mic.tid)) {
+    int on = kt_online_count();
+    int cpu = on >= 4 ? on - 3 : on - 1;
+    mic.tid = kt_thread_create_rt(mic_thread, 0, 16384, cpu < 0 ? 0 : cpu, 0);
+    if (mic.tid <= 0) {
+      busy = 1;
+      mic_hw_stop();
+      busy = 0;
+      return mic_fail(err, emax, "thread do microfone nao criada", -3);
+    }
+  }
+  (void)kt_futex_wake(&mic.wake, 1);
+  return 0;
+}
+
 /* ---------- comando usb ---------- */
 
 static int put_s(char* out, int pos, int max, const char* s) {

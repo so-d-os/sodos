@@ -15,11 +15,13 @@
 #include <gui.h>
 #include <so.h>
 
-/* Exports do build 79: o linker nao os conhece; busca na hora. */
-static int (*p_cam_modes)(unsigned int* out, int max);
-static int (*p_cam_open)(int kind, int w, int h, int* maxlen);
-static int (*p_cam_frame)(void* buf, int max, int* seq, int timeout_ms);
-static int (*p_cam_close)(void);
+/* Exports do build 79: o linker nao os conhece; busca na hora. Os nomes
+ * comecam com k_ de proposito: so assim o cc (x32) passa os argumentos nos
+ * registradores, como o kernel espera (is_kcall em c_compiler/cc/gen.c). */
+static int (*k_cmodes)(unsigned int* out, int max);
+static int (*k_copen)(int kind, int w, int h, int* maxlen);
+static int (*k_cframe)(void* buf, int max, int* seq, int timeout_ms);
+static int (*k_cclose)(void);
 
 /* Tabelas de Huffman padrao (JPEG, anexo K): o MJPEG da webcam vem sem DHT. */
 static const unsigned char dc_l[16] = {0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
@@ -167,17 +169,17 @@ int main(int argc, char** argv) {
     want_w = atoi(argv[1]);
     want_h = atoi(argv[2]);
   }
-  p_cam_modes = (int (*)(unsigned int*, int))k_dl_sym(0, "k_cam_modes", 0);
-  p_cam_open = (int (*)(int, int, int, int*))k_dl_sym(0, "k_cam_open", 0);
-  p_cam_frame = (int (*)(void*, int, int*, int))k_dl_sym(0, "k_cam_frame", 0);
-  p_cam_close = (int (*)(void))k_dl_sym(0, "k_cam_close", 0);
+  k_cmodes = (int (*)(unsigned int*, int))k_dl_sym(0, "k_cam_modes", 0);
+  k_copen = (int (*)(int, int, int, int*))k_dl_sym(0, "k_cam_open", 0);
+  k_cframe = (int (*)(void*, int, int*, int))k_dl_sym(0, "k_cam_frame", 0);
+  k_cclose = (int (*)(void))k_dl_sym(0, "k_cam_close", 0);
   if (gui_open_pct("Webcam", 45, 55) != 0) {
     printf("WEBCAMV: abra pelo WIN (webcam /show)\n");
     return 1;
   }
-  if (!p_cam_modes || !p_cam_open || !p_cam_frame || !p_cam_close)
+  if (!k_cmodes || !k_copen || !k_cframe || !k_cclose)
     return fail_wait("Este kernel nao tem o stream da webcam.", "Precisa do SODOS build 79 ou mais novo.");
-  n = p_cam_modes(m, 32);
+  n = k_cmodes(m, 32);
   if (n <= 0) return fail_wait("Nenhuma webcam USB.", "Ligue a camera e abra de novo (comando usb mostra).");
   /* YUY2 com 25 q/s ou mais no tamanho pedido; senao MJPEG. */
   for (i = 0; i < n; i++)
@@ -196,7 +198,7 @@ int main(int argc, char** argv) {
     snprintf(msg, sizeof msg, "A webcam nao tem %dx%d (webcam /L lista os tamanhos).", want_w, want_h);
     return fail_wait(msg, 0);
   }
-  r = p_cam_open(kind, want_w, want_h, &maxlen);
+  r = k_copen(kind, want_w, want_h, &maxlen);
   if (r != 0)
     return fail_wait(r == -2 ? "A webcam esta em uso por outro programa (Chrome?)." : "A webcam nao ligou.",
                      r == -2 ? "Feche o outro programa e abra de novo." : 0);
@@ -204,7 +206,7 @@ int main(int argc, char** argv) {
   jpg = (unsigned char*)malloc((size_t)maxlen + 1024);
   rgba = (unsigned char*)malloc((size_t)want_w * want_h * 4);
   if (!raw || !jpg || !rgba) {
-    p_cam_close();
+    k_cclose();
     return fail_wait("Sem memoria para os quadros.", 0);
   }
   snprintf(title, sizeof title, "Webcam %dx%d", want_w, want_h);
@@ -227,9 +229,9 @@ int main(int argc, char** argv) {
       if (!alive) break;
     }
     if (!alive) break;
-    got = p_cam_frame(raw, maxlen, &seq, 100);
+    got = k_cframe(raw, maxlen, &seq, 100);
     if (got < 0) {
-      p_cam_close();
+      k_cclose();
       return fail_wait("A webcam parou.", "Foi desligada ou outro programa a desligou.");
     }
     if (got == 0) continue;
@@ -306,7 +308,7 @@ int main(int argc, char** argv) {
     gui_present();
     shown++;
   }
-  p_cam_close();
+  k_cclose();
   gui_close();
   return 0;
 }

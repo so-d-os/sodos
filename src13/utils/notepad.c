@@ -2971,7 +2971,7 @@ int main(int argc, char** argv) {
   unsigned blink_ms;
   int need = 1;
   int scr_w = 0, scr_h = 0;
-  int (*hover)(int) = 0;
+  int (*k_hover)(int) = 0; /* k_: o cc (x32) passa os args em registradores */
 
   /* disco e pasta do .EXE: fontes e NOTEPAD.CFG */
   {
@@ -3000,8 +3000,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   k_gui_clip(1);   /* Ctrl+V chega como 22: a colagem e daqui */
-  hover = (int (*)(int))k_dl_sym(0, "k_gui_hover", 0);
-  if (hover) hover(1);
+  k_hover = (int (*)(int))k_dl_sym(0, "k_gui_hover", 0);
+  if (k_hover) k_hover(1);
   undo_st = (struct urec*)malloc(sizeof(struct urec) * UMAX);
   if (!undo_st) {
     gui_close();

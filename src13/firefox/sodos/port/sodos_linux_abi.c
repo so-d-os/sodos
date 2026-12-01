@@ -487,7 +487,7 @@ ENOSYS_STUB(linkat, int a, const char* b, int c, const char* d, int e)
 ENOSYS_STUB(renameat, int a, const char* b, int c, const char* d)
 ENOSYS_STUB(mkfifo, const char* a, mode_t b)
 ENOSYS_STUB(chroot, const char* a)
-ENOSYS_STUB(dirfd, void* a)
+ENOSYS_STUB(dirfd, DIR* a)
 ENOSYS_STUB(futimens, int a, const void* b)
 ENOSYS_STUB(utimensat, int a, const char* b, const void* c, int d)
 /* ioctl: sodos_sock.c */
