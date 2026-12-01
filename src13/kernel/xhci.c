@@ -22,6 +22,7 @@
 #include "kthread.h"
 #include <stdint.h>
 #include "xhci.h"
+#include "mic.h"
 #include "bootinfo.h"
 #include "mm.h"
 #include "net.h"
@@ -2042,6 +2043,7 @@ static int put_s(char* out, int pos, int max, const char* s);
 static int put_u(char* out, int pos, int max, uint32_t v);
 static int put_hex2(char* out, int pos, int max, uint32_t v);
 static int put_path(char* out, int pos, int max, const struct udev* d);
+static int mic_on_dev(const struct udev* d);   /* microfone gravando deste aparelho */
 
 #define CAM_FMT_MAX 8
 #define CAM_FRM_MAX 32
@@ -2664,7 +2666,10 @@ static int cam_start_u(int want_w, int* kind, int* w, int* h, uint32_t* maxlen, 
   if (cam_ir_setup(x) != 0) return cam_fail(err, emax, "controlador sem interruptor secundario");
   busy = 1;
 
-  if (ctrl(d, 0x00, 9, (uint16_t)cam.cfg_val, 0, 0) != 0) {          /* SET_CONFIGURATION */
+  /* Com o microfone do mesmo aparelho gravando, a configuracao ja esta feita
+   * (repetir zeraria a alternativa dele). */
+  if (!mic_on_dev(d) &&
+      ctrl(d, 0x00, 9, (uint16_t)cam.cfg_val, 0, 0) != 0) {          /* SET_CONFIGURATION */
     busy = 0;
     return cam_fail(err, emax, "SET_CONFIGURATION recusado");
   }
@@ -3538,6 +3543,8 @@ static int mic_start_u(int n, char* err, int emax) {
   }
   (void)ctrl(d, 0x01, 11, 0, a->ifn, 0);
   dci = (a->ep & 0x0F) * 2 + 1;
+  mic.dci = dci;
+  mic.x = x;
   zero(mic.iso, MISO_N * 16u);
   mic.r.t = mic.iso;
   mic.r.idx = 0;
@@ -3635,6 +3642,190 @@ static int mic_start_u(int n, char* err, int emax) {
   return 0;
 }
 
+static int mic_on_dev(const struct udev* d) { return mic.src.run && mic.d == d; }
+
+static int mic_put_fmt(char* out, int pos, int max, const struct mic_alt* a, uint32_t rate) {
+  int i;
+  if (rate) {
+    pos = put_u(out, pos, max, rate);
+    pos = put_s(out, pos, max, " Hz");
+  } else if (a->cont) {
+    pos = put_u(out, pos, max, a->rate[0]);
+    pos = put_s(out, pos, max, "-");
+    pos = put_u(out, pos, max, a->rate[1]);
+    pos = put_s(out, pos, max, " Hz");
+  } else if (a->nrates) {
+    for (i = 0; i < a->nrates; i++) {
+      if (i) pos = put_s(out, pos, max, "/");
+      pos = put_u(out, pos, max, a->rate[i]);
+    }
+    pos = put_s(out, pos, max, " Hz");
+  } else {
+    pos = put_s(out, pos, max, "taxa pelo clock");
+  }
+  pos = put_s(out, pos, max, ", ");
+  pos = put_u(out, pos, max, a->bits ? a->bits : a->sub * 8u);
+  pos = put_s(out, pos, max, " bits, ");
+  pos = put_u(out, pos, max, a->ch);
+  pos = put_s(out, pos, max, a->ch == 1 ? " canal" : " canais");
+  return pos;
+}
+
+static int mic_put_dev(char* out, int pos, int max, const struct udev* d, const struct mic_desc* m) {
+  static const char* const spd[] = { "?", "FS", "LS", "HS", "SS", "SS+" };
+  pos = put_s(out, pos, max, m->name[0] ? m->name : "(sem nome)");
+  pos = put_s(out, pos, max, " (");
+  pos = put_hex2(out, pos, max, m->vid >> 8);
+  pos = put_hex2(out, pos, max, m->vid & 0xFFu);
+  pos = put_s(out, pos, max, ":");
+  pos = put_hex2(out, pos, max, m->pid >> 8);
+  pos = put_hex2(out, pos, max, m->pid & 0xFFu);
+  pos = put_s(out, pos, max, ")  xHCI ");
+  pos = put_hex2(out, pos, max, (uint32_t)d->x->bus);
+  pos = put_s(out, pos, max, ":");
+  pos = put_hex2(out, pos, max, (uint32_t)d->x->dev);
+  pos = put_s(out, pos, max, ".");
+  pos = put_u(out, pos, max, (uint32_t)d->x->fun);
+  pos = put_s(out, pos, max, " porta ");
+  pos = put_path(out, pos, max, d);
+  pos = put_s(out, pos, max, " ");
+  pos = put_s(out, pos, max, spd[d->speed >= 0 && d->speed <= 5 ? d->speed : 0]);
+  pos = put_s(out, pos, max, m->uac2 ? ", UAC2" : ", UAC1");
+  return pos;
+}
+
+int xhci_mic_count(void) {
+  int l[UDEV_MAX], n;
+  xl_enter();
+  if (!xc_n) (void)xc_up(0);
+  n = mic_devlist(l, UDEV_MAX);
+  xl_leave();
+  return n;
+}
+
+int xhci_mic_list(char* out, int max, int sel) {
+  int l[UDEV_MAX], n, i, pos = 0, k;
+  struct mic_desc* m;
+  if (!out || max < 2) return 0;
+  out[0] = 0;
+  m = (struct mic_desc*)kmalloc(sizeof(*m));
+  if (!m) return put_s(out, 0, max, "Sem memoria.\n");
+  xl_enter();
+  if (!xc_n) (void)xc_up(0);
+  n = mic_devlist(l, UDEV_MAX);
+  if (!n) pos = put_s(out, pos, max, "Nenhum microfone USB (aparelho de audio, classe 01).\n");
+  for (i = 0; i < n; i++) {
+    struct udev* d = &devs[l[i]];
+    int live = mic.src.run && mic.dev == l[i];
+    pos = put_s(out, pos, max, i + 1 == sel ? "* " : "  ");
+    pos = put_u(out, pos, max, (uint32_t)(i + 1));
+    pos = put_s(out, pos, max, "  ");
+    if (live) {
+      pos = mic_put_dev(out, pos, max, d, &mic.ds);
+      pos = put_s(out, pos, max, "\n     gravando: ");
+      pos = mic_put_fmt(out, pos, max, &mic.ds.alt[mic.ai], mic.rate);
+      pos = put_s(out, pos, max, "\n");
+      continue;
+    }
+    if (busy || mic_load(d, m) != 0) {
+      pos = put_s(out, pos, max, busy ? "(USB ocupado)\n" : "(descritores ilegiveis)\n");
+      continue;
+    }
+    pos = mic_put_dev(out, pos, max, d, m);
+    pos = put_s(out, pos, max, "\n");
+    if (!m->nalt) pos = put_s(out, pos, max, "     sem entrada de audio (so saida)\n");
+    for (k = 0; k < m->nalt; k++) {
+      pos = put_s(out, pos, max, "     ");
+      pos = mic_put_fmt(out, pos, max, &m->alt[k], 0);
+      pos = put_s(out, pos, max, "\n");
+    }
+  }
+  if (sel > n && n) pos = put_s(out, pos, max, "  (o escolhido em SET MIC nao esta ligado)\n");
+  xl_leave();
+  kfree(m);
+  return pos;
+}
+
+int xhci_mic_start(int n, char* err, int emax) {
+  int r;
+  char dummy[8];
+  if (!err || emax < 2) {
+    err = dummy;
+    emax = (int)sizeof(dummy);
+  }
+  err[0] = 0;
+  xl_enter();
+  r = mic_start_u(n, err, emax);
+  xl_leave();
+  return r;
+}
+
+void xhci_mic_stop(void) {
+  uint32_t t0 = net_ms();
+  mic_check_thread();
+  if (!mic.src.run) return;
+  mic.stop_req = 1;
+  (void)kt_futex_wake(&mic.wake, 1);
+  while (mic.src.run && net_ms() - t0 < 1500u) {
+    int cur = mic.src.seq;
+    (void)kt_futex_wait(&mic.src.seq, cur, 10);
+  }
+  if (mic.src.run) {               /* thread parada: desliga daqui */
+    xl_enter();
+    if (mic.src.run) mic_hw_stop();
+    xl_leave();
+  }
+}
+
+struct mic_src* xhci_mic_src(void) { return &mic.src; }
+
+int xhci_mic_state(char* out, int max) {
+  int pos = 0;
+  uint32_t pk;
+  if (!out || max < 2) return 0;
+  out[0] = 0;
+  mic_check_thread();
+  if (!mic.src.run) return put_s(out, 0, max, "Parado (nenhum programa gravando).\n");
+  pos = put_s(out, pos, max, "Gravando: ");
+  pos = put_s(out, pos, max, mic.ds.name[0] ? mic.ds.name : "?");
+  pos = put_s(out, pos, max, ", ");
+  pos = mic_put_fmt(out, pos, max, &mic.ds.alt[mic.ai], mic.rate);
+  pos = put_s(out, pos, max, "\n  pacotes ");
+  pos = put_u(out, pos, max, mic.pkts);
+  pos = put_s(out, pos, max, ", bytes ");
+  pos = put_u(out, pos, max, mic.bytes);
+  pos = put_s(out, pos, max, ", vazios ");
+  pos = put_u(out, pos, max, mic.empty);
+  pos = put_s(out, pos, max, ", perdidos ");
+  pos = put_u(out, pos, max, mic.lost);
+  pos = put_s(out, pos, max, ", erros ");
+  pos = put_u(out, pos, max, mic.errs);
+  pk = mic.src.peak;
+  mic.src.peak = 0;
+  pos = put_s(out, pos, max, "\n  pico desde a ultima vez: ");
+  pos = put_u(out, pos, max, pk * 100u / 32768u);
+  pos = put_s(out, pos, max, "%\n");
+  return pos;
+}
+
+int xhci_mic_volume(int pct) {
+  int r;
+  if (pct > 100) pct = 100;
+  if (pct >= 0) mic.vol_want = pct;
+  if (!mic.src.run || !mic.fu) return pct >= 0 ? pct : -1;
+  xl_enter();
+  if (busy) {
+    xl_leave();
+    return -1;
+  }
+  busy = 1;
+  if (pct >= 0) mic_vol_apply(pct);
+  r = mic_vol_read();
+  busy = 0;
+  xl_leave();
+  return r;
+}
+
 /* ---------- comando usb ---------- */
 
 static int put_s(char* out, int pos, int max, const char* s) {
@@ -3723,6 +3914,8 @@ static int xhci_describe_u(char* out, int max) {
         pos = put_s(out, pos, max, " MB");
       } else if (d->nifc && d->ifc[0][0] == 0x0E) {
         pos = put_s(out, pos, max, "webcam (comando webcam)");
+      } else if (mic_is(d)) {
+        pos = put_s(out, pos, max, mic_on_dev(d) ? "audio (microfone gravando)" : "audio (comando mic)");
       } else {
         int q;
         pos = put_s(out, pos, max, "outro (sem driver:");

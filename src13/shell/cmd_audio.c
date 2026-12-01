@@ -40,6 +40,9 @@ static void put_num(int v) {
 
 int cmd_audio(int argc, char** argv) {
   char* out;
+  /* AUDIO MIC ... = MIC ... (vale depois de um TROCA, que nao registra
+   * comandos novos) */
+  if (argc >= 2 && same(argv[1], "mic")) return cmd_mic(argc - 1, argv + 1);
   if (argc >= 2 && (same(argv[1], "teste") || same(argv[1], "test") || same(argv[1], "beep"))) {
     int hz = num(argc >= 3 ? argv[2] : 0, 440), ms = num(argc >= 4 ? argv[3] : 0, 1000);
     if (k_audio_beep(hz, ms) != 0) {

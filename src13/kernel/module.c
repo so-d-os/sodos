@@ -16,6 +16,7 @@
 #include "vmem.h"
 #include "wine.h"
 #include "audio.h"
+#include "mic.h"
 
 void* kexport_find(const char* name);
 int mod_call_entry(void* fn, int argc, char** argv, void* stack_top);
@@ -774,6 +775,7 @@ static void exec_release(uint32_t pid, int id) {
   kt_release_pid(pid);   /* threads param antes do heap sumir */
   wine_pid_gone(pid);    /* registro de esperas do WINE.DLL (antes do ufree_owner) */
   audio_pid_gone(pid);   /* som aberto pelo programa: para */
+  mic_pid_gone(pid);     /* microfone aberto pelo programa: solta */
   dyn_release_pid(pid);
   kexp_release_pid(pid);
   unload(id);

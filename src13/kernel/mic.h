@@ -65,7 +65,7 @@ int k_mic_open(int rate, int channels, int bits);
 /* Ate bytes (multiplo do quadro) do que ja foi captado; espera ate
  * timeout_ms se nao houver nada. Bytes lidos; 0 = nada no tempo; <0 sem open
  * ou o aparelho parou. */
-int k_mic_read(void* buf, int bytes, int timeout_ms);
+int mic_read(void* buf, int bytes, int timeout_ms);   /* export k_mic_read (kexports.c) */
 /* Bytes prontos para ler (no formato do open). */
 int k_mic_avail(void);
 int k_mic_close(void);

@@ -15,6 +15,7 @@
 #include "wine.h"
 #include "vt.h"
 #include "audio.h"
+#include "mic.h"
 
 void gui_woke_env_changed(void);   /* video/visual.c */
 
@@ -90,6 +91,8 @@ int env_set(const char* name, const char* val) {
   /* AUDIO=0 (ou sem a variavel): driver nulo, nada carregado; AUDIO=1 carrega
    * o AUDIO.DLL e acha a placa (audio.c). */
   if (gen != g && (name_is(name, "AUDIO") || name_is(name, "PATHSODOS"))) audio_env_changed();
+  /* MIC=n escolhe o microfone; MIC=0 para quem grava (mic.c) */
+  if (gen != g && name_is(name, "MIC")) mic_env_changed();
   /* WINWOKE=0: o WIN volta ao round-robin sem a vez das acordadas (visual.c) */
   if (gen != g && name_is(name, "WINWOKE")) gui_woke_env_changed();
   if (gen != g && name_is(name, "DISKSYNC")) vt_service_check();

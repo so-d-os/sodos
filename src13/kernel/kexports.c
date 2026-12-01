@@ -29,6 +29,7 @@
 #include "irq.h"
 #include "troca.h"
 #include "audio.h"
+#include "mic.h"
 #include "xhci.h"
 
 void mod_exit(int code);
@@ -1772,6 +1773,17 @@ static int k_cam_count(int* sel) {
   return n;
 }
 
+/* Microfone (kernel/mic.c). k_mic_read espera amostras: como o k_cam_frame,
+ * sem o BKL nas threads e com ele no mundo. */
+static int k_mic_read(void* buf, int bytes, int timeout_ms) {
+  int r;
+  if (kt_in_thread()) return mic_read(buf, bytes, timeout_ms);
+  kt_bkl_enter();
+  r = mic_read(buf, bytes, timeout_ms);
+  kt_bkl_leave();
+  return r;
+}
+
 struct kexp {
   const char* name;
   void* fn;
@@ -1973,6 +1985,14 @@ static const struct kexp table[] = {
   EXP(k_audio_volume),
   EXP(k_audio_beep),
   EXP(k_audio_info),
+  /* microfone (kernel/mic.c, docs/MIC.md) */
+  EXP(k_mic_open),
+  EXP_NOLOCK(k_mic_read),
+  EXP(k_mic_avail),
+  EXP(k_mic_close),
+  EXP(k_mic_info),
+  EXP(k_mic_volume),
+  EXP(k_mic_state),
   /* console com cor ANSI? (git status colorido) */
   EXP(k_con_color),
   /* tecla Win (WINMENU.EXE) e janela transparente */

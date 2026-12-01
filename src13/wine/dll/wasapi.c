@@ -11,7 +11,10 @@
  *   GetService(IAudioRenderClient, IAudioClock), Start, e na thread de som:
  *   espera o evento, GetCurrentPadding, GetBuffer/ReleaseBuffer.
  *
- * Um aparelho so ("Alto-falantes (SODOS)"), saida, 48 kHz estereo em float
+ * Microfone: com SET MIC=n (kernel/mic.c) aparece "Microfone (SODOS)" em
+ * eCapture, com IAudioCaptureClient (secao "captura", docs/MIC.md).
+ *
+ * Saida: um aparelho ("Alto-falantes (SODOS)"), 48 kHz estereo em float
  * (o formato de mistura). Aceita tambem 16 bits e de 1 a 8 canais a 48 kHz
  * (alem de 2 canais, so os dois primeiros tocam).
  *
@@ -49,6 +52,8 @@ static const guid_t IID_COLL = G(0x0BD7A1BE, 0x7A1A, 0x44DB, 0x83, 0x97, 0xCC, 0
 static const guid_t IID_ENDPOINT = G(0x1BE09788, 0x6894, 0x4089, 0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5);
 static const guid_t IID_PROPS = G(0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99);
 static const guid_t IID_CLIENT = G(0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
+static const guid_t IID_EPVOL = G(0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
+static const guid_t IID_CAPTURE = G(0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
 static const guid_t IID_RENDER = G(0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
 static const guid_t IID_CLOCK = G(0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7);
 static const guid_t IID_SESSION = G(0xF4B1A599, 0x7266, 0x4319, 0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD);
@@ -98,6 +103,13 @@ static const wchar16 dev_name[] = {'A', 'l', 't', 'o', '-', 'f', 'a', 'l', 'a', 
                                    ' ', '(', 'S', 'O', 'D', 'O', 'S', ')', 0};
 static const wchar16 dev_desc[] = {'A', 'l', 't', 'o', '-', 'f', 'a', 'l', 'a', 'n', 't', 'e', 's', 0};
 static const wchar16 iface_name[] = {'S', 'O', 'D', 'O', 'S', 0};
+/* Microfone (SET MIC=n, kernel/mic.c): o mesmo id com ...0002 no fim. */
+static const wchar16 cap_id[] = {'{', '0', '.', '0', '.', '1', '.', '0', '0', '0', '0', '0', '0', '0', '0', '}', '.',
+                                 '{', '5', '3', '4', 'F', '4', '4', '4', 'F', '-', '0', '0', '0', '0', '-',
+                                 '4', '0', '0', '0', '-', '8', '0', '0', '0', '-', '5', '3', '4', 'F', '4',
+                                 '4', '4', 'F', '0', '0', '0', '2', '}', 0};
+static const wchar16 cap_name[] = {'M', 'i', 'c', 'r', 'o', 'f', 'o', 'n', 'e', ' ', '(', 'S', 'O', 'D', 'O', 'S', ')', 0};
+static const wchar16 cap_desc[] = {'M', 'i', 'c', 'r', 'o', 'f', 'o', 'n', 'e', 0};
 
 static int geq(const void* a, const void* b) { return memcmp(a, b, 16) == 0; }
 static void put16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
@@ -130,6 +142,24 @@ static int ka_ready(void) {
   return ka_pending != 0;
 }
 
+static int (*km_open)(int, int, int);
+static int (*km_read)(void*, int, int);
+static int (*km_close)(void);
+static int (*km_state)(void);
+
+static int km_ready(void) {
+  if (!km_state) {
+    km_open = (int (*)(int, int, int))k_dl_sym(0, "k_mic_open", 0);
+    km_read = (int (*)(void*, int, int))k_dl_sym(0, "k_mic_read", 0);
+    km_close = (int (*)(void))k_dl_sym(0, "k_mic_close", 0);
+    if (km_open && km_read && km_close) km_state = (int (*)(void))k_dl_sym(0, "k_mic_state", 0);
+  }
+  return km_state != 0;
+}
+
+/* 1 = mostrar o microfone (SET MIC=n com um aparelho ligado). */
+static int mic_on(void) { return km_ready() && km_state() > 0; }
+
 static void nap(int ms) {
   volatile int z = 0;
   k_futex_wait(&z, 0, ms);
@@ -137,7 +167,7 @@ static void nap(int ms) {
 
 /* ---------- objetos ---------- */
 
-enum { K_ENUM, K_COLL, K_DEV, K_ENDPT, K_PROPS, K_CLIENT, K_RENDER, K_CLOCK, K_SESSION, K_SVOL, K_STREAMVOL };
+enum { K_ENUM, K_COLL, K_DEV, K_ENDPT, K_PROPS, K_CLIENT, K_RENDER, K_CLOCK, K_SESSION, K_SVOL, K_STREAMVOL, K_CAPTURE };
 
 struct amix;
 struct ao {
@@ -156,6 +186,9 @@ struct ao {
   uint8_t* stage;               /* GetBuffer devolve este; ReleaseBuffer copia para o ring */
   uint32_t getn;                /* frames pedidos no GetBuffer pendente */
   uint64_t consumed, lastpos;   /* frames tirados para a mistura; ultima posicao do IAudioClock */
+  int incap;                    /* K_DEV, K_PROPS, K_ENDPT, K_CLIENT: microfone */
+  int flow;                     /* K_COLL: 0 saida, 1 microfone, 2 os dois */
+  int disc;                     /* captura: frames descartados desde o ultimo GetBuffer */
 };
 
 /* Misturador do processo. A tabela e global (o WINE.DLL serve todos os
@@ -168,6 +201,11 @@ struct amix {
   volatile int wake;
   int thread, opened, warned, first;
   volatile int queued;          /* frames na fila do kernel (IAudioClock) */
+  /* captura (microfone): clientes, thread e kernel */
+  struct ao* ccl[AMAX];
+  int cn;
+  volatile int cwake;
+  int cthread, copened, cwarned;
 };
 static struct {
   volatile uint32_t kpid;
@@ -449,9 +487,210 @@ static void mix_start(struct amix* m) {
   k_futex_wake(&m->wake, 1);
 }
 
+/* ---------- captura (microfone) ----------
+ *
+ * Uma thread por processo (cap_main) le o microfone do kernel (k_mic_read,
+ * 48 kHz estereo 16 bits; o kernel converte da taxa do aparelho) e copia
+ * para o anel de cada IAudioClient de captura ligado, no formato dele; a
+ * cada 10 ms juntados sinaliza o evento. Sem microfone (SET MIC=0, outro
+ * programa com ele) entra silencio no ritmo do relogio, para o programa nao
+ * parar. Sem captura ligada por 1,5 s o microfone e solto. */
+
+/* frames de L,R 16 bits -> anel do cliente. Com mix->lock. */
+static void cap_push(struct ao* c, const int16_t* in, uint32_t n) {
+  uint32_t i, k, w;
+  if (n > c->cap) {
+    in += (n - c->cap) * 2;
+    n = c->cap;
+  }
+  if (c->count + n > c->cap) {           /* o programa nao leu: perde o mais velho */
+    uint32_t drop = c->count + n - c->cap;
+    c->rd = (c->rd + drop) % c->cap;
+    c->count -= drop;
+    c->consumed += drop;
+    c->disc = 1;
+  }
+  w = (c->rd + c->count) % c->cap;
+  for (i = 0; i < n; i++) {
+    uint8_t* p = c->ring + (size_t)w * (size_t)c->blk;
+    int l = in[2 * i], r = in[2 * i + 1];
+    if (c->mute) l = r = 0;
+    for (k = 0; k < (uint32_t)c->ch; k++) {
+      int v = c->ch == 1 ? (l + r) / 2 : k == 0 ? l : k == 1 ? r : 0;
+      if (c->isfloat) {
+        float f = (float)v * (1.0f / 32768.0f);
+        memcpy(p + 4 * k, &f, 4);
+      } else {
+        int16_t s = (int16_t)v;
+        memcpy(p + 2 * k, &s, 2);
+      }
+    }
+    w = (w + 1) % c->cap;
+  }
+  c->count += n;
+}
+
+static WINAPI DWORD cap_main(void* p) {
+  struct amix* m = (struct amix*)p;
+  BOOL(WINAPI * setev)(HANDLE) = (BOOL(WINAPI*)(HANDLE))builtin_lookup("SetEvent");
+  int16_t buf[PERIOD * 2];
+  HANDLE evs[AMAX];
+  uint64_t idle = 0, next = 0, retry = 0, got_total = 0;
+  km_ready();
+  wlog("som: captura do processo ligada", 0);
+  for (;;) {
+    int i, nrun = 0, nev = 0, n;
+    uint64_t now = k_ms();
+    wglock(&m->lock);
+    for (i = 0; i < m->cn; i++) {
+      struct ao* c = m->ccl[i];
+      if (c->running && c->self->refs <= 0) c->running = 0;
+      if (c->running) nrun++;
+    }
+    wgunlock(&m->lock);
+    if (!nrun) {
+      if (m->copened && now - idle > 1500) {
+        km_close();
+        m->copened = 0;
+        wlogx("som: microfone solto; frames lidos ", got_total);
+      }
+      if (!m->copened) {
+        int w = m->cwake;
+        k_futex_wait(&m->cwake, w, 1000);
+      } else {
+        nap(10);
+      }
+      next = 0;
+      continue;
+    }
+    idle = now;
+    if (!m->copened && now >= retry && km_state) {
+      int r = km_open(RATE, 2, 16);
+      if (r == 0) {
+        m->copened = 1;
+        m->cwarned = 0;
+        wlog("som: microfone aberto (48 kHz, 16 bits, estereo)", 0);
+      } else {
+        retry = now + 1000;
+        if (!m->cwarned) wlogx("som: k_mic_open recusou (-4 = SET MIC=0, -5 = sem microfone) ", (uint64_t)(int64_t)r);
+        m->cwarned = 1;
+      }
+    }
+    if (m->copened) {
+      n = km_read(buf, (int)sizeof(buf), 30);
+      if (n < 0) {
+        wlog("som: k_mic_read falhou; microfone solto", 0);
+        km_close();
+        m->copened = 0;
+        retry = k_ms() + 1000;
+        continue;
+      }
+      n /= 4;
+      if (!n) continue;
+      got_total += (uint64_t)n;
+      next = 0;
+    } else {
+      /* silencio no ritmo do relogio */
+      if (!next || next + 200 < now) next = now;
+      if (next > now) {
+        nap((int)(next - now) > 5 ? 5 : (int)(next - now));
+        continue;
+      }
+      next += PERIOD * 1000 / RATE;
+      memset(buf, 0, sizeof(buf));
+      n = PERIOD;
+    }
+    wglock(&m->lock);
+    for (i = 0; i < m->cn; i++) {
+      struct ao* c = m->ccl[i];
+      if (!c->running) continue;
+      cap_push(c, buf, (uint32_t)n);
+      if (c->evcb && c->ev && c->count >= PERIOD) evs[nev++] = c->ev;
+    }
+    wgunlock(&m->lock);
+    for (i = 0; i < nev; i++)
+      if (setev) setev(evs[i]);
+  }
+  return 0;
+}
+
+static void cap_start(struct amix* m) {
+  if (!m->cthread) {
+    HANDLE(WINAPI * ct)(void*, size_t, void*, void*, DWORD, DWORD*) =
+        (HANDLE(WINAPI*)(void*, size_t, void*, void*, DWORD, DWORD*))builtin_lookup("CreateThread");
+    DWORD tid = 0;
+    m->cthread = 1;
+    if (!ct || !ct(0, 0, (void*)cap_main, m, 0, &tid)) {
+      m->cthread = 0;
+      wlog("som: CreateThread da captura falhou", 0);
+      return;
+    }
+  }
+  __sync_fetch_and_add(&m->cwake, 1);
+  k_futex_wake(&m->cwake, 1);
+}
+
+#define AUDCLNT_S_BUFFER_EMPTY 0x08890001L
+#define AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY 1u
+
+/* IAudioCaptureClient: pacotes de PERIOD frames. */
+static long capture_h(struct comobj* self, int slot, uintptr_t* a) {
+  struct ao* c = ((struct ao*)self->data)->cl;
+  switch (slot) {
+    case 0: return qi_only(self, a, IID_CAPTURE);
+    case 3: { /* GetBuffer(BYTE** data, UINT32* frames, DWORD* flags, UINT64* devpos, UINT64* qpc) */
+      uint32_t i, r;
+      if (!a[0] || !a[1] || !a[2]) return E_POINTER;
+      *(uint8_t**)a[0] = 0;
+      *(uint32_t*)a[1] = 0;
+      *(DWORD*)a[2] = 0;
+      if (c->getn) return AUDCLNT_E_OUT_OF_ORDER;
+      wglock(&c->mix->lock);
+      if (c->count < PERIOD) {
+        wgunlock(&c->mix->lock);
+        return AUDCLNT_S_BUFFER_EMPTY;
+      }
+      for (i = 0, r = c->rd; i < PERIOD; i++, r = (r + 1) % c->cap)
+        memcpy(c->stage + (size_t)i * c->blk, c->ring + (size_t)r * c->blk, (size_t)c->blk);
+      if (c->disc) *(DWORD*)a[2] = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
+      c->disc = 0;
+      if (a[3]) *(uint64_t*)a[3] = c->consumed;
+      /* o pacote mais velho foi captado ha count frames */
+      if (a[4]) *(uint64_t*)a[4] = (k_ms() - (uint64_t)c->count * 1000u / RATE) * 10000u;
+      wgunlock(&c->mix->lock);
+      c->getn = PERIOD;
+      *(uint8_t**)a[0] = c->stage;
+      *(uint32_t*)a[1] = PERIOD;
+      return S_OK;
+    }
+    case 4: { /* ReleaseBuffer(frames) */
+      uint32_t n = (uint32_t)a[0];
+      if (!n) {
+        c->getn = 0;
+        return S_OK;
+      }
+      if (n != c->getn) return AUDCLNT_E_INVALID_SIZE;
+      wglock(&c->mix->lock);
+      if (c->count >= n) {
+        c->rd = (c->rd + n) % c->cap;
+        c->count -= n;
+        c->consumed += n;
+      }
+      wgunlock(&c->mix->lock);
+      c->getn = 0;
+      return S_OK;
+    }
+    case 5: /* GetNextPacketSize(UINT32*) */
+      if (!a[0]) return E_POINTER;
+      *(uint32_t*)a[0] = c->count >= PERIOD ? PERIOD : 0;
+      return S_OK;
+  }
+  return E_NOTIMPL;
+}
+
 /* ---------- IAudioClient e servicos ---------- */
 
-static struct comobj* client_new(void);
+static struct comobj* client_new(int cap);
 
 static long render_h(struct comobj* self, int slot, uintptr_t* a) {
   struct ao* c = ((struct ao*)self->data)->cl;
@@ -503,6 +742,7 @@ static long clock_h(struct comobj* self, int slot, uintptr_t* a) {
     case 4: { /* GetPosition(UINT64* pos, UINT64* qpc) */
       uint64_t q = (uint64_t)(uint32_t)c->mix->queued, pos;
       if (!a[0]) return E_POINTER;
+      if (c->incap) q = 0;                          /* captura: frames entregues */
       pos = c->consumed > q ? c->consumed - q : 0;
       if (pos < c->lastpos) pos = c->lastpos;
       c->lastpos = pos;
@@ -548,7 +788,9 @@ static long svol_h(struct comobj* self, int slot, uintptr_t* a) {
     case 4:
       if (a[0]) *(float*)a[0] = 1.0f;
       return S_OK;
-    case 5: c->mute = a[0] != 0; return S_OK; /* SetMute(BOOL, ctx) */
+    case 5: /* SetMute(BOOL, ctx) */
+      c->mute = a[0] != 0;
+      return S_OK;
     case 6:
       if (a[0]) *(BOOL*)a[0] = c->mute;
       return S_OK;
@@ -608,15 +850,17 @@ static long client_h(struct comobj* self, int slot, uintptr_t* a) {
       if (!c->ring || !c->stage) return E_OUTOFMEMORY;
       c->evcb = ((uint32_t)a[1] & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
       wglock(&c->mix->lock);
-      if (c->mix->n >= AMAX) {
+      if ((c->incap ? c->mix->cn : c->mix->n) >= AMAX) {
         wgunlock(&c->mix->lock);
         wlog("som: clientes demais no processo", 0);
         return E_OUTOFMEMORY;
       }
-      c->mix->cl[c->mix->n++] = c;
+      if (c->incap) c->mix->ccl[c->mix->cn++] = c;
+      else c->mix->cl[c->mix->n++] = c;
       wgunlock(&c->mix->lock);
       c->init = 1;
-      wlogx("som: IAudioClient pronto, buffer em frames ", c->cap);
+      wlogx(c->incap ? "som: IAudioClient de captura pronto, buffer em frames "
+                     : "som: IAudioClient pronto, buffer em frames ", c->cap);
       return S_OK;
     }
     case 4: /* GetBufferSize(UINT32*) */
@@ -660,7 +904,8 @@ static long client_h(struct comobj* self, int slot, uintptr_t* a) {
       if (c->running) return AUDCLNT_E_NOT_STOPPED;
       if (c->evcb && !c->ev) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
       c->running = 1;
-      mix_start(c->mix);
+      if (c->incap) cap_start(c->mix);
+      else mix_start(c->mix);
       if (wine_debug) wlog("som: Start", 0);
       return S_OK;
     case 11: /* Stop */
@@ -691,7 +936,8 @@ static long client_h(struct comobj* self, int slot, uintptr_t* a) {
       if (!a[1]) return E_POINTER;
       *(void**)a[1] = 0;
       if (!c->init) return AUDCLNT_E_NOT_INITIALIZED;
-      if (geq(iid, IID_RENDER)) o = service_new(c, "IAudioRenderClient", render_h, K_RENDER);
+      if (geq(iid, IID_RENDER) && !c->incap) o = service_new(c, "IAudioRenderClient", render_h, K_RENDER);
+      else if (geq(iid, IID_CAPTURE) && c->incap) o = service_new(c, "IAudioCaptureClient", capture_h, K_CAPTURE);
       else if (geq(iid, IID_CLOCK)) o = service_new(c, "IAudioClock", clock_h, K_CLOCK);
       else if (geq(iid, IID_SESSION)) o = service_new(c, "IAudioSessionControl", session_h, K_SESSION);
       else if (geq(iid, IID_SVOL)) o = service_new(c, "ISimpleAudioVolume", svol_h, K_SVOL);
@@ -708,12 +954,16 @@ static long client_h(struct comobj* self, int slot, uintptr_t* a) {
   return E_NOTIMPL; /* IAudioClient2/3 sao negados no QI */
 }
 
-static struct comobj* client_new(void) { return ao_new("IAudioClient", client_h, K_CLIENT); }
+static struct comobj* client_new(int cap) {
+  struct comobj* o = ao_new(cap ? "IAudioClient (microfone)" : "IAudioClient", client_h, K_CLIENT);
+  if (o) ((struct ao*)o->data)->incap = cap;
+  return o;
+}
 
 /* ---------- aparelho, lista, propriedades, enumerador ---------- */
 
 static long props_h(struct comobj* self, int slot, uintptr_t* a) {
-  (void)self;
+  int cap = ((struct ao*)self->data)->incap;
   switch (slot) {
     case 0: return qi_only(self, a, IID_PROPS);
     case 3: /* GetCount */
@@ -736,13 +986,13 @@ static long props_h(struct comobj* self, int slot, uintptr_t* a) {
       pid = get32(k + 16);
       if (geq(k, PK_DEVICE) && (pid == 14 || pid == 2)) {
         put16(pv, VT_LPWSTR);
-        *(wchar16**)(pv + 8) = co_wstr(pid == 14 ? dev_name : dev_desc);
+        *(wchar16**)(pv + 8) = co_wstr(cap ? (pid == 14 ? cap_name : cap_desc) : (pid == 14 ? dev_name : dev_desc));
       } else if (geq(k, PK_IFACE) && pid == 2) {
         put16(pv, VT_LPWSTR);
         *(wchar16**)(pv + 8) = co_wstr(iface_name);
-      } else if (geq(k, PK_ENDPOINT) && pid == 0) { /* FormFactor: Speakers */
+      } else if (geq(k, PK_ENDPOINT) && pid == 0) { /* FormFactor: Speakers / Microphone */
         put16(pv, VT_UI4);
-        put32(pv + 8, 1);
+        put32(pv + 8, cap ? 4 : 1);
       } else if (geq(k, PK_ENDPOINT) && pid == 3) { /* PhysicalSpeakers */
         put16(pv, VT_UI4);
         put32(pv + 8, 3);
@@ -765,17 +1015,74 @@ static long endpoint_h(struct comobj* self, int slot, uintptr_t* a) {
   if (slot == 0) return qi_only(self, a, IID_ENDPOINT);
   if (slot == 3) { /* GetDataFlow */
     if (!a[0]) return E_POINTER;
-    *(int*)a[0] = 0; /* eRender */
+    *(int*)a[0] = ((struct ao*)self->data)->incap ? 1 : 0; /* eCapture, eRender */
     return S_OK;
   }
   return E_NOTIMPL;
 }
 
+/* objeto novo com o incap do aparelho */
+static struct comobj* ao_new_cap(const char* name, com_handler h, int kind, int cap) {
+  struct comobj* o = ao_new(name, h, kind);
+  if (o) ((struct ao*)o->data)->incap = cap;
+  return o;
+}
+
+/* IAudioEndpointVolume: o Chrome a pede ao abrir o microfone (e desiste sem
+ * ela). Volume fixo: 0 dB, escala 1,0, sem mudo; os Set* chegam com float em
+ * XMM (o comobj nao ve) e so respondem S_OK. */
+static long epvol_h(struct comobj* self, int slot, uintptr_t* a) {
+  switch (slot) {
+    case 0: return qi_only(self, a, IID_EPVOL);
+    case 3: case 4: return S_OK;                        /* (Un)RegisterControlChangeNotify */
+    case 5:                                             /* GetChannelCount */
+      if (!a[0]) return E_POINTER;
+      *(uint32_t*)a[0] = 2;
+      return S_OK;
+    case 6: case 7: case 10: case 11: case 14: case 17: case 18: return S_OK; /* Set*, Step* */
+    case 8:                                             /* GetMasterVolumeLevel (dB) */
+      if (!a[0]) return E_POINTER;
+      *(float*)a[0] = 0.0f;
+      return S_OK;
+    case 9:                                             /* GetMasterVolumeLevelScalar */
+      if (!a[0]) return E_POINTER;
+      *(float*)a[0] = 1.0f;
+      return S_OK;
+    case 12:                                            /* GetChannelVolumeLevel(ch, float*) */
+      if (!a[1]) return E_POINTER;
+      *(float*)a[1] = 0.0f;
+      return S_OK;
+    case 13:
+      if (!a[1]) return E_POINTER;
+      *(float*)a[1] = 1.0f;
+      return S_OK;
+    case 15:                                            /* GetMute */
+      if (!a[0]) return E_POINTER;
+      *(BOOL*)a[0] = 0;
+      return S_OK;
+    case 16:                                            /* GetVolumeStepInfo(step*, count*) */
+      if (a[0]) *(uint32_t*)a[0] = 100;
+      if (a[1]) *(uint32_t*)a[1] = 101;
+      return S_OK;
+    case 19:                                            /* QueryHardwareSupport */
+      if (!a[0]) return E_POINTER;
+      *(DWORD*)a[0] = 0;
+      return S_OK;
+    case 20:                                            /* GetVolumeRange(min*, max*, inc*) dB */
+      if (a[0]) *(float*)a[0] = -96.0f;
+      if (a[1]) *(float*)a[1] = 0.0f;
+      if (a[2]) *(float*)a[2] = 1.0f;
+      return S_OK;
+  }
+  return E_NOTIMPL;
+}
+
 static long dev_h(struct comobj* self, int slot, uintptr_t* a) {
+  int cap = ((struct ao*)self->data)->incap;
   switch (slot) {
     case 0:
       if (a[1] && geq((const void*)a[0], IID_ENDPOINT)) {
-        *(void**)a[1] = ao_new("IMMEndpoint", endpoint_h, K_ENDPT);
+        *(void**)a[1] = ao_new_cap("IMMEndpoint", endpoint_h, K_ENDPT, cap);
         return *(void**)a[1] ? S_OK : E_OUTOFMEMORY;
       }
       return qi_only(self, a, IID_DEV);
@@ -783,20 +1090,24 @@ static long dev_h(struct comobj* self, int slot, uintptr_t* a) {
       const void* iid = (const void*)a[0];
       if (!a[3]) return E_POINTER;
       *(void**)a[3] = 0;
+      if (geq(iid, IID_EPVOL)) {
+        *(void**)a[3] = ao_new_cap("IAudioEndpointVolume", epvol_h, K_PROPS, cap);
+        return *(void**)a[3] ? S_OK : E_OUTOFMEMORY;
+      }
       if (!geq(iid, IID_CLIENT)) {
         wlogx("som: Activate sem essa interface ", get32((const uint8_t*)iid));
         return E_NOINTERFACE;
       }
-      *(void**)a[3] = client_new();
+      *(void**)a[3] = client_new(cap);
       return *(void**)a[3] ? S_OK : E_OUTOFMEMORY;
     }
     case 4: /* OpenPropertyStore(access, IPropertyStore**) */
       if (!a[1]) return E_POINTER;
-      *(void**)a[1] = ao_new("IPropertyStore (som)", props_h, K_PROPS);
+      *(void**)a[1] = ao_new_cap("IPropertyStore (som)", props_h, K_PROPS, cap);
       return *(void**)a[1] ? S_OK : E_OUTOFMEMORY;
     case 5: /* GetId(LPWSTR*) */
       if (!a[0]) return E_POINTER;
-      *(wchar16**)a[0] = co_wstr(dev_id);
+      *(wchar16**)a[0] = co_wstr(cap ? cap_id : dev_id);
       return *(void**)a[0] ? S_OK : E_OUTOFMEMORY;
     case 6: /* GetState */
       if (!a[0]) return E_POINTER;
@@ -806,7 +1117,14 @@ static long dev_h(struct comobj* self, int slot, uintptr_t* a) {
   return E_NOTIMPL;
 }
 
-static struct comobj* dev_new(void) { return ao_new("IMMDevice (Alto-falantes SODOS)", dev_h, K_DEV); }
+static struct comobj* dev_new(int cap) {
+  return ao_new_cap(cap ? "IMMDevice (Microfone SODOS)" : "IMMDevice (Alto-falantes SODOS)", dev_h, K_DEV, cap);
+}
+
+static int id_is(const wchar16* id, const wchar16* want) {
+  size_t n = wstrlen16(want);
+  return id && wstrlen16(id) == n && memcmp(id, want, n * 2) == 0;
+}
 
 static long coll_h(struct comobj* self, int slot, uintptr_t* a) {
   struct ao* d = (struct ao*)self->data;
@@ -820,13 +1138,15 @@ static long coll_h(struct comobj* self, int slot, uintptr_t* a) {
       if (!a[1]) return E_POINTER;
       *(void**)a[1] = 0;
       if ((uint32_t)a[0] >= (uint32_t)d->count_dev) return E_INVALIDARG;
-      *(void**)a[1] = dev_new();
+      /* eCapture: so o microfone; eAll: 0 = saida, 1 = microfone */
+      *(void**)a[1] = dev_new(d->flow == 1 || (d->flow == 2 && a[0] == 1));
       return *(void**)a[1] ? S_OK : E_OUTOFMEMORY;
   }
   return E_NOTIMPL;
 }
 
 static int is_render(uintptr_t flow) { return flow == 0 || flow == 2; } /* eRender, eAll */
+static int is_capture(uintptr_t flow) { return (flow == 1 || flow == 2) && mic_on(); }
 
 static long enum_h(struct comobj* self, int slot, uintptr_t* a) {
   switch (slot) {
@@ -836,23 +1156,30 @@ static long enum_h(struct comobj* self, int slot, uintptr_t* a) {
       if (!a[2]) return E_POINTER;
       o = ao_new("IMMDeviceCollection", coll_h, K_COLL);
       if (!o) return E_OUTOFMEMORY;
-      ((struct ao*)o->data)->count_dev = is_render(a[0]) && ((uint32_t)a[1] & 1u) ? 1 : 0;
+      if ((uint32_t)a[1] & 1u)
+        ((struct ao*)o->data)->count_dev = (is_render(a[0]) ? 1 : 0) + (is_capture(a[0]) ? 1 : 0);
+      ((struct ao*)o->data)->flow = (int)a[0];
       *(void**)a[2] = o;
       return S_OK;
     }
     case 4: /* GetDefaultAudioEndpoint(flow, role, IMMDevice**) */
       if (!a[2]) return E_POINTER;
       *(void**)a[2] = 0;
-      if (a[0] != 0) return E_NOTFOUND; /* sem entrada (microfone) */
-      *(void**)a[2] = dev_new();
+      if (a[0] == 1) {
+        if (!mic_on()) return E_NOTFOUND; /* SET MIC=0 ou sem aparelho */
+        *(void**)a[2] = dev_new(1);
+        return *(void**)a[2] ? S_OK : E_OUTOFMEMORY;
+      }
+      if (a[0] != 0) return E_NOTFOUND;
+      *(void**)a[2] = dev_new(0);
       return *(void**)a[2] ? S_OK : E_OUTOFMEMORY;
     case 5: { /* GetDevice(id, IMMDevice**) */
       const wchar16* id = (const wchar16*)a[0];
-      size_t n = wstrlen16(dev_id);
       if (!a[1]) return E_POINTER;
       *(void**)a[1] = 0;
-      if (!id || wstrlen16(id) != n || memcmp(id, dev_id, n * 2) != 0) return E_NOTFOUND;
-      *(void**)a[1] = dev_new();
+      if (id_is(id, cap_id)) *(void**)a[1] = dev_new(1);
+      else if (id_is(id, dev_id)) *(void**)a[1] = dev_new(0);
+      else return E_NOTFOUND;
       return *(void**)a[1] ? S_OK : E_OUTOFMEMORY;
     }
     case 6: case 7: return S_OK; /* Register/UnregisterEndpointNotificationCallback */

@@ -531,6 +531,23 @@ int k_audio_pending(void);
 int k_audio_volume(int pct);
 int k_audio_beep(int hz, int ms);
 int k_audio_info(char* out, int max);
+/* Microfone (docs/MIC.md). SET MIC=n liga o n-esimo de MIC /L; SET MIC=0
+ * desliga. Um programa por vez.
+ * k_mic_open: rate 8000..192000, channels 1 ou 2, bits 8 (sem sinal) ou 16
+ *   (com sinal). 0 ok; -1 parametros; -2 outro programa com o microfone;
+ *   -3 o aparelho recusou; -4 SET MIC=0; -5 nenhum microfone.
+ * k_mic_read: ate bytes do que ja foi captado; espera ate timeout_ms se nao
+ *   ha nada. Bytes lidos, 0 = nada no tempo, <0 sem open ou parou. Leia ao
+ *   menos a cada 5 s (senao o aparelho e desligado) e antes de 1 s (o anel
+ *   tem 1 s; o atraso e descartado).
+ * k_mic_state: 0 = SET MIC=0; n = o escolhido; -n = nenhum aparelho. */
+int k_mic_open(int rate, int channels, int bits);
+int k_mic_read(void* buf, int bytes, int timeout_ms);
+int k_mic_avail(void);
+int k_mic_close(void);
+int k_mic_info(char* out, int max, int list);
+int k_mic_volume(int pct);
+int k_mic_state(void);
 /* Webcam USB (UVC). Um programa por vez; o stream roda numa thread do kernel.
  * k_cam_modes: 4 inteiros por modo (formato 1 = MJPEG ou 2 = YUY2, largura,
  *   altura, intervalo em 100 ns: 333333 = 30 q/s); devolve quantos (ate max),
