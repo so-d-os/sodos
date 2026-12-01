@@ -435,6 +435,26 @@ static int prog_owns(uint64_t a, uint32_t pid) {
   return 0;
 }
 
+/* EXE do Windows: o EXE e as DLLs dele sao do WINE.DLL, fora da tabela de
+ * modulos. Vale codigo fora de qualquer modulo (imagens PE, JIT) e o proprio
+ * WINE.DLL, que roda pelo processo; DLL do sistema (FAT32.DLL, drivers) ou de
+ * outro programa, nao. CRASH.LOG de 01/12/2026: int3 no DllMain de uma DLL
+ * importada pelo EXE de Z:, antes do WINE.DLL armar a entrada de falhas, virou
+ * tela azul. */
+static int pe_owns(uint64_t a, uint32_t pid) {
+  struct mod_info m;
+  int i;
+  if (!mod_pid_is_pe(pid)) return 0;
+  for (i = 0; i < MOD_MAX; i++) {
+    if (!mod_get(i, &m) || !m.base) continue;
+    if (a < m.base || a >= (uint64_t)m.base + m.size) continue;
+    if (m.pid == pid) return 1;
+    return m.name[0] == 'W' && m.name[1] == 'I' && m.name[2] == 'N' && m.name[3] == 'E' && m.name[4] == '.' &&
+           m.name[5] == 'D' && m.name[6] == 'L' && m.name[7] == 'L' && !m.name[8];
+  }
+  return 1;
+}
+
 static int prog_abort_ok(const isr_frame_t* f) {
   uint32_t pid = mod_world_pid();
   uint64_t v = f->int_no;
@@ -444,11 +464,14 @@ static int prog_abort_ok(const isr_frame_t* f) {
   if (crash_depth) RECUSA("ja na tela azul");
   if (mod_depth <= 0) RECUSA("mod_depth 0");
   if (kt_in_thread()) RECUSA("thread do programa");
-  if (v != 0 && v != 6 && v != 13 && v != 14 && v != 16 && v != 17 && v != 19) RECUSA("vetor fora da lista");
+  /* 3 (#BP), 4 (#OF), 5 (#BR): int3/into/bound do programa (IMMEDIATE_CRASH,
+   * panico do Rust/Zig) */
+  if (v != 0 && v != 3 && v != 4 && v != 5 && v != 6 && v != 13 && v != 14 && v != 16 && v != 17 && v != 19)
+    RECUSA("vetor fora da lista");
   if (!(f->eflags & 0x200u)) RECUSA("IF desligado");  /* cli: pode estar segurando algo */
   if (troca_texto(f->eip)) RECUSA("RIP no kernel trocado");
   if (f->eip >= KERNEL_LOAD && f->eip < (uint64_t)(uintptr_t)__bss_start) RECUSA("RIP no kernel");
-  if (!prog_owns(f->eip, pid)) RECUSA("RIP fora dos modulos do programa");
+  if (!prog_owns(f->eip, pid) && !pe_owns(f->eip, pid)) RECUSA("RIP fora dos modulos do programa");
   /* isr_prog_abort roda logo abaixo do frame */
   if (!mapped((uint64_t)(uintptr_t)f - 0x4000) || !mapped((uint64_t)(uintptr_t)f - 1)) RECUSA("pilha abaixo do frame sem mapa");
   if (__atomic_exchange_n(&prog_abort_busy, 1, __ATOMIC_ACQUIRE)) RECUSA("outro encerramento em curso");
@@ -547,6 +570,7 @@ volatile uint32_t prof_i;
 volatile int prof_on;
 uint32_t um_owner(void);
 int kt_cpu_index(void);
+void* kt_cur_fn(void);   /* kthread.c: 0 no mundo e em threads de programa */
 static void prof_hit(uint64_t rip) {
   uint32_t i = __atomic_fetch_add(&prof_i, 1u, __ATOMIC_RELAXED);
   prof_buf[i & (PROF_N - 1u)] = (rip & 0x0000FFFFFFFFFFFFull) | ((uint64_t)(um_owner() & 0xFFu) << 48) |
@@ -630,9 +654,14 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
     if (r.entry) return r;
   }
 
-  /* Thread de programa que falhou no codigo dele: so ela termina. */
+  /* Thread de programa que falhou no codigo dele, sem entrada de falhas que
+   * a trate: ela termina na hora e o processo inteiro sai na proxima volta do
+   * laco do WIN (o resto dele ficava esperando por ela). Threads do proprio
+   * kernel (kt_cur_fn != 0) e programas fora do WIN: so a thread. */
   if (kt_in_thread()) {
     if (!troca_texto(f->eip)) {
+      uint32_t tpid = kt_cur_pid();
+      int mata = tpid && !kt_cur_fn() && win_kill_async(tpid);
       serial_puts("[kt] falta na thread ");
       serial_hex32((uint32_t)kt_thread_self());
       serial_puts(" cpu=");
@@ -642,7 +671,11 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
       serial_puts(" rip=0x");
       serial_hex32((uint32_t)(f->eip >> 32));
       serial_hex32((uint32_t)f->eip);
-      serial_puts(": thread encerrada\n");
+      serial_puts(mata ? ": thread encerrada, processo pid=0x" : ": thread encerrada\n");
+      if (mata) {
+        serial_hex32(tpid);
+        serial_puts(" sai pelo WIN\n");
+      }
       kt_thread_fault_exit();
     }
   }

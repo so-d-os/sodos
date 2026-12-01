@@ -7994,6 +7994,27 @@ static volatile int killq_n, killq_all;
 static volatile uint32_t killq_keep;   /* quem pediu o KILLALL nao morre */
 static volatile uint32_t killq_req, killq_ack;
 static volatile int killq_count;       /* tarefas encerradas no ultimo pedido */
+/* Pedidos sem espera (isr.c: falta numa thread de programa sem entrada de
+ * falhas). A thread morre na hora e o processo inteiro sai na proxima volta
+ * do laco do WIN; sem isso so a thread morria e o resto do programa ficava
+ * esperando por ela (ou a falha virava tela azul). Separado do killq_req para
+ * nao trocar o ack de um win_kill que espera. */
+static volatile uint32_t killq_async[KILLQ_MAX];
+
+/* Do isr (IF desligado, qualquer CPU): nao espera nem chama nada. 1 se o
+ * pedido ficou na fila. */
+int win_kill_async(uint32_t pid) {
+  int i;
+  if (!pid || !host_on || !gtasks) return 0;
+  for (i = 0; i < KILLQ_MAX; i++)
+    if (__atomic_load_n(&killq_async[i], __ATOMIC_ACQUIRE) == pid) return 1;
+  for (i = 0; i < KILLQ_MAX; i++) {
+    uint32_t vazio = 0;
+    if (__atomic_compare_exchange_n(&killq_async[i], &vazio, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return 1;
+  }
+  return 0;
+}
 
 static int task_force_kill(int ti) {
   struct gui_task* t = &gtasks[ti];
@@ -8027,6 +8048,20 @@ static void killq_service(void) {
     limpa_win_closing();
     chrome_leave = 1;
     n = 0;
+  }
+  if (gtasks) {
+    int na = 0;
+    for (k = 0; k < KILLQ_MAX; k++) {
+      uint32_t want = __atomic_exchange_n(&killq_async[k], 0u, __ATOMIC_ACQ_REL);
+      if (!want) continue;
+      serial_puts("[visual] falta numa thread: encerrando o processo pid=");
+      serial_hex32(want);
+      serial_puts("\n");
+      for (i = 0; i < task_n; i++)
+        if (gtasks[i].used && gtasks[i].cpu.pid && mod_chain_has(gtasks[i].cpu.pid, want))
+          na += task_force_kill(i);
+    }
+    if (na) (void)wine_reset_if_idle();
   }
   if (!gtasks || req == killq_ack) return;
   if (killq_all) {

@@ -234,6 +234,11 @@ static int start(int argc, char** argv) {
   /* depois do restore: resolver o APPDATA cria Z:\WINEAPP e o restore achava
    * que o perfil ja existia neste boot */
   wenv_publish();
+  /* antes do pe_load: o DllMain e os callbacks de TLS das DLLs importadas
+   * rodam aqui, na tarefa do loader. Sem a entrada de falhas, um int3 num
+   * deles (CRASH.LOG de 01/12/2026, EXE de Z:) ia para o kernel, que parava
+   * o SODOS inteiro em vez de encerrar so este processo. */
+  exc_arm();
   exe = pe_load(argv[0], 1);
   if (!exe) return 1;
   if (!exe->entry) {
