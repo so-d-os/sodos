@@ -212,6 +212,80 @@ umount /mnt/linux                           # sempre antes de desligar a VM
 - O `/d` (o `D:` pelo 9p) e o `/dev/vdb` são caminhos diferentes para o mesmo
   driver NVMe; a trava `nv_lk` os serializa.
 
+## 6. Ler um NTFS do Windows direto no SODOS: `mount nvme` e o NTFS.DLL
+
+Sem passar pela VM, o SODOS lê uma partição NTFS (ou FAT32) de outro SSD
+NVMe e a mostra como uma unidade, **somente leitura**:
+
+```
+mount nvme 1 2 W:      partição 2 (GPT) do SSD 1 em W:
+dir /w//Users
+copy /w//Users//Fulano//Documents//nota.txt /d//
+```
+
+Os números são os do `GPTLS`. O caminho é este:
+
+1. O `mount nvme` (`disks/cmd_mount.c` e `drives_mount_nvme_part` em
+   `fs/drives.c`) abre uma janela `nvme_part_open(disco, part, rw = 0)` com o
+   kernel como dono. Como em toda janela, o SSD do `D:` é recusado, os
+   limites da partição vêm da GPT e uma NTFS nunca abre para gravação.
+2. A janela vira o disco `DISK_NVMEP + n` (`kernel/disk.h`, de 0x90 a 0x97).
+   O `disk_read_sectors` manda esse disco para o `nvme_part_io`, e o
+   `disk_write_*` recusa com -4.
+3. O `fsdrv_dll_for` (`fs/fsdrv.c`) escolhe o DLL pelo setor de boot:
+   `"NTFS    "` dá `NTFS.DLL`, e um BPB FAT32 dá `FAT32.DLL`. O DLL é
+   procurado como o FAT32.DLL (`SET NTFSDLL=`, depois `\SODOS\DRV` em Z:,
+   D:...) e **só é lido na primeira montagem NTFS**.
+4. O `NTFS.DLL` (`drivers/ntfs/ntfs.c`) não tem nenhuma função de gravação
+   (`ops->abi` 6, mkdir/write/remove/rename/rmdir nulos). O `drives.c`
+   recusa as gravações nessa unidade antes de chegar ao driver.
+
+Remontar a letra (`mount W:` como RAM, ou outro `mount nvme ... W:`) fecha a
+janela. `TROCA NTFS.DLL` aposenta o DLL carregado, e a próxima montagem lê o
+arquivo de novo.
+
+### O que o NTFS.DLL lê (fase 1)
+
+- `$MFT` fragmentado e `$ATTRIBUTE_LIST`: arquivos e pastas cujos atributos
+  ficam espalhados por vários registros.
+- Pastas pelo índice `$I30` (B+ com `$INDEX_ROOT` e `$INDEX_ALLOCATION`),
+  com nomes comparados pela `$UpCase`, sem diferença de maiúsculas. Os nomes
+  só DOS (8.3) e os arquivos `$` do sistema na raiz não aparecem.
+- `$DATA` residente e não residente. Os trechos esparsos e o que passa do
+  tamanho válido saem como zeros.
+- Datas do `$STANDARD_INFORMATION`, em UTC.
+- Nomes: de UTF-16 para CP850. Um nome com mais de 31 caracteres (na
+  listagem) ou com caractere fora do CP850 sai como o apelido
+  `PREFIXO~HEX`, em que HEX é o número do registro no MFT. A busca entende
+  o apelido.
+
+O que ele não lê: arquivos comprimidos (LZNT1), criptografados (EFS) e com
+ponto de reanálise (os comprimidos pelo WOF/CompactOS, comuns em
+`/c//Windows`, e os symlinks). O `read` devolve erro, e a serial diz o
+motivo. Junctions não são seguidas.
+
+### Limites
+
+- **4 GB**: o contrato `fsdrv` é de 32 bits. Um arquivo maior aparece com
+  tamanho 4294967295, e só os primeiros 4 GB são lidos.
+- **2 TB**: o `host->read` recebe um LBA de 32 bits, relativo à partição.
+- **Windows hibernado ou com Inicialização Rápida**: o volume fica "sujo".
+  A serial avisa (`[ntfs] volume montado (sujo...)`), e o que se vê pode
+  estar atrasado em relação ao que o Windows tem em memória. Como nada é
+  gravado, o volume não corre risco.
+
+### Testar sem o PC
+
+O `drivers/ntfs/ntfstest.c` compila o `ntfs.c` no Linux com um
+`fsdrv_host` falso, que lê de uma imagem e aborta se o driver tentar
+gravar:
+
+```sh
+gcc -O1 -g -fsanitize=address,undefined -I../../fs -o /tmp/ntfstest ntfstest.c
+truncate -s 256M img && mkntfs -F -f -q img     # ntfs-3g: povoar com ntfs-3g img mnt
+/tmp/ntfstest img tree        # ls, cat, stat, entry, long, df
+```
+
 ## Testes feitos
 
 Em 30/11/2026, kernel build 286, SSD SPCC partição 4 (o `/` de um Linux Mint

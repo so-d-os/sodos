@@ -8,8 +8,11 @@ extern "C" {
 #define IFNAMSIZ 16
 #define IF_NAMESIZE IFNAMSIZ
 #define IFF_UP 0x1
+#define IFF_BROADCAST 0x2
 #define IFF_LOOPBACK 0x8
+#define IFF_POINTOPOINT 0x10
 #define IFF_RUNNING 0x40
+#define IFF_MULTICAST 0x1000
 struct ifreq {
   char ifr_name[IFNAMSIZ];
   union {
@@ -17,6 +20,7 @@ struct ifreq {
     short ifr_flags;
     int ifr_ifindex;
     int ifr_mtu;
+    char* ifr_data; /* SIOCETHTOOL (nICEr) */
     char __pad[24];
   };
 };

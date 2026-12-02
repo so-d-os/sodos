@@ -18,8 +18,24 @@ extern "C" {
 #define LOG_USER (1 << 3)
 #define LOG_AUTH (4 << 3)
 #define LOG_DAEMON (3 << 3)
+#define LOG_KERN (0 << 3)
+#define LOG_LOCAL0 (16 << 3)
+#define LOG_LOCAL1 (17 << 3)
+#define LOG_LOCAL2 (18 << 3)
+#define LOG_LOCAL3 (19 << 3)
+#define LOG_LOCAL4 (20 << 3)
+#define LOG_LOCAL5 (21 << 3)
+#define LOG_LOCAL6 (22 << 3)
+#define LOG_LOCAL7 (23 << 3)
+#define LOG_PRIMASK 0x07
+#define LOG_PRI(p) ((p) & LOG_PRIMASK)
+#define LOG_MASK(pri) (1 << (pri))
+#define LOG_UPTO(pri) ((1 << ((pri) + 1)) - 1)
 void openlog(const char* ident, int option, int facility);
 void syslog(int priority, const char* fmt, ...);
+/* va_list sem <stdarg.h>: o __builtin_va_list do gcc/clang */
+void vsyslog(int priority, const char* fmt, __builtin_va_list ap);
+int setlogmask(int mask);
 void closelog(void);
 #ifdef __cplusplus
 }

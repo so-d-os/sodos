@@ -64,6 +64,7 @@ struct pend {
   int used;
   int sync; /* leitura sincrona esperando: sem IOCP nem evento */
   struct wproc* owner; /* o buffer e o OVERLAPPED sao memoria deste processo */
+  uint32_t kpid;       /* pid do SODOS do dono (wpipe_pid_gone) */
 };
 #define PIPE_MAX 256
 struct pinst {
@@ -467,6 +468,7 @@ static WINAPI BOOL ConnectNamedPipe(HANDLE h, struct overlapped* ov) {
     pi->conn.ov = ov;
     pi->conn.used = 1;
     pi->conn.owner = wp();
+    pi->conn.kpid = wp()->kpid;
     wunlock();
     wset_lasterr(ERROR_IO_PENDING);
     return 0;
@@ -605,6 +607,7 @@ int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ovp) {
       pi->rd[x].sync = 1;
       pi->rd[x].used = 1;
       pi->rd[x].owner = wp();
+      pi->rd[x].kpid = wp()->kpid;
       wunlock();
       wwait_begin_w(x ? "ReadFile pipe (cliente)" : "ReadFile pipe (servidor)", pi, pi->name, __builtin_return_address(0));
       for (;;) {
@@ -645,6 +648,7 @@ int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ovp) {
       pi->rd[x].sync = 0;
       pi->rd[x].used = 1;
       pi->rd[x].owner = wp();
+      pi->rd[x].kpid = wp()->kpid;
       ov->internal = ST_PENDING;
       ov->internal_high = 0;
       wunlock();
@@ -742,6 +746,39 @@ void wpipe_proc_exit(void) {
     if (pi->conn.used && pi->conn.owner == me) pi->conn.used = 0;
   }
   wunlock();
+}
+
+/* util.c (wine_pid_gone): o processo kpid acabou sem passar pelo wexit
+ * (morto pelo WIN depois de uma falta numa thread, KILL, Ctrl+Backspace).
+ * Mesmo caso do wpipe_proc_exit: sem isto a proxima escrita do outro lado
+ * copiava para a pilha ja solta do morto (take/defer com a trava global na
+ * mao) e o processo que escreveu caia dentro do WINE.DLL. Foi o que parou o
+ * Claude Desktop em 01/12/2026: o claude.exe morreu no meio de um Write
+ * longo, o Desktop escreveu no stdin dele e travou todos os EXEs do Windows.
+ * O kernel chama antes de soltar a memoria do processo (module.c
+ * exec_release), com as threads dele ja paradas. */
+void wpipe_pid_gone(uint32_t kpid) {
+  int i, x, n = 0, locked;
+  if (!kpid) return;
+  /* sem a trava em 200 ms: limpa assim mesmo (as threads do morto ja pararam;
+   * o pior caso e uma escrita que ja estava no meio do take) */
+  locked = wlock_try_ms(200);
+  for (i = 0; i < PIPE_MAX; i++) {
+    struct pinst* pi = pipes[i];
+    if (!pi || !pi->used) continue;
+    for (x = 0; x < 2; x++)
+      if (pi->rd[x].used && pi->rd[x].kpid == kpid) {
+        pi->rd[x].used = 0;
+        n++;
+      }
+    if (pi->conn.used && pi->conn.kpid == kpid) {
+      pi->conn.used = 0;
+      n++;
+    }
+  }
+  if (locked) wunlock();
+  if (n) wlogx("pipe: pendencias de um processo que acabou sem wexit, soltas: ", (uint64_t)n);
+  if (!locked) wlog("pipe: wpipe_pid_gone sem a trava global (ocupada)", "");
 }
 
 /* CloseHandle do ultimo handle de um lado (wh_close) */
@@ -897,6 +934,7 @@ static WINAPI BOOL TransactNamedPipe(HANDLE h, void* in, DWORD nin, void* out, D
       pi->rd[x].sync = 1;
       pi->rd[x].used = 1;
       pi->rd[x].owner = wp();
+      pi->rd[x].kpid = wp()->kpid;
       armed = 1;
     }
     wunlock();

@@ -638,6 +638,17 @@ static const uint8_t g_linux[16] = {0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x
 static const uint8_t g_swap[16] = {0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43,
                                    0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F};
 
+/* SSD da janela: 0 = o do D: (so leitura), 1.. = outros[]. Com a trava.
+ * 0 se o disco nao existe. */
+static struct nv* disco_nv(int disk) {
+  if (disk == 0) {
+    if (!nv.raw && nv.state == 0) init_u();
+    return nv.raw ? &nv : 0;
+  }
+  if (disk >= 1 && disk <= n_outros) return &outros[disk - 1];
+  return 0;
+}
+
 /* Acha a entrada part (1..) da GPT do SSD em cn. 0 ok. */
 static int gpt_part(int part, uint64_t* first, uint64_t* last, uint8_t* tipo) {
   uint8_t h[512], s[512];
@@ -666,13 +677,19 @@ int nvme_part_open(int disk, int part, int rw, uint32_t pid, nvme_part_info_t* o
   int h, livre = -1, r;
   struct janela* j;
   procura_outros();
-  if (disk < 1 || disk > n_outros) {
-    r = -1;                            /* o SSD do D: nunca */
+  /* o SSD do D: (disco 0): so leitura, e nunca a propria SODOSHD */
+  if ((disk == 0 && rw) || !disco_nv(disk)) {
+    r = -1;
     goto fim;
   }
-  cn = &outros[disk - 1];
+  cn = disco_nv(disk);
   if (gpt_part(part, &first, &last, tipo) != 0) {
     r = -2;
+    goto fim;
+  }
+  if (disk == 0 && nv.state == 1 && first < nv.part_lba + nv.part_secs &&
+      last >= nv.part_lba) {
+    r = -1;
     goto fim;
   }
   if (rw && !guid_eq(tipo, g_linux) && !guid_eq(tipo, g_swap)) {
@@ -728,14 +745,14 @@ int nvme_part_io(int h, int write, uint64_t lba, uint32_t count, void* buf) {
   f = lk_on();
   i = jslot(h);
   j = i >= 0 ? &janelas2[i] : 0;
-  if (!j || j->disk < 1 || j->disk > n_outros) {
+  if (!j || !disco_nv(j->disk)) {
     r = -2;
-  } else if (write && !j->rw) {
+  } else if (write && (!j->rw || j->disk == 0)) {
     r = -4;
   } else if (lba >= j->secs || count > j->secs - lba) {
     r = -1;
   } else {
-    cn = &outros[j->disk - 1];
+    cn = disco_nv(j->disk);
     lba += j->lba;
     while (count) {
       uint32_t k = count > N.max_sec ? N.max_sec : count;

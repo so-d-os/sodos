@@ -1,0 +1,523 @@
+/*
+ * exc32.c - Excecoes do WINE32 (i386): o exc.c dos EXEs de 32 bits.
+ *
+ * Falta da CPU: wow32.S (wow_fault64) monta struct wow_fault na pilha de quem
+ * falhou e chama wow_fault32, aqui, em modo 32. Ela vira EXCEPTION_RECORD +
+ * CONTEXT (layout x86) e passa por:
+ *   1. handlers vetorizados (AddVectoredExceptionHandler);
+ *   2. a cadeia do SEH em fs:[0] (EXCEPTION_REGISTRATION {next, handler}),
+ *      como o try/except e o try/finally do Delphi e o __try do MSVC;
+ *   3. o filtro de SetUnhandledExceptionFilter;
+ *   4. os "continue handlers".
+ * Quem mandar continuar retoma o CONTEXT (wow_resume32); ninguem: o processo
+ * acaba. RaiseException e RtlUnwind seguem o Windows x86.
+ */
+#include <so.h>
+#include <string.h>
+#include "wine_int.h"
+
+/* CONTEXT x86 */
+#define CTX_SIZE 0x2CC
+#define CTX_FLAGS 0x00
+#define CTX_FLOAT 0x1C
+#define CTX_SEGGS 0x8C
+#define CTX_SEGFS 0x90
+#define CTX_SEGES 0x94
+#define CTX_SEGDS 0x98
+#define CTX_EDI 0x9C
+#define CTX_ESI 0xA0
+#define CTX_EBX 0xA4
+#define CTX_EDX 0xA8
+#define CTX_ECX 0xAC
+#define CTX_EAX 0xB0
+#define CTX_EBP 0xB4
+#define CTX_EIP 0xB8
+#define CTX_SEGCS 0xBC
+#define CTX_EFLAGS 0xC0
+#define CTX_ESP 0xC4
+#define CTX_SEGSS 0xC8
+#define CTX_EXT 0xCC
+#define CTX_ALL 0x1003Fu
+#define CTX_HAS_EXT 0x10020u
+
+#define C32(c, o) (*(uint32_t*)((c) + (o)))
+
+struct exc_record {
+  DWORD code;
+  DWORD flags;
+  struct exc_record* next;
+  void* address;
+  DWORD nparams;
+  uintptr_t info[15];
+};
+struct exc_pointers {
+  struct exc_record* rec;
+  uint8_t* ctx;
+};
+typedef int32_t(WINAPI* veh_fn)(struct exc_pointers*);
+
+/* wow32.S */
+struct wow_fault {
+  uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi, eip, eflags, vec, err, cr2, cs, pad[2];
+  uint8_t fx[512];
+};
+__attribute__((noreturn)) void wow_resume32(void);
+int wow_call_handler(void* fn, void* a, void* b, void* c, void* d);
+void WINAPI wow_RtlCaptureContext(uint8_t* ctx);
+void WINAPI wow_RaiseException(DWORD code, DWORD fl, DWORD n, const uintptr_t* args);
+
+#define EXC_NONCONTINUABLE 1
+#define EXC_UNWINDING 2
+#define EXC_EXIT_UNWIND 4
+#define EXC_STACK_INVALID 8
+#define EXC_NESTED_CALL 0x10
+#define EXC_TARGET_UNWIND 0x20
+#define EXC_COLLIDED_UNWIND 0x40
+#define END_OF_CHAIN 0xFFFFFFFFu
+
+static void exc_report(const char* what, const struct exc_record* rec, const uint8_t* ctx) {
+  struct wmod* m;
+  uint32_t eip = C32(ctx, CTX_EIP);
+  wlogx(what, rec->code);
+  wlogx("  eip ", eip);
+  {
+    extern char __executable_start[], etext[];
+    if (eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext)
+      wlogx("  no WINE32, deslocamento (WINE32.MAP) ", eip - (uint32_t)(uintptr_t)__executable_start);
+  }
+  m = pe_from_addr(eip);
+  if (m) {
+    wlog("  modulo ", m->name);
+    wlogx("  rva ", eip - (uint32_t)(uintptr_t)m->base);
+  }
+  wlogx("  esp ", C32(ctx, CTX_ESP));
+  wlogx("  ebp ", C32(ctx, CTX_EBP));
+  wlogx("  eax ", C32(ctx, CTX_EAX));
+  if (rec->nparams >= 2) wlogx("  endereco ", rec->info[1]);
+}
+
+/* ---------- retomar ---------- */
+__attribute__((noreturn)) static void ctx_resume(const uint8_t* ctx) {
+  uint32_t* rs = (uint32_t*)(wteb() + 0x1C00);
+  uint8_t* fx = wteb() + 0x1C40; /* 16 alinhado: o TEB32 e alinhado a 64 */
+  rs[0] = C32(ctx, CTX_EDI);
+  rs[1] = C32(ctx, CTX_ESI);
+  rs[2] = C32(ctx, CTX_EBX);
+  rs[3] = C32(ctx, CTX_EDX);
+  rs[4] = C32(ctx, CTX_ECX);
+  rs[5] = C32(ctx, CTX_EAX);
+  rs[6] = C32(ctx, CTX_EBP);
+  rs[7] = C32(ctx, CTX_EIP);
+  /* so os bits que um programa pode mudar; IF ligado, sem NT/IOPL */
+  rs[8] = (C32(ctx, CTX_EFLAGS) & 0x00040DD5u) | 0x202u;
+  rs[9] = C32(ctx, CTX_ESP);
+  rs[10] = 0;
+  if ((C32(ctx, CTX_FLAGS) & CTX_HAS_EXT) == CTX_HAS_EXT) {
+    memcpy(fx, ctx + CTX_EXT, 512);
+    *(uint32_t*)(fx + 24) &= 0xFFFFu; /* MXCSR: bits reservados dao #GP no fxrstor */
+    rs[10] = (uint32_t)(uintptr_t)fx;
+  }
+  wow_resume32();
+}
+
+/* ---------- despacho ---------- */
+static int stack_ok(const uint32_t* fr) {
+  uint8_t* t = wteb();
+  uintptr_t lo = *(uint32_t*)(t + TEB_STACKLIMIT), hi = *(uint32_t*)(t + TEB_STACKBASE), a = (uintptr_t)fr;
+  if (a & 3) return 0;
+  if (lo && hi && hi > lo) return a >= lo && a + 8 <= hi;
+  return wptr_ok(fr);
+}
+
+static int seh_dispatch(struct exc_record* rec, uint8_t* ctx) {
+  uint32_t* fr = *(uint32_t**)(wteb() + TEB_EXCLIST);
+  int n = 0;
+  while ((uintptr_t)fr != END_OF_CHAIN && fr && n++ < 10000) {
+    void* disp = 0;
+    int r;
+    if (!stack_ok(fr)) {
+      rec->flags |= EXC_STACK_INVALID;
+      if (wine_debug) wlogx("SEH: registro fora da pilha ", (uintptr_t)fr);
+      return 0;
+    }
+    r = wow_call_handler((void*)(uintptr_t)fr[1], rec, fr, ctx, &disp);
+    if (r == 0) { /* ExceptionContinueExecution */
+      if (rec->flags & EXC_NONCONTINUABLE) {
+        wlogx("SEH: handler mandou continuar uma excecao nao continuavel ", rec->code);
+        return 0;
+      }
+      return 1;
+    }
+    fr = (uint32_t*)(uintptr_t)fr[0];
+  }
+  return 0;
+}
+
+static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
+  struct wproc* p = wp();
+  struct exc_pointers ep;
+  int i, cont = 0;
+  ep.rec = rec;
+  ep.ctx = ctx;
+  for (i = 0; i < WVEH_MAX && !cont; i++)
+    if (p->veh[i] && ((veh_fn)p->veh[i])(&ep) == -1) cont = 1;
+  if (!cont) cont = seh_dispatch(rec, ctx);
+  if (!cont && p->unhandled_filter) {
+    if (wine_debug >= 2 || p->unh_reports < 3) {
+      p->unh_reports++;
+      exc_report("excecao para o filtro do programa, codigo ", rec, ctx);
+    }
+    if (((veh_fn)p->unhandled_filter)(&ep) == -1) cont = 1;
+  }
+  for (i = 0; i < WVEH_MAX; i++)
+    if (p->vch[i] && ((veh_fn)p->vch[i])(&ep) == -1) {
+      cont = 1;
+      break;
+    }
+  return cont;
+}
+
+__attribute__((noreturn)) static void exc_fatal(const struct exc_record* rec, const uint8_t* ctx) {
+  wlock_drop_mine("excecao fatal com a trava global na mao; solta. tid ");
+  exc_report("excecao nao tratada, codigo ", rec, ctx);
+  k_puts("wine: excecao do Windows nao tratada (detalhes na serial)\n");
+  wterminate((int)rec->code);
+}
+
+/* fxsave -> FLOATING_SAVE_AREA (formato do fnsave) */
+static void float_from_fx(uint8_t* ctx, const uint8_t* fx) {
+  uint8_t* f = ctx + CTX_FLOAT;
+  uint32_t tag = 0;
+  int i;
+  memset(f, 0, 112);
+  *(uint32_t*)(f + 0) = *(const uint16_t*)(fx + 0) | 0xFFFF0000u;
+  *(uint32_t*)(f + 4) = *(const uint16_t*)(fx + 2) | 0xFFFF0000u;
+  for (i = 0; i < 8; i++) tag |= ((fx[4] >> i) & 1 ? 0u : 3u) << (2 * i);
+  *(uint32_t*)(f + 8) = tag | 0xFFFF0000u;
+  *(uint32_t*)(f + 12) = *(const uint32_t*)(fx + 8);
+  *(uint32_t*)(f + 16) = *(const uint16_t*)(fx + 12) | ((uint32_t)(*(const uint16_t*)(fx + 6) & 0x7FF) << 16);
+  *(uint32_t*)(f + 20) = *(const uint32_t*)(fx + 16);
+  *(uint32_t*)(f + 24) = *(const uint16_t*)(fx + 20);
+  for (i = 0; i < 8; i++) memcpy(f + 28 + 10 * i, fx + 32 + 16 * i, 10);
+}
+
+static uint32_t fp_code(uint32_t st) {
+  if (st & 1) return (st & 0x40) ? 0xC0000092u : 0xC0000090u; /* STACK_CHECK : INVALID_OPERATION */
+  if (st & 4) return 0xC000008Eu;                              /* DIVIDE_BY_ZERO */
+  if (st & 8) return 0xC0000091u;                              /* OVERFLOW */
+  if (st & 0x10) return 0xC0000093u;                           /* UNDERFLOW */
+  if (st & 2) return 0xC000008Du;                              /* DENORMAL_OPERAND */
+  return 0xC000008Fu;                                          /* INEXACT_RESULT */
+}
+
+__attribute__((noreturn)) void wow_fault32(struct wow_fault* f) {
+  uint8_t ctx[CTX_SIZE] __attribute__((aligned(16)));
+  struct exc_record rec;
+  uint32_t cw, sw;
+  __asm__ volatile("fnclex"); /* #MF: a excecao pendente do x87 iria de novo no nosso codigo */
+  memset(ctx, 0, sizeof(ctx));
+  memset(&rec, 0, sizeof(rec));
+  C32(ctx, CTX_FLAGS) = CTX_ALL;
+  C32(ctx, CTX_EAX) = f->eax;
+  C32(ctx, CTX_ECX) = f->ecx;
+  C32(ctx, CTX_EDX) = f->edx;
+  C32(ctx, CTX_EBX) = f->ebx;
+  C32(ctx, CTX_ESP) = f->esp;
+  C32(ctx, CTX_EBP) = f->ebp;
+  C32(ctx, CTX_ESI) = f->esi;
+  C32(ctx, CTX_EDI) = f->edi;
+  C32(ctx, CTX_EIP) = f->eip;
+  C32(ctx, CTX_EFLAGS) = f->eflags;
+  C32(ctx, CTX_SEGCS) = 0x18;
+  C32(ctx, CTX_SEGSS) = C32(ctx, CTX_SEGDS) = C32(ctx, CTX_SEGES) = C32(ctx, CTX_SEGFS) = 0x20;
+  float_from_fx(ctx, f->fx);
+  memcpy(ctx + CTX_EXT, f->fx, 512);
+  rec.address = (void*)(uintptr_t)f->eip;
+  switch (f->vec) {
+    case 0: rec.code = 0xC0000094u; break; /* INT_DIVIDE_BY_ZERO */
+    case 3:
+      rec.code = 0x80000003u;
+      rec.address = (void*)(uintptr_t)(f->eip - 1);
+      C32(ctx, CTX_EIP) = f->eip - 1;
+      rec.nparams = 1;
+      break;
+    case 4: rec.code = 0xC0000095u; break; /* INTEGER_OVERFLOW (into) */
+    case 5: rec.code = 0xC000008Cu; break; /* ARRAY_BOUNDS_EXCEEDED */
+    case 6: rec.code = 0xC000001Du; break; /* ILLEGAL_INSTRUCTION */
+    case 14:
+      rec.code = 0xC0000005u;
+      rec.nparams = 2;
+      rec.info[0] = (f->err & 0x10) ? 8 : ((f->err & 2) ? 1 : 0);
+      rec.info[1] = f->cr2;
+      break;
+    case 13:
+      rec.code = 0xC0000005u;
+      rec.nparams = 2;
+      rec.info[0] = 0;
+      rec.info[1] = 0xFFFFFFFFu;
+      break;
+    case 16: /* x87 */
+      cw = *(const uint16_t*)(f->fx + 0);
+      sw = *(const uint16_t*)(f->fx + 2);
+      rec.code = fp_code(sw & ~cw & 0x3F ? sw & ~cw & 0x3F : sw);
+      break;
+    case 17: rec.code = 0x80000002u; break; /* DATATYPE_MISALIGNMENT */
+    case 19: { /* SSE */
+      uint32_t mx = *(const uint32_t*)(f->fx + 24);
+      rec.code = fp_code(mx & ~(mx >> 7) & 0x3F);
+      break;
+    }
+    default: rec.code = 0xC0000090u; break;
+  }
+  {
+    int dropped = wlock_drop_mine("falta da CPU com a trava global na mao; solta antes dos handlers. tid ");
+    if (wine_debug) {
+      wlogx("falta da CPU, codigo ", rec.code);
+      wlogx("  eip ", f->eip);
+      wlogx("  endereco ", rec.nparams >= 2 ? rec.info[1] : 0);
+    }
+    {
+      extern char __executable_start[], etext[];
+      if (f->eip >= (uint32_t)(uintptr_t)__executable_start && f->eip < (uint32_t)(uintptr_t)etext)
+        exc_report("falta da CPU dentro do WINE32, codigo ", &rec, ctx);
+    }
+    if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
+    if (dropped && C32(ctx, CTX_EIP) == f->eip) wlock();
+  }
+  ctx_resume(ctx);
+}
+
+void exc_arm(void) {
+  struct wproc* p = wp();
+  if (p->fault_armed) return;
+  if (k_fault_entry(0) == 0) p->fault_armed = 1;
+  else wlog("k_fault_entry falhou: faltas da CPU nao viram excecoes", 0);
+}
+
+/* ---------- API ---------- */
+static void* add_handler(void** tab, DWORD first, void* fn) {
+  int i;
+  wlock();
+  if (first) {
+    for (i = WVEH_MAX - 1; i > 0; i--) tab[i] = tab[i - 1];
+    tab[0] = fn;
+  } else {
+    for (i = 0; i < WVEH_MAX && tab[i]; i++) {
+    }
+    if (i < WVEH_MAX) tab[i] = fn;
+    else fn = 0;
+  }
+  wunlock();
+  return fn;
+}
+static DWORD del_handler(void** tab, void* fn) {
+  int i, j;
+  for (i = 0; i < WVEH_MAX; i++)
+    if (tab[i] == fn && fn) {
+      for (j = i; j < WVEH_MAX - 1; j++) tab[j] = tab[j + 1];
+      tab[WVEH_MAX - 1] = 0;
+      return 1;
+    }
+  return 0;
+}
+static WINAPI void* AddVectoredExceptionHandler(DWORD first, void* fn) { return add_handler(wp()->veh, first, fn); }
+static WINAPI void* AddVectoredContinueHandler(DWORD first, void* fn) { return add_handler(wp()->vch, first, fn); }
+static WINAPI DWORD RemoveVectoredExceptionHandler(void* h) { return del_handler(wp()->veh, h); }
+static WINAPI DWORD RemoveVectoredContinueHandler(void* h) { return del_handler(wp()->vch, h); }
+static WINAPI void* SetUnhandledExceptionFilter(void* f) {
+  struct wproc* p = wp();
+  void* old = p->unhandled_filter;
+  p->unhandled_filter = f;
+  return old;
+}
+static WINAPI int32_t UnhandledExceptionFilter(void* e) {
+  (void)e;
+  return 1; /* EXCEPTION_EXECUTE_HANDLER */
+}
+
+/* Excecao do Delphi (0x0EEDFADE, info[1] = o objeto): classe e mensagem no
+ * log. Objeto: [0] VMT, [4] FMessage (string; UTF-16 no Delphi 2009+). Nome da
+ * classe: ShortString em VMT-56 (2009+) ou VMT-44 (antes). */
+static void delphi_exc_log(const uint8_t* obj) {
+  char b[200];
+  int n = 0, i;
+  const uint8_t *vmt, *cn = 0, *msg;
+  static const int offs[2] = {-56, -44};
+  if (!obj || !wptr_ok(obj)) return;
+  vmt = *(const uint8_t* const*)obj;
+  for (i = 0; i < 2 && !cn; i++) {
+    const uint8_t* p;
+    if (!vmt || !wptr_ok(vmt + offs[i])) continue;
+    p = *(const uint8_t* const*)(vmt + offs[i]);
+    if (p && wptr_ok(p) && p[0] > 0 && p[0] < 64 && p[1] >= 'A' && p[1] <= 'z') cn = p;
+  }
+  if (cn)
+    for (i = 1; i <= cn[0] && n < 60; i++) b[n++] = (char)cn[i];
+  b[n++] = ':';
+  b[n++] = ' ';
+  msg = *(const uint8_t* const*)(obj + 4);
+  if (msg && wptr_ok(msg)) {
+    int wide = msg[1] == 0 && msg[0] != 0;
+    for (i = 0; n < (int)sizeof(b) - 2; i++) {
+      unsigned c = wide ? ((const uint16_t*)msg)[i] : msg[i];
+      if (!c) break;
+      b[n++] = c >= 32 && c < 127 ? (char)c : (c == 10 || c == 13 ? ' ' : '?');
+    }
+  }
+  b[n] = 0;
+  wlog("  excecao do Delphi ", b);
+}
+
+/* Excecao do C++ da Microsoft (0xE06D7363; info[1] = objeto, info[2] =
+ * ThrowInfo): o nome do primeiro tipo (".?AVstatus_exception@...") e as 6
+ * primeiras palavras do objeto (no status_exception do Firebird 2.5: vtable,
+ * 1, codigo ISC...). */
+static void cxx_exc_log(const uint32_t* obj, const uint32_t* ti) {
+  const uint32_t *cta, *ct;
+  const char* td;
+  int i;
+  if (ti && wptr_ok(ti + 3)) {
+    cta = (const uint32_t*)(uintptr_t)ti[3]; /* pCatchableTypeArray */
+    if (cta && wptr_ok(cta + 1) && cta[0]) {
+      ct = (const uint32_t*)(uintptr_t)cta[1];
+      if (ct && wptr_ok(ct + 1)) {
+        td = (const char*)(uintptr_t)ct[1]; /* TypeDescriptor: vftable, spare, nome */
+        if (td && wptr_ok(td + 8)) wlog("  excecao do C++ ", td + 8);
+      }
+    }
+  }
+  for (i = 0; obj && i < 6 && wptr_ok(obj + i); i++) wlogx("  objeto ", obj[i]);
+}
+
+/* wow_RaiseException (wow32.S) chega aqui com o CONTEXT de quem chamou. */
+void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* args) {
+  struct exc_record rec;
+  DWORD i;
+  C32(ctx, CTX_FLAGS) = 0x10007u; /* CONTROL | INTEGER | SEGMENTS */
+  C32(ctx, CTX_SEGCS) = 0x18;
+  C32(ctx, CTX_SEGSS) = C32(ctx, CTX_SEGDS) = C32(ctx, CTX_SEGES) = C32(ctx, CTX_SEGFS) = 0x20;
+  memset(&rec, 0, sizeof(rec));
+  rec.code = code;
+  rec.flags = fl & EXC_NONCONTINUABLE;
+  rec.address = (void*)(uintptr_t)C32(ctx, CTX_EIP);
+  if (n > 15) n = 15;
+  rec.nparams = args ? n : 0;
+  for (i = 0; i < rec.nparams; i++) rec.info[i] = args[i];
+  if (wine_debug) {
+    wlogx("RaiseException, codigo ", code);
+    wlogx("  eip ", C32(ctx, CTX_EIP));
+    if (code == 0x0EEDFADEu && rec.nparams >= 2) delphi_exc_log((const uint8_t*)(uintptr_t)rec.info[1]);
+    if (code == 0xE06D7363u && rec.nparams >= 3) cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1],
+                                                             (const uint32_t*)(uintptr_t)rec.info[2]);
+  }
+  if (exc_dispatch(&rec, ctx)) ctx_resume(ctx);
+  exc_fatal(&rec, ctx);
+}
+
+/* RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): chama os
+ * handlers com EXCEPTION_UNWINDING e tira os registros da cadeia ate o
+ * TargetFrame (exclusive); volta a quem chamou com eax = ReturnValue. */
+static WINAPI uintptr_t RtlUnwind(void* target, void* ip, struct exc_record* rec, uintptr_t retval) {
+  uint8_t ctx[CTX_SIZE] __attribute__((aligned(16)));
+  struct exc_record own;
+  uint8_t* t = wteb();
+  uint32_t* fr;
+  (void)ip;
+  if (!rec) {
+    memset(&own, 0, sizeof(own));
+    own.code = 0xC0000027u; /* STATUS_UNWIND */
+    own.address = __builtin_return_address(0);
+    rec = &own;
+  }
+  rec->flags |= EXC_UNWINDING;
+  if (!target) rec->flags |= EXC_EXIT_UNWIND;
+  memset(ctx, 0, sizeof(ctx));
+  C32(ctx, CTX_FLAGS) = 0x10007u;
+  C32(ctx, CTX_EAX) = (uint32_t)retval;
+  C32(ctx, CTX_EIP) = (uint32_t)(uintptr_t)__builtin_return_address(0);
+  fr = *(uint32_t**)(t + TEB_EXCLIST);
+  while ((uintptr_t)fr != END_OF_CHAIN && fr && fr != (uint32_t*)target) {
+    void* disp = 0;
+    if (!stack_ok(fr)) {
+      wlogx("RtlUnwind: registro fora da pilha ", (uintptr_t)fr);
+      break;
+    }
+    wow_call_handler((void*)(uintptr_t)fr[1], rec, fr, ctx, &disp);
+    fr = (uint32_t*)(uintptr_t)fr[0];
+    *(uint32_t**)(t + TEB_EXCLIST) = fr;
+  }
+  if (target && fr != (uint32_t*)target) wlogx("RtlUnwind: alvo nao achado na cadeia ", (uintptr_t)target);
+  return retval;
+}
+
+static WINAPI void RaiseFailFastException(struct exc_record* rec, uint8_t* ctx, DWORD fl) {
+  (void)ctx;
+  (void)fl;
+  wlogx("RaiseFailFastException, codigo ", rec ? rec->code : 0);
+  k_puts("wine: o programa abortou (fail fast)\n");
+  wterminate(rec ? (int)rec->code : (int)0xC0000409);
+}
+static WINAPI void RtlRestoreContext(uint8_t* ctx, void* rec) {
+  (void)rec;
+  ctx_resume(ctx);
+}
+static WINAPI int32_t NtContinue(uint8_t* ctx, BOOL alert) {
+  (void)alert;
+  ctx_resume(ctx);
+}
+static WINAPI DWORD WerSetFlags(DWORD f) {
+  (void)f;
+  return 0;
+}
+static WINAPI DWORD WerGetFlags(HANDLE h, DWORD* f) {
+  (void)h;
+  if (f) *f = 0;
+  return 0;
+}
+static WINAPI DWORD SetErrorMode(DWORD m) {
+  (void)m;
+  return 0;
+}
+static WINAPI DWORD GetErrorMode(void) { return 0; }
+
+/* Contextos de ativacao (SxS): nao ha. O Firebird 2.5 (mod_loader.cpp) pega
+ * FindActCtxSectionStringA e as *ActCtx pelo GetProcAddress e chama a
+ * primeira sem conferir NULL (antes: call 0). "Nao achou" e "nao criou" o
+ * fazem seguir sem contexto. A versao W continua ausente (k32.c,
+ * keep_absent): com ela o msvcr80 da R6034. */
+static WINAPI BOOL FindActCtxSectionStringA(DWORD fl, const void* guid, DWORD id, const char* name, void* data) {
+  (void)fl;
+  (void)guid;
+  (void)id;
+  (void)name;
+  (void)data;
+  wset_lasterr(14007); /* ERROR_SXS_KEY_NOT_FOUND */
+  return 0;
+}
+static WINAPI HANDLE CreateActCtxA(const void* ac) {
+  (void)ac;
+  wset_lasterr(14001); /* ERROR_SXS_CANT_GEN_ACTCTX */
+  return (HANDLE)(intptr_t)-1;
+}
+static WINAPI HANDLE CreateActCtxW(const void* ac) { return CreateActCtxA(ac); }
+static WINAPI void ReleaseActCtx(HANDLE h) { (void)h; }
+static WINAPI BOOL ActivateActCtx(HANDLE h, uintptr_t* cookie) {
+  (void)h;
+  if (cookie) *cookie = 0;
+  return 1;
+}
+static WINAPI BOOL DeactivateActCtx(DWORD fl, uintptr_t cookie) {
+  (void)fl;
+  (void)cookie;
+  return 1;
+}
+
+#define S(n) {#n, (void*)n}
+const struct wine_sym exc_syms[] = {
+    S(AddVectoredExceptionHandler), S(AddVectoredContinueHandler), S(RemoveVectoredExceptionHandler),
+    S(RemoveVectoredContinueHandler), S(SetUnhandledExceptionFilter), S(UnhandledExceptionFilter),
+    {"RaiseException", (void*)wow_RaiseException}, S(RaiseFailFastException), S(RtlRestoreContext),
+    S(NtContinue), {"RtlCaptureContext", (void*)wow_RtlCaptureContext}, S(RtlUnwind), S(WerSetFlags),
+    S(WerGetFlags), S(SetErrorMode), S(GetErrorMode), S(FindActCtxSectionStringA), S(CreateActCtxA),
+    S(CreateActCtxW), S(ReleaseActCtx), S(ActivateActCtx), S(DeactivateActCtx),
+    {0, 0}};

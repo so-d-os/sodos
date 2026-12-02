@@ -60,9 +60,24 @@ void wine_env_changed(void);
 /* Memoria sem processo dono do WINE.DLL (k_malloc_shared: secoes, pipes):
  * tem este dono para o KILLALL soltar tudo quando nao sobra EXE do Windows. */
 #define WINE_SHARED_OWNER 0xFFFFFF00u
+/* Cada copia k do WINE.DLL tem o proprio dono, WINE_SHARED_OWNER + 1 + k: a
+ * memoria dela (o WINE32, o cache de imagens, as secoes) sai quando o ultimo
+ * EXE da copia termina. Antes tudo era de WINE_SHARED_OWNER e so saia sem
+ * nenhum EXE do Windows: com o Claude aberto, cada TROCA WINE deixava ~30 MB. */
+#define WINE_SHARED_OWNER_LAST (WINE_SHARED_OWNER + 8u)
+#define WINE_SHARED_IS(o) ((o) >= WINE_SHARED_OWNER && (o) <= WINE_SHARED_OWNER_LAST)
+/* dono da memoria compartilhada pedida pelo processo pid (o da copia dele) */
+uint32_t wine_shared_owner(uint32_t pid);
 /* Sem EXE do Windows rodando: descarrega o WINE.DLL (o estado dele fica
  * limpo para o proximo) e solta a memoria compartilhada. 1 se fez. */
 int wine_reset_if_idle(void);
+/* KILL WINE (shell/cmd_kill.c): pids dos EXEs do Windows rodando (todas as
+ * copias); quantos gravou em out. */
+int wine_pids(uint32_t* out, int max);
+/* KILL WINE, depois de encerrar os EXEs: solta o WINE.DLL e a memoria
+ * compartilhada e le o WINE.DLL do disco de novo (com SET WINE ligado).
+ * -1 se ainda ha EXE do Windows rodando (nada feito). */
+int wine_reload(char* msg, int max);
 /* Para o comando WINE/diagnostico: 1 se o DLL esta na memoria. */
 int wine_loaded(void);
 /* REBOOT: o que cada thread do Windows esta esperando, na serial. */

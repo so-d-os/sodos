@@ -29,6 +29,20 @@ struct in6_addr {
   } in6_u;
 };
 #define s6_addr in6_u.u6_addr8
+#define s6_addr16 in6_u.u6_addr16
+#define s6_addr32 in6_u.u6_addr32
+
+/* sodos/port/sodos_extra.c */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern const struct in6_addr in6addr_any;
+extern const struct in6_addr in6addr_loopback;
+#ifdef __cplusplus
+}
+#endif
+#define IN6ADDR_ANY_INIT {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}}
+#define IN6ADDR_LOOPBACK_INIT {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}}
 
 struct sockaddr_in {
   sa_family_t sin_family;
@@ -56,6 +70,15 @@ struct sockaddr_in6 {
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 #define IPPROTO_IPV6 41
+
+/* portas abaixo desta sao "reservadas" (usrsctp, sctp_pcb.c) */
+#define IPPORT_RESERVED 1024
+
+/* DSCP/ECN (libwebrtc physical_socket_server.cc); valores do Linux */
+#define IP_TOS 1
+#define IP_RECVTOS 13
+#define IPV6_RECVTCLASS 66
+#define IPV6_TCLASS 67
 
 /* opcoes de IP usadas pelo ptio.c do NSPR */
 #define IP_MULTICAST_IF 32

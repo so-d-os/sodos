@@ -35,4 +35,9 @@ typedef unsigned short u_short;
 typedef unsigned int u_int;
 typedef unsigned long u_long;
 typedef char* caddr_t;
+/* u_intN_t do glibc (nrappkit do WebRTC do Firefox) */
+typedef unsigned char u_int8_t;
+typedef unsigned short u_int16_t;
+typedef unsigned int u_int32_t;
+typedef unsigned long long u_int64_t;
 #endif

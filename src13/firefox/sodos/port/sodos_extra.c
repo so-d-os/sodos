@@ -140,6 +140,22 @@ void syslog(int pri, const char* fmt, ...) {
   (void)pri;
   (void)fmt;
 }
+/* WebRTC (nrappkit r_log.cpp): sem syslog no SODOS, como o syslog acima. */
+void vsyslog(int pri, const char* fmt, __builtin_va_list ap) {
+  (void)pri;
+  (void)fmt;
+  (void)ap;
+}
+int setlogmask(int mask) {
+  static int cur = 0xff;
+  int old = cur;
+  if (mask) cur = mask;
+  return old;
+}
+/* IPv6: in6addr_any (::) e in6addr_loopback (::1), do glibc. */
+#include <netinet/in.h>
+const struct in6_addr in6addr_any = {{{0}}};
+const struct in6_addr in6addr_loopback = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}};
 
 #define DL_SELF ((void*)1)
 #define DL_SOFTOKN ((void*)2)

@@ -484,6 +484,14 @@ int pthread_condattr_destroy(pthread_condattr_t* a) { (void)a; return 0; }
 
 /* ---------- rwlock ---------- */
 
+/* atributos: nenhum (usrsctp, netwerk/sctp/src/netinet/sctp_pcb.c) */
+int pthread_rwlockattr_init(pthread_rwlockattr_t* a) {
+  if (!a) return EINVAL;
+  a->unused = 0;
+  return 0;
+}
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t* a) { (void)a; return 0; }
+
 int pthread_rwlock_init(pthread_rwlock_t* l, const void* attr) {
   (void)attr;
   if (!l) return EINVAL;

@@ -3,6 +3,29 @@
 #include <string.h>
 #include "wine_int.h"
 
+#ifdef __i386__
+/* SET WINE32LOG=/d//W32.LOG: o WINE32 grava cada linha do log tambem nesse
+ * arquivo, na hora (a serial so vai ao disco de tempos em tempos e se perde
+ * num travamento). Lento: so para achar onde um programa para. */
+int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize);
+static char w32log_path[128];
+static unsigned w32log_off;
+static volatile int w32log_lk;
+void w32log_init(void) {
+  if (k_getenv("WINE32LOG", w32log_path, (int)sizeof(w32log_path)) <= 0) w32log_path[0] = 0;
+  if (w32log_path[0]) {
+    int n = k_fsize(w32log_path);
+    w32log_off = n > 0 ? (unsigned)n : 0;
+  }
+}
+static void w32log_line(const char* s, int n) {
+  if (!w32log_path[0]) return;
+  while (__sync_lock_test_and_set(&w32log_lk, 1)) k_thread_yield();
+  if (k_fwrite_at(w32log_path, w32log_off, s, n, ~0u) == 0) w32log_off += (unsigned)n;
+  __sync_lock_release(&w32log_lk);
+}
+#endif
+
 /* Uma linha numa chamada so (com varios processos as linhas se misturavam);
  * fora do processo de cima o pid entra no prefixo: "[wine 260] ". O TEB so
  * vale depois do k_win_teb: confere o ponteiro para si mesmo (NT_TIB.Self). */
@@ -12,8 +35,8 @@ void wlog(const char* a, const char* b) {
   uint8_t* teb = wteb();
   const char* pre = "[wine";
   while (*pre) line[n++] = *pre++;
-  if (teb && *(uint8_t**)(teb + 0x30) == teb) {
-    unsigned v = (unsigned)*(uint64_t*)(teb + TEB_PID);
+  if (teb && *(uint8_t**)(teb + TEB_SELF) == teb) {
+    unsigned v = (unsigned)*(uintptr_t*)(teb + TEB_PID);
     if (v && v != 256) {
       char t[12];
       k = 0;
@@ -25,7 +48,7 @@ void wlog(const char* a, const char* b) {
       while (k) line[n++] = t[--k];
     }
     if (wine_debug >= 2) { /* thread: " t144" (hexa, como nas esperas longas) */
-      unsigned tid = (unsigned)*(uint64_t*)(teb + TEB_TID);
+      unsigned tid = (unsigned)*(uintptr_t*)(teb + TEB_TID);
       static const char hx[] = "0123456789abcdef";
       int sh, started = 0;
       line[n++] = ' ';
@@ -45,6 +68,9 @@ void wlog(const char* a, const char* b) {
   for (k = 0; b && b[k] && n < (int)sizeof(line) - 2; k++) line[n++] = b[k];
   line[n++] = '\n';
   k_dbg(line, n);
+#ifdef __i386__
+  w32log_line(line, n);
+#endif
 }
 
 void wlogx(const char* a, uint64_t v) {
@@ -435,7 +461,7 @@ void wstack_note(const char* what, const uint64_t* sp) {
   uint64_t wd = (uint64_t)(uintptr_t)wine_driver;
   /* so ate o topo da pilha (TEB.StackBase): acima dele, com a pilha em
    * memoria virtual, nao ha pagina e a leitura derrubava o processo */
-  uint64_t top = *(uint64_t*)(wteb() + TEB_STACKBASE);
+  uint64_t top = *(uintptr_t*)(wteb() + TEB_STACKBASE);
   int lim = 2048;
   if (top > (uint64_t)(uintptr_t)sp && (top - (uint64_t)(uintptr_t)sp) / 8 < (uint64_t)lim)
     lim = (int)((top - (uint64_t)(uintptr_t)sp) / 8);
@@ -479,6 +505,19 @@ void* wine_make_stub(const char* dll, const char* name) {
   memcpy(txt, dll, a);
   txt[a] = '!';
   memcpy(txt + a + 1, name, b + 1);
+#ifdef __i386__
+  /* 68 <txt> push "dll!nome"; 6A 00 push 0 (retorno falso); B8 <fn> mov eax;
+   * FF E0 jmp eax: wine_unimplemented(stdcall) encerra, a pilha nao importa */
+  (void)v;
+  p[0] = 0x68;
+  for (i = 0; i < 4; i++) p[1 + i] = (uint8_t)((uintptr_t)txt >> (8 * i));
+  p[5] = 0x6A;
+  p[6] = 0x00;
+  p[7] = 0xB8;
+  for (i = 0; i < 4; i++) p[8 + i] = (uint8_t)((uintptr_t)wine_unimplemented >> (8 * i));
+  p[12] = 0xFF;
+  p[13] = 0xE0;
+#else
   p[0] = 0x48;
   p[1] = 0xB9;
   v = (uint64_t)(uintptr_t)txt;
@@ -489,6 +528,7 @@ void* wine_make_stub(const char* dll, const char* name) {
   for (i = 0; i < 8; i++) p[12 + i] = (uint8_t)(v >> (8 * i));
   p[20] = 0xFF;
   p[21] = 0xE0;
+#endif
   return p;
 }
 
@@ -740,18 +780,23 @@ void wtrack_each_teb(struct wproc* p, void (*fn)(uint8_t* teb, void* arg), void*
   uint8_t** tebs = (uint8_t**)wzalloc(sizeof(uint8_t*) * WTRK_MAX);
   int i, n = 0;
   if (!tebs) return;
+  /* fn com a trava: uma thread que termina (wtrack_exit) espera, e so depois
+   * solta o TEB e o TLS dela (thread_tramp, obj.c). Sem isso o fn podia gravar
+   * no vetor de TLS ja solto. */
   wtrk_lock();
   for (i = 0; i < WTRK_MAX; i++)
     if (wtrk[i].used && wtrk[i].p == p && wtrk[i].teb) tebs[n++] = wtrk[i].teb;
-  wtrk_unlock();
   for (i = 0; i < n; i++) fn(tebs[i], arg);
+  wtrk_unlock();
   k_free(tebs);
 }
 
 void wtrack_exit(struct wobj* t) {
   if (!t || !t->wslot) return;
+  wtrk_lock();
   wtrk[t->wslot - 1].used = 0;
   t->wslot = 0;
+  wtrk_unlock();
 }
 
 void wtrack_proc_exit(struct wproc* p) {
@@ -767,13 +812,35 @@ void wine_pid_gone(uint32_t kpid) {
   struct wproc* gone[8];
   int i, j, ng = 0;
   if (!kpid) return;
+#ifndef __i386__
+  {
+    void wow64_pid_gone(uint32_t kpid); /* wow64.c: o estado do WINE32 tambem */
+    wow64_pid_gone(kpid);
+  }
+#endif
   wlock_pid_gone(kpid); /* obj.c: a trava global nao fica com quem acabou */
+  {
+    void wprops_pid_gone(uint32_t kpid); /* uimisc.c: SetProp, subclasses, menus, rolagem */
+    void wdib_pid_gone(uint32_t kpid);   /* gdi.c: DIBs de 1..24 bits */
+    wprops_pid_gone(kpid);
+    wdib_pid_gone(kpid);
+  }
   if (wtrk_lk && wtrk_lk_kpid == kpid) { /* idem a do registro de threads */
     wlogx("wtrk: trava presa por um processo que acabou; solta. pid ", kpid);
     wtrk_lk_kpid = 0;
     __sync_lock_release(&wtrk_lk);
   }
   waudio_pid_gone(kpid); /* wasapi.c: misturador de som do processo */
+  {
+    void wpipe_pid_gone(uint32_t kpid); /* pipe.c: leituras pendentes com buffer na memoria dele */
+    wpipe_pid_gone(kpid);
+  }
+  {
+    void wspawn_pid_gone(uint32_t kpid); /* proc.c: registro de filho em paralelo; o pai ve o fim */
+    void wjob_pid_gone(uint32_t kpid);   /* procmisc.c: KILL_ON_JOB_CLOSE de quem nao fechou o Job */
+    wjob_pid_gone(kpid);
+    wspawn_pid_gone(kpid);
+  }
   for (i = 0; i < WTRK_MAX; i++) {
     if (!wtrk[i].used || wtrk[i].kpid != kpid) continue;
     for (j = 0; j < ng && gone[j] != wtrk[i].p; j++) {
@@ -792,7 +859,7 @@ void wine_pid_gone(uint32_t kpid) {
 static struct wtrk* wtrk_cur(void) {
   uint8_t* teb = wteb();
   struct wobj* t;
-  if (!teb || *(uint8_t**)(teb + 0x30) != teb) return 0; /* fora de thread do Windows */
+  if (!teb || *(uint8_t**)(teb + TEB_SELF) != teb) return 0; /* fora de thread do Windows */
   t = *(struct wobj**)(teb + TEB_WTHREAD);
   if (!t || !t->wslot || t->wslot > WTRK_MAX) return 0;
   return &wtrk[t->wslot - 1];
@@ -853,6 +920,11 @@ static char* dhex(char* o, char* end, uint64_t v) {
   return o;
 }
 
+/* para o wgui_dump (user.c) */
+char* wd_cat(char* o, char* end, const char* s) { return dcat(o, end, s); }
+char* wd_dec(char* o, char* end, uint64_t v) { return ddec(o, end, v); }
+char* wd_hex(char* o, char* end, uint64_t v) { return dhex(o, end, v); }
+
 /* modulo+rva de um endereco, nos modulos do processo p (vivo: a vaga esta em uso) */
 static char* dwhere(char* o, char* end, struct wproc* p, uint64_t a) {
   struct wmod* m;
@@ -871,9 +943,21 @@ static char* dwhere(char* o, char* end, struct wproc* p, uint64_t a) {
 /* Chamado pelo kernel (REBOOT, kernel/wine.c) na tarefa do mundo: so le a
  * tabela e escreve na serial. Uma linha por thread do Windows. */
 void wine_dump(void) {
+#ifndef __i386__
+  {
+    void wow64_dump(void); /* wow64.c: o WINE32 tem as suas threads */
+    wow64_dump();
+  }
+#endif
   uint64_t now = wnow_ms();
   int i, n = 0, nw = 0;
   k_dbg("[wine-dump] threads do Windows e o que esperam\n", 47);
+#ifdef __i386__
+  {
+    void pe_trace_dump(void); /* pe.c: WINE32TRACE=2 */
+    pe_trace_dump();
+  }
+#endif
   for (i = 0; i < WTRK_MAX; i++) {
     struct wtrk* w = &wtrk[i];
     const char* what;
@@ -926,6 +1010,17 @@ void wine_dump(void) {
     }
     *o++ = '\n';
     k_dbg(line, (int)(o - line));
+  }
+  {
+    /* janelas de cada processo (uma vez por processo) */
+    void wgui_dump(struct wproc* p, uint32_t pid);
+    for (i = 0; i < WTRK_MAX; i++) {
+      int j;
+      if (!wtrk[i].used || !wtrk[i].p) continue;
+      for (j = 0; j < i; j++)
+        if (wtrk[j].used && wtrk[j].p == wtrk[i].p) break;
+      if (j == i) wgui_dump(wtrk[i].p, wtrk[i].pid);
+    }
   }
   {
     /* trava global do WINE.DLL: presa com todo mundo esperando = alguem morreu

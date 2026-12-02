@@ -40,7 +40,9 @@ static WINAPI DWORD RegisterWindowMessageW(const wchar16* name) {
     if (ieq16(reg_names[i], name)) r = 0xC000u + (DWORD)i;
   if (!r && reg_n < 256) {
     size_t n = (wstrlen16(name) + 1) * 2;
-    wchar16* d = (wchar16*)k_malloc((unsigned)n);
+    /* sem dono: a tabela e de todos os processos (com k_malloc o nome sumia
+     * junto com o processo que registrou e a busca lia memoria solta) */
+    wchar16* d = (wchar16*)k_malloc_shared((unsigned)n);
     if (d) {
       memcpy(d, name, n);
       reg_names[reg_n] = d;
@@ -59,8 +61,12 @@ static WINAPI DWORD RegisterWindowMessageA(const char* name) {
 static WINAPI DWORD RegisterClipboardFormatW(const wchar16* name) { return RegisterWindowMessageW(name); }
 
 /* ---------- propriedades de janela ---------- */
+/* Uma lista para todos os processos: cada entrada guarda o pid do SODOS e sai
+ * no fim do processo (wprops_pid_gone). Antes as entradas de um processo
+ * morto ficavam ligadas com a memoria ja solta (falta no SetPropW do proximo). */
 struct prop {
   struct prop* next;
+  uint32_t kpid;
   HANDLE hwnd;
   uintptr_t atom;  /* nome curto (ATOM) */
   wchar16* name;
@@ -72,23 +78,48 @@ static int prop_match(struct prop* p, HANDLE h, const wchar16* name) {
   if ((uintptr_t)name < 0x10000) return p->atom == (uintptr_t)name;
   return p->name && ieq16(p->name, name);
 }
+static void prop_free(struct prop* p) {
+  if (p->name) k_free_shared(p->name);
+  k_free_shared(p);
+}
+static void subs_pid_gone(uint32_t kpid);
+static void menus_pid_gone(uint32_t kpid);
+/* util.c (wine_pid_gone): propriedades e subclasses das janelas do processo que acabou */
+void wprops_pid_gone(uint32_t kpid) {
+  struct prop** pp;
+  int locked = wlock_try_ms(200);
+  for (pp = &props; *pp;) {
+    struct prop* p = *pp;
+    if (p->kpid == kpid) {
+      *pp = p->next;
+      prop_free(p);
+    } else {
+      pp = &p->next;
+    }
+  }
+  subs_pid_gone(kpid);
+  menus_pid_gone(kpid);
+  if (locked) wunlock();
+}
 static WINAPI BOOL SetPropW(HANDLE h, const wchar16* name, HANDLE v) {
   struct prop* p;
   wlock();
   for (p = props; p; p = p->next)
     if (prop_match(p, h, name)) break;
   if (!p) {
-    p = (struct prop*)wzalloc(sizeof(*p));
+    p = (struct prop*)k_malloc_shared(sizeof(*p));
     if (!p) {
       wunlock();
       return 0;
     }
+    memset(p, 0, sizeof(*p));
+    p->kpid = wp()->kpid;
     p->hwnd = h;
     if ((uintptr_t)name < 0x10000) {
       p->atom = (uintptr_t)name;
     } else {
       size_t n = (wstrlen16(name) + 1) * 2;
-      p->name = (wchar16*)k_malloc((unsigned)n);
+      p->name = (wchar16*)k_malloc_shared((unsigned)n);
       if (p->name) memcpy(p->name, name, n);
     }
     p->next = props;
@@ -119,8 +150,7 @@ static WINAPI HANDLE RemovePropW(HANDLE h, const wchar16* name) {
       struct prop* p = *pp;
       *pp = p->next;
       v = p->val;
-      k_free(p->name);
-      k_free(p);
+      prop_free(p);
       break;
     }
   wunlock();
@@ -132,6 +162,7 @@ typedef intptr_t(WINAPI* subproc_fn)(HANDLE, DWORD, uintptr_t, intptr_t, uintptr
 #define MAX_SUB 8
 struct subcls {
   struct subcls* next;
+  uint32_t kpid;  /* sai da lista no fim do processo (wprops_pid_gone) */
   HANDLE hwnd;
   wndproc_fn orig;
   int n;
@@ -140,6 +171,18 @@ struct subcls {
   uintptr_t id[MAX_SUB], ref[MAX_SUB];
 };
 static struct subcls* subs;
+static void subs_pid_gone(uint32_t kpid) {
+  struct subcls** sp;
+    for (sp = &subs; *sp;) {
+      struct subcls* x = *sp;
+      if (x->kpid == kpid) {
+        *sp = x->next;
+        k_free_shared(x);
+      } else {
+        sp = &x->next;
+      }
+    }
+}
 static struct subcls* sub_find(HANDLE h) {
   struct subcls* s;
   for (s = subs; s; s = s->next)
@@ -172,8 +215,10 @@ static WINAPI BOOL SetWindowSubclass(HANDLE h, subproc_fn fn, uintptr_t id, uint
   if (!w || !fn) return 0;
   s = sub_find(h);
   if (!s) {
-    s = (struct subcls*)wzalloc(sizeof(*s));
+    s = (struct subcls*)k_malloc_shared(sizeof(*s));
     if (!s) return 0;
+    memset(s, 0, sizeof(*s));
+    s->kpid = wp()->kpid;
     s->hwnd = h;
     s->orig = w->proc;
     s->depth = -1;
@@ -604,9 +649,28 @@ static WINAPI HANDLE LoadMenuIndirectW(const void* tmpl) {
 /* menu de cada janela de topo */
 struct winmenu {
   struct winmenu* next;
+  uint32_t kpid; /* sai no fim do processo (wprops_pid_gone) */
   HANDLE hwnd, menu;
 };
 static struct winmenu* wmenus;
+struct wscroll;
+static struct wscroll* scrolls;
+static void menus_pid_gone(uint32_t kpid) {
+  struct winmenu** pp;
+  for (pp = &wmenus; *pp;) {
+    struct winmenu* x = *pp;
+    if (x->kpid == kpid) {
+      *pp = x->next;
+      k_free_shared(x);
+    } else {
+      pp = &x->next;
+    }
+  }
+  {
+    void scrolls_pid_gone(uint32_t kpid);
+    scrolls_pid_gone(kpid);
+  }
+}
 static WINAPI HANDLE GetMenu(HANDLE h) {
   struct winmenu* x;
   for (x = wmenus; x; x = x->next)
@@ -620,8 +684,10 @@ static WINAPI BOOL SetMenu(HANDLE h, HANDLE menu) {
   for (x = wmenus; x; x = x->next)
     if (x->hwnd == h) break;
   if (!x) {
-    x = (struct winmenu*)wzalloc(sizeof(*x));
+    x = (struct winmenu*)k_malloc_shared(sizeof(*x));
     if (x) {
+      memset(x, 0, sizeof(*x));
+      x->kpid = wp()->kpid;
       x->hwnd = h;
       x->next = wmenus;
       wmenus = x;
@@ -633,10 +699,15 @@ static WINAPI BOOL SetMenu(HANDLE h, HANDLE menu) {
 }
 static WINAPI BOOL DrawMenuBar(HANDLE h) { return win_of(h) != 0; }
 static WINAPI HANDLE GetSystemMenu(HANDLE h, BOOL revert) {
+  /* um por processo: a memoria do menu e de quem o criou */
   static struct wmenu* sys;
+  static uint32_t sys_kpid;
   (void)h;
   (void)revert;
-  if (!sys) sys = menu_new();
+  if (!sys || sys_kpid != wp()->kpid) {
+    sys = menu_new();
+    sys_kpid = wp()->kpid;
+  }
   return (HANDLE)sys;
 }
 static WINAPI BOOL TrackPopupMenu(HANDLE m, DWORD fl, int x, int y, int r, HANDLE h, const void* rc) {
@@ -899,17 +970,31 @@ struct scrollinfo {
 };
 struct wscroll {
   struct wscroll* next;
+  uint32_t kpid; /* sai no fim do processo (wprops_pid_gone) */
   HANDLE hwnd;
   int bar;
   struct scrollinfo si;
 };
-static struct wscroll* scrolls;
+void scrolls_pid_gone(uint32_t kpid) {
+  struct wscroll** pp;
+  for (pp = &scrolls; *pp;) {
+    struct wscroll* x = *pp;
+    if (x->kpid == kpid) {
+      *pp = x->next;
+      k_free_shared(x);
+    } else {
+      pp = &x->next;
+    }
+  }
+}
 static struct scrollinfo* scroll_of(HANDLE h, int bar) {
   struct wscroll* s;
   for (s = scrolls; s; s = s->next)
     if (s->hwnd == h && s->bar == bar) return &s->si;
-  s = (struct wscroll*)wzalloc(sizeof(*s));
+  s = (struct wscroll*)k_malloc_shared(sizeof(*s));
   if (!s) return 0;
+  memset(s, 0, sizeof(*s));
+  s->kpid = wp()->kpid;
   s->hwnd = h;
   s->bar = bar;
   s->si.max = 100;
@@ -1085,10 +1170,26 @@ static WINAPI HANDLE CreateIcon(HANDLE inst, int w, int h, uint8_t pl, uint8_t b
   (void)inst; (void)w; (void)h; (void)pl; (void)bpp; (void)a; (void)x;
   return (HANDLE)(uintptr_t)0x10024;
 }
+/* Icones ainda sao handles fixos (0x10020/0x10024): o GetIconInfo responde
+ * um 32x32 com bitmaps de verdade, que quem chama solta com DeleteObject (o
+ * TIcon do Delphi le o tamanho do hbmColor; com FALSE a VCL lanca excecao). */
 static WINAPI BOOL GetIconInfo(HANDLE ic, void* info) {
-  (void)ic;
-  if (info) memset(info, 0, 32);
-  return 0;
+  typedef HANDLE(WINAPI * cb_fn)(int, int, unsigned, unsigned, const void*);
+  struct {
+    BOOL icon;
+    DWORD xhot, yhot;
+    HANDLE mask, color;
+  }* ii = info;
+  cb_fn cb = (cb_fn)builtin_lookup("CreateBitmap");
+  if (!ii || !ic) return 0;
+  memset(ii, 0, sizeof(*ii));
+  ii->icon = (uintptr_t)ic != 0x10020; /* 0x10020 = cursor (LoadCursor) */
+  ii->xhot = ii->yhot = ii->icon ? 16 : 0;
+  if (cb) {
+    ii->mask = cb(32, 32, 1, 1, 0);
+    ii->color = cb(32, 32, 1, 32, 0);
+  }
+  return 1;
 }
 static WINAPI long LoadIconMetric(HANDLE inst, const wchar16* name, int metric, HANDLE* out) {
   typedef HANDLE(WINAPI * li)(HANDLE, const wchar16*);
@@ -1206,6 +1307,139 @@ static WINAPI HANDLE ImageList_Duplicate(HANDLE h) {
   if (d) d->n = l->n;
   return (HANDLE)d;
 }
+/* ImageList_Read(IStream*): o formato do comctl32 (o TImageList da VCL
+ * guarda assim no .dfm). ILHEAD de 28 bytes ("IL", versao, quantas, max,
+ * grow, cx, cy, cor de fundo, flags, 4 overlays) e um BMP inteiro das
+ * imagens; com ILC_MASK, outro da mascara. Os pixels ainda nao sao usados
+ * (o ImageList daqui so conta): le tudo para deixar o stream no lugar. */
+typedef long(WINAPI* istream_read_fn)(void* self, void* pv, DWORD cb, DWORD* got);
+static int is_read(void* stm, void* buf, DWORD n) {
+  istream_read_fn rd = (istream_read_fn)(*(void***)stm)[3];
+  DWORD got = 0;
+  return rd(stm, buf, n, &got) >= 0 && got == n;
+}
+/* um BMP do stream: o bfSize que o comctl32 grava so cobre os cabecalhos;
+ * o tamanho dos pixels sai do BITMAPINFOHEADER */
+static int is_skip(void* stm, DWORD left) {
+  uint8_t tmp[4096];
+  while (left) {
+    DWORD k = left > sizeof(tmp) ? (DWORD)sizeof(tmp) : left;
+    if (!is_read(stm, tmp, k)) return 0;
+    left -= k;
+  }
+  return 1;
+}
+static int is_skip_bmp(void* stm) {
+  uint8_t fh[14], ih[124];
+  uint32_t hs, comp, used, colors, stride, img;
+  int32_t w, h;
+  uint16_t bpp;
+  if (!is_read(stm, fh, 14) || fh[0] != 'B' || fh[1] != 'M') {
+    wlogx("ImageList_Read: BMP comeca com ", *(const uint64_t*)fh);
+    return 0;
+  }
+  if (!is_read(stm, ih, 4)) return 0;
+  hs = *(const uint32_t*)ih;
+  if (hs < 40 || hs > sizeof(ih) || !is_read(stm, ih + 4, hs - 4)) return 0;
+  w = *(const int32_t*)(ih + 4);
+  h = *(const int32_t*)(ih + 8);
+  bpp = *(const uint16_t*)(ih + 14);
+  comp = *(const uint32_t*)(ih + 16);
+  img = *(const uint32_t*)(ih + 20);
+  used = *(const uint32_t*)(ih + 32);
+  if (h < 0) h = -h;
+  colors = used ? used : bpp <= 8 ? 1u << bpp : 0;
+  stride = (((uint32_t)w * bpp + 31) / 32) * 4;
+  if (comp == 0 || comp == 3) img = stride * (uint32_t)h;
+  return is_skip(stm, colors * 4 + (comp == 3 && hs == 40 ? 12 : 0) + img);
+}
+static WINAPI HANDLE ImageList_Read(void* stm) {
+  uint8_t hd[28];
+  struct imagelist* l;
+  uint16_t flags;
+  if (!stm || !is_read(stm, hd, 28) || hd[0] != 'I' || hd[1] != 'L') {
+    wlog("ImageList_Read: stream sem cabecalho IL", "");
+    return 0;
+  }
+  flags = *(const uint16_t*)(hd + 18);
+  wlogx("ImageList_Read: versao ", *(const uint16_t*)(hd + 2));
+  wlogx("  imagens ", *(const uint16_t*)(hd + 4));
+  wlogx("  flags ", flags);
+  wlogx("  cabecalho ", *(const uint64_t*)hd);
+  wlogx("  cabecalho+8 ", *(const uint64_t*)(hd + 8));
+  wlogx("  cabecalho+16 ", *(const uint64_t*)(hd + 16));
+  wlogx("  cabecalho+24 ", *(const uint32_t*)(hd + 24));
+  if (!is_skip_bmp(stm) || ((flags & 1) && !is_skip_bmp(stm))) {
+    wlog("ImageList_Read: BMP do stream invalido", "");
+    return 0;
+  }
+  l = (struct imagelist*)ImageList_Create(*(const uint16_t*)(hd + 10), *(const uint16_t*)(hd + 12), flags, 0, 0);
+  if (l) l->n = *(const uint16_t*)(hd + 4);
+  return (HANDLE)l;
+}
+static WINAPI long ImageList_ReadEx(DWORD fl, void* stm, const void* iid, void** out) {
+  (void)fl; (void)iid;
+  if (out) *out = ImageList_Read(stm);
+  return out && *out ? 0 : (long)0x80004005;
+}
+typedef long(WINAPI* istream_write_fn)(void* self, const void* pv, DWORD cb, DWORD* put);
+/* ImageList_Write: cabecalho e um BMP 1x1 por imagem nao guardada (o
+ * ImageList daqui nao tem pixels) */
+static WINAPI BOOL ImageList_Write(HANDLE h, void* stm) {
+  struct imagelist* l = il_of(h);
+  istream_write_fn wr;
+  uint8_t hd[28], bmp[14 + 40 + 4];
+  DWORD put = 0;
+  if (!l || !stm) return 0;
+  wr = (istream_write_fn)(*(void***)stm)[4];
+  memset(hd, 0, sizeof(hd));
+  hd[0] = 'I';
+  hd[1] = 'L';
+  *(uint16_t*)(hd + 2) = 0x101;
+  *(uint16_t*)(hd + 12) = 0; /* sem imagens guardadas */
+  *(uint16_t*)(hd + 10) = (uint16_t)l->cx;
+  *(uint16_t*)(hd + 12) = (uint16_t)l->cy;
+  *(uint32_t*)(hd + 14) = 0xFFFFFFFFu;
+  memset(bmp, 0, sizeof(bmp));
+  bmp[0] = 'B';
+  bmp[1] = 'M';
+  *(uint32_t*)(bmp + 2) = sizeof(bmp);
+  *(uint32_t*)(bmp + 10) = 54;
+  *(uint32_t*)(bmp + 14) = 40;
+  *(int32_t*)(bmp + 18) = 1;
+  *(int32_t*)(bmp + 22) = 1;
+  *(uint16_t*)(bmp + 26) = 1;
+  *(uint16_t*)(bmp + 28) = 32;
+  return wr(stm, hd, 28, &put) >= 0 && wr(stm, bmp, sizeof(bmp), &put) >= 0;
+}
+static WINAPI BOOL ImageList_GetImageInfo(HANDLE h, int i, int32_t* info) {
+  struct imagelist* l = il_of(h);
+  if (!l || !info || i < 0 || i >= l->n) return 0;
+  memset(info, 0, 2 * sizeof(HANDLE) + 2 * 4 + 16); /* IMAGEINFO */
+  ((int32_t*)((uint8_t*)info + 2 * sizeof(HANDLE) + 8))[0] = i * l->cx; /* rcImage */
+  ((int32_t*)((uint8_t*)info + 2 * sizeof(HANDLE) + 8))[2] = (i + 1) * l->cx;
+  ((int32_t*)((uint8_t*)info + 2 * sizeof(HANDLE) + 8))[3] = l->cy;
+  return 1;
+}
+static WINAPI HANDLE ImageList_Copy_ok(HANDLE d, int id, HANDLE s, int is, DWORD fl) {
+  (void)id; (void)s; (void)is; (void)fl;
+  return d;
+}
+static WINAPI BOOL ImageList_Replace(HANDLE h, int i, HANDLE bmp, HANDLE mask) {
+  struct imagelist* l = il_of(h);
+  (void)bmp; (void)mask;
+  return l && i >= 0 && i < l->n;
+}
+static WINAPI BOOL ImageList_SetOverlayImage(HANDLE h, int i, int ov) {
+  (void)i; (void)ov;
+  return il_of(h) != 0;
+}
+static WINAPI DWORD ImageList_GetBkColor(HANDLE h) {
+  (void)h;
+  return 0xFFFFFFFFu; /* CLR_NONE */
+}
+static WINAPI BOOL il_true(void) { return 1; }
+
 static WINAPI intptr_t PropertySheetW(const void* h) {
   (void)h;
   wsay("PropertySheet ainda nao suportado", "");
@@ -1263,6 +1497,38 @@ static WINAPI long DrawThemeBackground(HANDLE t, HANDLE dc, int part, int st, co
   (void)t; (void)dc; (void)part; (void)st; (void)r; (void)clip;
   return E_FAIL_;
 }
+/* Buffered paint (Vista+): o WM_PAINT do Delphi XE+ com DoubleBuffered pinta
+ * so dentro de um BeginBufferedPaint e nao tem outro caminho; com o stub (0)
+ * TEdit, TPageControl e cia. ficavam vazios. Aqui o "buffer" e o proprio DC
+ * de destino: o desenho vai direto para a janela e o End nao copia nada. */
+static WINAPI long BufferedPaintInit(void) { return 0; }
+static WINAPI long BufferedPaintUnInit(void) { return 0; }
+static WINAPI HANDLE BeginBufferedPaint(HANDLE dc, const void* rc, DWORD fmt, const void* params, HANDLE* out) {
+  (void)rc; (void)fmt; (void)params;
+  if (!dc || !out) return 0;
+  *out = dc;
+  return dc;
+}
+static WINAPI long EndBufferedPaint(HANDLE h, BOOL upd) {
+  (void)h; (void)upd;
+  return 0;
+}
+static WINAPI long BufferedPaintSetAlpha(HANDLE h, const void* rc, uint8_t a) {
+  (void)h; (void)rc; (void)a;
+  return 0;
+}
+static WINAPI long BufferedPaintClear(HANDLE h, const void* rc) {
+  (void)h; (void)rc;
+  return 0;
+}
+static WINAPI long GetBufferedPaintBits(HANDLE h, void** bits, int* row) {
+  (void)h;
+  if (bits) *bits = 0;
+  if (row) *row = 0;
+  return E_FAIL_;
+}
+static WINAPI HANDLE GetBufferedPaintDC(HANDLE h) { return h; }
+static WINAPI HANDLE GetBufferedPaintTargetDC(HANDLE h) { return h; }
 static WINAPI long EnableThemeDialogTexture(HANDLE h, DWORD fl) {
   (void)h;
   (void)fl;
@@ -1457,7 +1723,7 @@ static WINAPI DWORD GetActiveProcessorCount(uint16_t group) {
   (void)group;
   if (!f) return 1;
   f(si);
-  return *(DWORD*)(si + 32); /* dwNumberOfProcessors */
+  return *(DWORD*)(si + (sizeof(void*) == 8 ? 32 : 20)); /* dwNumberOfProcessors */
 }
 static WINAPI DWORD GetMaximumProcessorGroupCount(void) { return 1; }
 static WINAPI long AppPolicyGetProcessTerminationMethod(HANDLE tok, int* m) {
@@ -1688,10 +1954,14 @@ const struct wine_sym uimisc_syms[] = {
     S(LoadIconMetric), S(LoadIconWithScaleDown), S(ImageList_Create), S(ImageList_Destroy),
     S(ImageList_ReplaceIcon), S(ImageList_Add), S(ImageList_AddMasked), S(ImageList_Remove),
     S(ImageList_GetImageCount), S(ImageList_SetImageCount), S(ImageList_GetIconSize), S(ImageList_SetIconSize),
-    S(ImageList_Draw), S(ImageList_DrawEx), S(ImageList_SetBkColor), S(ImageList_GetIcon), S(ImageList_Duplicate),
+    S(ImageList_Draw), S(ImageList_DrawEx), S(ImageList_Read), S(ImageList_ReadEx), S(ImageList_Write),
+    S(ImageList_GetImageInfo), {"ImageList_Copy", (void*)ImageList_Copy_ok}, S(ImageList_Replace),
+    S(ImageList_SetOverlayImage), S(ImageList_GetBkColor), S(ImageList_SetBkColor), S(ImageList_GetIcon), S(ImageList_Duplicate),
     S(PropertySheetW), S(CreateStatusWindowW), S(GetOpenFileNameW), S(GetSaveFileNameW), S(ChooseFontW),
     S(ChooseColorW), S(CommDlgExtendedError), S(OpenThemeData), S(CloseThemeData), S(IsThemeActive),
     S(IsAppThemed), S(SetWindowTheme), S(GetThemePartSize), S(DrawThemeBackground), S(EnableThemeDialogTexture),
+    S(BufferedPaintInit), S(BufferedPaintUnInit), S(BeginBufferedPaint), S(EndBufferedPaint), S(BufferedPaintSetAlpha),
+    S(BufferedPaintClear), S(GetBufferedPaintBits), S(GetBufferedPaintDC), S(GetBufferedPaintTargetDC),
     S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetDesktopFolder), S(SHGetFolderLocation),
     S(SHGetStockIconInfo), S(SHRestricted), S(AssocQueryStringW), S(StrCmpLogicalW), S(QISearch), S(GetMapMode),
     S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GetPixel), S(GradientFill),

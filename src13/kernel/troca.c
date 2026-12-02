@@ -445,6 +445,14 @@ int troca_dll(const char* nome, char* msg, int max) {
     t.p[t.n] = 0;
     return 0;
   }
+  if (seq(b, "NTFS.DLL") || seq(b, "NTFS")) {
+    int n = fsdrv_retire("NTFS.DLL");
+    ts(&t, n ? "NTFS.DLL aposentado: a proxima montagem NTFS le o DLL de novo.\n"
+                "Os volumes ja montados continuam com o driver antigo ate serem remontados.\n"
+             : "nenhum NTFS.DLL carregado: a proxima montagem ja le o arquivo novo.\n");
+    t.p[t.n] = 0;
+    return 0;
+  }
   if (seq(b, "LINKEXT.DLL") || seq(b, "LINKEXT")) {
     int r = linkext_reload();
     ts(&t, r == 0 ? "LINKEXT.DLL recarregado.\n"

@@ -94,13 +94,17 @@ static int po_range(uint64_t a, uint64_t n) {
   return 1;
 }
 static const volatile uint8_t* po_rsdp(void) {
-  uintptr_t ebda = ((uintptr_t)(*(const volatile uint16_t*)0x40E)) << 4, p;
-  if (po_eq((const volatile uint8_t*)0x5F00, "RSD PTR ", 8)) return (const volatile uint8_t*)0x5F00;
-  if (ebda >= 0x80000 && ebda < 0xA0000)
+  /* A pagina 0 pode estar desmapeada (guarda contra ponteiro nulo): ler a
+   * BDA sem olhar derrubou o desligamento (CRASH.LOG de 01/12/2026, #PF em
+   * CR2=0x40E). Sem ela, fica a busca em 0xE0000. */
+  uintptr_t ebda = po_mapped(0x40E) ? ((uintptr_t)(*(const volatile uint16_t*)0x40E)) << 4 : 0, p;
+  if (po_mapped(0x5F00) && po_eq((const volatile uint8_t*)0x5F00, "RSD PTR ", 8)) return (const volatile uint8_t*)0x5F00;
+  if (ebda >= 0x80000 && ebda < 0xA0000 && po_range(ebda, 1024))
     for (p = ebda; p + 20 <= ebda + 1024; p += 16)
       if (po_eq((const volatile uint8_t*)p, "RSD PTR ", 8)) return (const volatile uint8_t*)p;
-  for (p = 0xE0000; p + 20 <= 0x100000; p += 16)
-    if (po_eq((const volatile uint8_t*)p, "RSD PTR ", 8)) return (const volatile uint8_t*)p;
+  if (po_range(0xE0000, 0x20000))
+    for (p = 0xE0000; p + 20 <= 0x100000; p += 16)
+      if (po_eq((const volatile uint8_t*)p, "RSD PTR ", 8)) return (const volatile uint8_t*)p;
   return 0;
 }
 static const volatile uint8_t* po_fadt(void) {

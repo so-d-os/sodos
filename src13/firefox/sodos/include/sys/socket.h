@@ -39,6 +39,9 @@ struct linger {
 #define PF_UNIX AF_UNIX
 #define PF_INET AF_INET
 #define PF_INET6 AF_INET6
+/* netlink (nICEr, addrs-netlink.cpp): no SODOS o socket() falha */
+#define AF_NETLINK 16
+#define PF_NETLINK AF_NETLINK
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
@@ -59,6 +62,10 @@ struct linger {
 #define SO_LINGER 13
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
+/* hora de chegada do pacote (libwebrtc physical_socket_server.cc); valores
+ * do Linux. No SODOS o setsockopt falha e o WebRTC segue sem ela. */
+#define SO_TIMESTAMP 29
+#define SCM_TIMESTAMP SO_TIMESTAMP
 
 #define TCP_NODELAY 1
 
@@ -70,6 +77,7 @@ struct linger {
 #define MSG_PEEK 0x2
 #define MSG_DONTROUTE 0x4
 #define MSG_DONTWAIT 0x40
+#define MSG_EOR 0x80 /* fim de registro (usrsctp, DataChannel do WebRTC) */
 #define MSG_NOSIGNAL 0x4000
 
 int socket(int domain, int type, int protocol);

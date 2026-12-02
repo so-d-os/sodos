@@ -232,10 +232,21 @@ static int load_now(void) {
   return dt ? (int)((uint64_t)db * 100u / dt) : 0;
 }
 
+/* Arena baixa (umalloc, abaixo de 4 GB) e heap do kernel (kmalloc, 2 MB):
+ * em 01/12/2026 a arena baixa ficou com ~140 MB livres e fragmentada, e o
+ * [temp] so mostrava a soma com a RAM alta (51 GB livres). */
+static uint32_t lo_free_mb, lo_total_mb, lo_big_mb, kh_free_kb, kh_big_kb;
+
 static void mem_now(void) {
-  uint32_t ut = 0, uf = 0;
+  uint32_t ut = 0, uf = 0, ub = 0, kf = 0, kb = 0;
   uint64_t ht = 0, hf = 0;
-  um_stats(&ut, 0, &uf, 0);
+  um_stats(&ut, 0, &uf, &ub);
+  mm_stats(0, 0, &kf, &kb);
+  lo_total_mb = ut >> 20;
+  lo_free_mb = uf >> 20;
+  lo_big_mb = ub >> 20;
+  kh_free_kb = kf >> 10;
+  kh_big_kb = kb >> 10;
   hm_stats(&ht, 0, &hf, 0);
   hw.mem_total_mb = (uint32_t)((ut + ht) >> 20);
   hw.mem_free_mb = (uint32_t)((uf + hf) >> 20);
@@ -581,7 +592,17 @@ static void th_line(char* line, int t) {
   s_gb(line, hw.mem_free_mb);
   s_cat(line, "/");
   s_gb(line, hw.mem_total_mb);
-  s_cat(line, " GB cpus ");
+  s_cat(line, " GB baixa ");
+  s_num(line, (int)lo_free_mb, 1);
+  s_cat(line, "/");
+  s_num(line, (int)lo_total_mb, 1);
+  s_cat(line, " MB maior ");
+  s_num(line, (int)lo_big_mb, 1);
+  s_cat(line, " kheap ");
+  s_num(line, (int)kh_free_kb, 1);
+  s_cat(line, " KB maior ");
+  s_num(line, (int)kh_big_kb, 1);
+  s_cat(line, " cpus ");
   s_num(line, kt_cpu_cap(), 1);
   s_cat(line, "/");
   s_num(line, kt_online_count(), 1);

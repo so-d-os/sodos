@@ -64,6 +64,28 @@ static void build_params(struct wproc* p, const char* image) {
   *(uint32_t*)(pp + 0) = 0x400;
   *(uint32_t*)(pp + 4) = 0x400;
   *(uint32_t*)(pp + 8) = 1; /* normalizado */
+#ifdef __i386__
+  /* RTL_USER_PROCESS_PARAMETERS de 32 bits: StdInput/Output/Error 0x18..0x20,
+   * ImagePathName 0x38, CommandLine 0x40 (UNICODE_STRING: len, max, ptr) */
+  *(uint32_t*)(pp + 0x18) = 0x10;
+  *(uint32_t*)(pp + 0x1C) = 0x14;
+  *(uint32_t*)(pp + 0x20) = 0x18;
+  *(uint16_t*)(pp + 0x38) = (uint16_t)(wstrlen16(img) * 2);
+  *(uint16_t*)(pp + 0x3A) = (uint16_t)(wstrlen16(img) * 2 + 2);
+  *(uint32_t*)(pp + 0x3C) = (uint32_t)(uintptr_t)img;
+  *(uint16_t*)(pp + 0x40) = (uint16_t)(wstrlen16(p->wcmdline) * 2);
+  *(uint16_t*)(pp + 0x42) = (uint16_t)(wstrlen16(p->wcmdline) * 2 + 2);
+  *(uint32_t*)(pp + 0x44) = (uint32_t)(uintptr_t)p->wcmdline;
+  *(uint32_t*)(p->peb + PEB_PARAMS) = (uint32_t)(uintptr_t)pp;
+  /* PEB32: LoaderLock 0xA0, OSMajor 0xA4, Minor 0xA8, Build 0xAC, Platform
+   * 0xB0, NumberOfProcessors 0x64 */
+  *(uint32_t*)(p->peb + 0xA0) = (uint32_t)(uintptr_t)wzalloc(24);
+  *(uint32_t*)(p->peb + 0xA4) = 10;
+  *(uint32_t*)(p->peb + 0xA8) = 0;
+  *(uint16_t*)(p->peb + 0xAC) = 19045;
+  *(uint32_t*)(p->peb + 0xB0) = 2;
+  *(uint32_t*)(p->peb + 0x64) = (uint32_t)wcpu_count();
+#else
   *(uint64_t*)(pp + 0x20) = 0x10;
   *(uint64_t*)(pp + 0x28) = 0x14;
   *(uint64_t*)(pp + 0x30) = 0x18;
@@ -83,6 +105,7 @@ static void build_params(struct wproc* p, const char* image) {
   *(uint16_t*)(p->peb + 0x120) = 19045;
   *(uint32_t*)(p->peb + 0x124) = 2; /* VER_PLATFORM_WIN32_NT */
   *(uint32_t*)(p->peb + 0xB8) = (uint32_t)wcpu_count(); /* NumberOfProcessors */
+#endif
 }
 
 /* Thread principal do Windows: callbacks de TLS do EXE e o ponto de entrada. */
@@ -90,7 +113,13 @@ static WINAPI DWORD main_thread(void* arg) {
   struct wproc* p = wp();
   typedef int (WINAPI * entry_fn)(void*);
   (void)arg;
+#ifdef __i386__
+  /* sem confiar na convencao do ponto de entrada (cdecl sem argumentos no
+   * MinGW, o PEB na pilha no Windows): o esp volta pelo ebp */
+  wexit(wow_call_handler((void*)(uintptr_t)p->exe->entry, p->peb, 0, 0, 0));
+#else
   wexit(((entry_fn)(uintptr_t)p->exe->entry)(p->peb));
+#endif
 }
 
 static int start(int argc, char** argv) {
@@ -102,29 +131,42 @@ static int start(int argc, char** argv) {
   struct wmod* exe;
 
   if (argc < 1 || !argv || !argv[0]) return 1;
+#ifndef __i386__
+  {
+    /* EXE de 32 bits: o processo inteiro roda no WINE32 (wow64.c) */
+    int wow64_start(int argc, char** argv);
+    int rc = wow64_start(argc, argv);
+    if (rc != -1000) return rc;
+  }
+#endif
   p = (struct wproc*)wzalloc(sizeof(*p));
-  teb = (uint8_t*)k_malloc_aligned(TEB_SIZE, 64);
+  teb = wteb_alloc();
   tlsarr = (void**)wzalloc(sizeof(void*) * TLS_SLOTS);
   if (!p || !teb || !tlsarr) {
     k_puts("wine: sem memoria\n");
     return 1;
   }
   /* TEB de carga: desta tarefa (loader), nao da thread principal do EXE. */
-  memset(teb, 0, TEB_SIZE);
-  *(uint64_t*)(teb + TEB_SELF) = (uint64_t)(uintptr_t)teb;
   p->pid = wnew_pid();
   /* na tarefa do loader o k_getpid e o do processo; o registro de esperas
    * (util.c) usa este para todas as threads, criadas de onde forem */
   p->kpid = k_getpid();
-  *(uint64_t*)(teb + TEB_PID) = p->pid;
-  *(uint64_t*)(teb + TEB_TID) = 0x104;
-  *(uint64_t*)(teb + TEB_TLSPTR) = (uint64_t)(uintptr_t)tlsarr;
-  *(uint64_t*)(teb + TEB_PEB) = (uint64_t)(uintptr_t)p;
-  *(uint64_t*)(p->peb + PEB_HEAP) = 1;   /* GetProcessHeap() */
+  *(uintptr_t*)(teb + TEB_PID) = p->pid;
+  *(uintptr_t*)(teb + TEB_TID) = 0x104;
+  *(uintptr_t*)(teb + TEB_TLSPTR) = (uint64_t)(uintptr_t)tlsarr;
+  *(uintptr_t*)(teb + TEB_PEB) = (uint64_t)(uintptr_t)p;
+  *(uintptr_t*)(p->peb + PEB_HEAP) = 1;   /* GetProcessHeap() */
   p->teb = teb;
   p->next_tid = 0x108;
-  k_win_teb(teb);   /* daqui em diante gs:0x30/0x60 sao deste processo */
+  k_win_teb(teb - TEB32_OFS);   /* daqui em diante gs:0x30/0x60 (fs:0x18/0x30) sao deste processo */
   wine_debug = k_getenv("WINEDEBUG", dbg, (int)sizeof(dbg)) > 0 && dbg[0] != '0';
+#ifdef __i386__
+  {
+    void w32log_init(void); /* util.c: SET WINE32LOG=arquivo */
+    w32log_init();
+    if (k_getenv("WINE32LOG", dbg, (int)sizeof(dbg)) > 0 && !wine_debug) wine_debug = 1;
+  }
+#endif
   if (wine_debug && dbg[0] >= '2' && dbg[0] <= '9') wine_debug = dbg[0] - '0';
 
   /* filho iniciado em paralelo pelo CreateProcess (argv[1] = --wine-spawn=N):
@@ -259,6 +301,19 @@ static int start(int argc, char** argv) {
     wpick_world_service();  /* Escolher pasta: o Explorer (picker.c) */
     if (!is_child) wprof_save(0); /* login etc. para o proximo boot, a cada minuto */
     k_futex_wait(&p->exit_req, 0, 20);
+  }
+  /* fim pedido de fora (TerminateProcess do pai, fim de um Job: proc.c
+   * wproc_terminate): ninguem passou pelo wexit; faz aqui o que ele faz,
+   * sem o detach das DLLs */
+  if (!__sync_lock_test_and_set(&p->exiting, 1)) {
+    void wmap_proc_exit(void);  /* map.c */
+    void wpipe_proc_exit(void); /* pipe.c */
+    wlogx("fim pedido por outro processo, codigo ", (uint32_t)p->exit_code);
+    wspawn_exit(p->exit_code);
+    wgui_proc_exit();
+    wmap_proc_exit();
+    wpipe_proc_exit();
+    wimg_cache_proc(-1);
   }
   if (!is_child) wprof_save(1);
   wtrack_proc_exit(p); /* registro de esperas: as threads deste processo saem */

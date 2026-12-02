@@ -47,7 +47,7 @@ static void put_dono(uint32_t owner) {
     puts_k("kernel");
     return;
   }
-  if (owner == WINE_SHARED_OWNER) {
+  if (WINE_SHARED_IS(owner)) {
     puts_k("WINE (memoria compartilhada)");
     return;
   }
@@ -289,7 +289,100 @@ static int speed_test(void) {
   return 0;
 }
 
+/* "free donos PID": o que o dono PID (0 = kernel) ocupa na arena baixa,
+ * agrupado por tamanho de bloco, com o comeco de um bloco de cada tamanho.
+ * Um percurso so da cadeia (a "free blocos" escreve cada bloco na serial e
+ * para o WIN). Para achar quem enche a arena baixa (02/12/2026: ~1 GB dos
+ * processos do Claude). */
+#define DN_SZ 48
+static struct {
+  uint32_t size, n;
+  uint64_t bytes, last;
+} dn_t[DN_SZ];
+static uint32_t dn_pid, dn_n, dn_outros, dn_al64;
+static uint64_t dn_bytes, dn_outros_b;
+
+static void dn_walk(void* arg, int area, uint64_t addr, uint64_t size, int used, uint32_t owner) {
+  uint32_t i;
+  (void)arg;
+  if (area != 1 || !used || owner != dn_pid) return;
+  dn_n++;
+  dn_bytes += size;
+  if (((addr + 16u) & 0xFFFFu) == 0) dn_al64++;
+  for (i = 0; i < DN_SZ && dn_t[i].n; i++)
+    if (dn_t[i].size == (uint32_t)size) break;
+  if (i == DN_SZ) {
+    dn_outros++;
+    dn_outros_b += size;
+    return;
+  }
+  dn_t[i].size = (uint32_t)size;
+  dn_t[i].n++;
+  dn_t[i].bytes += size;
+  dn_t[i].last = addr;
+}
+
+static int donos(uint32_t pid) {
+  uint32_t i, j, k;
+  for (i = 0; i < DN_SZ; i++) dn_t[i].size = dn_t[i].n = 0, dn_t[i].bytes = dn_t[i].last = 0;
+  dn_pid = pid;
+  dn_n = dn_outros = dn_al64 = 0;
+  dn_bytes = dn_outros_b = 0;
+  mm_walk(dn_walk, 0);
+  puts_k("Dono ");
+  put_u32(pid);
+  puts_k(pid ? " " : " (kernel)");
+  if (pid) put_dono(pid);
+  puts_k(": ");
+  put_u32(dn_n);
+  puts_k(" blocos, ");
+  put_u32((uint32_t)(dn_bytes >> 10));
+  puts_k(" KB na arena baixa; ");
+  put_u32(dn_al64);
+  puts_k(" alinhados em 64 KB\n");
+  /* do que ocupa mais para o que ocupa menos (12 tamanhos) */
+  for (k = 0; k < 12; k++) {
+    uint32_t best = DN_SZ;
+    for (i = 0; i < DN_SZ; i++)
+      if (dn_t[i].n && (best == DN_SZ || dn_t[i].bytes > dn_t[best].bytes)) best = i;
+    if (best == DN_SZ) break;
+    put_u32(dn_t[best].n);
+    puts_k(" x ");
+    put_u32(dn_t[best].size);
+    puts_k(" B = ");
+    put_u32((uint32_t)(dn_t[best].bytes >> 10));
+    puts_k(" KB  ultimo ");
+    put_hex((uint32_t)dn_t[best].last);
+    puts_k(":");
+    {
+      const uint8_t* p = (const uint8_t*)(uintptr_t)dn_t[best].last + 16;
+      for (j = 0; j < 16; j++) {
+        putc(' ');
+        put_hex8(p[j]);
+      }
+      puts_k("  ");
+      for (j = 0; j < 32; j++) putc(p[j] >= 32 && p[j] < 127 ? (char)p[j] : '.');
+    }
+    puts_k("\n");
+    dn_t[best].n = 0;
+  }
+  if (dn_outros) {
+    puts_k("outros tamanhos: ");
+    put_u32(dn_outros);
+    puts_k(" blocos, ");
+    put_u32((uint32_t)(dn_outros_b >> 10));
+    puts_k(" KB\n");
+  }
+  return 0;
+}
+
 int cmd_free(int argc, char** argv) {
+  if (argc > 1 && (strcmp(argv[1], "donos") == 0 || strcmp(argv[1], "DONOS") == 0)) {
+    uint32_t pid = 0;
+    const char* s = argc > 2 ? argv[2] : "0";
+    while (*s >= '0' && *s <= '9') pid = pid * 10u + (uint32_t)(*s++ - '0');
+    return donos(pid);
+  }
   if (argc > 1 && (strcmp(argv[1], "blocos") == 0 || strcmp(argv[1], "BLOCOS") == 0)) {
     uint32_t t, u, f, big;
     blk_n = 0;

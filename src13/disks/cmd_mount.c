@@ -36,6 +36,32 @@ static int is_pendrive_word(const char* s) {
   return s[i] == 0;
 }
 
+static int is_nvme_word(const char* s) {
+  const char* w = "nvme";
+  int i;
+  if (!s) return 0;
+  for (i = 0; w[i]; i++) {
+    char c = s[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    if (c != w[i]) return 0;
+  }
+  return s[i] == 0;
+}
+
+/* mount nvme DISCO PART L:: particao de outro SSD, so leitura (NTFS.DLL...). */
+static int mount_nvme_part(int argc, char** argv) {
+  int r;
+  if (argc < 5 || !is_drive_letter(argv[4])) {
+    puts_k("Uso: mount nvme DISCO PARTICAO L:   (veja os numeros com GPTLS)\n");
+    puts_k("Ex.: mount nvme 1 2 W:   particao 2 do SSD 1 em W:, so leitura\n");
+    return 1;
+  }
+  r = drives_mount_nvme_part((int)str_to_uint32(argv[2], 10), (int)str_to_uint32(argv[3], 10),
+                             argv[4][0]);
+  if (r == -1) puts_k("Letra invalida ou ja em uso (C:, Z: e a do pendrive sao do sistema).\n");
+  return r == 0 ? 0 : 1;
+}
+
 /* mount pendrive [G:] e mount U:. */
 static int mount_usb_at(char letter) {
   int r;
@@ -72,8 +98,11 @@ int cmd_mount(int argc, char** argv) {
     puts_k("  mount 1 D: 0    particao 0 do ATA 1 em D:\n");
     puts_k("  mount U:        pendrive USB (FAT12/16/32) em U:\n");
     puts_k("  mount pendrive G:  pendrive em G: (sem letra: a atual)\n");
+    puts_k("  mount nvme 1 2 W:  particao 2 do SSD NVMe 1 em W: (NTFS/FAT32, so leitura)\n");
     return 0;
   }
+
+  if (is_nvme_word(argv[1])) return mount_nvme_part(argc, argv);
 
   if (is_pendrive_word(argv[1])) {
     char l = (char)drives_usb_letter();

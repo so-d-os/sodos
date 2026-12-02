@@ -748,7 +748,7 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
 /* ======================= ToolbarWindow32 ======================= */
 struct tbbutton {
   int bitmap, cmd;
-  uint8_t state, style, res[6];
+  uint8_t state, style, res[sizeof(void*) == 8 ? 6 : 2];
   uintptr_t data;
   intptr_t str;
 };

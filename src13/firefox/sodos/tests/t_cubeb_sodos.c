@@ -13,6 +13,7 @@
  * o que recebeu para conferir o conteudo. */
 #include <math.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #include "../cubeb/cubeb_sodos.c"
 
@@ -120,6 +121,85 @@ f_volume(int pct)
   return r;
 }
 
+/* ---------- microfone falso: seno de 1 kHz, amplitude 0,5, em tempo real ---------- */
+static volatile int m_on;            /* k_dl_sym entrega os k_mic_* */
+static int m_open, m_opens, m_rate, m_ch;
+static uint64_t m_tbase, m_given;   /* quadros ja entregues desde o open */
+
+static int
+fm_open(int rate, int ch, int bits)
+{
+  pthread_mutex_lock(&dlk);
+  if (bits != 16 || ch < 1 || ch > 2) {
+    pthread_mutex_unlock(&dlk);
+    return -1;
+  }
+  m_open = 1;
+  m_opens++;
+  m_rate = rate;
+  m_ch = ch;
+  m_tbase = now_ns();
+  m_given = 0;
+  pthread_mutex_unlock(&dlk);
+  return 0;
+}
+
+static int
+fm_read(void * buf, int bytes, int timeout_ms)
+{
+  int16_t * o = buf;
+  uint64_t due, n, k;
+  int c;
+  pthread_mutex_lock(&dlk);
+  if (!m_open) {
+    pthread_mutex_unlock(&dlk);
+    return -1;
+  }
+  due = (now_ns() - m_tbase) / 1000ull * (uint64_t)m_rate / 1000000ull;
+  if (due <= m_given) {
+    pthread_mutex_unlock(&dlk);
+    usleep((useconds_t)timeout_ms * 1000);
+    pthread_mutex_lock(&dlk);
+    due = (now_ns() - m_tbase) / 1000ull * (uint64_t)m_rate / 1000000ull;
+  }
+  n = due > m_given ? due - m_given : 0;
+  if (n > (uint64_t)(bytes / (2 * m_ch))) {
+    n = (uint64_t)(bytes / (2 * m_ch));
+  }
+  for (k = 0; k < n; k++) {
+    double v = 0.5 * sin(2 * M_PI * 1000.0 * (double)(m_given + k) / m_rate);
+    for (c = 0; c < m_ch; c++) {
+      o[k * m_ch + c] = (int16_t)(v * 32767.0);
+    }
+  }
+  m_given += n;
+  pthread_mutex_unlock(&dlk);
+  return (int)(n * 2 * m_ch);
+}
+
+static int
+fm_close(void)
+{
+  pthread_mutex_lock(&dlk);
+  m_open = 0;
+  pthread_mutex_unlock(&dlk);
+  return 0;
+}
+
+static int
+fm_state(void)
+{
+  return 1;
+}
+
+static int
+fm_info(char * out, int max, int list)
+{
+  (void)list;
+  snprintf(out, (size_t)max, "Microfone falso");
+  return 0;
+}
+
 void *
 k_dl_sym(int handle, char const * name, void const * caller)
 {
@@ -127,6 +207,13 @@ k_dl_sym(int handle, char const * name, void const * caller)
   (void)caller;
   if (d_mode == D_NOSYM) {
     return NULL;
+  }
+  if (m_on) {
+    if (!strcmp(name, "k_mic_open")) return (void *)fm_open;
+    if (!strcmp(name, "k_mic_read")) return (void *)fm_read;
+    if (!strcmp(name, "k_mic_close")) return (void *)fm_close;
+    if (!strcmp(name, "k_mic_state")) return (void *)fm_state;
+    if (!strcmp(name, "k_mic_info")) return (void *)fm_info;
   }
   if (!strcmp(name, "k_audio_open")) return (void *)f_open;
   if (!strcmp(name, "k_audio_write")) return (void *)f_write;
@@ -224,6 +311,59 @@ pos(cubeb_stream * s)
   sodos_ops.stream_get_position(s, &p);
   return p;
 }
+
+/* "Gecko" do microfone: conta os quadros de entrada e o pico; com echo,
+ * devolve a entrada na saida (duplex). */
+struct mic {
+  cubeb_stream_params p;
+  int echo;
+  long got;
+  float peak;
+  volatile int st[4];
+};
+
+static long
+mic_cb(cubeb_stream * s, void * u, void const * in, void * out, long n)
+{
+  struct mic * m = u;
+  long k;
+  unsigned c;
+  (void)s;
+  for (k = 0; in && k < n; k++) {
+    for (c = 0; c < m->p.channels; c++) {
+      float v = m->p.format == CUBEB_SAMPLE_FLOAT32LE
+                    ? ((float const *)in)[k * m->p.channels + c]
+                    : (float)((int16_t const *)in)[k * m->p.channels + c] / 32768.0f;
+      if (v < 0) {
+        v = -v;
+      }
+      if (v > m->peak) {
+        m->peak = v;
+      }
+    }
+  }
+  if (out) {
+    size_t b = (size_t)n * m->p.channels * (m->p.format == CUBEB_SAMPLE_FLOAT32LE ? 4 : 2);
+    if (m->echo && in) {
+      memcpy(out, in, b);
+    } else {
+      memset(out, 0, b);
+    }
+  }
+  if (in) {
+    __atomic_store_n(&m->got, m->got + n, __ATOMIC_SEQ_CST);
+  }
+  return n;
+}
+
+static void
+mic_st(cubeb_stream * s, void * u, cubeb_state st)
+{
+  (void)s;
+  __atomic_add_fetch(&((struct mic *)u)->st[st], 1, __ATOMIC_SEQ_CST);
+}
+
+#define MGOT(m) __atomic_load_n(&(m).got, __ATOMIC_SEQ_CST)
 
 static int fails;
 
@@ -457,6 +597,96 @@ main(void)
           "500 Hz: INVALID_FORMAT");
   }
   sodos_destroy(c);
+
+  printf("10. microfone: lista de aparelhos e stream so de entrada\n");
+  dev_reset(D_REAL);
+  m_on = 1;
+  memset(&kmic, 0, sizeof kmic);
+  sodos_init(&c, "t");
+  {
+    cubeb_device_collection col;
+    size_t i, nin = 0;
+    CHECK(sodos_enumerate_devices(c, CUBEB_DEVICE_TYPE_INPUT | CUBEB_DEVICE_TYPE_OUTPUT, &col) ==
+              CUBEB_OK && col.count == 2,
+          "enumerate: %zu aparelhos (2)", col.count);
+    for (i = 0; i < col.count; i++) {
+      if (col.device[i].type == CUBEB_DEVICE_TYPE_INPUT) {
+        nin++;
+        CHECK(!strcmp(col.device[i].friendly_name, "Microfone falso"), "nome do microfone: %s",
+              col.device[i].friendly_name);
+      }
+    }
+    CHECK(nin == 1, "um microfone na lista");
+    sodos_device_collection_destroy(c, &col);
+  }
+  {
+    struct mic m;
+    cubeb_stream * x = NULL;
+    memset(&m, 0, sizeof m);
+    m.p.format = CUBEB_SAMPLE_FLOAT32LE;
+    m.p.rate = 48000;
+    m.p.channels = 1;
+    CHECK(sodos_ops.stream_init(c, &x, "t", NULL, &m.p, NULL, NULL, 0, mic_cb, mic_st, &m) == CUBEB_OK,
+          "stream so de entrada criado");
+    sodos_ops.stream_start(x);
+    usleep(1000000);
+    sodos_ops.stream_stop(x);
+    CHECK(MGOT(m) > 40000 && MGOT(m) < 52000, "entrada em 1 s: %ld quadros (~48000)", MGOT(m));
+    CHECK(m.peak > 0.45f && m.peak < 0.55f, "pico da entrada %.3f (~0,5)", (double)m.peak);
+    CHECK(m.st[CUBEB_STATE_STARTED] == 1 && m.st[CUBEB_STATE_ERROR] == 0, "STARTED sem ERROR");
+    sodos_ops.stream_destroy(x);
+    usleep(50000);
+    pthread_mutex_lock(&dlk);
+    CHECK(!m_open, "microfone fechado depois do stop");
+    pthread_mutex_unlock(&dlk);
+  }
+  sodos_destroy(c);
+
+  printf("11. microfone: duplex (entrada junto com a saida)\n");
+  dev_reset(D_REAL);
+  sodos_init(&c, "t");
+  {
+    struct mic m;
+    cubeb_stream * x = NULL;
+    cubeb_stream_params out;
+    memset(&m, 0, sizeof m);
+    m.p.format = CUBEB_SAMPLE_FLOAT32LE;
+    m.p.rate = 48000;
+    m.p.channels = 2;
+    out = m.p;
+    m.echo = 1;  /* devolve a entrada na saida */
+    CHECK(sodos_ops.stream_init(c, &x, "t", NULL, &m.p, NULL, &out, 0, mic_cb, mic_st, &m) == CUBEB_OK,
+          "stream duplex criado");
+    sodos_ops.stream_start(x);
+    usleep(1000000);
+    sodos_ops.stream_stop(x);
+    CHECK(MGOT(m) > 40000, "duplex: %ld quadros de entrada em 1 s", MGOT(m));
+    CHECK(m.peak > 0.45f, "duplex: pico da entrada %.3f", (double)m.peak);
+    CHECK(rec_count() > 30000, "duplex: a placa tocou %ld quadros", rec_count());
+    sodos_ops.stream_destroy(x);
+  }
+  sodos_destroy(c);
+
+  printf("12. microfone: 16 kHz, 3 canais, s16 (o backend abre com 2)\n");
+  dev_reset(D_REAL);
+  sodos_init(&c, "t");
+  {
+    struct mic m;
+    cubeb_stream * x = NULL;
+    memset(&m, 0, sizeof m);
+    m.p.format = CUBEB_SAMPLE_S16LE;
+    m.p.rate = 16000;
+    m.p.channels = 3;  /* o falso so aceita 1 ou 2: o backend pede 2 */
+    CHECK(sodos_ops.stream_init(c, &x, "t", NULL, &m.p, NULL, NULL, 0, mic_cb, mic_st, &m) == CUBEB_OK,
+          "16 kHz, 3 canais, s16");
+    sodos_ops.stream_start(x);
+    usleep(500000);
+    sodos_ops.stream_stop(x);
+    CHECK(MGOT(m) > 6000 && MGOT(m) < 10000, "16 kHz: %ld quadros em 0,5 s (~8000)", MGOT(m));
+    sodos_ops.stream_destroy(x);
+  }
+  sodos_destroy(c);
+  m_on = 0;
 
   printf(fails ? "FALHAS: %d\n" : "TUDO OK\n", fails);
   return fails != 0;

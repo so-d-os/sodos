@@ -414,7 +414,7 @@ long wcom_init(DWORD fl) {
     return 1; /* S_FALSE: ja estava */
   }
   memset(t + TEB_OLEDATA, 0, 64);
-  *(DWORD*)(t + TEB_OLEDATA + 0x10) = (DWORD) * (uint64_t*)(t + TEB_TID); /* apartment_id */
+  *(DWORD*)(t + TEB_OLEDATA + 0x10) = (DWORD) * (uintptr_t*)(t + TEB_TID); /* apartment_id */
   *(DWORD*)(t + TEB_OLEDATA + 0x14) = want;
   *(uint8_t**)(t + TEB_OLE) = t + TEB_OLEDATA;
   *n = 1;

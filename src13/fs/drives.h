@@ -54,6 +54,11 @@ void drives_print_status(void);
 void drives_automount(void);
 /* PC real sem disco ATA 1: a particao SODOSHD do NVMe vira D: (ou N:). */
 int drives_mount_nvme(void);
+/* mount nvme DISCO PART L:: particao part (GPT, 1..) do SSD NVMe disco (1..,
+ * nao o do D:) em letter, so leitura, pelo DLL do formato (NTFS.DLL,
+ * FAT32.DLL). 0 ok; -1 letra invalida ou ocupada; -2 janela recusada; -3
+ * formato desconhecido; -4 o driver nao montou. */
+int drives_mount_nvme_part(int disk, int part, char letter);
 
 /* Relativo a pasta atual da unidade. Comeca com \ para ir da raiz. */
 void path_parse(const char* path, char* letter_out, char* name_out, int name_max);

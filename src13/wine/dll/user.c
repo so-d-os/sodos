@@ -189,6 +189,7 @@ int wndclass_kind(const wchar16* name) {
   if (wcs_ieq8(name, "ToolbarWindow32")) return CK_TOOLBAR;
   if (wcs_ieq8(name, "msctls_statusbar32")) return CK_STATUS;
   if (wcs_ieq8(name, "ReBarWindow32")) return CK_REBAR;
+  if (wcs_ieq8(name, "SysTabControl32")) return CK_TAB;
   if (wcs_ieq8(name, "#32770")) return CK_DIALOG;
   return CK_APP;
 }
@@ -226,7 +227,7 @@ static struct wclass* class_builtin(struct wgui* g, const wchar16* name) {
   if (!c) return 0;
   c->name = (uintptr_t)name < 0x10000 ? (wchar16*)name : wcs_dup(name);
   c->kind = kind;
-  c->proc = kind == CK_DIALOG ? wDefDlgProcW : ctl_proc;
+  c->proc = kind == CK_DIALOG ? wDefDlgProcW : ctl_proc_kind(kind);
   c->bg_sys = kind == CK_DIALOG ? 16 : 0; /* COLOR_BTNFACE + 1 */
   wlock();
   c->next = g->classes;
@@ -257,6 +258,16 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   c->bg_sys = (uintptr_t)bg <= 31 ? (uintptr_t)bg : 0;
   c->extra = extra;
   c->kind = CK_APP;
+  { /* subclasse de um controle embutido (o Delphi registra TButton, TEdit,
+     * TPageControl... com o wndproc que o GetClassInfo deu): o tipo vem do
+     * wndproc. Antes ficava CK_APP e o ctl_proc caia no controle generico
+     * (caixa branca): botoes, edits e abas do Delphi nao funcionavam. */
+    int k = ctl_kind_of_proc(proc);
+    if (k >= 0) {
+      c->kind = k;
+      c->sub = 1;
+    }
+  }
   wlock();
   c->atom = ++atom_seq;
   c->next = g->classes;
@@ -316,7 +327,7 @@ static WINAPI int GetClassNameW(HANDLE h, wchar16* buf, int n) {
                                       {'#', '3', '2', '7', '7', '0', 0}, {'S', 'y', 's', 'L', 'i', 'n', 'k', 0}};
   int len;
   if (!w || n <= 0) return 0;
-  name = (uintptr_t)w->cls->name < 0x10000 ? (w->cls->kind < CK_OTHER ? names[w->cls->kind] : names[0])
+  name = (uintptr_t)w->cls->name < 0x10000 ? (w->cls->kind <= CK_LINK ? names[w->cls->kind] : names[0])
                                            : w->cls->name;
   len = (int)wstrlen16(name);
   if (len >= n) len = n - 1;
@@ -345,7 +356,7 @@ intptr_t wsend(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct wproc* p;
   if (!w || w->destroyed || !w->proc) return 0;
   /* mesma thread, ou controle embutido (sem estado de thread): chama direto */
-  if (w->thread == me() || w->cls->kind != CK_APP || !w->thread) return w->proc(w, m, wp_, lp);
+  if (w->thread == me() || (w->cls->kind != CK_APP && !w->cls->sub) || !w->thread) return w->proc(w, m, wp_, lp);
   /* outra thread: entra na fila dela e espera ela atender (no GetMessage) */
   g = gui_get();
   p = wp();
@@ -453,11 +464,12 @@ void wgui_world_service(void) {
   k_futex_wake(&g->req_done, -1);
 }
 
+static int title_850(const wchar16* t, char* o, int max); /* titulo do WIN: CP850 */
 static int visible_tops(struct wgui* g, struct wwin** out, int max) {
   struct wwin* w;
   int n = 0, i, j;
   for (w = g->wins; w; w = w->next)
-    if (!w->parent && w->visible && !w->destroyed && w->s.px && n < max) out[n++] = w;
+    if (!w->parent && w->visible && !w->destroyed && w->s.px && w->ask_w > 0 && w->ask_h > 0 && n < max) out[n++] = w;
   /* por z, de tras para frente */
   for (i = 1; i < n; i++)
     for (j = i; j > 0 && out[j - 1]->z > out[j]->z; j--) {
@@ -618,7 +630,7 @@ static void canvas_update(struct wgui* g) {
     int i2, n8 = 0;
     g->req_w = main->s.w;
     g->req_h = main->s.h;
-    if (main->text) n8 = wutf16_to_8(main->text, -1, g->req_title, (int)sizeof(g->req_title) - 1);
+    if (main->text) n8 = title_850(main->text, g->req_title, (int)sizeof(g->req_title) - 1);
     g->req_title[n8] = 0;
     for (i2 = 0; i2 < n8; i2++)
       if (g->req_title[i2] == '&') g->req_title[i2] = ' ';
@@ -634,7 +646,7 @@ static void canvas_update(struct wgui* g) {
     if (main->s.w != cw || main->s.h != ch) top_resize(main, cw, ch, 0);
   } else if (main->text) {
     char t[96];
-    int k = wutf16_to_8(main->text, -1, t, (int)sizeof(t) - 1);
+    int k = title_850(main->text, t, (int)sizeof(t) - 1);
     t[k] = 0;
     k_gui_title(t);
   }
@@ -756,6 +768,32 @@ void win_invalidate(struct wwin* w) {
 static void paint_tree(struct wwin* w) {
   struct wwin* c;
   if (!w->visible || w->destroyed) return;
+  if (wine_debug >= 2) {
+    static int n;
+    if (n < 400) {
+      char t8[48];
+      int k = w->cls && (uintptr_t)w->cls->name >= 0x10000 ? wutf16_to_8(w->cls->name, -1, t8, 47) : 0;
+      t8[k] = 0;
+      n++;
+      wlog("pinta ", t8);
+    }
+  }
+#ifdef __i386__
+  if (wine_debug && w->cls && (uintptr_t)w->cls->name >= 0x10000 &&
+      (wcs_ieq8(w->cls->name, "TEdit") || wcs_ieq8(w->cls->name, "TPageControl"))) {
+    static int spied;
+    if (spied++ < 2) { /* SET WINE32TRACE=2: as chamadas do desenho dele no log */
+      extern volatile int pe_trace_spy;
+      wlog("WM_PAINT espiado: ", w->cls->name[1] == 'E' ? "TEdit" : "TPageControl");
+      pe_trace_spy = 1;
+      wsend(w, WM_PAINT, 0, 0);
+      pe_trace_spy = 0;
+      wlog("fim do WM_PAINT espiado", 0);
+    } else {
+      wsend(w, WM_PAINT, 0, 0);
+    }
+  } else
+#endif
   wsend(w, WM_PAINT, 0, 0);
   for (c = w->child; c; c = c->sibling) paint_tree(c);
 }
@@ -777,6 +815,7 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
   struct wgui* g = gui_get();
   struct wclass* c;
   struct wwin* w;
+  int zero = 0;
   struct {
     void* param;
     HANDLE inst, menu, parent;
@@ -813,10 +852,18 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
   w->id = id;
   w->enabled = !(style & WS_DISABLED);
   w->thread = me();
-  w->tid = (DWORD) * (uint64_t*)(wteb() + TEB_TID);
-  w->pid = (DWORD) * (uint64_t*)(wteb() + TEB_PID);
+  w->tid = (DWORD) * (uintptr_t*)(wteb() + TEB_TID);
+  w->pid = (DWORD) * (uintptr_t*)(wteb() + TEB_PID);
   w->cur = -1;
   w->pmax = 100;
+  /* De topo pedida com tamanho 0 (nao CW_USEDEFAULT): no Windows nao aparece.
+   * A janela do TApplication do Delphi nasce assim (0x0 no meio da tela) e
+   * aqui virava a principal, 640x480 e em branco, no lugar do formulario. */
+  if (!(parent && (style & WS_CHILD)) && cw != (int)0x80000000 && (cw <= 0 || ch <= 0)) {
+    zero = 1;
+    cw = 1;
+    ch = 1;
+  }
   if (cw == (int)0x80000000 || cw <= 0) cw = parent ? 0 : 640;
   if (ch == (int)0x80000000 || ch <= 0) ch = parent ? 0 : 480;
   if (x == (int)0x80000000) x = 0;
@@ -851,8 +898,8 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
       w->w = cw - 16 > 80 ? cw - 16 : cw;
       w->h = ch - 39 > 60 ? ch - 39 : ch;
     }
-    w->ask_w = w->w;
-    w->ask_h = w->h;
+    w->ask_w = zero ? 0 : w->w;
+    w->ask_h = zero ? 0 : w->h;
     w->owner = parent;
     w->z = ++g->zseq;
     if (!surf_alloc(&w->s, w->w, w->h, 1)) {
@@ -980,6 +1027,12 @@ static void win_show_ex(struct wwin* w, int show, int activate) {
   int was = w->visible;
   w->visible = show != 0;
   if (w->visible == was) return;
+  if (wine_debug && !w->parent) {
+    char t8[64];
+    int k = w->cls && w->cls->name ? wutf16_to_8(w->cls->name, -1, t8, 63) : 0;
+    t8[k] = 0;
+    wlog(show ? "janela de topo aparece: " : "janela de topo some: ", t8);
+  }
   wsend(w, WM_SHOWWINDOW, (uintptr_t)w->visible, 0);
   if (!w->parent) {
     if (w->visible) {
@@ -1003,7 +1056,7 @@ void win_set_text(struct wwin* w, const wchar16* t) {
     struct wgui* g = gui_get();
     if (g->canvas_main == w && g->canvas_open && w->text) {
       char t8[96];
-      int k = wutf16_to_8(w->text, -1, t8, 95);
+      int k = title_850(w->text, t8, 95);
       t8[k] = 0;
       k_gui_title(t8);
     }
@@ -1334,8 +1387,8 @@ static WINAPI intptr_t SetWindowLongPtrW(HANDLE h, int idx, intptr_t v) {
     case -12: old = (intptr_t)w->id; w->id = (uintptr_t)v; break; /* GWLP_ID */
     default:
       if (idx >= 0 && idx + 8 <= WEXTRA - 8) {
-        memcpy(&old, w->extra + idx, 8);
-        memcpy(w->extra + idx, &v, 8);
+        memcpy(&old, w->extra + idx, sizeof(old));
+        memcpy(w->extra + idx, &v, sizeof(v));
       }
   }
   return old;
@@ -1353,7 +1406,7 @@ static WINAPI intptr_t GetWindowLongPtrW(HANDLE h, int idx) {
     case -8: return (intptr_t)w->parent;
     case -6: return 0x400000; /* GWLP_HINSTANCE */
   }
-  if (idx >= 0 && idx + 8 <= WEXTRA - 8) memcpy(&v, w->extra + idx, 8);
+  if (idx >= 0 && idx + 8 <= WEXTRA - 8) memcpy(&v, w->extra + idx, sizeof(v));
   return v;
 }
 static WINAPI long SetWindowLongW(HANDLE h, int idx, long v) {
@@ -1387,7 +1440,7 @@ static WINAPI DWORD GetWindowThreadProcessId(HANDLE h, DWORD* pid) {
     return w->tid;
   }
   if (pid) *pid = 0x100;
-  return (DWORD) * (uint64_t*)(wteb() + TEB_TID);
+  return (DWORD) * (uintptr_t*)(wteb() + TEB_TID);
 }
 static WINAPI HANDLE SetFocus(HANDLE h) {
   struct wwin* w = win_of(h);
@@ -1589,6 +1642,21 @@ static const unsigned short cp850_uni_tab[128] = {
   0x00AD, 0x00B1, 0x2017, 0x00BE, 0x00B6, 0x00A7, 0x00F7, 0x00B8,
   0x00B0, 0x00A8, 0x00B7, 0x00B9, 0x00B3, 0x00B2, 0x25A0, 0x00A0,
 };
+/* UTF-16 -> CP850 (a fonte do WIN): antes ia UTF-8 e o titulo "OCORRENCIA" (com acento) saia com "??". Fora da tabela: '?'. */
+static int title_850(const wchar16* t, char* o, int max) {
+  int n = 0, i;
+  for (; t && *t && n < max; t++) {
+    unsigned c = *t;
+    if (c < 0x80) {
+      o[n++] = (char)c;
+      continue;
+    }
+    for (i = 0; i < 128 && cp850_uni_tab[i] != c; i++) {
+    }
+    o[n++] = i < 128 ? (char)(0x80 + i) : '?';
+  }
+  return n;
+}
 static int cp850_uni(int k) {
   return (k >= 0x80 && k <= 0xFF) ? cp850_uni_tab[k - 0x80] : k;
 }
@@ -1673,7 +1741,7 @@ static void mouse_msg(struct wgui* g, DWORD m, int key, int cxp, int cyp) {
     static int lx, ly;
     uint64_t now = wnow_ms();
     if (target == last && now - last_ms < 500 && x - lx < 5 && lx - x < 5 && y - ly < 5 && ly - y < 5 &&
-        target->cls && target->cls->kind != CK_APP && target->cls->kind != CK_DIALOG) {
+        target->cls && target->cls->kind != CK_APP && !target->cls->sub && target->cls->kind != CK_DIALOG) {
       m = WM_LBUTTONDBLCLK;
       last = 0;
     } else {
@@ -2613,3 +2681,60 @@ const struct wine_sym gui_syms[] = {
     S(IsRectEmpty), S(EqualRect), S(IntersectRect), S(UnionRect), S(UpdateLayeredWindow),
     S(SetLayeredWindowAttributes),
     {0, 0}};
+
+/* [wine-dump] (smp wine): as janelas de um processo. So le; roda na tarefa do
+ * mundo, sem a trava (lista pode mudar no meio: limita a 300). */
+char* wd_cat(char* o, char* end, const char* s);
+char* wd_dec(char* o, char* end, uint64_t v);
+char* wd_hex(char* o, char* end, uint64_t v);
+static char* wd_w16(char* o, char* end, const wchar16* s, int max) {
+  int k;
+  for (k = 0; s && k < max && s[k] && o < end; k++) *o++ = s[k] < 128 && s[k] >= 32 ? (char)s[k] : '?';
+  return o;
+}
+void wgui_dump(struct wproc* p, uint32_t pid) {
+  struct wgui* g = p ? (struct wgui*)p->user : 0;
+  struct wwin* w;
+  int n = 0;
+  if (!g) return;
+  for (w = g->wins; w && n < 300; w = w->next, n++) {
+    char line[300], *o = line, *end = line + sizeof(line) - 2;
+    if (w->magic != WIN_MAGIC) break;
+    o = wd_cat(o, end, "[wine-dump] pid ");
+    o = wd_dec(o, end, pid);
+    o = wd_cat(o, end, w->parent ? "   janela " : " JANELA ");
+    o = wd_hex(o, end, (uint64_t)(uintptr_t)w);
+    o = wd_cat(o, end, " mae ");
+    o = wd_hex(o, end, (uint64_t)(uintptr_t)w->parent);
+    o = wd_cat(o, end, " classe '");
+    if (w->cls) o = wd_w16(o, end, w->cls->name, 40);
+    o = wd_cat(o, end, "' texto '");
+    o = wd_w16(o, end, w->text, 40);
+    o = wd_cat(o, end, "' estilo ");
+    o = wd_hex(o, end, w->style);
+    o = wd_cat(o, end, "/");
+    o = wd_hex(o, end, w->exstyle);
+    o = wd_cat(o, end, w->visible ? " vis" : " oculta");
+    if (!w->enabled) o = wd_cat(o, end, " desab");
+    if (w->destroyed) o = wd_cat(o, end, " DESTRUIDA");
+    if (w->modal) o = wd_cat(o, end, " modal");
+    if (w->dirty) o = wd_cat(o, end, " suja");
+    if (w == g->canvas_main) o = wd_cat(o, end, " PRINCIPAL");
+    if (w == g->active) o = wd_cat(o, end, " ativa");
+    o = wd_cat(o, end, " ");
+    o = wd_dec(o, end, (uint64_t)(int64_t)w->x);
+    o = wd_cat(o, end, ",");
+    o = wd_dec(o, end, (uint64_t)(int64_t)w->y);
+    o = wd_cat(o, end, " ");
+    o = wd_dec(o, end, (uint64_t)(int64_t)w->w);
+    o = wd_cat(o, end, "x");
+    o = wd_dec(o, end, (uint64_t)(int64_t)w->h);
+    if (!w->parent) {
+      o = wd_cat(o, end, " z ");
+      o = wd_dec(o, end, (uint64_t)(int64_t)w->z);
+      o = wd_cat(o, end, w->framed ? " moldura" : "");
+    }
+    *o++ = '\n';
+    k_dbg(line, (int)(o - line));
+  }
+}

@@ -93,6 +93,9 @@ static uint32_t usb_try_ms;    /* ultima procura sem achar (0 = nenhuma) */
 static const struct fsdrv_ops* drv_ops[26];   /* DRV_EXT */
 static void* drv_vol[26];
 static uint32_t drv_gen[26];   /* env_gen() quando o driver foi escolhido */
+/* "FAT32.DLL", "NTFS.DLL". Com valor inicial: fica no .data e nao muda o
+ * layout do .bss (o TROCA a quente nao se confunde com as vizinhas). */
+static const char* drv_dll[26] = { "FAT32.DLL" };
 
 static struct mem_file d_ram[D_RAM_MAX];
 static int d_ram_count;
@@ -129,7 +132,14 @@ static void ext_drop(int idx) {
   if (drv_kind[idx] == DRV_EXT && drv_ops[idx] && drv_vol[idx]) drv_ops[idx]->umount(drv_vol[idx]);
   drv_ops[idx] = 0;
   drv_vol[idx] = 0;
-  if (drv_kind[idx] == DRV_EXT) drv_kind[idx] = DRV_NONE;
+  if (drv_kind[idx] == DRV_EXT) {
+    drv_kind[idx] = DRV_NONE;
+    /* particao de outro SSD (mount nvme): fecha a janela */
+    if (DISK_IS_NVMEP(drv_ata[idx])) {
+      disk_nvmep_unbind(drv_ata[idx]);
+      drv_ata[idx] = 0;
+    }
+  }
 }
 
 /* Setor de boot em lba (o ATA nao le para a pilha). 0 ok. */
@@ -144,20 +154,28 @@ static int read_boot(uint32_t disk, uint32_t lba, uint8_t* out) {
   return rc;
 }
 
-/* FAT32 em lba: monta com FAT32.DLL. 0 ok; -1 sem o DLL; -2 invalido. */
+/* FAT32 ou NTFS em lba: monta com o DLL do formato (fsdrv_dll_for).
+ * 0 ok; -1 sem o DLL; -2 invalido. */
 static int ext_mount(int idx, uint32_t disk, uint32_t lba, const uint8_t* boot) {
-  const struct fsdrv_ops* ops = fsdrv_get("FAT32.DLL", (char)('A' + idx));
+  const char* dll = fsdrv_dll_for(boot);
+  const struct fsdrv_ops* ops;
   void* vol = 0;
   char L[3] = { (char)('A' + idx), ':', 0 };
+  if (!dll) dll = "FAT32.DLL";
+  ops = fsdrv_get(dll, (char)('A' + idx));
   if (!ops) {
     puts_k(L);
-    puts_k(" FAT32 nao suportado: falta \\SODOS\\DRV\\FAT32.DLL em D: (ou outra unidade).\n");
+    puts_k(" formato nao suportado: falta \\SODOS\\DRV\\");
+    puts_k(dll);
+    puts_k(" em D: (ou outra unidade).\n");
     return -1;
   }
   if (ops->probe(boot)) vol = ops->mount(fsdrv_host(), disk, lba);
   if (!vol) {
     puts_k(L);
-    puts_k(" FAT32 invalido.\n");
+    puts_k(" ");
+    puts_k(ops->name);
+    puts_k(" invalido.\n");
     return -2;
   }
   if (fat_cur == idx) fat_cur = -1;
@@ -167,6 +185,7 @@ static int ext_mount(int idx, uint32_t disk, uint32_t lba, const uint8_t* boot) 
   drv_ops[idx] = ops;
   drv_vol[idx] = vol;
   drv_gen[idx] = env_gen();
+  drv_dll[idx] = dll;
   return 0;
 }
 
@@ -178,7 +197,7 @@ static void ext_recheck(int idx) {
   void* vol;
   char L[3] = { (char)('A' + idx), ':', 0 };
   drv_gen[idx] = env_gen();
-  ops = fsdrv_get("FAT32.DLL", L[0]);
+  ops = fsdrv_get(drv_dll[idx] ? drv_dll[idx] : "FAT32.DLL", L[0]);
   if (!ops || ops == drv_ops[idx]) return;
   vol = ops->mount(fsdrv_host(), drv_ata[idx], drv_lba[idx]);
   if (!vol) {
@@ -189,7 +208,9 @@ static void ext_recheck(int idx) {
   drv_ops[idx] = ops;
   drv_vol[idx] = vol;
   puts_k(L);
-  puts_k(" FAT32 agora pelo ");
+  puts_k(" ");
+  puts_k(ops->name);
+  puts_k(" agora pelo ");
   puts_k(fsdrv_path());
   puts_k("\n");
 }
@@ -248,8 +269,8 @@ static int usb_mount(void) {
   ds_dir(ds())[idx][0] = '\0';
   if (disk_read_sector(DISK_USB, 0, s0) != 0) return -1;
   if ((s0[54] == 'F' && s0[55] == 'A' && s0[56] == 'T') ||
-      (s0[82] == 'F' && s0[83] == 'A' && s0[84] == 'T') || fsdrv_is_fat32(s0)) {
-    found = 1;  /* boot sector FAT no setor 0, sem MBR */
+      (s0[82] == 'F' && s0[83] == 'A' && s0[84] == 'T') || fsdrv_is_fat32(s0) || fsdrv_is_ntfs(s0)) {
+    found = 1;  /* boot sector FAT/NTFS no setor 0, sem MBR */
   }
   /* Tabela do MBR lida aqui mesmo (o read_mbr do fdisk escreve log na tela). */
   for (p = 0; p < 4 && !found && s0[510] == 0x55 && s0[511] == 0xAA; p++) {
@@ -257,7 +278,7 @@ static int usb_mount(void) {
     type = e[4];
     lba = e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
     if (type == 0x01 || type == 0x04 || type == 0x06 || type == 0x0E ||
-        type == 0x0B || type == 0x0C)
+        type == 0x0B || type == 0x0C || type == 0x07)
       found = 1;
   }
   if (!found) {
@@ -270,7 +291,7 @@ static int usb_mount(void) {
   } else if (disk_read_sector(DISK_USB, lba, bs) != 0) {
     return -1;
   }
-  if (fsdrv_is_fat32(bs)) {
+  if (fsdrv_dll_for(bs)) {
     rc = ext_mount(idx, DISK_USB, lba, bs);
     if (rc != 0) return -2;
   } else {
@@ -620,7 +641,7 @@ int drives_mount_fat(uint32_t ata_drive, char letter, uint32_t partition_num) {
   ext_drop(i);
   {
     uint8_t bs[512];
-    if (read_boot(ata_drive, lba_start, bs) == 0 && fsdrv_is_fat32(bs))
+    if (read_boot(ata_drive, lba_start, bs) == 0 && fsdrv_dll_for(bs))
       return ext_mount(i, ata_drive, lba_start, bs) == 0 ? 0 : -2;
   }
   result = fat_mount();
@@ -686,6 +707,80 @@ int drives_mount_nvme(void) {
   puts_k(" NVMe montado (");
   puts_k(nvme_name());
   puts_k(drv_kind[idx] == DRV_EXT ? ", FAT32).\n" : ", FAT16).\n");
+  return 0;
+}
+
+/* Particao de outro SSD NVMe (o NTFS do Windows, uma FAT32...), so leitura:
+ * uma janela nvme_part_open (ro, dono o kernel) vira o disco DISK_NVMEP+n,
+ * setor 0 = inicio da particao, e o DLL do formato monta. A janela fecha
+ * quando a letra e remontada (ext_drop). */
+int drives_mount_nvme_part(int disk, int part, char letter) {
+  uint8_t bs[512];
+  nvme_part_info_t pi;
+  int idx = letter_idx(letter), h, rc;
+  uint32_t drive;
+  char L[3] = { 0, ':', 0 };
+  if (idx < 0) return -1;
+  L[0] = (char)('A' + idx);
+  if (L[0] == 'C' || L[0] == 'Z' || (pendrive_on() && L[0] == USB_LETTER)) return -1;
+  /* a mesma letra de outro mount nvme: troca; qualquer outra unidade: recusa */
+  if (drv_kind[idx] == DRV_EXT && DISK_IS_NVMEP(drv_ata[idx])) ext_drop(idx);
+  if (drv_kind[idx] != DRV_NONE) return -1;
+  h = nvme_part_open(disk, part, 0, 0, &pi);
+  if (h < 0) {
+    puts_k("nvme: janela recusada (");
+    puts_k(h == -1 ? "disco invalido ou a propria SODOSHD" : h == -2 ? "particao nao existe" :
+           h == -4 ? "sem janela livre" : "particao em uso com gravacao");
+    puts_k(").\n");
+    return -2;
+  }
+  drive = disk_nvmep_bind(h);
+  if (!drive) {
+    nvme_part_close(h, 0);
+    puts_k("nvme: muitas particoes montadas.\n");
+    return -2;
+  }
+  if (read_boot(drive, 0, bs) != 0 || !fsdrv_dll_for(bs)) {
+    disk_nvmep_unbind(drive);
+    puts_k(L);
+    puts_k(" a particao nao e NTFS nem FAT32.\n");
+    return -3;
+  }
+  if (fat_cur == idx) fat_cur = -1;
+  rc = ext_mount(idx, drive, 0, bs);
+  if (rc != 0) {
+    disk_nvmep_unbind(drive);
+    return -4;
+  }
+  ds_dir(ds())[idx][0] = '\0';
+  puts_k(L);
+  puts_k(" ");
+  puts_k(drv_ops[idx]->name);
+  puts_k(" montado, somente leitura (NVMe ");
+  {
+    char n[12];
+    int k = 0, x = disk;
+    char t[12];
+    int m = 0;
+    do {
+      t[m++] = (char)('0' + x % 10);
+      x /= 10;
+    } while (x && m < 11);
+    while (m) n[k++] = t[--m];
+    n[k++] = ' ';
+    n[k++] = 'p';
+    x = part;
+    do {
+      t[m++] = (char)('0' + x % 10);
+      x /= 10;
+    } while (x && m < 11);
+    while (m && k < 11) n[k++] = t[--m];
+    n[k] = 0;
+    puts_k(n);
+  }
+  puts_k(", ");
+  puts_k(fsdrv_path());
+  puts_k(").\n");
   return 0;
 }
 

@@ -1,0 +1,44 @@
+SPART - particionador e montador de discos do SODOS
+
+Programa escrito para o SODOS (nao e port), com as telas no padrao do TOP.
+
+  SPART          abre as telas (modo texto ou Command do WIN)
+  SPART -l       so imprime os discos e as particoes
+
+Tela Discos (F3 ou Tab troca de tela)
+  Todos os SSDs NVMe numa lista so, um embaixo do outro: uma linha de
+  divisao com o disco (DISCO 0, DISCO 1...) e, embaixo dela, as particoes e
+  os espacos livres dele. Em cima, o mapa do disco da linha escolhida.
+    Setas, PgUp, PgDn   escolhem        <- ->     pulam de disco
+    Enter               detalhes        F5        le os discos de novo
+    F4                  monta (NTFS ou FAT32, somente leitura)
+    F6                  desmonta
+    F7                  cria particao no espaco livre
+    F8 ou Del           apaga particao
+    F2                  troca o nome    T         troca o tipo
+    F9                  grava a tabela (pede para escrever GRAVAR)
+  Criar, apagar, nome e tipo ficam so na memoria (em amarelo) ate o F9.
+
+Tela Unidades
+  As letras montadas, com tamanho, espaco livre e de onde vieram.
+    F4  procura e monta o pendrive    F6  desmonta / solta o pendrive
+
+Limites
+  - Montar usa o "mount nvme DISCO PART L:" do kernel: NTFS e FAT32,
+    somente leitura. No SSD do D: (disco 0) monta so a partir do kernel
+    build 303, e nunca a propria SODOSHD. ext4 e swap: a VM do WSL liga
+    (WSL run -b DISCO:PART), o SPART mostra o comando.
+  - As montagens feitas pelo SPART ficam anotadas em Z:\SPART.MNT (some no
+    reboot, junto com elas). Uma letra montada no prompt nao aparece na
+    coluna UN dos discos.
+  - Gravar a tabela usa o export k_nvme_disk_write, que o kernel ainda nao
+    tem: sem ele o F9 avisa e nada e gravado. O disco 0 nunca e alterado.
+  - Desmontar uma particao usa o export k_umount, que o kernel ainda nao
+    tem; o pendrive se solta pelo k_pendrive.
+  - So GPT e alterada; discos MBR aparecem, mas so para ler.
+  - Particao nova nao e formatada.
+
+Compilar
+  No SODOS:  cd \develop\spart  e  build  (ou  make  com o MAKE.EXE)
+
+Licenca: a mesma do SODOS.

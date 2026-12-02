@@ -52,6 +52,11 @@ typedef struct {
   unsigned magic;
 } pthread_rwlock_t;
 
+/* atributos do rwlock: nenhum (o usrsctp do WebRTC so faz init/destroy) */
+typedef struct {
+  int unused;
+} pthread_rwlockattr_t;
+
 typedef struct {
   int done;
 } pthread_once_t;
@@ -140,6 +145,8 @@ int pthread_rwlock_wrlock(pthread_rwlock_t* l);
 int pthread_rwlock_tryrdlock(pthread_rwlock_t* l);
 int pthread_rwlock_trywrlock(pthread_rwlock_t* l);
 int pthread_rwlock_unlock(pthread_rwlock_t* l);
+int pthread_rwlockattr_init(pthread_rwlockattr_t* a);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t* a);
 
 int pthread_once(pthread_once_t* once, void (*init)(void));
 

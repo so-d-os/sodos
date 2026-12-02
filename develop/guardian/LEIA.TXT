@@ -1,0 +1,77 @@
+GUARDIAN - vigia a memoria do SODOS e grava em log
+====================================================
+
+Escrito para o SODOS (nao e port). Mesma licenca do resto do repositorio.
+
+Para que serve
+--------------
+Achar a causa de travamentos. Em 01/12/2026 o sistema parou de vez com o
+NetworkService do Claude caindo em laco e a arena baixa com ~90 MB livres.
+O kernel so grava o TEMP.LOG e o SERIAL.LOG no disco a cada 300 s
+(SET LOGEVERY), e os ultimos minutos antes do travamento se perderam.
+O GUARDIAN acrescenta uma linha ao log a cada amostra: o ultimo registro
+gravado mostra o momento do travamento, com erro de no maximo uma amostra.
+
+Uso
+---
+  GUARDIAN            uma amostra a cada 10 s (ou SET GUARDIAN=s)
+  GUARDIAN 5          uma amostra a cada 5 s (2..600)
+  GUARDIAN PARA       encerra o GUARDIAN que esta rodando
+  GUARDIAN /?         ajuda
+
+Para rodar desde o boot, o AUTOEXEC.BAT abre o WIN ja com ele:
+  WIN D:\GUARDIAN.EXE
+(no lugar da linha WIN). Ele roda sem janela; so um GUARDIAN por vez.
+
+Arquivos (horas em UTC, como o BOOT.LOG)
+-----------------------------------------
+  D:\LOG\GUARDIAN\AAAAMMDD-HHMMSS.LOG
+      Um por execucao. O nome e a hora de inicio: a ordem alfabetica e a
+      ordem no tempo.
+  D:\LOG\GUARDIAN.LOG
+      Indice: uma linha por execucao. Ao iniciar, diz como terminou a
+      anterior: o ultimo registro e a linha de REBOOT ou DESLIGA do
+      BOOT.LOG; sem ela, "TRAVOU ou foi desligada no botao". Vem junto o
+      ultimo resumo daquela execucao.
+
+O que vai no log
+----------------
+A cada amostra, uma linha:
+  09:48:35 up 0:19:29 livre 42,5 GB/61,4 GB baixa 587/1528 MB himem 13,6 GB/49,1 GB cpu 67C carga 21% progs 20
+    up      tempo desde o boot
+    livre   RAM livre / total (arena baixa + memoria alta)
+    baixa   arena baixa (abaixo de 4 GB) livre / total, em MB. Uma queda de
+            mais de 32 MB desde a amostra anterior sai como "(-N)".
+    himem   memoria alta usada pelos EXEs do Windows / cota (SET HIMEM)
+    cpu     temperatura; carga = uso de todas as CPUs
+    progs   programas abertos (do SODOS e do Windows)
+    WIN PARADO ha N s   o laco do WIN nao roda faz N s (o kernel sim)
+Na hora em que acontece:
+  + abriu pid N NOME
+  - fechou pid N NOME (viveu ~S s, usava M MB)
+A cada minuto:
+  programas (MB): NOME(pid)=MB ...   do maior para o menor
+  resumo: amostras, baixa min, livre min, himem max, programas abertos e
+          fechados (e quantos viveram menos de 60 s: um laco de quedas)
+Se o kernel inteiro parar, o log simplesmente acaba.
+
+Como funciona
+-------------
+A coleta roda numa thread (k_thread_create), em outra CPU, e dorme com
+k_futex_wait entre as amostras. A tarefa principal so acorda uma vez por
+segundo: se o laco do WIN parar, ela para junto e a thread anota
+"WIN PARADO". Cada linha vai para o disco na hora com k_fwrite_at
+(acrescenta no fim); sem ele, o arquivo e regravado inteiro com k_fsave.
+
+Memoria por programa: a coluna MB de cada EXE do Windows so inclui a
+memoria alta (HIMEM) em kernels que passam o dono dos blocos altos no
+mm_walk (kernel/mm.c, a partir de 02/12/2026). Nos anteriores, a memoria
+alta aparece so na soma MEM>4GB.
+
+Usa so a interface publica (so.h). k_hminfo e k_fwrite_at sao procurados
+com k_dl_sym; sem k_hminfo o log sai sem a coluna himem.
+
+Compilar
+--------
+No SODOS:  cd \develop\guardian  e  build  (ou make)
+No Linux, em src13/c_compiler:  make out/GUARDIAN.EXE

@@ -96,7 +96,7 @@ static void button_paint(struct wwin* w) {
   dc_prepare(d, w);
   if (type == 0xB) { /* BS_OWNERDRAW */
     struct {
-      uint32_t type, id, item, action, state, pad;
+      uint32_t type, id, item, action, state; /* DRAWITEMSTRUCT: o x64 alinha o hwnd */
       HANDLE hwnd, hdc;
       struct rect rc;
       uintptr_t data;
@@ -208,7 +208,7 @@ static void static_paint(struct wwin* w) {
   dc_prepare(d, w);
   if (type == 0xD) { /* SS_OWNERDRAW */
     struct {
-      uint32_t type, id, item, action, state, pad;
+      uint32_t type, id, item, action, state; /* DRAWITEMSTRUCT: o x64 alinha o hwnd */
       HANDLE hwnd, hdc;
       struct rect rc;
       uintptr_t data;
@@ -896,10 +896,251 @@ static intptr_t other_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) 
   return wDefWindowProcW(w, m, wp_, lp);
 }
 
+/* ---------- SysTabControl32 (TPageControl/TTabControl do Delphi) ----------
+ * Uma linha de abas em cima; itens em items/item_data (texto e lParam),
+ * selecionada em cur. Sem TCS_BOTTOM/VERTICAL/MULTILINE nem imagens. */
+struct tcitem {
+  uint32_t mask, state, state_mask;
+  void* text;
+  int max;
+  int image;
+  intptr_t param;
+};
+struct tchit {
+  int x, y;
+  uint32_t flags;
+};
+#define TAB_H() (text_height() + 8)
+static int tab_rect(struct wwin* w, int i, struct rect* r) {
+  int k, x = 2, tw;
+  if (i < 0 || i >= w->nitems) return 0;
+  for (k = 0; k <= i; k++) {
+    tw = text_width(w->items[k], -1) + 16;
+    if (tw < 40) tw = 40;
+    if (k == i) {
+      r->left = x;
+      r->top = 2;
+      r->right = x + tw;
+      r->bottom = TAB_H();
+    }
+    x += tw;
+  }
+  return 1;
+}
+static int tab_hit(struct wwin* w, int x, int y) {
+  int i;
+  struct rect r;
+  for (i = 0; i < w->nitems; i++)
+    if (tab_rect(w, i, &r) && x >= r.left && x < r.right && y >= 0 && y < r.bottom) return i;
+  return -1;
+}
+static intptr_t tab_notify(struct wwin* w, int code) {
+  struct {
+    HANDLE from;
+    uintptr_t id;
+    uint32_t code;
+  } nm;
+  if (!w->parent) return 0;
+  nm.from = (HANDLE)w;
+  nm.id = w->id;
+  nm.code = (uint32_t)code;
+  return wsend(w->parent, WM_NOTIFY, w->id, (intptr_t)&nm);
+}
+static void tab_paint(struct wwin* w) {
+  struct wdc* d = &w->dc;
+  struct surf* s;
+  int i, th = TAB_H();
+  dc_prepare(d, w);
+  s = dc_surf(d);
+  dc_fill(d, 0, 0, w->w, w->h, C_FACE);
+  dc_frame(d, 0, th, w->w, w->h, C_BORDER);
+  for (i = 0; i < w->nitems && s; i++) {
+    struct rect r, rr;
+    int sel = i == w->cur;
+    tab_rect(w, i, &r);
+    if (sel) {
+      r.top = 0;
+      r.left -= 2;
+      r.right += 2;
+    }
+    dc_fill(d, r.left, r.top, r.right, th + (sel ? 1 : 0), sel ? 0xFFFFFF : C_FACE);
+    dc_line(d, r.left, r.top, r.right - 1, r.top, C_BORDER);
+    dc_line(d, r.left, r.top, r.left, th, C_BORDER);
+    dc_line(d, r.right - 1, r.top, r.right - 1, th, C_BORDER);
+    rr.left = r.left + d->ox;
+    rr.top = r.top + d->oy;
+    rr.right = r.right + d->ox;
+    rr.bottom = th + d->oy;
+    text_box(s, &d->clip, &rr, w->items[i], -1, w->enabled ? C_TEXT : C_GRAY, 0,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  }
+}
+static int tab_get(struct wwin* w, int i, struct tcitem* it, int wide) {
+  if (i < 0 || i >= w->nitems || !it) return 0;
+  if ((it->mask & 1) && it->text && it->max > 0) { /* TCIF_TEXT */
+    int k;
+    for (k = 0; k < it->max - 1 && w->items[i][k]; k++)
+      if (wide) ((wchar16*)it->text)[k] = w->items[i][k];
+      else ((char*)it->text)[k] = w->items[i][k] < 256 ? (char)w->items[i][k] : '?';
+    if (wide) ((wchar16*)it->text)[k] = 0;
+    else ((char*)it->text)[k] = 0;
+  }
+  if (it->mask & 2) it->image = -1;            /* TCIF_IMAGE */
+  if (it->mask & 8) it->param = w->item_data[i]; /* TCIF_PARAM */
+  if (it->mask & 0x10) it->state = 0;          /* TCIF_STATE */
+  return 1;
+}
+static wchar16* tab_dup16(const wchar16* t) {
+  size_t n = wstrlen16(t);
+  wchar16* d = (wchar16*)k_malloc((unsigned)(n + 1) * 2u);
+  if (d) memcpy(d, t, (n + 1) * 2);
+  return d;
+}
+static int tab_set(struct wwin* w, int i, const struct tcitem* it, int wide) {
+  if (i < 0 || i >= w->nitems || !it) return 0;
+  if ((it->mask & 1) && it->text) {
+    wchar16* n = wide ? tab_dup16((const wchar16*)it->text) : wdup8to16((const char*)it->text);
+    if (n) {
+      k_free(w->items[i]);
+      w->items[i] = n;
+    }
+  }
+  if (it->mask & 8) w->item_data[i] = it->param;
+  win_invalidate(w);
+  return 1;
+}
+static intptr_t tab_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
+  int th = TAB_H();
+  switch (m) {
+    case 0x1304: return w->nitems; /* TCM_GETITEMCOUNT */
+    case 0x1305: case 0x133C: return tab_get(w, (int)wp_, (struct tcitem*)lp, m == 0x133C); /* TCM_GETITEMA/W */
+    case 0x1306: case 0x133D: return tab_set(w, (int)wp_, (const struct tcitem*)lp, m == 0x133D); /* TCM_SETITEMA/W */
+    case 0x1307: case 0x133E: { /* TCM_INSERTITEMA/W */
+      const struct tcitem* it = (const struct tcitem*)lp;
+      wchar16* t = 0;
+      int at;
+      if (!it) return -1;
+      if ((it->mask & 1) && it->text) t = m == 0x133E ? (wchar16*)it->text : wdup8to16((const char*)it->text);
+      at = items_insert(w, (int)wp_, t);
+      if (m == 0x1307) k_free(t);
+      if (at < 0) return -1;
+      if (it->mask & 8) w->item_data[at] = it->param;
+      if (w->cur >= at) w->cur++;
+      if (w->cur < 0 && w->nitems == 1) w->cur = 0;
+      return at;
+    }
+    case 0x1308: { /* TCM_DELETEITEM */
+      int i = (int)wp_, cur = w->cur;
+      if (i < 0 || i >= w->nitems) return 0;
+      items_delete(w, i);
+      w->cur = cur == i ? -1 : cur > i ? cur - 1 : cur;
+      return 1;
+    }
+    case 0x1309: items_clear(w); return 1; /* TCM_DELETEALLITEMS */
+    case 0x130A: { /* TCM_GETITEMRECT */
+      struct rect* r = (struct rect*)lp;
+      return r ? tab_rect(w, (int)wp_, r) : 0;
+    }
+    case 0x130B: case 0x132F: return w->cur; /* TCM_GETCURSEL, TCM_GETCURFOCUS */
+    case 0x130C: case 0x1330: { /* TCM_SETCURSEL, TCM_SETCURFOCUS */
+      int old = w->cur, i = (int)wp_;
+      if (i < -1 || i >= w->nitems) return -1;
+      w->cur = i;
+      win_invalidate(w);
+      return old;
+    }
+    case 0x130D: { /* TCM_HITTEST */
+      struct tchit* h = (struct tchit*)lp;
+      int i = h ? tab_hit(w, h->x, h->y) : -1;
+      if (h) h->flags = i >= 0 ? 6 : 1; /* TCHT_ONITEM : TCHT_NOWHERE */
+      return i;
+    }
+    case 0x1328: { /* TCM_ADJUSTRECT: wp = 0 -> area de exibicao a partir da janela */
+      struct rect* r = (struct rect*)lp;
+      if (!r) return 0;
+      if (!wp_) {
+        r->left += 2;
+        r->top += th + 2;
+        r->right -= 2;
+        r->bottom -= 2;
+      } else {
+        r->left -= 2;
+        r->top -= th + 2;
+        r->right += 2;
+        r->bottom += 2;
+      }
+      return 0;
+    }
+    case 0x132C: return w->nitems ? 1 : 0; /* TCM_GETROWCOUNT */
+    case 0x1302: case 0x1303: case 0x130E: case 0x1329: case 0x132B: case 0x132D: case 0x1331: case 0x1332:
+    case 0x1333: return 0; /* imagens, tamanhos, dicas, realce */
+    case WM_LBUTTONDOWN: {
+      int i = tab_hit(w, (int)(short)(lp & 0xFFFF), (int)(short)((lp >> 16) & 0xFFFF));
+      if (i >= 0 && i != w->cur && !tab_notify(w, -552)) { /* TCN_SELCHANGING: nao zero cancela */
+        w->cur = i;
+        win_invalidate(w);
+        tab_notify(w, -551); /* TCN_SELCHANGE */
+      }
+      return 0;
+    }
+    case WM_PAINT: tab_paint(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_DESTROY: items_clear(w); break;
+  }
+  return wDefWindowProcW(w, m, wp_, lp);
+}
+
+static intptr_t ctl_dispatch(struct wwin* w, int kind, DWORD m, uintptr_t wp_, intptr_t lp);
 intptr_t WINAPI ctl_proc(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct wwin* w = win_of(h);
   if (!w) return 0;
-  switch (w->cls->kind) {
+  return ctl_dispatch(w, w->cls->kind, m, wp_, lp);
+}
+/* Um wndproc por tipo: o GetClassInfo("Button") devolve kp_button, e quem o
+ * chama (CallWindowProc da subclasse do Delphi) cai no Button mesmo com a
+ * janela sendo de outra classe. */
+#define KPROC(fn, K)                                                     \
+  static intptr_t WINAPI fn(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) { \
+    struct wwin* w = win_of(h);                                          \
+    return w ? ctl_dispatch(w, K, m, wp_, lp) : 0;                       \
+  }
+KPROC(kp_button, CK_BUTTON)
+KPROC(kp_static, CK_STATIC)
+KPROC(kp_edit, CK_EDIT)
+KPROC(kp_listbox, CK_LISTBOX)
+KPROC(kp_combo, CK_COMBO)
+KPROC(kp_progress, CK_PROGRESS)
+KPROC(kp_link, CK_LINK)
+KPROC(kp_listview, CK_LISTVIEW)
+KPROC(kp_toolbar, CK_TOOLBAR)
+KPROC(kp_status, CK_STATUS)
+KPROC(kp_rebar, CK_REBAR)
+KPROC(kp_tab, CK_TAB)
+static const struct {
+  int kind;
+  wndproc_fn fn;
+} kprocs[] = {{CK_BUTTON, kp_button},     {CK_STATIC, kp_static},   {CK_EDIT, kp_edit},
+              {CK_LISTBOX, kp_listbox},   {CK_COMBO, kp_combo},     {CK_PROGRESS, kp_progress},
+              {CK_LINK, kp_link},         {CK_LISTVIEW, kp_listview}, {CK_TOOLBAR, kp_toolbar},
+              {CK_STATUS, kp_status},     {CK_REBAR, kp_rebar},     {CK_TAB, kp_tab}};
+wndproc_fn ctl_proc_kind(int kind) {
+  unsigned i;
+  for (i = 0; i < sizeof(kprocs) / sizeof(kprocs[0]); i++)
+    if (kprocs[i].kind == kind) return kprocs[i].fn;
+  return ctl_proc;
+}
+int ctl_kind_of_proc(wndproc_fn p) {
+  unsigned i;
+  for (i = 0; i < sizeof(kprocs) / sizeof(kprocs[0]); i++)
+    if (kprocs[i].fn == p) return kprocs[i].kind;
+  return -1;
+}
+static intptr_t ctl_dispatch(struct wwin* w, int kind, DWORD m, uintptr_t wp_, intptr_t lp) {
+  /* WM_PRINTCLIENT: o Delphi pede o desenho dentro do BeginBufferedPaint (o
+   * DC e o da propria janela, ver uimisc.c): o mesmo que o WM_PAINT */
+  if (m == 0x318) m = WM_PAINT;
+  switch (kind) {
+    case CK_TAB: return tab_proc(w, m, wp_, lp);
     case CK_BUTTON: return button_proc(w, m, wp_, lp);
     case CK_STATIC: return static_proc(w, m, wp_, lp);
     case CK_EDIT: return edit_proc(w, m, wp_, lp);

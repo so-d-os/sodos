@@ -360,10 +360,10 @@ static WINAPI long CoInternetCreateSecurityManager(void* sp, void** sm, DWORD re
 static WINAPI long NtQueryInformationProcess(HANDLE h, int cls, void* buf, DWORD len, DWORD* ret) {
   (void)h;
   memset(buf, 0, len);
-  if (cls == 0 && len >= 48) { /* ProcessBasicInformation */
-    ((uint64_t*)buf)[1] = (uint64_t)(uintptr_t)wp()->peb;
-    ((uint64_t*)buf)[4] = wp()->pid;
-    if (ret) *ret = 48;
+  if (cls == 0 && len >= 6 * sizeof(uintptr_t)) { /* ProcessBasicInformation */
+    ((uintptr_t*)buf)[1] = (uintptr_t)wp()->peb;
+    ((uintptr_t*)buf)[4] = wp()->pid;
+    if (ret) *ret = 6 * sizeof(uintptr_t);
     return 0;
   }
   if (ret) *ret = len;
@@ -389,12 +389,12 @@ static WINAPI BOOL WinHttpCloseHandle(HANDLE h) {
   return 1;
 }
 static WINAPI BOOL WinHttpGetIEProxyConfigForCurrentUser(void* cfg) {
-  memset(cfg, 0, 32);
+  memset(cfg, 0, 4 * sizeof(void*));
   return 1;
 }
 static WINAPI BOOL WinHttpGetProxyForUrl(HANDLE h, const wchar16* url, void* opt, void* info) {
   (void)h; (void)url; (void)opt;
-  if (info) memset(info, 0, 24);
+  if (info) memset(info, 0, 3 * sizeof(void*));
   wset_lasterr(12180); /* ERROR_WINHTTP_AUTODETECTION_FAILED */
   return 0;
 }

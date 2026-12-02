@@ -37,9 +37,13 @@ static WINAPI int SysReAllocStringLen(wchar16** pb, const wchar16* s, DWORD len)
   *pb = n;
   return 1;
 }
+/* VARIANT: 16 bytes no x86, 24 no x64 (o maior membro e BRECORD, 2 ponteiros) */
 struct variant {
   uint16_t vt, r1, r2, r3;
-  uint64_t val, val2;
+  union {
+    uint64_t val;
+    void* rec[2];
+  };
 };
 static WINAPI void VariantInit(struct variant* v) { memset(v, 0, sizeof(*v)); }
 static WINAPI long VariantClear(struct variant* v) {
@@ -127,48 +131,48 @@ void* builtin_ordinal(const char* dll, unsigned ord) {
 }
 
 /* ---------- msvcrt ---------- */
-static WINAPI int ms_wcscmp(const wchar16* a, const wchar16* b) {
+static WCDECL int ms_wcscmp(const wchar16* a, const wchar16* b) {
   for (;; a++, b++) {
     if (*a != *b) return *a < *b ? -1 : 1;
     if (!*a) return 0;
   }
 }
-static WINAPI wchar16* ms_wcsstr(const wchar16* h, const wchar16* n) {
+static WCDECL wchar16* ms_wcsstr(const wchar16* h, const wchar16* n) {
   size_t nl = wstrlen16(n);
   if (!nl) return (wchar16*)h;
   for (; *h; h++)
     if (*h == *n && memcmp(h, n, nl * 2) == 0) return (wchar16*)h;
   return 0;
 }
-static WINAPI wchar16* ms_wcschr(const wchar16* s, wchar16 c) {
+static WCDECL wchar16* ms_wcschr(const wchar16* s, wchar16 c) {
   for (;; s++) {
     if (*s == c) return (wchar16*)s;
     if (!*s) return 0;
   }
 }
-static WINAPI wchar16* ms_wcscpy(wchar16* d, const wchar16* s) {
+static WCDECL wchar16* ms_wcscpy(wchar16* d, const wchar16* s) {
   wchar16* r = d;
   while ((*d++ = *s++)) {
   }
   return r;
 }
-static WINAPI wchar16* ms_wcscat(wchar16* d, const wchar16* s) {
+static WCDECL wchar16* ms_wcscat(wchar16* d, const wchar16* s) {
   ms_wcscpy(d + wstrlen16(d), s);
   return d;
 }
-static WINAPI int ms_wcsncmp(const wchar16* a, const wchar16* b, size_t n) {
+static WCDECL int ms_wcsncmp(const wchar16* a, const wchar16* b, size_t n) {
   for (; n; n--, a++, b++) {
     if (*a != *b) return *a < *b ? -1 : 1;
     if (!*a) return 0;
   }
   return 0;
 }
-static WINAPI void* __dllonexit(void* fn, void** begin, void** end) {
+static WCDECL void* __dllonexit(void* fn, void** begin, void** end) {
   (void)begin;
   (void)end;
   return fn; /* sem lista: o processo some inteiro no fim */
 }
-static WINAPI uintptr_t _beginthreadex(void* sec, unsigned stack, void* start, void* arg, unsigned flags,
+static WCDECL uintptr_t _beginthreadex(void* sec, unsigned stack, void* start, void* arg, unsigned flags,
                                        unsigned* tid) {
   typedef HANDLE (WINAPI * ct_fn)(void*, size_t, void*, void*, DWORD, DWORD*);
   ct_fn ct = (ct_fn)builtin_lookup("CreateThread");
@@ -177,12 +181,12 @@ static WINAPI uintptr_t _beginthreadex(void* sec, unsigned stack, void* start, v
   if (tid) *tid = id;
   return (uintptr_t)h;
 }
-static WINAPI void _endthreadex(unsigned code) {
+static WCDECL void _endthreadex(unsigned code) {
   typedef void (WINAPI * et_fn)(DWORD);
   et_fn et = (et_fn)builtin_lookup("ExitThread");
   if (et) et(code);
 }
-static WINAPI intptr_t _get_osfhandle(int fd) {
+static WCDECL intptr_t _get_osfhandle(int fd) {
   if (fd == 0) return 0x10;
   if (fd == 1) return 0x14;
   if (fd == 2) return 0x18;
@@ -191,14 +195,14 @@ static WINAPI intptr_t _get_osfhandle(int fd) {
 
 /* Excecoes C++ da MSVC: sem o desempilhamento por tabela (marco W1c), um
  * throw nao tem como chegar ao catch. Diz o que houve e encerra. */
-static WINAPI void _CxxThrowException(void* obj, const uint32_t* info) {
+static WCDECL void _CxxThrowException(void* obj, const uint32_t* info) {
   (void)info;
   wlogx("throw do C++ (sem suporte a excecoes C++ ainda), objeto ", (uint64_t)(uintptr_t)obj);
   if (obj) wlogx("  primeiro campo do objeto ", *(const uint32_t*)obj);
   k_puts("wine: o programa lancou uma excecao C++ (ainda nao suportado)\n");
   wexit(0xE06D7363);
 }
-static WINAPI int __CxxFrameHandler(void* a, void* b, void* c, void* d) {
+static WCDECL int __CxxFrameHandler(void* a, void* b, void* c, void* d) {
   (void)a; (void)b; (void)c; (void)d;
   return 1; /* ExceptionContinueSearch */
 }

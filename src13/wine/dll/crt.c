@@ -17,6 +17,15 @@ typedef char* msva;
 
 /* ---------- FILE ---------- */
 /* O ucrt trata FILE como opaco; so comparamos ponteiros. */
+#ifdef __i386__
+struct wfile {
+  uint8_t pad[16];
+  int fd;          /* FILE._file do msvcrt de 32 bits (offset 16) */
+  uint8_t rest[12];
+};
+static struct wfile iob[3] = {{{0}, 0, {0}}, {{0}, 1, {0}}, {{0}, 2, {0}}};
+_Static_assert(sizeof(struct wfile) == 32, "FILE do msvcrt x86");
+#else
 struct wfile {
   uint8_t pad[28];
   int fd;          /* FILE._file do msvcrt (offset 28) */
@@ -25,6 +34,7 @@ struct wfile {
 /* stdin, stdout, stderr: tambem e o "_iob" que o msvcrt antigo exporta */
 static struct wfile iob[3] = {{{0}, 0, {0}}, {{0}, 1, {0}}, {{0}, 2, {0}}};
 _Static_assert(sizeof(struct wfile) == 48, "FILE do msvcrt x64");
+#endif
 
 static int is_std(void* f) { return f == &iob[1] || f == &iob[2]; }
 
@@ -230,9 +240,9 @@ static void wfmt(struct sink* s, const char* f, msva ap, int wide) {
 static char* narrow_fmt(const wchar16* f) { return wdup16to8(f); }
 
 /* ---------- stdio ---------- */
-static WINAPI void* __acrt_iob_func(unsigned i) { return i < 3 ? &iob[i] : 0; }
+static WCDECL void* __acrt_iob_func(unsigned i) { return i < 3 ? &iob[i] : 0; }
 
-static WINAPI int __stdio_common_vfprintf(uint64_t opt, void* f, const char* fmt, void* loc, msva ap) {
+static WCDECL int __stdio_common_vfprintf(uint64_t opt, void* f, const char* fmt, void* loc, msva ap) {
   struct sink s;
   (void)opt;
   (void)loc;
@@ -241,7 +251,7 @@ static WINAPI int __stdio_common_vfprintf(uint64_t opt, void* f, const char* fmt
   wfmt(&s, fmt, ap, 0);
   return (int)s.len;
 }
-static WINAPI int __stdio_common_vfwprintf(uint64_t opt, void* f, const wchar16* fmt, void* loc, msva ap) {
+static WCDECL int __stdio_common_vfwprintf(uint64_t opt, void* f, const wchar16* fmt, void* loc, msva ap) {
   struct sink s;
   char* nf = narrow_fmt(fmt);
   (void)opt;
@@ -252,7 +262,7 @@ static WINAPI int __stdio_common_vfwprintf(uint64_t opt, void* f, const wchar16*
   k_free(nf);
   return (int)s.len;
 }
-static WINAPI int __stdio_common_vsprintf(uint64_t opt, char* buf, size_t n, const char* fmt, void* loc,
+static WCDECL int __stdio_common_vsprintf(uint64_t opt, char* buf, size_t n, const char* fmt, void* loc,
                                           msva ap) {
   struct sink s;
   (void)loc;
@@ -264,13 +274,13 @@ static WINAPI int __stdio_common_vsprintf(uint64_t opt, char* buf, size_t n, con
   if (s.len >= n && !(opt & 2)) return buf ? -1 : (int)s.len; /* legado: -1 se cortou */
   return (int)s.len;
 }
-static WINAPI int __stdio_common_vsnprintf_s(uint64_t opt, char* buf, size_t n, size_t cnt, const char* fmt,
+static WCDECL int __stdio_common_vsnprintf_s(uint64_t opt, char* buf, size_t n, size_t cnt, const char* fmt,
                                              void* loc, msva ap) {
   size_t lim = cnt < n ? cnt + 1 : n;
   (void)opt;
   return __stdio_common_vsprintf(0, buf, lim, fmt, loc, ap);
 }
-static WINAPI int __stdio_common_vswprintf(uint64_t opt, wchar16* buf, size_t n, const wchar16* fmt, void* loc,
+static WCDECL int __stdio_common_vswprintf(uint64_t opt, wchar16* buf, size_t n, const wchar16* fmt, void* loc,
                                            msva ap) {
   struct sink s;
   char* nf = narrow_fmt(fmt);
@@ -292,7 +302,7 @@ static WINAPI int __stdio_common_vswprintf(uint64_t opt, wchar16* buf, size_t n,
 }
 
 /* msvcrt.dll (MinGW antigo): printf/sprintf com reticencias da ABI MS. */
-static WINAPI int ms_printf(const char* fmt, ...) {
+static WCDECL int ms_printf(const char* fmt, ...) {
   __builtin_ms_va_list ap;
   struct sink s;
   __builtin_ms_va_start(ap, fmt);
@@ -302,7 +312,7 @@ static WINAPI int ms_printf(const char* fmt, ...) {
   __builtin_ms_va_end(ap);
   return (int)s.len;
 }
-static WINAPI int ms_fprintf(void* f, const char* fmt, ...) {
+static WCDECL int ms_fprintf(void* f, const char* fmt, ...) {
   __builtin_ms_va_list ap;
   struct sink s;
   __builtin_ms_va_start(ap, fmt);
@@ -312,7 +322,7 @@ static WINAPI int ms_fprintf(void* f, const char* fmt, ...) {
   __builtin_ms_va_end(ap);
   return (int)s.len;
 }
-static WINAPI int ms_sprintf(char* buf, const char* fmt, ...) {
+static WCDECL int ms_sprintf(char* buf, const char* fmt, ...) {
   __builtin_ms_va_list ap;
   struct sink s;
   __builtin_ms_va_start(ap, fmt);
@@ -324,7 +334,7 @@ static WINAPI int ms_sprintf(char* buf, const char* fmt, ...) {
   buf[s.len] = 0;
   return (int)s.len;
 }
-static WINAPI int ms_snprintf(char* buf, size_t n, const char* fmt, ...) {
+static WCDECL int ms_snprintf(char* buf, size_t n, const char* fmt, ...) {
   __builtin_ms_va_list ap;
   int r;
   __builtin_ms_va_start(ap, fmt);
@@ -332,44 +342,44 @@ static WINAPI int ms_snprintf(char* buf, size_t n, const char* fmt, ...) {
   __builtin_ms_va_end(ap);
   return r;
 }
-static WINAPI int ms_vprintf(const char* fmt, msva ap) { return __stdio_common_vfprintf(0, &iob[1], fmt, 0, ap); }
-static WINAPI int ms_vfprintf(void* f, const char* fmt, msva ap) { return __stdio_common_vfprintf(0, f, fmt, 0, ap); }
-static WINAPI int ms_vsnprintf(char* b, size_t n, const char* fmt, msva ap) {
+static WCDECL int ms_vprintf(const char* fmt, msva ap) { return __stdio_common_vfprintf(0, &iob[1], fmt, 0, ap); }
+static WCDECL int ms_vfprintf(void* f, const char* fmt, msva ap) { return __stdio_common_vfprintf(0, f, fmt, 0, ap); }
+static WCDECL int ms_vsnprintf(char* b, size_t n, const char* fmt, msva ap) {
   return __stdio_common_vsprintf(0, b, n, fmt, 0, ap);
 }
-static WINAPI int ms_vsprintf(char* b, const char* fmt, msva ap) {
+static WCDECL int ms_vsprintf(char* b, const char* fmt, msva ap) {
   return __stdio_common_vsprintf(2, b, (size_t)-1 / 2, fmt, 0, ap);
 }
 
-static WINAPI size_t ms_fwrite(const void* p, size_t sz, size_t n, void* f) {
+static WCDECL size_t ms_fwrite(const void* p, size_t sz, size_t n, void* f) {
   if (is_std(f)) wcon_write((const char*)p, sz * n);
   return n;
 }
-static WINAPI int ms_fputs(const char* s, void* f) {
+static WCDECL int ms_fputs(const char* s, void* f) {
   if (is_std(f)) wcon_write(s, strlen(s));
   return 0;
 }
-static WINAPI int ms_puts(const char* s) {
+static WCDECL int ms_puts(const char* s) {
   wcon_write(s, strlen(s));
   wcon_write("\n", 1);
   return 0;
 }
-static WINAPI int ms_fputc(int c, void* f) {
+static WCDECL int ms_fputc(int c, void* f) {
   char ch = (char)c;
   if (is_std(f)) wcon_write(&ch, 1);
   return c & 0xFF;
 }
-static WINAPI int ms_putchar(int c) { return ms_fputc(c, &iob[1]); }
-static WINAPI int ms_fflush(void* f) {
+static WCDECL int ms_putchar(int c) { return ms_fputc(c, &iob[1]); }
+static WCDECL int ms_fflush(void* f) {
   (void)f;
   return 0;
 }
-static WINAPI int ms_fgetc(void* f) {
+static WCDECL int ms_fgetc(void* f) {
   if (f != &iob[0]) return -1;
   return wcon_getc();
 }
-static WINAPI int ms_getchar(void) { return wcon_getc(); }
-static WINAPI char* ms_fgets(char* buf, int n, void* f) {
+static WCDECL int ms_getchar(void) { return wcon_getc(); }
+static WCDECL char* ms_fgets(char* buf, int n, void* f) {
   int len;
   if (f != &iob[0] || n < 2) return 0;
   len = wcon_readline(buf, n - 1);
@@ -378,76 +388,76 @@ static WINAPI char* ms_fgets(char* buf, int n, void* f) {
   buf[len] = 0;
   return buf;
 }
-static WINAPI int ms_setvbuf(void* f, char* b, int m, size_t n) {
+static WCDECL int ms_setvbuf(void* f, char* b, int m, size_t n) {
   (void)f;
   (void)b;
   (void)m;
   (void)n;
   return 0;
 }
-static WINAPI int ms_fileno(void* f) { return f ? ((struct wfile*)f)->fd : -1; }
-static WINAPI int ms_isatty(int fd) { return fd >= 0 && fd <= 2; }
-static WINAPI int ms_setmode(int fd, int mode) {
+static WCDECL int ms_fileno(void* f) { return f ? ((struct wfile*)f)->fd : -1; }
+static WCDECL int ms_isatty(int fd) { return fd >= 0 && fd <= 2; }
+static WCDECL int ms_setmode(int fd, int mode) {
   (void)fd;
   return mode;
 }
-static WINAPI int ms_write(int fd, const void* p, unsigned n) {
+static WCDECL int ms_write(int fd, const void* p, unsigned n) {
   if (fd == 1 || fd == 2) wcon_write((const char*)p, n);
   return (int)n;
 }
 
 /* ---------- processo / inicializacao ---------- */
-static WINAPI int* __p___argc(void) { return &wp()->argc; }
-static WINAPI char*** __p___argv(void) { return &wp()->argv; }
-static WINAPI wchar16*** __p___wargv(void) { return &wp()->wargv; }
-static WINAPI char*** __p__environ(void) { return &wp()->environ; }
-static WINAPI wchar16*** __p__wenviron(void) { return &wp()->wenviron; }
-static WINAPI int* __p__commode(void) { return &wp()->commode; }
-static WINAPI int* __p__fmode(void) { return &wp()->fmode; }
-static WINAPI int _configure_narrow_argv(int m) {
+static WCDECL int* __p___argc(void) { return &wp()->argc; }
+static WCDECL char*** __p___argv(void) { return &wp()->argv; }
+static WCDECL wchar16*** __p___wargv(void) { return &wp()->wargv; }
+static WCDECL char*** __p__environ(void) { return &wp()->environ; }
+static WCDECL wchar16*** __p__wenviron(void) { return &wp()->wenviron; }
+static WCDECL int* __p__commode(void) { return &wp()->commode; }
+static WCDECL int* __p__fmode(void) { return &wp()->fmode; }
+static WCDECL int _configure_narrow_argv(int m) {
   (void)m;
   return 0;
 }
-static WINAPI int _configure_wide_argv(int m) {
+static WCDECL int _configure_wide_argv(int m) {
   (void)m;
   return 0;
 }
-static WINAPI int _initialize_narrow_environment(void) { return 0; }
-static WINAPI int _initialize_wide_environment(void) { return 0; }
-static WINAPI char** _get_initial_narrow_environment(void) { return wp()->environ; }
-static WINAPI wchar16** _get_initial_wide_environment(void) { return wp()->wenviron; }
-static WINAPI void _set_app_type(int t) { (void)t; }
-static WINAPI int _set_fmode(int m) {
+static WCDECL int _initialize_narrow_environment(void) { return 0; }
+static WCDECL int _initialize_wide_environment(void) { return 0; }
+static WCDECL char** _get_initial_narrow_environment(void) { return wp()->environ; }
+static WCDECL wchar16** _get_initial_wide_environment(void) { return wp()->wenviron; }
+static WCDECL void _set_app_type(int t) { (void)t; }
+static WCDECL int _set_fmode(int m) {
   wp()->fmode = m;
   return 0;
 }
-static WINAPI int _set_new_mode(int m) {
+static WCDECL int _set_new_mode(int m) {
   (void)m;
   return 0;
 }
-static WINAPI void* _set_invalid_parameter_handler(void* h) {
+static WCDECL void* _set_invalid_parameter_handler(void* h) {
   (void)h;
   return 0;
 }
-static WINAPI void __setusermatherr(void* f) { (void)f; }
-static WINAPI void _fpreset(void) {}
-static WINAPI unsigned _controlfp(unsigned n, unsigned m) {
+static WCDECL void __setusermatherr(void* f) { (void)f; }
+static WCDECL void _fpreset(void) {}
+static WCDECL unsigned _controlfp(unsigned n, unsigned m) {
   (void)n;
   (void)m;
   return 0x9001F;
 }
-static WINAPI int _controlfp_s(unsigned* cur, unsigned n, unsigned m) {
+static WCDECL int _controlfp_s(unsigned* cur, unsigned n, unsigned m) {
   (void)n;
   (void)m;
   if (cur) *cur = 0x9001F;
   return 0;
 }
-static WINAPI int _seh_filter_exe(unsigned code, void* ep) {
+static WCDECL int _seh_filter_exe(unsigned code, void* ep) {
   (void)code;
   (void)ep;
   return 0; /* EXCEPTION_CONTINUE_SEARCH */
 }
-static WINAPI int __C_specific_handler(void* a, void* b, void* c, void* d) {
+static WCDECL int __C_specific_handler(void* a, void* b, void* c, void* d) {
   (void)a;
   (void)b;
   (void)c;
@@ -455,13 +465,13 @@ static WINAPI int __C_specific_handler(void* a, void* b, void* c, void* d) {
   return 1; /* ExceptionContinueSearch */
 }
 
-typedef void (WINAPI* vfn)(void);
-typedef int (WINAPI* ifn)(void);
-static WINAPI void _initterm(vfn* a, vfn* b) {
+typedef void (WCDECL* vfn)(void);
+typedef int (WCDECL* ifn)(void);
+static WCDECL void _initterm(vfn* a, vfn* b) {
   for (; a < b; a++)
     if (*a) (*a)();
 }
-static WINAPI int _initterm_e(ifn* a, ifn* b) {
+static WCDECL int _initterm_e(ifn* a, ifn* b) {
   for (; a < b; a++)
     if (*a) {
       int r = (*a)();
@@ -469,17 +479,17 @@ static WINAPI int _initterm_e(ifn* a, ifn* b) {
     }
   return 0;
 }
-static WINAPI int _crt_atexit(vfn f) {
+static WCDECL int _crt_atexit(vfn f) {
   struct wproc* p = wp();
   if (p->natexit >= WATEXIT_MAX) return -1;
   p->atexit_fn[p->natexit++] = f;
   return 0;
 }
-static WINAPI int _crt_at_quick_exit(vfn f) {
+static WCDECL int _crt_at_quick_exit(vfn f) {
   (void)f;
   return 0;
 }
-static WINAPI void* ms_onexit(vfn f) { return _crt_atexit(f) == 0 ? (void*)f : 0; }
+static WCDECL void* ms_onexit(vfn f) { return _crt_atexit(f) == 0 ? (void*)f : 0; }
 static void run_atexit(void) {
   struct wproc* p = wp();
   while (p->natexit > 0) {
@@ -495,12 +505,12 @@ struct onexit_table {
   vfn* last;
   vfn* end;
 };
-static WINAPI int _initialize_onexit_table(struct onexit_table* t) {
+static WCDECL int _initialize_onexit_table(struct onexit_table* t) {
   if (!t) return -1;
   if (!t->first) t->first = t->last = t->end = 0;
   return 0;
 }
-static WINAPI int _register_onexit_function(struct onexit_table* t, vfn f) {
+static WCDECL int _register_onexit_function(struct onexit_table* t, vfn f) {
   if (!t) return -1;
   if (t->last == t->end) {
     size_t n = (size_t)(t->end - t->first), nn = n ? n * 2 : 32;
@@ -513,7 +523,7 @@ static WINAPI int _register_onexit_function(struct onexit_table* t, vfn f) {
   *t->last++ = f;
   return 0;
 }
-static WINAPI int _execute_onexit_table(struct onexit_table* t) {
+static WCDECL int _execute_onexit_table(struct onexit_table* t) {
   vfn *first, *last;
   if (!t) return -1;
   first = t->first;
@@ -526,31 +536,31 @@ static WINAPI int _execute_onexit_table(struct onexit_table* t) {
   if (first) wheap_free(first);
   return 0;
 }
-static WINAPI void _cexit(void) { run_atexit(); }
-static WINAPI void _c_exit(void) {}
-static WINAPI __attribute__((noreturn)) void ms_exit(int c) {
+static WCDECL void _cexit(void) { run_atexit(); }
+static WCDECL void _c_exit(void) {}
+static WCDECL __attribute__((noreturn)) void ms_exit(int c) {
   run_atexit();
   wexit(c);
 }
-static WINAPI __attribute__((noreturn)) void ms__exit(int c) { wexit(c); }
-static WINAPI __attribute__((noreturn)) void ms_abort(void) {
+static WCDECL __attribute__((noreturn)) void ms__exit(int c) { wexit(c); }
+static WCDECL __attribute__((noreturn)) void ms_abort(void) {
   k_puts("\nabnormal program termination\n");
   wexit(3);
 }
-static WINAPI void* ms_signal(int s, void* h) {
+static WCDECL void* ms_signal(int s, void* h) {
   (void)s;
   (void)h;
   return 0;
 }
-static WINAPI int* _errno(void) { return (int*)(wteb() + 0x1810); }
-static WINAPI void _invalid_parameter_noinfo(void) {}
-static WINAPI __attribute__((noreturn)) void _invalid_parameter_noinfo_noreturn(void) {
+static WCDECL int* _errno(void) { return (int*)(wteb() + 0x1810); }
+static WCDECL void _invalid_parameter_noinfo(void) {}
+static WCDECL __attribute__((noreturn)) void _invalid_parameter_noinfo_noreturn(void) {
   wsay("parametro invalido (CRT)", 0);
   wexit(0xC000000D);
 }
 
 /* msvcrt antigo: __getmainargs/__wgetmainargs */
-static WINAPI int __getmainargs(int* argc, char*** argv, char*** env, int g, void* si) {
+static WCDECL int __getmainargs(int* argc, char*** argv, char*** env, int g, void* si) {
   (void)g;
   (void)si;
   *argc = wp()->argc;
@@ -558,7 +568,7 @@ static WINAPI int __getmainargs(int* argc, char*** argv, char*** env, int g, voi
   *env = wp()->environ;
   return 0;
 }
-static WINAPI int __wgetmainargs(int* argc, wchar16*** argv, wchar16*** env, int g, void* si) {
+static WCDECL int __wgetmainargs(int* argc, wchar16*** argv, wchar16*** env, int g, void* si) {
   (void)g;
   (void)si;
   *argc = wp()->argc;
@@ -566,63 +576,63 @@ static WINAPI int __wgetmainargs(int* argc, wchar16*** argv, wchar16*** env, int
   *env = wp()->wenviron;
   return 0;
 }
-static WINAPI void __set_app_type(int t) { (void)t; }
+static WCDECL void __set_app_type(int t) { (void)t; }
 
 /* ---------- memoria ---------- */
-static WINAPI void* ms_malloc(size_t n) { return wheap_alloc(n); }
-static WINAPI void* ms_calloc(size_t a, size_t b) {
+static WCDECL void* ms_malloc(size_t n) { return wheap_alloc(n); }
+static WCDECL void* ms_calloc(size_t a, size_t b) {
   void* p;
   if (b && a > (size_t)-1 / b) return 0;
   p = wheap_alloc(a * b);
   if (p) memset(p, 0, (a && b) ? a * b : 1);
   return p;
 }
-static WINAPI void ms_free(void* p) { wheap_free(p); }
-static WINAPI void* ms_realloc(void* p, size_t n) {
+static WCDECL void ms_free(void* p) { wheap_free(p); }
+static WCDECL void* ms_realloc(void* p, size_t n) {
   if (!n) {
     ms_free(p);
     return 0;
   }
   return wheap_realloc(p, n);
 }
-static WINAPI size_t ms_msize(void* p) { return wheap_size(p); }
-static WINAPI void* _aligned_malloc(size_t n, size_t a) {
+static WCDECL size_t ms_msize(void* p) { return wheap_size(p); }
+static WCDECL void* _aligned_malloc(size_t n, size_t a) {
   return k_malloc_aligned((unsigned)(n ? n : 1), (unsigned)(a < 16 ? 16 : a));
 }
-static WINAPI void _aligned_free(void* p) { ms_free(p); }
+static WCDECL void _aligned_free(void* p) { ms_free(p); }
 
 /* ---------- string / memoria (wrappers da LIBC64) ---------- */
-static WINAPI size_t ms_strlen(const char* s) { return strlen(s); }
-static WINAPI size_t ms_strnlen(const char* s, size_t n) {
+static WCDECL size_t ms_strlen(const char* s) { return strlen(s); }
+static WCDECL size_t ms_strnlen(const char* s, size_t n) {
   size_t i = 0;
   while (i < n && s[i]) i++;
   return i;
 }
-static WINAPI int ms_strcmp(const char* a, const char* b) { return strcmp(a, b); }
-static WINAPI int ms_strncmp(const char* a, const char* b, size_t n) { return strncmp(a, b, n); }
-static WINAPI char* ms_strcpy(char* d, const char* s) { return strcpy(d, s); }
-static WINAPI char* ms_strncpy(char* d, const char* s, size_t n) { return strncpy(d, s, n); }
-static WINAPI char* ms_strcat(char* d, const char* s) { return strcat(d, s); }
-static WINAPI char* ms_strchr(const char* s, int c) { return strchr(s, c); }
-static WINAPI char* ms_strrchr(const char* s, int c) { return strrchr(s, c); }
-static WINAPI char* ms_strstr(const char* a, const char* b) { return strstr(a, b); }
-static WINAPI char* ms_strdup(const char* s) {
+static WCDECL int ms_strcmp(const char* a, const char* b) { return strcmp(a, b); }
+static WCDECL int ms_strncmp(const char* a, const char* b, size_t n) { return strncmp(a, b, n); }
+static WCDECL char* ms_strcpy(char* d, const char* s) { return strcpy(d, s); }
+static WCDECL char* ms_strncpy(char* d, const char* s, size_t n) { return strncpy(d, s, n); }
+static WCDECL char* ms_strcat(char* d, const char* s) { return strcat(d, s); }
+static WCDECL char* ms_strchr(const char* s, int c) { return strchr(s, c); }
+static WCDECL char* ms_strrchr(const char* s, int c) { return strrchr(s, c); }
+static WCDECL char* ms_strstr(const char* a, const char* b) { return strstr(a, b); }
+static WCDECL char* ms_strdup(const char* s) {
   size_t n = strlen(s) + 1;
   char* d = (char*)k_malloc((unsigned)n);
   if (d) memcpy(d, s, n);
   return d;
 }
-static WINAPI void* ms_memcpy(void* d, const void* s, size_t n) { return memcpy(d, s, n); }
-static WINAPI void* ms_memmove(void* d, const void* s, size_t n) { return memmove(d, s, n); }
-static WINAPI void* ms_memset(void* d, int c, size_t n) { return memset(d, c, n); }
-static WINAPI int ms_memcmp(const void* a, const void* b, size_t n) { return memcmp(a, b, n); }
-static WINAPI void* ms_memchr(const void* s, int c, size_t n) { return memchr(s, c, n); }
-static WINAPI size_t ms_wcslen(const wchar16* s) { return wstrlen16(s); }
-static WINAPI int ms_atoi(const char* s) { return atoi(s); }
-static WINAPI long ms_strtol(const char* s, char** e, int b) { return (long)strtol(s, e, b); }
-static WINAPI unsigned long ms_strtoul(const char* s, char** e, int b) { return (unsigned long)strtoul(s, e, b); }
+static WCDECL void* ms_memcpy(void* d, const void* s, size_t n) { return memcpy(d, s, n); }
+static WCDECL void* ms_memmove(void* d, const void* s, size_t n) { return memmove(d, s, n); }
+static WCDECL void* ms_memset(void* d, int c, size_t n) { return memset(d, c, n); }
+static WCDECL int ms_memcmp(const void* a, const void* b, size_t n) { return memcmp(a, b, n); }
+static WCDECL void* ms_memchr(const void* s, int c, size_t n) { return memchr(s, c, n); }
+static WCDECL size_t ms_wcslen(const wchar16* s) { return wstrlen16(s); }
+static WCDECL int ms_atoi(const char* s) { return atoi(s); }
+static WCDECL long ms_strtol(const char* s, char** e, int b) { return (long)strtol(s, e, b); }
+static WCDECL unsigned long ms_strtoul(const char* s, char** e, int b) { return (unsigned long)strtoul(s, e, b); }
 /* 64 bits (long do Windows tem 32: os de 64 sao os "ll" e _strtoi64) */
-static WINAPI unsigned long long ms_strtoull(const char* s, char** e, int b) {
+static WCDECL unsigned long long ms_strtoull(const char* s, char** e, int b) {
   unsigned long long v = 0;
   const char* p = s;
   int neg = 0, any = 0;
@@ -644,15 +654,15 @@ static WINAPI unsigned long long ms_strtoull(const char* s, char** e, int b) {
   if (e) *e = (char*)(any ? p : s);
   return neg ? (unsigned long long)(-(long long)v) : v;
 }
-static WINAPI long long ms_strtoll(const char* s, char** e, int b) { return (long long)ms_strtoull(s, e, b); }
-static WINAPI double ms_strtod(const char* s, char** e) { return strtod(s, e); }
-static WINAPI double ms_atof(const char* s) { return strtod(s, 0); }
-static WINAPI int ms_toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
-static WINAPI int ms_tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
-static WINAPI int ms_isdigit(int c) { return c >= '0' && c <= '9'; }
-static WINAPI int ms_isspace(int c) { return c == ' ' || (c >= 9 && c <= 13); }
-static WINAPI int ms_isalpha(int c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
-static WINAPI char* ms_getenv(const char* n) {
+static WCDECL long long ms_strtoll(const char* s, char** e, int b) { return (long long)ms_strtoull(s, e, b); }
+static WCDECL double ms_strtod(const char* s, char** e) { return strtod(s, e); }
+static WCDECL double ms_atof(const char* s) { return strtod(s, 0); }
+static WCDECL int ms_toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
+static WCDECL int ms_tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static WCDECL int ms_isdigit(int c) { return c >= '0' && c <= '9'; }
+static WCDECL int ms_isspace(int c) { return c == ' ' || (c >= 9 && c <= 13); }
+static WCDECL int ms_isalpha(int c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+static WCDECL char* ms_getenv(const char* n) {
   /* O valor fica no heap do programa: o ucrt devolve ponteiro estavel. */
   char tmp[260];
   int len = k_getenv(n, tmp, (int)sizeof(tmp));
@@ -662,7 +672,7 @@ static WINAPI char* ms_getenv(const char* n) {
   if (d) memcpy(d, tmp, (size_t)len + 1);
   return d;
 }
-static WINAPI void ms_qsort(void* base, size_t n, size_t sz, int (WINAPI* cmp)(const void*, const void*)) {
+static WCDECL void ms_qsort(void* base, size_t n, size_t sz, int (WCDECL* cmp)(const void*, const void*)) {
   /* insercao: simples e estavel; W0 nao tem programa que ordene muito */
   char* b = (char*)base;
   char* t = (char*)k_malloc((unsigned)sz);
@@ -677,20 +687,27 @@ static WINAPI void ms_qsort(void* base, size_t n, size_t sz, int (WINAPI* cmp)(c
 }
 
 /* ---------- math / tempo ---------- */
-static WINAPI double ms_frexp(double x, int* e) { return frexp(x, e); }
-static WINAPI double ms_sqrt(double x) { return sqrt(x); }
-static WINAPI double ms_floor(double x) { return floor(x); }
-static WINAPI double ms_ceil(double x) { return ceil(x); }
-static WINAPI double ms_fabs(double x) { return fabs(x); }
-static WINAPI double ms_pow(double a, double b) { return pow(a, b); }
+static WCDECL double ms_frexp(double x, int* e) { return frexp(x, e); }
+static WCDECL double ms_sqrt(double x) { return sqrt(x); }
+static WCDECL double ms_floor(double x) { return floor(x); }
+static WCDECL double ms_ceil(double x) { return ceil(x); }
+static WCDECL double ms_fabs(double x) { return fabs(x); }
+static WCDECL double ms_pow(double a, double b) { return pow(a, b); }
 static int tz_daylight;
 static long tz_timezone;
 static char* tz_names[2] = {"UTC", "UTC"};
-static WINAPI int* __daylight(void) { return &tz_daylight; }
-static WINAPI long* __timezone(void) { return &tz_timezone; }
-static WINAPI char** __tzname(void) { return tz_names; }
-static WINAPI void _tzset(void) {}
-static WINAPI int64_t _time64(int64_t* t) {
+static WCDECL int* __daylight(void) { return &tz_daylight; }
+static WCDECL long* __timezone(void) { return &tz_timezone; }
+static WCDECL char** __tzname(void) { return tz_names; }
+static WCDECL void _tzset(void) {}
+static WCDECL int64_t _time64(int64_t* t);
+/* time do msvcrt.dll: time_t de 32 bits no x86, de 64 no x64 */
+static WCDECL intptr_t ms_time(intptr_t* t) {
+  intptr_t v = (intptr_t)_time64(0);
+  if (t) *t = v;
+  return v;
+}
+static WCDECL int64_t _time64(int64_t* t) {
   int d = k_date(), h = k_time();
   int64_t y, m, dd, days, s;
   if (d <= 0) d = 20260101;
@@ -704,7 +721,7 @@ static WINAPI int64_t _time64(int64_t* t) {
   if (t) *t = s;
   return s;
 }
-static WINAPI long ms_clock(void) { return (long)k_ms(); }
+static WCDECL long ms_clock(void) { return (long)k_ms(); }
 
 /* msvcrt antigo: variaveis importadas como DADO (o slot do import recebe o
  * endereco da variavel). Sao do DLL, nao do processo: valem para o EXE que
@@ -723,16 +740,48 @@ void crt_set_process(struct wproc* p) {
   crt_fmode = 0;
   crt_commode = 0;
 }
-static WINAPI int _XcptFilter(unsigned long code, void* ep) {
+/* msvcrt antigo (CRT do MinGW i686) */
+static int crt_mb_cur_max = 1;
+static WCDECL char** __p__acmdln(void) { return &crt_acmdln_v; }
+static WCDECL wchar16** __p__wcmdln(void) { return &crt_wcmdln_v; }
+static WCDECL void _amsg_exit(int n) {
+  wlogx("_amsg_exit ", (uint32_t)n);
+  wexit(255);
+}
+static WCDECL void ms_lock(int n) { (void)n; }
+struct ms_lconv {
+  char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point,
+      *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign;
+  char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space,
+      p_sign_posn, n_sign_posn;
+};
+static WCDECL struct ms_lconv* ms_localeconv(void) {
+  static char dot[] = ".", empty[] = "";
+  static struct ms_lconv l = {dot,   empty, empty, empty, empty, empty, empty, empty, empty, empty,
+                              127,   127,   127,   127,   127,   127,   127,   127};
+  return &l;
+}
+static WCDECL char* ms_setlocale(int cat, const char* loc) {
+  static char c[] = "C";
+  (void)cat;
+  (void)loc;
+  return c;
+}
+static WCDECL char* ms_strerror(int e) {
+  static char b[] = "erro";
+  (void)e;
+  return b;
+}
+static WCDECL int _XcptFilter(unsigned long code, void* ep) {
   (void)code;
   (void)ep;
   return 0; /* EXCEPTION_CONTINUE_SEARCH */
 }
-static WINAPI int ms__purecall(void) {
+static WCDECL int ms__purecall(void) {
   wsay("chamada de funcao virtual pura", 0);
   wexit(3);
 }
-static WINAPI void* ms_memcpy_s(void* d, size_t dn, const void* s2, size_t n) {
+static WCDECL void* ms_memcpy_s(void* d, size_t dn, const void* s2, size_t n) {
   if (n > dn) n = dn;
   memcpy(d, s2, n);
   return 0;
@@ -762,7 +811,9 @@ const struct wine_sym crt_syms[] = {
     S(_execute_onexit_table), S(_cexit), S(_c_exit), M(exit), {"_exit", (void*)ms__exit},
     {"quick_exit", (void*)ms__exit}, M(abort), M(signal), S(_errno), S(_invalid_parameter_noinfo),
     S(_invalid_parameter_noinfo_noreturn), S(__getmainargs), S(__wgetmainargs), S(__set_app_type),
-    {"_iob", (void*)iob}, {"__initenv", (void*)&crt_environ_v},
+    {"_iob", (void*)iob}, {"__initenv", (void*)&crt_environ_v}, {"__mb_cur_max", (void*)&crt_mb_cur_max},
+    S(__p__acmdln), S(__p__wcmdln), S(_amsg_exit), {"_lock", (void*)ms_lock}, {"_unlock", (void*)ms_lock},
+    {"localeconv", (void*)ms_localeconv}, {"setlocale", (void*)ms_setlocale}, {"strerror", (void*)ms_strerror},
     {"_fmode", (void*)&crt_fmode}, {"_commode", (void*)&crt_commode}, {"_acmdln", (void*)&crt_acmdln_v},
     {"_wcmdln", (void*)&crt_wcmdln_v}, {"__argc", (void*)&crt_argc_v}, {"__argv", (void*)&crt_argv_v},
     {"_environ", (void*)&crt_environ_v}, S(_XcptFilter), {"_purecall", (void*)ms__purecall},
@@ -777,6 +828,6 @@ const struct wine_sym crt_syms[] = {
     M(tolower), M(isdigit), M(isspace), M(isalpha), M(getenv), M(qsort),
     /* math / tempo */
     M(frexp), M(sqrt), M(floor), M(ceil), M(fabs), M(pow), S(__daylight), S(__timezone), S(__tzname),
-    S(_tzset), S(_time64), {"time", (void*)_time64}, M(clock),
+    S(_tzset), S(_time64), {"time", (void*)ms_time}, M(clock),
     {0, 0}};
 

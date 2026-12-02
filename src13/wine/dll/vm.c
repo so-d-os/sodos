@@ -497,7 +497,9 @@ struct mbi {
   void* base;
   void* alloc_base;
   DWORD alloc_protect;
-  uint16_t part;
+#ifndef __i386__
+  uint16_t part; /* PartitionId: so no x64 */
+#endif
   size_t region;
   DWORD state, protect, type;
 };

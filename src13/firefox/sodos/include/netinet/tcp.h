@@ -11,6 +11,7 @@ extern "C" {
 #define TCP_KEEPIDLE 4
 #define TCP_KEEPINTVL 5
 #define TCP_KEEPCNT 6
+#define TCP_USER_TIMEOUT 18 /* libwebrtc; no SODOS o setsockopt falha */
 
 #define SOL_TCP 6
 

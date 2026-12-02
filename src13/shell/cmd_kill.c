@@ -5,6 +5,9 @@
  *                    sozinho); sem EXE do Windows, o WINE.DLL tambem sai
  *   kill <pid>       encerra esse programa (e os que ele chamou)
  *   kill <nome>      encerra todos com esse nome (ex.: kill claude)
+ *   kill wine        encerra todos os EXEs do Windows (o Claude Code tambem),
+ *                    solta o WINE.DLL e a memoria compartilhada e le o
+ *                    WINE.DLL do disco de novo; kill wine /t so mostra
  *
  * Quem fecha as janelas e solta pilha, heap, DLLs, threads e soquetes e o
  * laco do WIN (visual.c, win_kill); fora do WIN nao ha outro programa rodando.
@@ -13,6 +16,7 @@
 #include "visual.h"
 #include "module.h"
 #include "mm.h"
+#include "wine.h"
 
 static void put_n(int n) {
   char b[16];
@@ -57,15 +61,93 @@ int cmd_killall(int argc, char** argv) {
   return report(win_kill(0, 1));
 }
 
+static int ieq(const char* a, const char* b) {
+  for (; *a && *b; a++, b++) {
+    char x = *a, y = *b;
+    if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+    if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+    if (x != y) return 0;
+  }
+  return !*a && !*b;
+}
+
+/* KILL WINE: todos os EXEs do Windows, depois o WINE.DLL sai e volta.
+ * Os buffers vem do kmalloc (sem static: a TROCA KERNEL nao gosta). */
+#define KW_PIDS 64
+#define KW_TASKS 48
+#define KW_MSG 512
+struct kw_buf {
+  uint32_t pids[KW_PIDS];
+  uint32_t tpids[KW_TASKS];
+  char nomes[KW_TASKS][32];
+  char msg[KW_MSG];
+};
+
+static int kill_wine_run(struct kw_buf* k, int so_mostra) {
+  int n, nt, i, j, total = 0, r;
+  n = wine_pids(k->pids, KW_PIDS);
+  nt = win_task_list(k->nomes, k->tpids, KW_TASKS);
+  if (n == 0) {
+    puts_k("Nenhum EXE do Windows rodando.\n");
+  } else {
+    puts_k(so_mostra ? "Seriam encerrados:\n" : "Encerrando:\n");
+    for (i = 0; i < n; i++) {
+      puts_k("  pid ");
+      put_n((int)k->pids[i]);
+      for (j = 0; j < nt; j++)
+        if (k->tpids[j] == k->pids[i]) break;
+      puts_k("  ");
+      puts_k(j < nt ? k->nomes[j] : "(filho de outro EXE)");
+      puts_k("\n");
+    }
+  }
+  if (so_mostra) {
+    wine_estado(k->msg, KW_MSG);
+    puts_k(k->msg);
+    return 0;
+  }
+  for (i = 0; i < n; i++) {
+    r = win_kill(k->pids[i], 0);
+    if (r < 0) return report(r);
+    total += r;
+  }
+  if (wine_reload(k->msg, KW_MSG) < 0) {
+    /* filho em paralelo que ainda fechava: mais uma volta */
+    n = wine_pids(k->pids, KW_PIDS);
+    for (i = 0; i < n; i++) {
+      r = win_kill(k->pids[i], 0);
+      if (r > 0) total += r;
+    }
+    (void)wine_reload(k->msg, KW_MSG);
+  }
+  puts_k(k->msg);
+  return report(total);
+}
+
+static int kill_wine(int so_mostra) {
+  struct kw_buf* k;
+  int rc;
+  if (!win_open()) return report(-1);
+  k = (struct kw_buf*)kmalloc((uint32_t)sizeof(*k));
+  if (!k) {
+    puts_k("Sem memoria para o KILL WINE.\n");
+    return 1;
+  }
+  rc = kill_wine_run(k, so_mostra);
+  kfree(k);
+  return rc;
+}
+
 int cmd_kill(int argc, char** argv) {
   const char* a;
   uint32_t pid = 0, pids[16];
   int i, n, total = 0;
   if (argc < 2) {
-    puts_k("Uso: kill <pid> | kill <nome>   (killall: todos menos os de inicio)\n");
+    puts_k("Uso: kill <pid> | kill <nome> | kill wine [/t]   (killall: todos menos os de inicio)\n");
     return 1;
   }
   a = argv[1];
+  if (ieq(a, "wine")) return kill_wine(argc >= 3 && (ieq(argv[2], "/t") || ieq(argv[2], "-t")));
   if (a[0] == '*' && !a[1]) return report(win_kill(0, 1));
   for (i = 0; a[i] >= '0' && a[i] <= '9'; i++) pid = pid * 10u + (uint32_t)(a[i] - '0');
   if (i > 0 && !a[i]) return report(win_kill(pid, 0));

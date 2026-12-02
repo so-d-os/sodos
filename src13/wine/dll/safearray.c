@@ -28,14 +28,15 @@ struct safearray {
 #define DISP_E_BADINDEX_ ((long)0x8002000B)
 #define DISP_E_ARRAYISLOCKED_ ((long)0x8002000D)
 
+#define VARIANT_SZ (sizeof(void*) == 8 ? 24u : 16u) /* VARIANT do Windows */
 static DWORD vt_size(uint16_t vt) {
   switch (vt) {
     case 16: case 17: return 1;                       /* I1 UI1 */
     case 2: case 18: case 11: return 2;               /* I2 UI2 BOOL */
     case 3: case 19: case 4: case 22: case 23: case 10: return 4; /* I4 UI4 R4 INT UINT ERROR */
     case 20: case 21: case 5: case 6: case 7: return 8; /* I8 UI8 R8 CY DATE */
-    case 8: case 9: case 13: return 8;                /* BSTR DISPATCH UNKNOWN */
-    case 12: return 24;                               /* VARIANT */
+    case 8: case 9: case 13: return sizeof(void*);    /* BSTR DISPATCH UNKNOWN */
+    case 12: return VARIANT_SZ;                       /* VARIANT */
   }
   return 0;
 }
@@ -99,7 +100,7 @@ static void release_elems(struct safearray* a) {
     }
   } else if (a->features & FADF_VARIANT) {
     vc f = (vc)builtin_lookup("VariantClear");
-    for (i = 0; f && i < n; i++) f(a->data + i * 24);
+    for (i = 0; f && i < n; i++) f(a->data + i * VARIANT_SZ);
   }
 }
 static WINAPI long SafeArrayDestroy(struct safearray* a) {
@@ -107,6 +108,50 @@ static WINAPI long SafeArrayDestroy(struct safearray* a) {
   if (a->locks) return DISP_E_ARRAYISLOCKED_;
   release_elems(a);
   k_free(a->data);
+  sa_free(a);
+  return 0;
+}
+/* Descritor e dados em duas etapas (o Delphi/DBX: AllocDescriptor, preenche
+ * cbElements e os limites, AllocData). Antes eram stubs: o COMERCIAL lia o
+ * descritor nulo e caia (falta no endereco 4). */
+static WINAPI long SafeArrayAllocDescriptor(DWORD dims, struct safearray** out) {
+  struct safearray* a;
+  if (!out || !dims || dims > 65535) return E_INVALIDARG_;
+  a = sa_alloc(0, dims);
+  if (!a) return E_OUTOFMEMORY_;
+  a->features = 0;
+  a->elem_size = 0;
+  *out = a;
+  return 0;
+}
+static WINAPI long SafeArrayAllocDescriptorEx(uint16_t vt, DWORD dims, struct safearray** out) {
+  struct safearray* a;
+  if (!out || !dims || dims > 65535) return E_INVALIDARG_;
+  a = sa_alloc(vt, dims);
+  if (!a) return E_OUTOFMEMORY_;
+  *out = a;
+  return 0;
+}
+static WINAPI long SafeArrayAllocData(struct safearray* a) {
+  uint64_t n;
+  if (!a) return E_INVALIDARG_;
+  n = total(a) * a->elem_size;
+  a->data = (uint8_t*)wzalloc(n ? (size_t)n : 1);
+  return a->data ? 0 : E_OUTOFMEMORY_;
+}
+static WINAPI long SafeArrayDestroyData(struct safearray* a) {
+  if (!a) return E_INVALIDARG_;
+  if (a->locks) return DISP_E_ARRAYISLOCKED_;
+  if (a->data) {
+    release_elems(a);
+    k_free(a->data);
+    a->data = 0;
+  }
+  return 0;
+}
+static WINAPI long SafeArrayDestroyDescriptor(struct safearray* a) {
+  if (!a) return 0;
+  if (a->locks) return DISP_E_ARRAYISLOCKED_;
   sa_free(a);
   return 0;
 }
@@ -168,7 +213,7 @@ static WINAPI long SafeArrayGetElement(struct safearray* a, const int32_t* idx, 
   } else if (a->features & FADF_VARIANT) {
     typedef long(WINAPI * vcp)(void*, const void*);
     vcp f = (vcp)builtin_lookup("VariantCopy");
-    memset(out, 0, 24);
+    memset(out, 0, VARIANT_SZ);
     if (f) f(out, at);
   } else {
     memcpy(out, at, a->elem_size);
@@ -232,7 +277,7 @@ static WINAPI long SafeArrayCopy(struct safearray* a, struct safearray** out) {
     int32_t idx[1];
     if (a->dims == 1)
       for (i = 0; i < n; i++) {
-        uint8_t tmp[24];
+        uint8_t tmp[24]; /* o maior elemento: VARIANT do x64 */
         idx[0] = a->b[0].lbound + (int32_t)i;
         SafeArrayGetElement(a, idx, tmp);
         memcpy(c->data + i * a->elem_size, tmp, a->elem_size);
@@ -264,7 +309,8 @@ static WINAPI long VarBstrCmp(const wchar16* a, const wchar16* b, DWORD lcid, DW
 #define S(n) {#n, (void*)n}
 const struct wine_sym safearray_syms[] = {
     S(VarBstrCmp),
-    S(SafeArrayCreate), S(SafeArrayCreateVector), S(SafeArrayDestroy), S(SafeArrayGetDim), S(SafeArrayGetElemsize),
+    S(SafeArrayCreate), S(SafeArrayCreateVector), S(SafeArrayDestroy), S(SafeArrayAllocDescriptor),
+    S(SafeArrayAllocDescriptorEx), S(SafeArrayAllocData), S(SafeArrayDestroyData), S(SafeArrayDestroyDescriptor), S(SafeArrayGetDim), S(SafeArrayGetElemsize),
     S(SafeArrayGetUBound), S(SafeArrayGetLBound), S(SafeArrayLock), S(SafeArrayUnlock), S(SafeArrayAccessData),
     S(SafeArrayUnaccessData), S(SafeArrayGetElement), S(SafeArrayPutElement), S(SafeArrayGetVartype),
     S(SafeArrayCopy), {0, 0}};

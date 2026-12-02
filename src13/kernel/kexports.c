@@ -755,7 +755,7 @@ static void* k_malloc_aligned(uint32_t n, uint32_t align) { return umalloc_align
 static void k_free(void* p) { ufree(p); }
 /* Memoria sem dono (do kernel): sobrevive ao processo que pediu. Para o que
  * dois processos dividem (pipes do WINE.DLL); quem pediu tem de soltar. */
-static void* k_malloc_shared(uint32_t n) { return umalloc_owned(n, WINE_SHARED_OWNER); }
+static void* k_malloc_shared(uint32_t n) { return umalloc_owned(n, wine_shared_owner(exp_owner())); }
 static void k_free_shared(void* p) { ufree(p); }
 /* RAM acima de 4 GB (so programas de 64 bits enxergam). Teto: SET HIMEM. */
 static void* k_hmalloc(uint64_t n, uint64_t align) { return hm_user_alloc(n, align, exp_owner()); }
@@ -765,7 +765,9 @@ static void k_hfree(void* p) { hm_user_free(p); }
  * pediu. A arena baixa (3 GB) e de todos e acabava com o Claude e o Chrome
  * juntos. Sai no k_hfree_shared ou no wine_reset_if_idle. Conta no SET HIMEM.
  * O WINE.DLL acha estas pelo k_dl_sym (kernel antigo: fica na arena baixa). */
-static void* k_hmalloc_shared(uint64_t n, uint64_t align) { return hm_user_alloc(n, align, WINE_SHARED_OWNER); }
+static void* k_hmalloc_shared(uint64_t n, uint64_t align) {
+  return hm_user_alloc(n, align, wine_shared_owner(exp_owner()));
+}
 static void k_hfree_shared(void* p) { hm_user_free(p); }
 /* Encerra a forca um programa (pid) ou, com all=1, todos menos os de inicio
  * e quem chamou; a memoria dele sai junto (TOP: tecla DEL). Quantos
@@ -1454,6 +1456,7 @@ static void ps_walk_owner(void* arg, int area, uint64_t addr, uint64_t size, int
   (void)area;
   (void)addr;
   if (!used || !owner) return;
+  if (WINE_SHARED_IS(owner)) owner = WINE_SHARED_OWNER; /* todas as copias numa linha */
   for (i = 0; i < ps_x.n; i++)
     if (ps_x.pid[i] == owner) {
       ps_x.bytes[i] += size;

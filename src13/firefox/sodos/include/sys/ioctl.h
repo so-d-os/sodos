@@ -10,6 +10,10 @@ extern "C" {
 
 #define FIONREAD 0x541B
 #define FIONBIO 0x5421
+/* flags da interface (nICEr); no SODOS o ioctl falha */
+#ifndef SIOCGIFFLAGS
+#define SIOCGIFFLAGS 0x8913
+#endif
 
 /* _IO/_IOR/_IOW: os do kernel quando os headers UAPI estao no caminho (QEMU),
  * senao a mesma codificacao do asm-generic. */

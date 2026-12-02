@@ -5177,6 +5177,65 @@ static void cmd_paste(struct cmd_con* c) {
   c->hist = 0;
 }
 
+/* Botao direito no Command: cola linha por linha. Cada linha terminada em
+ * quebra roda como se viesse do Enter; a seguinte espera o Command voltar ao
+ * prompt (um .EXE da linha anterior acabar). A ultima, sem quebra no fim,
+ * fica digitada esperando o Enter. Fora de struct cmd_con (TROCA). */
+static char cpaste[CLIP_MAX];
+static int cpaste_n, cpaste_i;
+static struct cmd_con* cpaste_con;
+
+static void cmd_paste_lines(struct cmd_con* c) {
+  int n, k, m = 0;
+  if (!c || c->busy) return;
+  n = clip_get(cpaste, (int)sizeof(cpaste));
+  for (k = 0; k < n; k++) {
+    char ch = cpaste[k];
+    if (ch == '\r') {
+      if (k + 1 < n && cpaste[k + 1] == '\n') continue;
+      ch = '\n';
+    }
+    if (ch == '\t') ch = ' ';
+    if (ch != '\n' && ((unsigned char)ch < 32 || (unsigned char)ch == 127)) continue;
+    cpaste[m++] = ch;
+  }
+  cmd_del_sel(c);
+  c->sel = 0;
+  cpaste_n = m;
+  cpaste_i = 0;
+  cpaste_con = m > 0 ? c : 0;
+}
+
+/* Uma linha da colagem por volta do laco; 1 se mudou algo na tela. */
+static int cmd_paste_pump(struct wm_win* wins) {
+  struct cmd_con* c = cpaste_con;
+  struct wm_win* w = 0;
+  int i, a, enter;
+  if (!c || !wins) return 0;
+  for (i = 0; i < WM_MAX; i++)
+    if (wins[i].used && wins[i].kind == WM_KIND_CMD && wins[i].st == (void*)c) w = &wins[i];
+  if (!w || cpaste_i >= cpaste_n) {
+    cpaste_con = 0;
+    return 0;
+  }
+  if (c->busy) return 0;
+  a = cpaste_i;
+  while (cpaste_i < cpaste_n && cpaste[cpaste_i] != '\n') cpaste_i++;
+  enter = cpaste_i < cpaste_n;
+  cmd_insert(c, cpaste + a, cpaste_i - a);
+  if (enter) cpaste_i++;
+  c->hist = 0;
+  c->view = 0;
+  if (cpaste_i >= cpaste_n) cpaste_con = 0;
+  /* exit colado fica digitado: fechar a janela e com o Enter de verdade */
+  if (enter && !cmd_is_exit(c->in)) {
+    cmd_enter(w);
+  } else if (enter) {
+    cpaste_con = 0;
+  }
+  return 1;
+}
+
 /* Setas, Home e End (sem E0) na linha digitada; com Shift marcam. */
 static void cmd_move(struct cmd_con* c, uint8_t sc, int shift) {
   int plen;
@@ -5604,7 +5663,12 @@ static int wm_open_command(struct wm_win* wins, int* focus, int big) {
   wins[i].st = (struct app_state*)c;
   wins[i].x = (big ? gfx_sx(70) : 12) + n * (big ? gfx_sx(28) : 12);
   wins[i].y = (big ? gfx_sy(36) : 8) + n * (big ? gfx_sy(24) : 10);
-  wins[i].w = big ? gfx_sx(560) : 280;
+  /* metade da largura do monitor onde abre (com dois monitores, de um so) */
+  {
+    int mx0, mw;
+    gfx_tela_de(wins[i].x, &mx0, &mw);
+    wins[i].w = big ? mw / 2 : 280;
+  }
   wins[i].h = big ? gfx_sy(340) : 150;
   wm_clamp_rect(&wins[i].x, &wins[i].y, &wins[i].w, &wins[i].h, big);
   wm_copy_str(wins[i].title, (int)sizeof(wins[i].title), "Command");
@@ -7104,6 +7168,8 @@ static int gpaste_win = -1;
 
 static void gui_paste_pump(void) {
   struct gui_win* w;
+  /* a colagem do botao direito no Command anda junto (uma linha por volta) */
+  if (cmd_paste_pump(c_wins)) win_api_dirty = 1;
   if (gpaste_win < 0) return;
   if (!gwins || gpaste_win != gui_focus || !gwins[gpaste_win].open) {
     gpaste_win = -1;
@@ -11208,6 +11274,28 @@ static int win_ieq(const char* a, const char* b) {
   return *a == *b;
 }
 
+/* Botao direito em (x,y): se cai no texto de um Command, ele vem para a
+ * frente com o foco e copia o que esta marcado ou, sem marcacao, cola a area
+ * de transferencia linha por linha (cmd_paste_lines). 1 se tratou o clique. */
+static int cmd_right_click(struct wm_win* wins, int* focus, int x, int y, int title_h) {
+  int hk = HIT_NONE;
+  int id = z_top(wins, x, y, &hk);
+  struct cmd_con* cc;
+  if (hk != HIT_WM || id < 0 || wins[id].kind != WM_KIND_CMD || !wins[id].st) return 0;
+  if (y < wins[id].y + title_h) return 0; /* barra de titulo: o de sempre */
+  cc = (struct cmd_con*)wins[id].st;
+  wins[id].z = ++zseq;
+  if (focus) *focus = id;
+  gui_focus = -1;
+  if (cc->sel) {
+    cmd_clip_copy(cc);
+    cc->sel = 0;
+  } else {
+    cmd_paste_lines(cc);
+  }
+  return 1;
+}
+
 /* .EXE digitado no Command: vira tarefa e escreve nesta janela, que fica sem
  * prompt ate ele acabar. O desktop e os outros programas seguem rodando. */
 static int cmd_spawn(const char* path, int argc, char** argv) {
@@ -14316,6 +14404,13 @@ static int win_wm_run_u(void) {
               gq_push(&gwins[g_rcap], GUI_EV_UP, (int)mx - gwins[g_rcap].ox,
                       (int)my - (gwins[g_rcap].oy + gwins[g_rcap].title_h), 2);
             g_rcap = -1;
+          }
+          /* Botao direito num Command: copia o marcado ou cola (cmd_right_click). */
+          if (right && !prev_right && !note_dlg && !menu_open && !pop_open &&
+              cmd_right_click(wins, &focus, (int)mx, (int)my, title_h)) {
+            need_draw = 1;
+            prev_right = right;
+            continue;
           }
           if (right && !prev_right && !note_dlg && !menu_open && tb_em((int)mx, (int)my) >= 0) {
             tb_direito = 1;

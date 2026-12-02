@@ -22,17 +22,40 @@ uint64_t wfiletime_now(void);
 
 /* ---------- caminhos ---------- */
 char* wpath(const char* in, char* out, int max) {
-  int i = 0, o = 0;
+  int i = 0, o = 0, raw;
   if (!in) in = "";
   /* \\?\C:\x  e  \??\C:\x */
   if ((in[0] == '\\' && in[1] == '\\' && in[2] == '?' && in[3] == '\\') ||
       (in[0] == '\\' && in[1] == '?' && in[2] == '?' && in[3] == '\\'))
     i = 4;
+  raw = i == 4;
   for (; in[i] && o < max - 1; i++) {
     char c = in[i] == '/' ? '\\' : in[i];
     /* barras repetidas (menos no comeco) */
     if (c == '\\' && o > 0 && out[o - 1] == '\\') continue;
     out[o++] = c;
+  }
+  out[o] = 0;
+  if (!raw) {
+    /* Como o Win32 (fora de \\?\): sem pontos e espacos no fim de cada nome
+     * ("_." e "_"). O COMERCIAL testa a escrita numa pasta criando "_." e o
+     * FAT recusava o nome com o ponto. "." e ".." ficam. */
+    int r, w = 0, start = 0;
+    for (r = 0; r <= o; r++) {
+      if (out[r] == '\\' || out[r] == 0) {
+        int e = w, k, dots = 1;
+        for (k = start; k < w; k++)
+          if (out[k] != '.') dots = 0;
+        if (!dots)
+          while (e > start && (out[e - 1] == '.' || out[e - 1] == ' ')) e--;
+        w = e;
+        out[w++] = out[r];
+        start = w;
+      } else {
+        out[w++] = out[r];
+      }
+    }
+    o = w - 1;
   }
   /* "D:\PASTA\" -> "D:\PASTA" (a raiz fica) */
   while (o > 3 && out[o - 1] == '\\') o--;
@@ -340,7 +363,7 @@ static int dir_is_empty(const char* path) {
 /* 0 gravou (ou nada a gravar); -1 o disco recusou. */
 int wfile_flush(struct wobj* f) {
   int rc = 0;
-  if (f->type != OBJ_FILE || !f->writable || !f->dirty || !f->path) return 0;
+  if (f->type != OBJ_FILE || !f->writable || !f->dirty || !f->path || (f->u2 & 2u)) return 0; /* modo direto: ja esta no disco */
   if (wsave(f->path, (const char*)(f->data ? f->data : (const uint8_t*)""), (int)f->size) < 0) {
     wlog("erro gravando ", f->path);
     rc = -1;
@@ -410,6 +433,32 @@ static char* sdup(const char* s) {
   return d;
 }
 
+/* Modo direto (u2 & 2): arquivo de banco de dados (aberto com
+ * FILE_FLAG_RANDOM_ACCESS, WRITE_THROUGH ou NO_BUFFERING). Sem copia na
+ * memoria: le com k_fread e grava no lugar com k_fwrite_at, entao dois
+ * handles (ou dois processos) veem as mesmas paginas. Com a copia por handle,
+ * o Firebird criava o banco num handle e conectava com outro: o cabecalho nao
+ * chegava ao disco e o fechamento de um apagava o que o outro gravou (e cada
+ * handle do EVOLUTIVA.GDB carregava os 56 MB inteiros). */
+int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize);
+#define F_DIRECT 2u
+static int fdirect(const struct wobj* f) { return f && f->type == OBJ_FILE && (f->u2 & F_DIRECT); }
+static void fdirect_size(struct wobj* f) {
+  int n = k_fsize(f->path);
+  if (n >= 0) f->size = (uint32_t)n;
+}
+/* O k_fwrite_at (FAT32 f_write_at) so grava ate o fim atual do arquivo:
+ * off > tamanho da -1. O Firebird grava paginas alem do fim e aumenta o
+ * arquivo com SetEndOfFile; antes as duas coisas falhavam (WriteFile -1). Aqui
+ * o arquivo cresce com zeros ate want (off = tamanho atual, len 0). */
+static int fdirect_extend(struct wobj* f, uint64_t want) {
+  if (want <= f->size) return 0;
+  if (want > 0x7FF00000u) return -1;
+  if (k_fwrite_at(f->path, f->size, 0, 0, (unsigned)want) != 0) return -1;
+  f->size = (uint32_t)want;
+  return 0;
+}
+
 static int grow(struct wobj* f, uint64_t need) {
   uint8_t* nd;
   uint32_t ncap;
@@ -446,6 +495,7 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
   wpath(name, path, (int)sizeof(path));
   st = wstat(path, &size);
   if (wine_debug) wlog(st ? "CreateFile " : "CreateFile (nao existe) ", path);
+  if (wine_debug && (flags & 0xF0000000u)) wlogx("  flags ", flags);
   if (wine_debug && is_lock_path(path))
     wlogx("  trava: acesso<<32 | disp<<28 | flags>>8 ", (uint64_t)access << 32 | (uint64_t)disp << 28 | flags >> 8);
   {
@@ -523,7 +573,23 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
   f->acc = wfile_access(access); /* GrantedAccess do NtQueryObject */
   f->writable = want_write || disp == 2 || disp == 5 || (!st && (disp == 4 || disp == 1));
   f->append = (access & 4u) && !(access & 0x40000000u) && !(access & 2u);
-  if (f->writable) {
+  if (f->writable && (flags & 0xB0000000u) && !is_temp_path(path)) {
+    /* banco de dados: modo direto (ver fdirect) */
+    f->u2 |= F_DIRECT;
+    if (!st || disp == 2 || disp == 5) {
+      if (wsave(path, "", 0) < 0) {
+        wlog("CreateFile: o disco nao criou ", path);
+        wfile_close(f);
+        k_free(f);
+        wset_lasterr(112);
+        return INVALID_HANDLE_VALUE;
+      }
+      f->size = 0;
+    } else {
+      f->size = size;
+    }
+    if (wine_debug) wlog("  arquivo em modo direto: ", path);
+  } else if (f->writable) {
     if (st && disp != 2 && disp != 5 && size) {
       /* +1: o k_fload grava um 0 depois do ultimo byte. Com grow(f, size) um
        * arquivo de 8192 bytes (cache/LevelDB do Chromium) ganhava um buffer
@@ -617,9 +683,10 @@ static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct ov
   {
     uint64_t pos = ov ? ((uint64_t)ov->off_high << 32 | ov->off) : f->pos;
     DWORD got = 0;
+    if (fdirect(f)) fdirect_size(f);
     if (pos < f->size) {
       got = (uint64_t)n > f->size - pos ? (DWORD)(f->size - pos) : n;
-      if (f->data || f->writable || f->ram) {
+      if ((f->data || f->writable || f->ram) && !fdirect(f)) {
         memcpy(buf, f->data + pos, got);
       } else {
         int r = k_fread(f->path, (unsigned)pos, (char*)buf, (int)got);
@@ -654,6 +721,30 @@ BOOL wfile_write(struct wobj* f, const void* buf, DWORD n, DWORD* done, struct o
   }
   {
     uint64_t pos = ov ? ((uint64_t)ov->off_high << 32 | ov->off) : f->pos;
+    if (fdirect(f)) {
+      int rc;
+      fdirect_size(f);
+      if (f->append || (ov && ov->off == 0xFFFFFFFFu && ov->off_high == 0xFFFFFFFFu)) pos = f->size;
+      if (pos + n > 0x7FF00000u) {
+        wset_lasterr(112);
+        return 0;
+      }
+      rc = pos > f->size ? fdirect_extend(f, pos) : 0;
+      if (rc == 0 && n) rc = k_fwrite_at(f->path, (unsigned)pos, (const char*)buf, (int)n, ~0u);
+      if (rc != 0) {
+        wlogx("WriteFile: o disco recusou a escrita no lugar, codigo ", (uint64_t)(int64_t)rc);
+        wset_lasterr(112);
+        return 0;
+      }
+      if (pos + n > f->size) f->size = (uint32_t)(pos + n);
+      if (!ov) f->pos = pos + n;
+      if (done) *done = n;
+      if (ov) {
+        ov->internal = 0;
+        ov->internal_high = n;
+      }
+      return 1;
+    }
     if (f->append && f->size <= 256u * 1024u) {
       /* log em modo append: outro processo (o filho "elevado") pode ter
        * escrito no mesmo arquivo; relê do disco antes de acrescentar */
@@ -744,6 +835,7 @@ static WINAPI BOOL SetFilePointerEx(HANDLE h, int64_t dist, int64_t* out, DWORD 
     wset_lasterr(ERROR_INVALID_HANDLE);
     return 0;
   }
+  if (how == 2 && fdirect(f)) fdirect_size(f);
   base = how == 0 ? 0 : how == 1 ? (int64_t)f->pos : (int64_t)f->size;
   if (base + dist < 0) {
     wset_lasterr(131); /* ERROR_NEGATIVE_SEEK */
@@ -766,6 +858,7 @@ static WINAPI BOOL GetFileSizeEx(HANDLE h, int64_t* size) {
     wset_lasterr(ERROR_INVALID_HANDLE);
     return 0;
   }
+  if (fdirect(f)) fdirect_size(f);
   *size = f->size;
   return 1;
 }
@@ -776,11 +869,25 @@ static WINAPI DWORD GetFileSize(HANDLE h, DWORD* high) {
     return 0xFFFFFFFFu;
   }
   if (high) *high = 0;
+  if (fdirect(f)) fdirect_size(f);
   return f->size;
 }
 static WINAPI BOOL SetEndOfFile(HANDLE h) {
   struct wobj* f = wh_get(h, OBJ_FILE);
   if (!f || !f->writable) return 0;
+  if (fdirect(f)) {
+    int rc;
+    fdirect_size(f);
+    if (f->pos > 0x7FF00000u) rc = -1;
+    else if (f->pos > f->size) rc = fdirect_extend(f, f->pos);  /* cresce com zeros */
+    else rc = k_fwrite_at(f->path, (unsigned)f->pos, 0, 0, (unsigned)f->pos); /* encolhe */
+    if (rc != 0) {
+      wset_lasterr(112);
+      return 0;
+    }
+    f->size = (uint32_t)f->pos;
+    return 1;
+  }
   if (!grow(f, f->pos)) return 0;
   if (f->pos > f->size) memset(f->data + f->size, 0, (size_t)(f->pos - f->size));
   f->size = (uint32_t)f->pos;

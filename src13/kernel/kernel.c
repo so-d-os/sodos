@@ -196,6 +196,31 @@ static int ata_wait(uint16_t status_port, uint8_t mask, uint8_t value, uint32_t 
   return -1;
 }
 
+/* Discos DISK_NVMEP: a janela nvme_part de cada um (-1 = livre). */
+static int nvmep_h[DISK_NVMEP_N] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+
+uint32_t disk_nvmep_bind(int h) {
+  uint32_t i;
+  for (i = 0; i < DISK_NVMEP_N; i++)
+    if (nvmep_h[i] < 0) {
+      nvmep_h[i] = h;
+      return DISK_NVMEP + i;
+    }
+  return 0;
+}
+
+void disk_nvmep_unbind(uint32_t drive) {
+  if (!DISK_IS_NVMEP(drive) || nvmep_h[drive - DISK_NVMEP] < 0) return;
+  nvme_part_close(nvmep_h[drive - DISK_NVMEP], 0);
+  nvmep_h[drive - DISK_NVMEP] = -1;
+}
+
+static int nvmep_read(uint32_t drive, uint32_t lba, uint32_t count, void* buffer) {
+  int h = nvmep_h[drive - DISK_NVMEP];
+  if (h < 0) return -2;
+  return nvme_part_io(h, 0, lba, count, buffer) == 0 ? 0 : -3;
+}
+
 /* Debug ATA: preenchidos em falha (timeout/ERR/DF). Comando dstat imprime. */
 uint32_t last_ata_drive;
 uint32_t last_ata_lba;
@@ -217,6 +242,7 @@ static int disk_read_sector_locked(uint32_t drive, uint32_t lba, void* buffer) {
   if (buffer == 0) return -2;
   if (drive == DISK_USB) return xhci_disk_read(lba, buffer);
   if (drive == DISK_NVME) return nvme_read(lba, 1, buffer);
+  if (DISK_IS_NVMEP(drive)) return nvmep_read(drive, lba, 1, buffer);
   if ((uint32_t)buffer < 0x1000u) return -1; /* evita IVT/IDT/BDA */
   uint32_t buf_addr = (uint32_t)buffer;
   if (buf_addr < 0x60000u || buf_addr + 512 > 0x100000u) return -1;
@@ -275,6 +301,7 @@ static int disk_read_sectors_locked(uint32_t drive, uint32_t lba, uint32_t count
   uint32_t s;
   if (buffer == 0 || count == 0 || count > 256) return -2;
   if (drive == DISK_NVME) return nvme_read(lba, count, buffer);
+  if (DISK_IS_NVMEP(drive)) return nvmep_read(drive, lba, count, buffer);
   if (drive == DISK_USB) {
     for (s = 0; s < count; s++)
       if (xhci_disk_read(lba + s, (uint8_t*)buffer + s * 512u) != 0) return -3;
@@ -391,6 +418,7 @@ static int disk_write_sector_locked(uint32_t drive, uint32_t lba, void* buffer) 
   if (buffer == 0) return -2;
   if (drive == DISK_USB) return xhci_disk_write(lba, buffer);
   if (drive == DISK_NVME) return nvme_write(lba, 1, buffer);
+  if (DISK_IS_NVMEP(drive)) return -4;           /* particao de outro SSD: so leitura */
   if ((uint32_t)buffer < 0x1000u) return -1;
   uint32_t buf_addr = (uint32_t)buffer;
   if (buf_addr < 0x60000u || buf_addr + 512 > 0x100000u) return -1;
@@ -436,6 +464,7 @@ static int disk_write_sectors_locked(uint32_t drive, uint32_t lba, uint32_t coun
   uint32_t s;
   if (buffer == 0 || count == 0 || count > 256) return -2;
   if (drive == DISK_NVME) return nvme_write(lba, count, buffer);
+  if (DISK_IS_NVMEP(drive)) return -4;           /* particao de outro SSD: so leitura */
   if (drive == DISK_USB) {
     for (s = 0; s < count; s++)
       if (xhci_disk_write(lba + s, (uint8_t*)buffer + s * 512u) != 0) return -3;
@@ -899,9 +928,25 @@ int shell_break(void) {
   return brk_hit;
 }
 
+/* LIMPA: a tela 1 nova nao volta pelo run_builtin das tarefas largadas (o
+ * WIN que estava aberto, comandos no meio). Sem isto o brk_depth ficava > 0 e
+ * um brk_hit = 1 de antes calava o putc de todas as telas para sempre. */
+void shell_break_reset(void) {
+  brk_depth = 0;
+  brk_hit = 0;
+  brk_in = 0;
+  kbd_break_arm(0);
+  kbd_break_take();
+}
+
 /* Roda um comando interno com Ctrl+C valendo. */
 static int run_builtin(int (*fn)(int, char**), int argc, char** argv) {
   int rc;
+  /* O WIN fica aberto horas: dentro do brk_depth, um Ctrl+C no desktop (copiar
+   * no Notepad, 01/12/2026 15:40) virava brk_hit = 1 e o putc descartava toda
+   * a saida (janelas Command, API, telas de texto) ate o WIN fechar. Os
+   * comandos rodados nas janelas Command contam sozinhos. */
+  if (fn == cmd_win) return fn(argc, argv);
   if (brk_depth++ == 0) {
     brk_hit = 0;
     kbd_break_take();   /* Ctrl+C antigo nao para o novo */

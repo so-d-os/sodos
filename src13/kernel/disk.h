@@ -8,6 +8,16 @@
 #define DISK_RAM 0x81u
 /* Particao SODOSHD de um SSD NVMe (kernel/nvme.c): setor 0 = inicio dela. */
 #define DISK_NVME 0x82u
+/* Particao de outro SSD NVMe, so leitura, por uma janela nvme_part_open
+ * (mount nvme, fs/drives.c): DISK_NVMEP + n, n de 0 a DISK_NVMEP_N-1, setor
+ * 0 = inicio da particao. Gravar recusa sempre. */
+#define DISK_NVMEP 0x90u
+#define DISK_NVMEP_N 8u
+#define DISK_IS_NVMEP(d) ((d) >= DISK_NVMEP && (d) < DISK_NVMEP + DISK_NVMEP_N)
+/* Liga a janela h (nvme_part_open) a um disco DISK_NVMEP+n; 0 sem lugar.
+ * disk_nvmep_unbind fecha a janela. */
+uint32_t disk_nvmep_bind(int h);
+void disk_nvmep_unbind(uint32_t drive);
 
 /* Reserva o ramdisk (ate max_bytes; tenta menos se faltar RAM).
  * Devolve quantos setores ficou (0 = sem ramdisk). */

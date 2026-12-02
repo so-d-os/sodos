@@ -384,7 +384,7 @@ int truncate(const char* path, off_t len) {
   close(fd);
   return r;
 }
-int utimes(const char* path, const void* times) {
+int utimes(const char* path, const struct timeval times[2]) {
   (void)path;
   (void)times;
   return 0;
@@ -474,8 +474,8 @@ int getpwnam_r(const char* name, void* pw, char* buf, size_t n, void** out) {
     return -1;                     \
   }
 
-ENOSYS_STUB(setitimer, int a, const void* b, void* c)
-ENOSYS_STUB(getitimer, int a, void* b)
+ENOSYS_STUB(setitimer, int a, const struct itimerval* b, struct itimerval* c)
+ENOSYS_STUB(getitimer, int a, struct itimerval* b)
 ENOSYS_STUB(getifaddrs, void** a)
 ENOSYS_STUB(res_init, void)
 ENOSYS_STUB(res_ninit, void* a)
@@ -866,12 +866,10 @@ int endmntent(void* a) {
   return 1;
 }
 
-/* select: ainda sem descritores que fiquem prontos; so respeita o prazo. */
-struct so_timeval64 {
-  long tv_sec;
-  long tv_usec;
-};
-int select(int n, void* r, void* w, void* e, struct so_timeval64* t) {
+/* select: ainda sem descritores que fiquem prontos; so respeita o prazo.
+ * Assinatura do sys/select.h do port (que o sys/types.h agora traz). */
+#include <sys/select.h>
+int select(int n, fd_set* r, fd_set* w, fd_set* e, struct timeval* t) {
   (void)n;
   (void)r;
   (void)w;

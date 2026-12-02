@@ -18,6 +18,27 @@
 void k_win_teb(void* teb);
 
 /* uint64_t wine_call_on_stack(fn, arg, stack_top): fn(arg) na ABI MS. */
+#ifdef __i386__
+/* i386: fn(arg) stdcall na pilha nova; o esp volta pelo ebp */
+__asm__(
+    ".text\n"
+    ".globl wine_call_on_stack\n"
+    ".type wine_call_on_stack,@function\n"
+    "wine_call_on_stack:\n"
+    "  pushl %ebp\n"
+    "  movl %esp, %ebp\n"
+    "  movl 16(%ebp), %eax\n"
+    "  andl $-16, %eax\n"
+    "  movl %eax, %esp\n"
+    "  subl $12, %esp\n"
+    "  pushl 12(%ebp)\n"
+    "  call *8(%ebp)\n"
+    "  xorl %edx, %edx\n"
+    "  movl %ebp, %esp\n"
+    "  popl %ebp\n"
+    "  ret\n"
+    ".size wine_call_on_stack, .-wine_call_on_stack\n");
+#else
 __asm__(
     ".text\n"
     ".globl wine_call_on_stack\n"
@@ -36,6 +57,7 @@ __asm__(
     "  popq %rbp\n"
     "  ret\n"
     ".size wine_call_on_stack, .-wine_call_on_stack\n");
+#endif
 
 uint64_t wnow_ms(void) { return k_ms(); }
 
@@ -57,7 +79,7 @@ static inline void wlock_me(uint32_t* kpid, uint32_t* tid) {
   if (t && *(uint8_t**)(t + TEB_SELF) == t) { /* thread ou tarefa do loader (TEB de carga) */
     struct wproc* p = *(struct wproc**)(t + TEB_PEB);
     *kpid = p ? p->kpid : 0;
-    *tid = (uint32_t)*(uint64_t*)(t + TEB_TID);
+    *tid = (uint32_t)*(uintptr_t*)(t + TEB_TID);
   } else {
     *kpid = 0;
     *tid = 0;
@@ -87,6 +109,23 @@ void wlock(void) {
     c = __sync_lock_test_and_set(&wine_lock, 2);
   }
   wlock_owner();
+}
+/* Trava com prazo, para quem roda fora das threads do Windows (o fim de
+ * processo do kernel, wine_pid_gone): esperar sem limite ali pararia o laco
+ * do WIN se a trava estivesse com alguem esperando o proprio WIN. 1 = pegou
+ * (soltar com wunlock). */
+int wlock_try_ms(uint32_t ms) {
+  static volatile int nap;
+  uint64_t t0 = wnow_ms();
+  for (;;) {
+    if (__sync_val_compare_and_swap(&wine_lock, 0, 1) == 0) {
+      wnokill_up();
+      wlock_owner();
+      return 1;
+    }
+    if (wnow_ms() - t0 >= ms) return 0;
+    k_futex_wait(&nap, 0, 1);
+  }
 }
 void wunlock(void) {
   wine_lock_kpid = 0;
@@ -125,12 +164,13 @@ void wlock_pid_gone(uint32_t kpid) {
  * acabava, o wlock_pid_gone nunca rodava e todos os EXEs do Windows paravam
  * (renderer do Chrome com acesso invalido no WINE.DLL parou o Claude,
  * 30/11/2026). O processo vai acabar: solta e segue. */
-void wlock_drop_mine(void) {
+int wlock_drop_mine(const char* why) {
   uint32_t kpid, tid;
   wlock_me(&kpid, &tid);
-  if (!tid || !wine_lock || wine_lock_kpid != kpid || wine_lock_tid != tid) return;
-  wlogx("excecao fatal com a trava global na mao; solta. tid ", tid);
+  if (!tid || !wine_lock || wine_lock_kpid != kpid || wine_lock_tid != tid) return 0;
+  wlogx(why, tid);
   wunlock();
+  return 1;
 }
 
 /* ---------- acordar quem espera ----------
@@ -318,7 +358,11 @@ void wh_proc_exit_pipes(void) {
     struct wobj* o;
     wlock();
     o = p->handles[i];
-    if (o && o->type == OBJ_PIPE) p->handles[i] = 0;
+    /* e os Jobs: o fim do dono fecha o handle, e um Job com
+     * KILL_ON_JOB_CLOSE encerra os processos dele (o Node/libuv poe cada
+     * filho num Job assim e nunca fecha o handle; o claude.exe do Claude
+     * Code ficava rodando depois de fechar o Claude Desktop) */
+    if (o && (o->type == OBJ_PIPE || o->type == OBJ_JOB)) p->handles[i] = 0;
     else o = 0;
     wunlock();
     if (o) {
@@ -345,6 +389,7 @@ void wobj_unref(struct wobj* o) {
     if (o->type == OBJ_SOCKET) wsock_close(o);
     if (o->type == OBJ_SECTION) wsection_close(o);
     if (o->type == OBJ_PIPE) wpipe_close(o);
+    if (o->type == OBJ_JOB) wjob_close(o);
     /* threads ficam: a propria thread ainda usa o objeto */
     if (o->type != OBJ_THREAD) {
       if (o->q) k_free(o->q);
@@ -892,11 +937,16 @@ static WINAPI void RtlFillMemory(void* d, size_t n, int c) { memset(d, c, n); }
 static WINAPI void RtlExitUserProcess(DWORD code) { wexit((int)code); }
 
 /* ---------- eventos, mutex, semaforo ---------- */
+/* Objeto novo zera o ultimo erro, como no Windows: quem passa nome confere
+ * ERROR_ALREADY_EXISTS logo depois. O Firebird (ISC_map_file) via o 183 que o
+ * CreateFile(OPEN_ALWAYS) do fb_lock ja existente deixou e esperava outro
+ * processo inicializar a tabela de travas: na 2a execucao o banco nao abria. */
 static HANDLE new_event(int manual, int initial) {
   struct wobj* o = wobj_new(OBJ_EVENT);
   if (!o) return 0;
   o->manual = manual;
   o->signaled = initial;
+  wset_lasterr(0);
   return wh_new(o);
 }
 static WINAPI HANDLE CreateEventA(void* sa, BOOL manual, BOOL initial, const char* name) {
@@ -986,6 +1036,7 @@ static WINAPI HANDLE CreateSemaphoreW(void* sa, int initial, int max, const wcha
   if (!o) return 0;
   o->count = initial;
   o->max = max;
+  wset_lasterr(0);
   return wh_new(o);
 }
 static WINAPI HANDLE CreateSemaphoreA(void* sa, int initial, int max, const char* name) {
@@ -1248,10 +1299,38 @@ static WINAPI uint64_t thread_body(void* arg) {
   pe_thread_notify(3);
   return rc;
 }
+/* Fim da thread (thread_tramp e ExitThread), depois do thread_finish:
+ * TEB, vetor de TLS e os blocos de TLS de cada modulo voltam para a arena
+ * baixa. Antes ficavam ate o processo sair: ~32 KB por thread (o TLS do
+ * claude.exe tem 24 KB), e o Claude Code cria e encerra threads o tempo
+ * todo: em 02/12/2026 cada claude.exe segurava 130-300 MB da arena de
+ * 1,5 GB que todos os processos dividem (7500 threads mortas), e com ela
+ * no fim o sistema travou (01/12). O thread_finish ja tirou a thread do
+ * registro (wtrack_exit, com a trava do wtrack_each_teb): ninguem mais grava
+ * no TLS dela. O objeto da thread fica (o handle ainda o usa); t->teb nao
+ * e lido depois do fim. Daqui em diante nada do WINE.DLL roda nesta thread:
+ * o GS volta para o kernel antes de soltar o TEB. */
+static void thread_release_teb(struct wobj* t) {
+  uint8_t* teb;
+  void** arr;
+  int i;
+  if (t->manual || !t->teb) return;
+  teb = t->teb;
+  arr = *(void***)(teb + TEB_TLSPTR);
+  t->teb = 0;
+  k_win_teb(0);
+  if (arr) {
+    for (i = 0; i < TLS_SLOTS; i++)
+      if (arr[i]) k_free(arr[i]);
+    k_free(arr);
+  }
+  k_free(teb - TEB32_OFS);
+}
+
 static int thread_tramp(void* arg) {
   struct wobj* t = (struct wobj*)arg;
   uint64_t rc;
-  k_win_teb(t->teb);
+  k_win_teb(t->teb - TEB32_OFS);
   while (t->suspend > 0) k_futex_wait(&t->suspend, t->suspend, 50);
   pe_tls_attach_all(t->teb);
   rc = wine_call_on_stack((void*)thread_body, t, t->stack->base + t->stack->size - 64);
@@ -1265,13 +1344,14 @@ static int thread_tramp(void* arg) {
     vm_stack_free(st);
   }
   thread_finish(t, (DWORD)rc);
+  thread_release_teb(t);
   return (int)rc;
 }
 
 static struct wobj* thread_new(void* start, void* param, size_t stack, int suspended, int is_main) {
   struct wproc* p = wp();
   struct wobj* t = wobj_new(OBJ_THREAD);
-  uint8_t* teb = (uint8_t*)k_malloc_aligned(TEB_SIZE, 64);
+  uint8_t* teb = wteb_alloc();
   void** tlsarr = (void**)wzalloc(sizeof(void*) * TLS_SLOTS);
   if (!t || !teb || !tlsarr) {
     /* arena baixa (k_malloc) sem memoria: diz qual faltou e quanto ha */
@@ -1301,20 +1381,18 @@ static struct wobj* thread_new(void* start, void* param, size_t stack, int suspe
     }
     t->stack_commit = commit;
   }
-  memset(teb, 0, TEB_SIZE);
   wlock();
   t->tid = p->next_tid;
   p->next_tid += 4;
   wunlock();
-  *(uint64_t*)(teb + TEB_STACKBASE) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size);
+  *(uintptr_t*)(teb + TEB_STACKBASE) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size);
   /* a thread so ve a parte commitada (o resto da reserva nao tem paginas) */
-  *(uint64_t*)(teb + TEB_STACKLIMIT) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size - t->stack_commit);
-  *(uint64_t*)(teb + TEB_DEALLOC) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size - t->stack_commit);
-  *(uint64_t*)(teb + TEB_SELF) = (uint64_t)(uintptr_t)teb;
-  *(uint64_t*)(teb + TEB_PID) = p->pid;
-  *(uint64_t*)(teb + TEB_TID) = t->tid;
-  *(uint64_t*)(teb + TEB_TLSPTR) = (uint64_t)(uintptr_t)tlsarr;
-  *(uint64_t*)(teb + TEB_PEB) = (uint64_t)(uintptr_t)p;
+  *(uintptr_t*)(teb + TEB_STACKLIMIT) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size - t->stack_commit);
+  *(uintptr_t*)(teb + TEB_DEALLOC) = (uint64_t)(uintptr_t)(t->stack->base + t->stack->size - t->stack_commit);
+  *(uintptr_t*)(teb + TEB_PID) = p->pid;
+  *(uintptr_t*)(teb + TEB_TID) = t->tid;
+  *(uintptr_t*)(teb + TEB_TLSPTR) = (uint64_t)(uintptr_t)tlsarr;
+  *(uintptr_t*)(teb + TEB_PEB) = (uint64_t)(uintptr_t)p;
   *(struct wobj**)(teb + TEB_WTHREAD) = t;
   t->teb = teb;
   wtrack_thread(t); /* registro de esperas (util.c) */
@@ -1381,6 +1459,9 @@ static WINAPI __attribute__((noreturn)) void ExitThread(DWORD code) {
     if (t == wp()->main_thread) {
       /* a thread principal saiu: o processo segue ate o ExitProcess */
     }
+    /* TEB e TLS voltam (o _endthreadex do CRT sai por aqui, sem passar pelo
+     * fim do thread_tramp). A pilha do Windows fica: a thread esta nela. */
+    thread_release_teb(t);
   }
   k_thread_exit((int)code);
   for (;;) {

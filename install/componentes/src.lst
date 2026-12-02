@@ -30,7 +30,7 @@ copia  src13/cmd/xcopy/BUILD.BAT  D:\SRC\CMD\XCOPY\
 copia  src13/cmd/xcopy/MAKEFILE   D:\SRC\CMD\XCOPY\
 
 # Ferramentas de develop/ (fora do src13): D:\DEVELOP\<FERRAMENTA>. O MAKE.EXE
-# o CURL.EXE, o PCILS.EXE e o GPTLS.EXE vao para a raiz do D: com os outros .EXE.
+# o CURL.EXE, o PCILS.EXE, o GPTLS.EXE, o SPART.EXE e o GUARDIAN.EXE vao para a raiz do D: com os outros .EXE.
 copia  develop/make/*.c        D:\DEVELOP\MAKE\
 copia  develop/make/*.h        D:\DEVELOP\MAKE\
 copia  develop/make/BUILD.BAT  D:\DEVELOP\MAKE\
@@ -46,3 +46,17 @@ copia  develop/DISCO/GPTLS.C   D:\DEVELOP\DISCO\
 copia  develop/DISCO/BUILD.BAT D:\DEVELOP\DISCO\
 copia  develop/DISCO/MAKEFILE  D:\DEVELOP\DISCO\
 copia  develop/DISCO/LEIA.TXT  D:\DEVELOP\DISCO\
+copia  develop/guardian/GUARDIAN.C D:\DEVELOP\GUARDIAN\
+copia  develop/guardian/BUILD.BAT  D:\DEVELOP\GUARDIAN\
+copia  develop/guardian/MAKEFILE   D:\DEVELOP\GUARDIAN\
+copia  develop/guardian/LEIA.TXT   D:\DEVELOP\GUARDIAN\
+copia  develop/SPART/*.C       D:\DEVELOP\SPART\
+copia  develop/SPART/SPART.H   D:\DEVELOP\SPART\
+copia  develop/SPART/BUILD.BAT D:\DEVELOP\SPART\
+copia  develop/SPART/MAKEFILE  D:\DEVELOP\SPART\
+copia  develop/SPART/LEIA.TXT  D:\DEVELOP\SPART\
+copia  develop/SPART/*.C       D:\DEVELOP\SPART\
+copia  develop/SPART/SPART.H   D:\DEVELOP\SPART\
+copia  develop/SPART/BUILD.BAT D:\DEVELOP\SPART\
+copia  develop/SPART/MAKEFILE  D:\DEVELOP\SPART\
+copia  develop/SPART/LEIA.TXT  D:\DEVELOP\SPART\

@@ -19,8 +19,60 @@ CFLAGS = -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffree
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi
-OBJ = $(patsubst %,$(B)/%.o,$(SRC))
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi
+OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(B)/wowk64.o $(B)/wow32bin.o
+
+# ---------- WINE32 (EXEs de 32 bits, docs/07-32bits.md) ----------
+# O mesmo codigo em i386, com exc32/wow no lugar do exc e sem o que so serve
+# ao Claude/Chromium; vai embutido no WINE.DLL (wow32bin.S).
+B32 = build32
+CFLAGS32 = -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath=sse -O2 \
+  -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
+  -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
+  -Wall -Wno-unused-function
+SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64,$(SRC)) exc32 wow w32args api32
+LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
+OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
+  $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC))
+SRC_ALL_C = $(wildcard dll/*.c)
+
+$(B32):
+	mkdir -p $@
+
+$(B32)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h ../kernel/wine.h | $(B32)
+	gcc $(CFLAGS32) -I../video -c $< -o $@
+
+$(B32)/wfont.o: ../video/wfont.c ../video/wfont.h | $(B32)
+	gcc $(CFLAGS32) -DWFONT_LAST=255 -I../video -c $< -o $@
+
+$(B32)/libc_%.o: $(CC_DIR)/lib/%.c | $(B32)
+	gcc $(CFLAGS32) -c $< -o $@
+
+$(B32)/wow32.o: dll/wow32.S | $(B32)
+	gcc -m32 -c $< -o $@
+
+# k_* do WINE32: stubs de 32 bits e o despachante de 64 bits, da mesma lista
+$(B32)/wowk32.S $(B)/wowk64.c: scripts/genwow.py $(CC_DIR)/include/so.h $(SRC_ALL_C) | $(B32) $(B)
+	python3 scripts/genwow.py $(CC_DIR)/include/so.h $(B32)/wowk32.S $(B)/wowk64.c $(patsubst %,dll/%.c,$(filter-out wfont,$(SRC32))) $(patsubst %,$(CC_DIR)/lib/%.c,$(LIBC32_SRC)) $(CC_DIR)/lib/unixdrv.h
+
+$(B32)/wowk32.o: $(B32)/wowk32.S
+	gcc -m32 -c $< -o $@
+
+$(B32)/stub32.o: dll/stub32.c dll/wine_int.h | $(B32)
+	gcc $(CFLAGS32) -c $< -o $@
+
+$(B32)/WINE32.ELF: $(OBJ32)
+	ld -m elf_i386 -pie --no-dynamic-linker -z notext -z norelro --hash-style=sysv -e wow_hdr \
+	  -o $@ $(OBJ32) -Map $(B32)/WINE32.MAP
+
+$(B32)/WINE32.BIN: $(B32)/WINE32.ELF
+	strip -o $@ $<
+
+$(B)/wowk64.o: $(B)/wowk64.c | $(B)
+	gcc $(CFLAGS) -c $< -o $@
+
+$(B)/wow32bin.o: dll/wow32bin.S $(B32)/WINE32.BIN | $(B)
+	gcc -m64 -c -DWINE32_BIN='"$(B32)/WINE32.BIN"' $< -o $@
 
 TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
@@ -63,7 +115,7 @@ $(B)/tests/MSGBOXW.EXE: tests/msgbox.c | $(B)/tests
 	rm -f $(B)/tests/MSGBOXW.pdb
 
 clean:
-	rm -rf $(B)
+	rm -rf $(B) $(B32)
 
 .PHONY: all tests clean
 

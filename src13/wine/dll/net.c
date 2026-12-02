@@ -382,8 +382,7 @@ static int sock_ready(struct wsock* k, int* rd, int* wr, int* ex) {
 }
 struct ws_fdset {
   uint32_t count;
-  uint32_t pad;
-  uint64_t fd[64];
+  uintptr_t fd[64]; /* SOCKET: 8 no x64 (alinhado), 4 no x86 */
 };
 struct ws_timeval {
   int32_t sec, usec;
@@ -440,9 +439,8 @@ static WINAPI void* ms_getservbyport(int port, const char* proto) {
   return 0;
 }
 struct ws_pollfd {
-  uint64_t fd;
+  uintptr_t fd;
   int16_t events, revents;
-  int32_t pad;
 };
 static WINAPI int WSAPoll(struct ws_pollfd* fds, DWORD nfds, int timeout) {
   NTR("WSAPoll", nfds);
@@ -475,7 +473,7 @@ static WINAPI int WSAPoll(struct ws_pollfd* fds, DWORD nfds, int timeout) {
 static WINAPI int WSAStartup(uint16_t ver, uint8_t* data) {
   (void)ver;
   if (data) {
-    memset(data, 0, 408);
+    memset(data, 0, sizeof(void*) == 8 ? 408 : 400); /* WSADATA */
     data[0] = 2;
     data[1] = 2;
     data[2] = 2;

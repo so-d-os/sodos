@@ -351,6 +351,7 @@ struct spawnrec {
   char* dir;                /* diretorio inicial (k_malloc_shared) */
   HANDLE std[3];            /* STARTF_USESTDHANDLES: stdin/out/err no filho */
   int sodos;                /* filho e programa do SODOS: o carregador roda com k_exec_capture */
+  uint32_t pkpid, ckpid;    /* pid do SODOS do pai e do filho (wspawn_pid_gone) */
 };
 
 /* O Chromium fecha no pai, logo depois do CreateProcess, handles que so o
@@ -375,7 +376,11 @@ static struct wobj** inh_snapshot(struct wproc* pp, const struct inh_spec* spec)
       }
     }
   } else {
-    for (i = 1; i < WHANDLE_MAX; i++) t[i] = pp->handles[i];
+    /* menos os Jobs: o Node/libuv herda tudo (bInheritHandles) e o handle do
+     * Job dele nao e herdavel no Windows; com ele no filho o Job nunca
+     * fechava e o KILL_ON_JOB_CLOSE nao encerrava ninguem */
+    for (i = 1; i < WHANDLE_MAX; i++)
+      t[i] = pp->handles[i] && pp->handles[i]->type != OBJ_JOB ? pp->handles[i] : 0;
   }
   for (i = 1; i < WHANDLE_MAX; i++)
     if (t[i]) t[i]->refs++;
@@ -419,6 +424,7 @@ int wspawn_claim(int* argc, char*** argv) {
       r = &spawns[i];
       r->claimed = 1;
       r->child = p;
+      r->ckpid = p->kpid;
       break;
     }
   line = r && r->parent ? (char*)k_malloc((unsigned)strlen(r->cmdline) + 1) : 0;
@@ -454,7 +460,7 @@ int wspawn_claim(int* argc, char*** argv) {
     r->dir = 0;
   }
   sp_unlock();
-  *(uint64_t*)(p->teb + TEB_PID) = p->pid;
+  *(uintptr_t*)(p->teb + TEB_PID) = p->pid;
   /* heranca: os handles do pai, nos mesmos numeros (o Chromium passa numeros
    * de handle na linha de comando) */
   {
@@ -604,6 +610,20 @@ struct wobj* wdup_from_child(struct wobj* proc, HANDLE h, int close) {
   return o;
 }
 
+/* O pai do registro r foi embora: o filho fica orfao; se ainda nao subiu, o
+ * registro sai (ele desiste ao subir). Com sp_lock. */
+static void spawn_orphan(struct spawnrec* r) {
+  r->parent = 0;
+  if (!r->claimed) {
+    inh_drop(r->inh);
+    r->inh = 0;
+    if (r->env) k_free_shared(r->env);
+    if (r->dir) k_free_shared(r->dir);
+    r->env = r->dir = 0;
+    r->used = 0;
+  }
+}
+
 void wspawn_exit(int code) {
   struct wproc* p = wp();
   struct spawnrec* r = p->spawn_rec;
@@ -621,18 +641,109 @@ void wspawn_exit(int code) {
   }
   /* filhos deste processo ficam orfaos (o objeto do pai vai embora) */
   for (i = 0; i < SPAWN_MAX; i++)
-    if (spawns[i].used && spawns[i].parent == p) {
-      spawns[i].parent = 0;
-      if (!spawns[i].claimed) {
-        inh_drop(spawns[i].inh);
-        spawns[i].inh = 0;
-        if (spawns[i].env) k_free_shared(spawns[i].env);
-        if (spawns[i].dir) k_free_shared(spawns[i].dir);
-        spawns[i].env = spawns[i].dir = 0;
-        spawns[i].used = 0;
-      }
-    }
+    if (spawns[i].used && spawns[i].parent == p) spawn_orphan(&spawns[i]);
   sp_unlock();
+}
+
+/* Fim de um processo do SODOS que nao passou pelo wexit (KILL, encerrado pelo
+ * fim de um Job, Ctrl+Backspace): util.c (wine_pid_gone). O registro dele
+ * sai e o pai ve o fim (antes o WaitForSingleObject do pai esperava para
+ * sempre); os filhos dele ficam orfaos. Com sp_lock. */
+static void spawn_gone_locked(uint32_t kpid) {
+  int i;
+  for (i = 0; i < SPAWN_MAX; i++) {
+    struct spawnrec* r = &spawns[i];
+    if (!r->used) continue;
+    if (r->claimed && r->ckpid == kpid) {
+      if (r->parent && !r->obj->exited) {
+        r->obj->exit_code = 1;
+        r->obj->exited = 1;
+        wsignal_obj(r->obj);
+      }
+      r->used = 0;
+    } else if (r->pkpid == kpid && r->parent) {
+      spawn_orphan(r);
+    }
+  }
+}
+void wspawn_pid_gone(uint32_t kpid) {
+  if (!kpid) return;
+  sp_lock();
+  spawn_gone_locked(kpid);
+  sp_unlock();
+}
+
+/* TerminateProcess de um filho nosso (objeto de processo do pai). Filho do
+ * WINE em paralelo: pede o fim a tarefa principal dele (main.c sai do laco
+ * com exit_req e faz o que o wexit faz, sem o detach das DLLs, como o
+ * TerminateProcess do Windows). Filho que ainda nao comecou: o registro sai e
+ * ele desiste ao subir. bash do Claude Code: o agente do WSL mata o comando.
+ * Devolve 1 se o pedido foi feito (ou o processo ja tinha saido). */
+int wbash_terminate_obj(struct wobj* o, DWORD code); /* bashbox.c */
+int wproc_terminate(struct wobj* o, DWORD code) {
+  struct spawnrec* r = 0;
+  int i, done = 0;
+  if (!o || o->type != OBJ_PROCESS) return 0;
+  if (wbash_terminate_obj(o, code)) return 1;
+  if (o->exited) return 1;
+  sp_lock();
+  for (i = 0; i < SPAWN_MAX; i++)
+    if (spawns[i].used && spawns[i].obj == o) {
+      r = &spawns[i];
+      break;
+    }
+  if (r && r->child) {
+    struct wproc* c = r->child;
+    if (!c->exiting && !c->exit_req) {
+      c->exit_code = (int)code;
+      c->no_detach = 1;
+      __sync_lock_test_and_set(&c->exit_req, 1);
+      k_futex_wake(&c->exit_req, -1);
+    }
+    done = 1;
+  } else if (r) { /* ainda nao subiu: sem registro, o filho sai sozinho */
+    r->parent = 0;
+    r->obj->exit_code = code;
+    r->obj->exited = 1;
+    wsignal_obj(r->obj);
+    spawn_orphan(r);
+    done = 1;
+  }
+  sp_unlock();
+  return done;
+}
+
+/* Espera os processos pedidos com wproc_terminate sairem, ate wait_ms; quem
+ * nao sair (tarefa principal presa, carregador de um programa do SODOS) e
+ * encerrado pelo kernel, como o comando KILL. */
+void wproc_terminate_wait(struct wobj** objs, int n, uint32_t wait_ms) {
+  uint64_t t0 = wnow_ms();
+  int i;
+  for (;;) {
+    volatile int z = 0;
+    int live = 0;
+    for (i = 0; i < n; i++)
+      if (objs[i]->type == OBJ_PROCESS && !objs[i]->exited) live++;
+    if (!live) return;
+    if (wnow_ms() - t0 >= wait_ms) break;
+    k_futex_wait(&z, 0, 20);
+  }
+  for (i = 0; i < n; i++) {
+    uint32_t kpid = 0;
+    int j;
+    if (objs[i]->type != OBJ_PROCESS || objs[i]->exited) continue;
+    sp_lock();
+    for (j = 0; j < SPAWN_MAX; j++)
+      if (spawns[j].used && spawns[j].obj == objs[i] && spawns[j].claimed) {
+        kpid = spawns[j].ckpid;
+        break;
+      }
+    sp_unlock();
+    if (!kpid || kpid == wp()->kpid) continue;
+    wlogx("processo nao saiu a tempo; encerrado pelo kernel, pid ", kpid);
+    k_kill(kpid, 0);
+    wspawn_pid_gone(kpid); /* se o kernel ainda nao avisou (ou avisou outra copia do WINE.DLL) */
+  }
 }
 
 /* Pede ao WIN para abrir o filho. 1 = iniciado em paralelo, 0 = nao deu. */
@@ -663,6 +774,7 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
   r->parent = p;
   r->pid = (DWORD)o->u2;
   r->sodos = sodos;
+  r->pkpid = p->kpid;
   sp_unlock();
   r->inh = p->spawn_inh;
   p->spawn_inh = 0;
@@ -1063,7 +1175,7 @@ static WINAPI BOOL CreateProcessW(const wchar16* app, wchar16* cmd, void* pa, vo
   spec.list = 0;
   spec.count = 0;
   if (inh && (fl & 0x80000u) && si) { /* EXTENDED_STARTUPINFO_PRESENT */
-    const void* al = *(void* const*)((const uint8_t*)si + 104); /* lpAttributeList */
+    const void* al = *(void* const*)((const uint8_t*)si + (sizeof(void*) == 8 ? 104 : 68)); /* lpAttributeList */
     spec.list = wattr_handles(al, &spec.count);
     if (spec.list) spec.mode = 1;
   }
@@ -1168,10 +1280,12 @@ static WINAPI BOOL CreateProcessW(const wchar16* app, wchar16* cmd, void* pa, vo
       }
     }
     HANDLE std[3] = {0, 0, 0};
-    if (si && (*(const DWORD*)((const uint8_t*)si + 60) & 0x100u)) { /* STARTF_USESTDHANDLES */
-      std[0] = *(HANDLE const*)((const uint8_t*)si + 80);
-      std[1] = *(HANDLE const*)((const uint8_t*)si + 88);
-      std[2] = *(HANDLE const*)((const uint8_t*)si + 96);
+    /* STARTUPINFO: dwFlags 60 e hStd* 80/88/96 no x64; 44 e 56/60/64 no x86 */
+    const unsigned si_fl = sizeof(void*) == 8 ? 60 : 44, si_std = sizeof(void*) == 8 ? 80 : 56;
+    if (si && (*(const DWORD*)((const uint8_t*)si + si_fl) & 0x100u)) { /* STARTF_USESTDHANDLES */
+      std[0] = *(HANDLE const*)((const uint8_t*)si + si_std);
+      std[1] = *(HANDLE const*)((const uint8_t*)si + si_std + sizeof(HANDLE));
+      std[2] = *(HANDLE const*)((const uint8_t*)si + si_std + 2 * sizeof(HANDLE));
       if (wine_debug) wlogx("CreateProcess: stdio do filho, stdout ", (uint64_t)(uintptr_t)std[1]);
     }
     if (line[0] && bash_route(line, &err, dirs, std, &h)) {

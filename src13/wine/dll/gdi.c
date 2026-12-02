@@ -128,12 +128,230 @@ void surf_blit(struct surf* d, int dx, int dy, int dw, int dh, const struct surf
   }
 }
 
+/* ---------- DIB de 1, 4, 8, 16 e 24 bits ----------
+ * O GDI daqui so desenha em 32 bits. O programa escreve nos bits no formato
+ * que pediu (a VCL guarda as imagens em 24 bits); a superficie de 32 e uma
+ * sombra. Para cima (bits -> sombra) quando o bitmap e usado num DC e os
+ * bits mudaram desde a ultima vez (comparados com uma copia); para baixo
+ * (sombra -> bits) no GdiFlush (a VCL chama antes do ScanLine), no GetObject
+ * e no GetDIBits, quando o bitmap sai de um DC e quando o DC e apagado. */
+struct dibsh {
+  struct dibsh* next;
+  uint32_t kpid;   /* sai da lista no fim do processo (wdib_pid_gone) */
+  struct wgdi* owner;
+  uint8_t* bits;   /* formato do programa, linhas alinhadas a 4 */
+  uint8_t* snap;   /* bits na ultima conversao */
+  int bpp, stride, ncol, dirty;
+  uint32_t mask[3];
+  uint32_t pal[256]; /* B,G,R,0 */
+  size_t size;
+};
+static struct dibsh* dib_list;
+static volatile int dib_lk;
+static void dib_lock(void) {
+  while (__sync_lock_test_and_set(&dib_lk, 1)) k_thread_yield();
+}
+static void dib_unlock(void) { __sync_lock_release(&dib_lk); }
+
+static int mask_shift(uint32_t m) {
+  int s = 0;
+  if (!m) return 0;
+  while (!(m & 1)) {
+    m >>= 1;
+    s++;
+  }
+  return s;
+}
+static int mask_bits(uint32_t m) {
+  int n = 0;
+  m >>= mask_shift(m);
+  while (m & 1) {
+    m >>= 1;
+    n++;
+  }
+  return n;
+}
+static uint8_t mask_get(uint32_t v, uint32_t m) {
+  int s = mask_shift(m), n = mask_bits(m);
+  uint32_t x = (v & m) >> s;
+  if (!n) return 0;
+  return (uint8_t)(n >= 8 ? x >> (n - 8) : (x << (8 - n)) | (x >> (2 * n - 8 > 0 ? 2 * n - 8 : 0)));
+}
+static uint32_t mask_put(uint8_t c, uint32_t m) {
+  int s = mask_shift(m), n = mask_bits(m);
+  return n ? (((uint32_t)c >> (8 - (n > 8 ? 8 : n))) << s) & m : 0;
+}
+static void dib_up(struct wgdi* b) {
+  struct dibsh* h = b->dsh;
+  int x, y;
+  for (y = 0; y < b->s.h; y++) {
+    const uint8_t* sp = h->bits + (size_t)y * (size_t)h->stride;
+    uint8_t* dp = b->s.px + (size_t)y * (size_t)b->s.w * 4u;
+    for (x = 0; x < b->s.w; x++, dp += 4) {
+      uint32_t c;
+      switch (h->bpp) {
+        case 24: dp[0] = sp[3 * x]; dp[1] = sp[3 * x + 1]; dp[2] = sp[3 * x + 2]; break;
+        case 16: {
+          uint32_t v = sp[2 * x] | (uint32_t)sp[2 * x + 1] << 8;
+          dp[0] = mask_get(v, h->mask[2]);
+          dp[1] = mask_get(v, h->mask[1]);
+          dp[2] = mask_get(v, h->mask[0]);
+          break;
+        }
+        default:
+          c = h->bpp == 8 ? sp[x] : h->bpp == 4 ? (sp[x >> 1] >> (x & 1 ? 0 : 4)) & 15 : (sp[x >> 3] >> (7 - (x & 7))) & 1;
+          c = h->pal[c];
+          dp[0] = (uint8_t)c;
+          dp[1] = (uint8_t)(c >> 8);
+          dp[2] = (uint8_t)(c >> 16);
+          break;
+      }
+      dp[3] = 255;
+    }
+  }
+  memcpy(h->snap, h->bits, h->size);
+}
+static int pal_near(const struct dibsh* h, const uint8_t* p) {
+  int i, best = 0;
+  long bd = 1L << 30;
+  for (i = 0; i < h->ncol; i++) {
+    int db = (int)(h->pal[i] & 255) - p[0], dg = (int)((h->pal[i] >> 8) & 255) - p[1],
+        dr = (int)((h->pal[i] >> 16) & 255) - p[2];
+    long d = (long)db * db + (long)dg * dg + (long)dr * dr;
+    if (d < bd) {
+      bd = d;
+      best = i;
+      if (!d) break;
+    }
+  }
+  return best;
+}
+static void dib_down(struct wgdi* b) {
+  struct dibsh* h = b->dsh;
+  int x, y, last = -1, lastc = 0;
+  uint32_t lastp = 0;
+  for (y = 0; y < b->s.h; y++) {
+    uint8_t* dp = h->bits + (size_t)y * (size_t)h->stride;
+    const uint8_t* sp = b->s.px + (size_t)y * (size_t)b->s.w * 4u;
+    for (x = 0; x < b->s.w; x++, sp += 4) {
+      switch (h->bpp) {
+        case 24: dp[3 * x] = sp[0]; dp[3 * x + 1] = sp[1]; dp[3 * x + 2] = sp[2]; break;
+        case 16: {
+          uint32_t v = mask_put(sp[2], h->mask[0]) | mask_put(sp[1], h->mask[1]) | mask_put(sp[0], h->mask[2]);
+          dp[2 * x] = (uint8_t)v;
+          dp[2 * x + 1] = (uint8_t)(v >> 8);
+          break;
+        }
+        default: {
+          uint32_t px = sp[0] | (uint32_t)sp[1] << 8 | (uint32_t)sp[2] << 16;
+          int c = (last >= 0 && px == lastp) ? lastc : pal_near(h, sp);
+          last = 1;
+          lastp = px;
+          lastc = c;
+          if (h->bpp == 8) dp[x] = (uint8_t)c;
+          else if (h->bpp == 4) dp[x >> 1] = (uint8_t)(x & 1 ? (dp[x >> 1] & 0xF0) | c : (dp[x >> 1] & 0x0F) | (c << 4));
+          else dp[x >> 3] = (uint8_t)((dp[x >> 3] & ~(0x80 >> (x & 7))) | (c ? 0x80 >> (x & 7) : 0));
+          break;
+        }
+      }
+    }
+  }
+  memcpy(h->snap, h->bits, h->size);
+  h->dirty = 0;
+}
+/* antes de o GDI usar o bitmap */
+static void dib_sync_up(struct wgdi* b) {
+  if (!b || !b->dsh) return;
+  if (memcmp(b->dsh->bits, b->dsh->snap, b->dsh->size) != 0) dib_up(b);
+  b->dsh->dirty = 1;
+}
+/* antes de o programa ler os bits */
+static void dib_sync_down(struct wgdi* b) {
+  if (b && b->dsh && b->dsh->dirty) dib_down(b);
+}
+/* util.c (wine_pid_gone): a memoria dos bitmaps do processo ja vai embora */
+void wdib_pid_gone(uint32_t kpid) {
+  struct dibsh** pp;
+  dib_lock();
+  for (pp = &dib_list; *pp;) {
+    if ((*pp)->kpid == kpid) *pp = (*pp)->next;
+    else pp = &(*pp)->next;
+  }
+  dib_unlock();
+}
+static WINAPI BOOL GdiFlush(void) {
+  struct dibsh* h;
+  uint32_t me = wp()->kpid;
+  dib_lock();
+  for (h = dib_list; h; h = h->next)
+    if (h->dirty && h->kpid == me) dib_down(h->owner);
+  dib_unlock();
+  return 1;
+}
+static void dib_free(struct wgdi* b) {
+  struct dibsh **pp, *h = b->dsh;
+  if (!h) return;
+  dib_lock();
+  for (pp = &dib_list; *pp; pp = &(*pp)->next)
+    if (*pp == h) {
+      *pp = h->next;
+      break;
+    }
+  dib_unlock();
+  b->dsh = 0;
+  k_free(h->bits);
+  k_free(h->snap);
+  k_free(h);
+}
+/* bitmap com bits no formato do BITMAPINFO (bpp != 32); 0 sem memoria */
+static struct dibsh* dib_new(struct wgdi* b, const uint8_t* bmi, int w, int ah, int bpp, DWORD usage) {
+  struct dibsh* h = (struct dibsh*)wzalloc(sizeof(*h));
+  DWORD comp = *(const DWORD*)(bmi + 16), used = *(const DWORD*)(bmi + 32), hs = *(const DWORD*)bmi;
+  int i;
+  if (!h) return 0;
+  h->bpp = bpp;
+  h->stride = ((w * bpp + 31) / 32) * 4;
+  h->size = (size_t)h->stride * (size_t)ah;
+  h->bits = (uint8_t*)wzalloc(h->size);
+  h->snap = (uint8_t*)wzalloc(h->size);
+  if (!h->bits || !h->snap) {
+    if (h->bits) k_free(h->bits);
+    if (h->snap) k_free(h->snap);
+    k_free(h);
+    return 0;
+  }
+  if (bpp == 16) {
+    if (comp == 3) { /* BI_BITFIELDS: mascaras logo depois do cabecalho */
+      for (i = 0; i < 3; i++) h->mask[i] = *(const uint32_t*)(bmi + (hs < 40 ? 40 : hs) + 4 * i);
+    } else {
+      h->mask[0] = 0x7C00;
+      h->mask[1] = 0x03E0;
+      h->mask[2] = 0x001F;
+    }
+  } else if (bpp <= 8) {
+    h->ncol = used && used <= (1u << bpp) ? (int)used : 1 << bpp;
+    for (i = 0; i < h->ncol; i++) {
+      /* DIB_RGB_COLORS: RGBQUAD; DIB_PAL_COLORS (indices da paleta): cinza */
+      h->pal[i] = usage == 0 ? *(const uint32_t*)(bmi + (hs ? hs : 40) + 4 * i) & 0xFFFFFF
+                             : (uint32_t)(i * 255 / (h->ncol > 1 ? h->ncol - 1 : 1)) * 0x010101u;
+    }
+  }
+  h->owner = b;
+  h->kpid = wp()->kpid;
+  dib_lock();
+  h->next = dib_list;
+  dib_list = h;
+  dib_unlock();
+  return h;
+}
+
 /* ---------- DCs ---------- */
 struct surf* dc_surf(struct wdc* d) {
   if (d->win) {
     struct wwin* t = win_top(d->win);
     return t && t->s.px ? &t->s : 0;
   }
+  if (d->bitmap && d->bitmap->dsh) dib_sync_up(d->bitmap);
   return d->bitmap && d->bitmap->s.px ? &d->bitmap->s : 0;
 }
 
@@ -307,6 +525,7 @@ static WINAPI HANDLE CreateCompatibleDC(HANDLE ref) {
 static WINAPI BOOL DeleteDC(HANDLE dc) {
   struct wdc* d = dc_of(dc);
   if (!d || d->win) return 0;
+  dib_sync_down(d->bitmap);
   d->magic = 0;
   k_free(d);
   return 1;
@@ -361,6 +580,12 @@ static WINAPI HANDLE CreatePen(int style, int width, DWORD color) {
   }
   return b;
 }
+/* LOGPEN {UINT style; POINT width; COLORREF color} */
+static WINAPI HANDLE CreatePenIndirect(const int32_t* lp) { return lp ? CreatePen(lp[0], lp[1], (DWORD)lp[3]) : 0; }
+static WINAPI HANDLE ExtCreatePen(DWORD style, DWORD width, const DWORD* lb, DWORD n, const DWORD* st) {
+  (void)n; (void)st;
+  return CreatePen((int)(style & 0xF), (int)width, lb ? lb[1] : 0); /* LOGBRUSH.lbColor */
+}
 static void font_face_set(struct wgdi* f, const wchar16* face) {
   int k;
   for (k = 0; face && k < 31 && face[k]; k++) f->face[k] = face[k];
@@ -408,6 +633,7 @@ HANDLE WINAPI wSelectObject(HANDLE dc, HANDLE obj) {
       break;
     case G_BITMAP:
       if (d->win) return 0;
+      if (d->bitmap != o) dib_sync_down(d->bitmap); /* sai do DC: o programa pode ler os bits */
       old = d->bitmap ? d->bitmap : &g->stock[19];
       d->bitmap = o == &g->stock[19] ? 0 : o;
       break;
@@ -421,6 +647,7 @@ HANDLE WINAPI wSelectObject(HANDLE dc, HANDLE obj) {
 static WINAPI BOOL DeleteObject(HANDLE obj) {
   struct wgdi* o = gdi_of(obj);
   if (!o || o->stock) return o != 0;
+  if (o->dsh) dib_free(o);
   if (o->s.px && !o->s.foreign) k_free(o->s.px);
   if (o->sec) {
     void wsection_release(void* ref); /* map.c */
@@ -445,13 +672,30 @@ static WINAPI int GetObjectW(HANDLE h, int n, void* out) {
     struct bitmap_info* b = (struct bitmap_info*)out;
     if (!out) return (int)sizeof(*b);
     if (n < (int)sizeof(*b)) return 0;
+    dib_sync_down(o);
     memset(b, 0, sizeof(*b));
     b->width = o->s.w;
     b->height = o->s.h;
-    b->width_bytes = o->s.w * 4;
+    b->width_bytes = o->dsh ? o->dsh->stride : o->s.w * 4;
     b->planes = 1;
-    b->bpp = 32;
-    b->bits = o->s.px;
+    b->bpp = (uint16_t)(o->dsh ? o->dsh->bpp : 32);
+    b->bits = o->dsh ? o->dsh->bits : o->s.px;
+    /* DIBSECTION: BITMAP + BITMAPINFOHEADER + 3 mascaras + secao + deslocamento
+     * (a VCL acha os bits e o formato por aqui) */
+    if (o->isdib && n >= (int)(sizeof(*b) + 40 + 12 + sizeof(void*) + 4)) {
+      uint8_t* ih = (uint8_t*)out + sizeof(*b);
+      memset(ih, 0, 40 + 12 + sizeof(void*) + 4);
+      *(DWORD*)ih = 40;
+      *(int32_t*)(ih + 4) = o->s.w;
+      *(int32_t*)(ih + 8) = o->s.bottom_up ? o->s.h : -o->s.h;
+      *(uint16_t*)(ih + 12) = 1;
+      *(uint16_t*)(ih + 14) = b->bpp;
+      *(DWORD*)(ih + 16) = o->dsh && o->dsh->bpp == 16 ? 3 : 0;
+      *(DWORD*)(ih + 20) = (DWORD)b->width_bytes * (DWORD)o->s.h;
+      *(DWORD*)(ih + 32) = o->dsh ? (DWORD)o->dsh->ncol : 0;
+      if (o->dsh && o->dsh->bpp == 16) memcpy(ih + 40, o->dsh->mask, 12);
+      return (int)(sizeof(*b) + 40 + 12 + sizeof(void*) + 4);
+    }
     return (int)sizeof(*b);
   }
   if (o->kind == G_FONT && out && n >= 92) {
@@ -669,6 +913,7 @@ static WINAPI int GetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, voi
   int h;
   (void)dc; (void)use;
   if (!b || b->kind != G_BITMAP || !bmi) return 0;
+  dib_sync_down(b);
   if (!bits) { /* so o cabecalho */
     *(int32_t*)(bmi + 4) = b->s.w;
     *(int32_t*)(bmi + 8) = b->s.bottom_up ? b->s.h : -b->s.h;
@@ -692,6 +937,7 @@ static WINAPI int SetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, con
   int h, w;
   (void)dc; (void)use;
   if (!b || b->kind != G_BITMAP || !bmi || !bits || *(const uint16_t*)(bmi + 14) != 32) return 0;
+  dib_sync_up(b); /* a sombra vai mudar: depois desce para os bits */
   h = *(const int32_t*)(bmi + 8);
   w = *(const int32_t*)(bmi + 4) < b->s.w ? *(const int32_t*)(bmi + 4) : b->s.w;
   for (y = 0; y < lines && (int)(start + y) < b->s.h; y++) {
@@ -754,6 +1000,160 @@ static WINAPI BOOL MoveToEx(HANDLE dc, int x, int y, struct point* old) {
   }
   d->cur_x = x;
   d->cur_y = y;
+  return 1;
+}
+/* Origens de janela e viewport (mapeamento MM_TEXT): o ponto logico (x,y)
+ * vai para (x - worg + vorg) no dispositivo; guardado direto em ox/oy, que
+ * todo desenho ja soma. A VCL usa no PaintControls (MoveWindowOrg). */
+static WINAPI BOOL SetWindowOrgEx(HANDLE dc, int x, int y, struct point* old) {
+  struct wdc* d = dc_of(dc);
+  if (!d) return 0;
+  if (old) {
+    old->x = d->worg_x;
+    old->y = d->worg_y;
+  }
+  d->ox += d->worg_x - x;
+  d->oy += d->worg_y - y;
+  d->worg_x = x;
+  d->worg_y = y;
+  return 1;
+}
+static WINAPI BOOL GetWindowOrgEx(HANDLE dc, struct point* p) {
+  struct wdc* d = dc_of(dc);
+  if (!d || !p) return 0;
+  p->x = d->worg_x;
+  p->y = d->worg_y;
+  return 1;
+}
+static WINAPI BOOL OffsetWindowOrgEx(HANDLE dc, int dx, int dy, struct point* old) {
+  struct wdc* d = dc_of(dc);
+  if (!d) return 0;
+  return SetWindowOrgEx(dc, d->worg_x + dx, d->worg_y + dy, old);
+}
+static WINAPI BOOL SetViewportOrgEx(HANDLE dc, int x, int y, struct point* old) {
+  struct wdc* d = dc_of(dc);
+  if (!d) return 0;
+  if (old) {
+    old->x = d->vorg_x;
+    old->y = d->vorg_y;
+  }
+  d->ox += x - d->vorg_x;
+  d->oy += y - d->vorg_y;
+  d->vorg_x = x;
+  d->vorg_y = y;
+  return 1;
+}
+static WINAPI BOOL GetViewportOrgEx(HANDLE dc, struct point* p) {
+  struct wdc* d = dc_of(dc);
+  if (!d || !p) return 0;
+  p->x = d->vorg_x;
+  p->y = d->vorg_y;
+  return 1;
+}
+static WINAPI BOOL OffsetViewportOrgEx(HANDLE dc, int dx, int dy, struct point* old) {
+  struct wdc* d = dc_of(dc);
+  if (!d) return 0;
+  return SetViewportOrgEx(dc, d->vorg_x + dx, d->vorg_y + dy, old);
+}
+/* MM_TEXT so: extensoes aceitas e ignoradas */
+static WINAPI BOOL SetWindowExtEx(HANDLE dc, int x, int y, struct point* old) {
+  (void)dc; (void)x; (void)y;
+  if (old) old->x = old->y = 1;
+  return 1;
+}
+static WINAPI BOOL SetViewportExtEx(HANDLE dc, int x, int y, struct point* old) { return SetWindowExtEx(dc, x, y, old); }
+static WINAPI BOOL GetCurrentPositionEx(HANDLE dc, struct point* p) {
+  struct wdc* d = dc_of(dc);
+  if (!d || !p) return 0;
+  p->x = d->cur_x;
+  p->y = d->cur_y;
+  return 1;
+}
+static WINAPI int SetROP2(HANDLE dc, int rop) {
+  struct wdc* d = dc_of(dc);
+  int old;
+  if (!d) return 0;
+  old = d->rop2 ? d->rop2 : 13; /* R2_COPYPEN */
+  d->rop2 = rop;
+  return old;
+}
+static WINAPI int GetROP2(HANDLE dc) {
+  struct wdc* d = dc_of(dc);
+  return d && d->rop2 ? d->rop2 : 13;
+}
+static WINAPI DWORD GetBkColor(HANDLE dc) {
+  struct wdc* d = dc_of(dc);
+  return d ? d->bk_color : 0xFFFFFF;
+}
+static WINAPI BOOL UnrealizeObject(HANDLE h) {
+  (void)h;
+  return 1;
+}
+/* paleta so em DIB de 8 bits ou menos: as nossas sao de 32 */
+static WINAPI unsigned GetDIBColorTable(HANDLE dc, unsigned start, unsigned n, void* colors) {
+  (void)dc; (void)start; (void)n; (void)colors;
+  return 0;
+}
+static WINAPI unsigned SetDIBColorTable(HANDLE dc, unsigned start, unsigned n, const void* colors) {
+  (void)dc; (void)start; (void)colors;
+  return n;
+}
+static WINAPI BOOL LineTo(HANDLE dc, int x, int y);
+static WINAPI BOOL Polyline(HANDLE dc, const struct point* p, int n) {
+  int i;
+  struct wdc* d = dc_of(dc);
+  int sx, sy;
+  if (!d || !p || n < 2) return 0;
+  sx = d->cur_x;
+  sy = d->cur_y;
+  MoveToEx(dc, p[0].x, p[0].y, 0);
+  for (i = 1; i < n; i++) LineTo(dc, p[i].x, p[i].y);
+  d->cur_x = sx;
+  d->cur_y = sy;
+  return 1;
+}
+static WINAPI BOOL PolylineTo(HANDLE dc, const struct point* p, unsigned n) {
+  unsigned i;
+  for (i = 0; p && i < n; i++) LineTo(dc, p[i].x, p[i].y);
+  return 1;
+}
+/* poligono: preenche com o pincel por linhas (par-impar) e contorna com a caneta */
+static WINAPI BOOL Polygon(HANDLE dc, const struct point* p, int n) {
+  struct wdc* d = dc_of(dc);
+  int y, ymin, ymax, i;
+  if (!d || !p || n < 2) return 0;
+  if (d->brush && !d->brush->null && n >= 3) {
+    ymin = ymax = p[0].y;
+    for (i = 1; i < n; i++) {
+      if (p[i].y < ymin) ymin = p[i].y;
+      if (p[i].y > ymax) ymax = p[i].y;
+    }
+    for (y = ymin; y < ymax && y - ymin < 4096; y++) {
+      int xs[64], k = 0, a, b;
+      for (i = 0; i < n && k < 64; i++) {
+        const struct point* u = &p[i];
+        const struct point* v = &p[(i + 1) % n];
+        if ((u->y <= y && v->y > y) || (v->y <= y && u->y > y))
+          xs[k++] = u->x + (int)((long long)(y - u->y) * (v->x - u->x) / (v->y - u->y));
+      }
+      for (a = 1; a < k; a++)
+        for (b = a; b > 0 && xs[b - 1] > xs[b]; b--) {
+          int t = xs[b];
+          xs[b] = xs[b - 1];
+          xs[b - 1] = t;
+        }
+      for (a = 0; a + 1 < k; a += 2) dc_fill(d, xs[a], y, xs[a + 1], y + 1, d->brush->color);
+    }
+  }
+  if (d->pen && !d->pen->null) {
+    Polyline(dc, p, n);
+    dc_line(d, p[n - 1].x, p[n - 1].y, p[0].x, p[0].y, d->pen->color);
+  }
+  return 1;
+}
+static WINAPI BOOL PolyPolyline(HANDLE dc, const struct point* p, const DWORD* cnt, DWORD n) {
+  DWORD i;
+  for (i = 0; p && cnt && i < n; p += cnt[i], i++) Polyline(dc, p, (int)cnt[i]);
   return 1;
 }
 static WINAPI BOOL LineTo(HANDLE dc, int x, int y) {
@@ -857,7 +1257,24 @@ static WINAPI HANDLE CreateDIBSection(HANDLE dc, const uint8_t* bmi, DWORD usage
   struct wgdi* b = obj_new(G_BITMAP);
   int w = *(const int32_t*)(bmi + 4), h = *(const int32_t*)(bmi + 8);
   int bpp = *(const uint16_t*)(bmi + 14);
-  (void)dc; (void)usage;
+  (void)dc;
+  if (b) b->isdib = 1;
+  if (b && !sec && w > 0 && h && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24)) {
+    struct dibsh* nd = 0;
+    if (!surf_alloc(&b->s, w, h < 0 ? -h : h, 0) || !(nd = dib_new(b, bmi, w, h < 0 ? -h : h, bpp, usage))) {
+      if (b->s.px) k_free(b->s.px);
+      b->magic = 0;
+      k_free(b);
+      if (bits) *bits = 0;
+      wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+      return 0;
+    }
+    b->dsh = nd;
+    b->s.bottom_up = h > 0;
+    dib_up(b);
+    if (bits) *bits = b->dsh->bits;
+    return b;
+  }
   if (!b || bpp != 32 || w <= 0 || !h) {
     if (wine_debug) wlogx("CreateDIBSection: formato nao suportado, bpp ", (uint64_t)bpp);
     if (bits) *bits = 0;
@@ -892,6 +1309,42 @@ static WINAPI HANDLE CreateCompatibleBitmap(HANDLE dc, int w, int h) {
   struct wgdi* b = obj_new(G_BITMAP);
   (void)dc;
   if (!b || !surf_alloc(&b->s, w, h, 0)) return 0;
+  return b;
+}
+/* CreateDIBitmap(dc, cabecalho, CBM_INIT, bits, BITMAPINFO, uso): uma DIB
+ * section no formato dos bits (1/4/8/16/24/32, com a paleta), com os bits
+ * copiados. O TBitmap do Delphi carrega assim as imagens dos formularios; com
+ * o stub (0, erro 120) o COMERCIAL parava em "Error reading
+ * Image1.Picture.Data". RLE: bitmap vazio do tamanho pedido. */
+static WINAPI HANDLE CreateDIBitmap(HANDLE dc, const uint8_t* bih, DWORD init, const void* bits, const uint8_t* bmi,
+                                    DWORD use) {
+  int w, h, bw, bh, bpp;
+  DWORD comp;
+  void* px = 0;
+  struct wgdi* b;
+  size_t stride;
+  if (!bih) {
+    wset_lasterr(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+  w = *(const int32_t*)(bih + 4);
+  h = *(const int32_t*)(bih + 8);
+  if (h < 0) h = -h;
+  if (w <= 0 || h <= 0) return CreateCompatibleBitmap(dc, 1, 1);
+  if (!(init & 4) || !bits || !bmi) return CreateCompatibleBitmap(dc, w, h); /* CBM_INIT */
+  bw = *(const int32_t*)(bmi + 4);
+  bh = *(const int32_t*)(bmi + 8);
+  bpp = *(const uint16_t*)(bmi + 14);
+  comp = *(const DWORD*)(bmi + 16);
+  if (bw <= 0 || !bh || (comp != 0 && comp != 3)) { /* BI_RGB, BI_BITFIELDS */
+    if (wine_debug) wlogx("CreateDIBitmap: compressao nao suportada ", comp);
+    return CreateCompatibleBitmap(dc, w, h);
+  }
+  b = (struct wgdi*)CreateDIBSection(dc, bmi, use, &px, 0, 0);
+  if (!b || !px) return CreateCompatibleBitmap(dc, w, h);
+  stride = (((size_t)bw * (size_t)bpp + 31u) / 32u) * 4u;
+  memcpy(px, bits, stride * (size_t)(bh < 0 ? -bh : bh));
+  if (b->dsh) dib_up(b);
   return b;
 }
 static WINAPI HANDLE CreateBitmap(int w, int h, DWORD planes, DWORD bpp, const void* bits) {
@@ -1014,6 +1467,28 @@ static WINAPI BOOL GetTextExtentPoint32W(HANDLE dc, const wchar16* s, int n, str
   sz->cy = text_height();
   return 1;
 }
+/* GetTextExtentPoint (sem 32): o mesmo calculo */
+static WINAPI BOOL GetTextExtentPointW(HANDLE dc, const wchar16* s, int n, struct size* sz) {
+  return GetTextExtentPoint32W(dc, s, n, sz);
+}
+/* RectVisible: o retangulo (logico) cai dentro do recorte do DC? A VCL so
+ * pinta um controle grafico (TLabel, TImage...) se der verdadeiro. */
+static WINAPI BOOL RectVisible(HANDLE dc, const struct rect* r) {
+  struct wdc* d = dc_of(dc);
+  struct rect c;
+  if (!d || !r) return 0;
+  c = dc_clip_abs(d);
+  return r->left + d->ox < c.right && r->right + d->ox > c.left && r->top + d->oy < c.bottom &&
+         r->bottom + d->oy > c.top;
+}
+static WINAPI BOOL PtVisible(HANDLE dc, int x, int y) {
+  struct rect r;
+  r.left = x;
+  r.top = y;
+  r.right = x + 1;
+  r.bottom = y + 1;
+  return RectVisible(dc, &r);
+}
 static WINAPI BOOL GetTextExtentExPointW(HANDLE dc, const wchar16* s, int n, int max, int* fit, int* dx,
                                          struct size* sz) {
   int i, w = 0;
@@ -1069,12 +1544,15 @@ const struct wine_sym gdi_syms[] = {
     S(GetDC), S(GetWindowDC), S(CreateDCW), S(CreateDCA), S(ReleaseDC), S(CreateCompatibleDC), S(DeleteDC), S(SaveDC), S(RestoreDC),
     S(CreateSolidBrush), S(CreateBrushIndirect), S(GetSysColorBrush), S(GetSysColor), S(CreatePen),
     S(CreateFontIndirectW), S(CreateFontW), {"GetStockObject", (void*)wGetStockObject},
-    {"SelectObject", (void*)wSelectObject}, S(DeleteObject), S(GetObjectW), S(GetObjectType), S(GetCurrentObject),
+    S(GdiFlush), {"SelectObject", (void*)wSelectObject}, S(DeleteObject), S(GetObjectW), S(GetObjectType), S(GetCurrentObject),
     S(SetBkMode), S(SetBkColor), S(SetTextColor), S(GetTextColor), S(SetTextAlign), S(SetStretchBltMode),
     S(SetMapMode), S(SetBrushOrgEx), S(GetDeviceCaps), S(IntersectClipRect), S(SelectClipRgn), S(Rectangle),
-    S(FillRect), S(FrameRect), S(DrawFocusRect), S(DrawEdge), S(PatBlt), S(MoveToEx), S(LineTo), S(SetPixel),
+    S(FillRect), S(FrameRect), S(DrawFocusRect), S(DrawEdge), S(PatBlt), S(MoveToEx), S(LineTo), S(GetTextExtentPointW), S(RectVisible), S(PtVisible), S(SetWindowOrgEx), S(GetWindowOrgEx), S(OffsetWindowOrgEx), S(SetViewportOrgEx),
+    S(GetViewportOrgEx), S(OffsetViewportOrgEx), S(SetWindowExtEx), S(SetViewportExtEx), S(GetCurrentPositionEx),
+    S(SetROP2), S(GetROP2), S(GetBkColor), S(UnrealizeObject), S(GetDIBColorTable), S(SetDIBColorTable), S(Polyline),
+    S(PolylineTo), S(Polygon), S(PolyPolyline), S(CreatePenIndirect), S(ExtCreatePen), S(SetPixel),
     S(Ellipse), S(RoundRect), S(StretchBlt), S(BitBlt), S(AlphaBlend), S(TransparentBlt), S(CreateDIBSection),
-    S(CreateCompatibleBitmap), S(CreateBitmap), S(SetDIBitsToDevice), S(StretchDIBits), S(LoadBitmapW),
+    S(CreateCompatibleBitmap), S(CreateDIBitmap), S(CreateBitmap), S(SetDIBitsToDevice), S(StretchDIBits), S(LoadBitmapW),
     S(ExtTextOutW), S(TextOutW), S(TextOutA), S(DrawTextW), S(DrawTextExW), S(GetTextExtentPoint32W),
     S(GetTextExtentExPointW), S(GetTextMetricsW), S(GetTextFaceW), S(GdiplusStartup), S(GdiplusShutdown),
     {"GdipCreateBitmapFromStream", (void*)GdipNotImplemented}, {"GdipCreateHBITMAPFromBitmap", (void*)GdipNotImplemented},

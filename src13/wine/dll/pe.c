@@ -16,6 +16,32 @@
 #define RD32(p) (*(const uint32_t*)(p))
 #define RD64(p) (*(const uint64_t*)(p))
 
+/* PE32 (WINE32, i386) ou PE32+ (x64): o que muda no OptionalHeader e nas
+ * tabelas de thunks */
+#ifdef __i386__
+#define PE_MACHINE 0x14C
+#define PE_MAGIC 0x10B
+#define OPT_BASE(o) RD32((o) + 28)
+#define OPT_NDIRS 92
+#define OPT_DIRS 96
+#define OPT_STACK(o) RD32((o) + 72)
+#define RDP(p) RD32(p)
+#define PSZ 4
+typedef uint32_t thunk_t;
+#define THUNK_ORD(t) ((t) >> 31)
+#else
+#define PE_MACHINE 0x8664
+#define PE_MAGIC 0x20B
+#define OPT_BASE(o) RD64((o) + 24)
+#define OPT_NDIRS 108
+#define OPT_DIRS 112
+#define OPT_STACK(o) RD64((o) + 72)
+#define RDP(p) RD64(p)
+#define PSZ 8
+typedef uint64_t thunk_t;
+#define THUNK_ORD(t) ((t) >> 63)
+#endif
+
 /* Diretorios do OptionalHeader */
 enum { DIR_EXPORT = 0, DIR_IMPORT = 1, DIR_EXCEPTION = 3, DIR_BASERELOC = 5, DIR_TLS = 9, DIR_DELAY = 13 };
 
@@ -39,27 +65,28 @@ static int pe_parse(const uint8_t* f, uint32_t fsz, struct pe_info* pi, const ch
   lfanew = RD32(f + 0x3C);
   if (lfanew + 24u > fsz || memcmp(f + lfanew, "PE\0\0", 4) != 0) goto bad;
   pi->nt = f + lfanew;
-  if (RD16(pi->nt + 4) != 0x8664) {
-    wsay(name, RD16(pi->nt + 4) == 0x14C ? ": programa de 32 bits (ainda nao suportado, so x64)"
-                                         : ": maquina nao e x86-64");
+  if (RD16(pi->nt + 4) != PE_MACHINE) {
+    wsay(name, RD16(pi->nt + 4) == 0x14C ? ": DLL de 32 bits num programa de 64 bits"
+                                         : PE_MACHINE == 0x14C ? ": DLL de 64 bits num programa de 32 bits"
+                                                              : ": maquina nao e x86-64");
     return -1;
   }
   pi->nsect = RD16(pi->nt + 6);
   optsz = RD16(pi->nt + 20);
   pi->chars = RD16(pi->nt + 22);
   pi->opt = pi->nt + 24;
-  if (lfanew + 24u + optsz + pi->nsect * 40u > fsz || RD16(pi->opt) != 0x20B) goto bad;
+  if (lfanew + 24u + optsz + pi->nsect * 40u > fsz || RD16(pi->opt) != PE_MAGIC) goto bad;
   pi->sect = pi->opt + optsz;
   pi->entry = RD32(pi->opt + 16);
-  pi->image_base = RD64(pi->opt + 24);
+  pi->image_base = OPT_BASE(pi->opt);
   pi->size_image = RD32(pi->opt + 56);
   pi->size_headers = RD32(pi->opt + 60);
-  pi->ndirs = RD32(pi->opt + 108);
+  pi->ndirs = RD32(pi->opt + OPT_NDIRS);
   if (pi->ndirs > 16) pi->ndirs = 16;
   if (!pi->size_image || pi->size_headers > fsz) goto bad;
   return 0;
 bad:
-  wsay(name, ": nao e um executavel PE32+ valido");
+  wsay(name, PE_MAGIC == 0x10B ? ": nao e um executavel PE32 valido" : ": nao e um executavel PE32+ valido");
   return -1;
 }
 
@@ -67,8 +94,8 @@ static void dir_of(const struct pe_info* pi, int i, uint32_t* rva, uint32_t* siz
   *rva = 0;
   *size = 0;
   if ((uint32_t)i >= pi->ndirs) return;
-  *rva = RD32(pi->opt + 112 + 8 * i);
-  *size = RD32(pi->opt + 112 + 8 * i + 4);
+  *rva = RD32(pi->opt + OPT_DIRS + 8 * i);
+  *size = RD32(pi->opt + OPT_DIRS + 8 * i + 4);
 }
 
 static int relocate(uint8_t* base, const struct pe_info* pi, const char* name) {
@@ -198,17 +225,17 @@ static int delay_find(struct wmod* m, const char* dll, const char* name, int any
   dll_key(want, dll, (int)sizeof(want));
   for (d = m->base + rva; d + 32 <= m->base + rva + size && RD32(d + 4); d += 32) {
     char have[WMOD_NAME];
-    const uint64_t* names;
+    const thunk_t* names;
     int i;
     if (!(RD32(d) & 1)) continue; /* descritor antigo (enderecos, nao RVAs): nao existe em x64 */
     dll_key(have, (const char*)(m->base + RD32(d + 4)), (int)sizeof(have));
     if (strcmp(have, want) != 0) continue;
     if (any) return 1;
     if (!RD32(d + 16)) continue;
-    names = (const uint64_t*)(m->base + RD32(d + 16));
+    names = (const thunk_t*)(m->base + RD32(d + 16));
     for (i = 0; names[i]; i++) {
-      uint64_t t = names[i];
-      if (t >> 63) {
+      thunk_t t = names[i];
+      if (THUNK_ORD(t)) {
         if ((uintptr_t)name <= 0xFFFF && (t & 0xFFFF) == (uintptr_t)name) return 1;
       } else if ((uintptr_t)name > 0xFFFF && strcmp((const char*)(m->base + (uint32_t)t + 2), name) == 0) {
         return 1;
@@ -322,6 +349,103 @@ static void* export_lookup(struct wmod* m, const char* name, int depth) {
 }
 
 /* ---------- imports ---------- */
+#ifdef __i386__
+/* SET WINE32TRACE=1 (com WINE32LOG): cada import vira um trampolim que
+ * registra "api NOME esp ret" antes de seguir para a funcao. So para achar
+ * onde um programa de 32 bits se perde (ex.: reinicio do PC sem log). */
+static int trace_on;
+/* WINE32TRACE=2: so um anel na memoria (as ultimas 32 chamadas), que o
+ * [wine-dump] (smp wine) mostra; rapido o bastante para nao mudar o tempo */
+#define TRING 128
+static struct {
+  const char* name;
+  uint32_t ret, tid;
+} tring[TRING];
+static volatile uint32_t tring_i;
+void pe_trace_dump(void) {
+  uint32_t i, n = tring_i;
+  for (i = n > TRING ? n - TRING : 0; i < n; i++) {
+    char b[24];
+    static const char hx[] = "0123456789abcdef";
+    int k, m = 0;
+    uint32_t v = tring[i % TRING].ret;
+    b[m++] = ' ';
+    for (k = 28; k >= 0; k -= 4) b[m++] = hx[(v >> k) & 15];
+    b[m++] = ' ';
+    b[m++] = 't';
+    v = tring[i % TRING].tid;
+    for (k = 12; k >= 0; k -= 4) b[m++] = hx[(v >> k) & 15];
+    b[m] = 0;
+    wlog(tring[i % TRING].name ? tring[i % TRING].name : "?", b);
+  }
+}
+/* != 0: o anel tambem grava cada chamada no log (user.c liga durante o
+ * WM_PAINT de um controle que nao aparece) */
+volatile int pe_trace_spy;
+static WINAPI void api_trace(const char* name, const uint32_t* esp);
+static WINAPI void api_ring(const char* name, const uint32_t* esp) {
+  uint32_t i = __sync_fetch_and_add(&tring_i, 1) % TRING;
+  tring[i].name = name;
+  tring[i].ret = esp[0];
+  tring[i].tid = *(uint32_t*)(wteb() + TEB_TID);
+  if (pe_trace_spy) api_trace(name, esp);
+}
+static WINAPI void api_trace(const char* name, const uint32_t* esp) {
+  static const char hx[] = "0123456789abcdef";
+  char b[40];
+  int i, n = 0;
+  uint32_t v[2] = {(uint32_t)(uintptr_t)esp, esp[0]};
+  for (i = 0; i < 2; i++) {
+    int j;
+    b[n++] = ' ';
+    for (j = 28; j >= 0; j -= 4) b[n++] = hx[(v[i] >> j) & 15];
+  }
+  b[n] = 0;
+  wlog(name, b);
+}
+static void* trace_wrap(const char* name, void* fn) {
+  uint8_t* p;
+  uint32_t v;
+  { /* relida a cada processo: a copia do WINE32 e de todos */
+    char t[8];
+    trace_on = k_getenv("WINE32TRACE", t, (int)sizeof(t)) > 0 && t[0] != '0' ? (t[0] == '2' ? 2 : 1) : 0;
+  }
+  if (!trace_on || !fn) return fn;
+  { /* dado do WINE32 (_iob, __initenv...): fica como esta */
+    extern char __executable_start[], etext[], end[];
+    uintptr_t a = (uintptr_t)fn;
+    if (a >= (uintptr_t)etext && a < (uintptr_t)end) return fn;
+    (void)__executable_start;
+  }
+  p = (uint8_t*)k_malloc(32);
+  if (!p) return fn;
+  /* 60 pushad; 8D 44 24 20 lea eax,[esp+32] (o esp de quem chamou); 50 push
+   * eax; 68 nome; B8 api; FF D0 call eax; 61 popad; 68 fn; C3 ret. Os
+   * registradores chegam intactos na funcao: antes o "mov eax, fn; jmp eax"
+   * estragava o EAX, e o __CxxFrameHandler3 (que recebe o FuncInfo em EAX)
+   * se perdia, travando as excecoes C++ com o rastreio ligado. */
+  p[0] = 0x60;
+  p[1] = 0x8D;
+  p[2] = 0x44;
+  p[3] = 0x24;
+  p[4] = 0x20;
+  p[5] = 0x50;
+  p[6] = 0x68;
+  v = (uint32_t)(uintptr_t)name;
+  memcpy(p + 7, &v, 4);
+  p[11] = 0xB8;
+  v = (uint32_t)(uintptr_t)(trace_on == 2 ? (void*)api_ring : (void*)api_trace);
+  memcpy(p + 12, &v, 4);
+  p[16] = 0xFF;
+  p[17] = 0xD0;
+  p[18] = 0x61;
+  p[19] = 0x68;
+  v = (uint32_t)(uintptr_t)fn;
+  memcpy(p + 20, &v, 4);
+  p[24] = 0xC3;
+  return p;
+}
+#endif
 static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
   uint32_t rva, size;
   const uint8_t* d;
@@ -330,17 +454,17 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
   for (d = m->base + rva; RD32(d + 12); d += 20) {
     const char* dll = (const char*)(m->base + RD32(d + 12));
     uint32_t oft = RD32(d), ft = RD32(d + 16);
-    uint64_t* iat = (uint64_t*)(m->base + ft);
-    const uint64_t* names = (const uint64_t*)(m->base + (oft ? oft : ft));
+    thunk_t* iat = (thunk_t*)(m->base + ft);
+    const thunk_t* names = (const thunk_t*)(m->base + (oft ? oft : ft));
     struct wmod* dep = pe_load(dll, 0);
     int i;
     if (!dep) wlog("DLL ausente (imports viram stubs): ", dll);
     for (i = 0; names[i]; i++) {
-      uint64_t t = names[i];
+      thunk_t t = names[i];
       const char* fname;
       char ordtxt[16];
       void* fn = 0;
-      if (t >> 63) {
+      if (THUNK_ORD(t)) {
         uint32_t o = (uint32_t)(t & 0xFFFF);
         int k = 15;
         ordtxt[k] = 0;
@@ -351,17 +475,30 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
         ordtxt[--k] = '#';
         fname = ordtxt + k;
         if (dep) fn = export_lookup(dep, (const char*)(uintptr_t)(t & 0xFFFF), 0);
+        if (!fn && dep && dep->builtin) { /* ordinal sem implementacao: o stub pelo nome (ret N certo) */
+          char low[WMOD_NAME];
+          const char* on;
+          wlower(low, dll, (int)sizeof(low));
+          on = ordinal_name(low, (unsigned)(t & 0xFFFF));
+          if (on) {
+            fn = wine_api_stub(dll, on);
+            if (fn && wine_debug) wlog("ordinal sem implementacao (stub devolve 0): ", on);
+          }
+        }
       } else {
         fname = (const char*)(m->base + (uint32_t)t + 2);
         if (dep) fn = export_lookup(dep, fname, 0);
       }
       if (!fn) {
         if (wine_debug) wlog("nao implementado (stub): ", fname);
-        fn = (t >> 63) ? 0 : wine_api_stub(dll, fname);
+        fn = THUNK_ORD(t) ? 0 : wine_api_stub(dll, fname);
         if (!fn) fn = wine_make_stub(dll, fname);
         if (!fn) return -1;
       }
-      iat[i] = (uint64_t)(uintptr_t)fn;
+#ifdef __i386__
+      if (!THUNK_ORD(t)) fn = trace_wrap(fname, fn);
+#endif
+      iat[i] = (thunk_t)(uintptr_t)fn;
     }
   }
   return 0;
@@ -382,9 +519,9 @@ void pe_tls_attach(struct wmod* m, uint8_t* teb) {
   void** arr;
   uint8_t* blk;
   if (!td || m->tls_index < 0) return;
-  start = RD64(td);
-  end = RD64(td + 8);
-  zfill = RD32(td + 32);
+  start = RDP(td);
+  end = RDP(td + PSZ);
+  zfill = RD32(td + 4 * PSZ);
   arr = *(void***)(teb + TEB_TLSPTR);
   if (!arr || arr[m->tls_index]) return; /* ja tem (tls_setup e a thread nova se cruzaram) */
   blk = (uint8_t*)wzalloc((size_t)(end - start + zfill + 16));
@@ -395,10 +532,10 @@ void pe_tls_attach(struct wmod* m, uint8_t* teb) {
 
 void pe_call_tls_callbacks(struct wmod* m, uint32_t reason) {
   const uint8_t* td = tls_dir(m);
-  const uint64_t* cb;
+  const thunk_t* cb;
   typedef void (WINAPI * tls_cb)(void*, uint32_t, void*);
-  if (!td || !RD64(td + 24)) return;
-  for (cb = (const uint64_t*)(uintptr_t)RD64(td + 24); *cb; cb++)
+  if (!td || !RDP(td + 3 * PSZ)) return;
+  for (cb = (const thunk_t*)(uintptr_t)RDP(td + 3 * PSZ); *cb; cb++)
     ((tls_cb)(uintptr_t)*cb)(m->base, reason, 0);
 }
 
@@ -414,7 +551,7 @@ static void tls_setup(struct wmod* m) {
     return;
   }
   m->tls_index = p->tls_next++;
-  if (RD64(td + 16)) *(uint32_t*)(uintptr_t)RD64(td + 16) = (uint32_t)m->tls_index;
+  if (RDP(td + 2 * PSZ)) *(uint32_t*)(uintptr_t)RDP(td + 2 * PSZ) = (uint32_t)m->tls_index;
   /* A thread que esta carregando ja recebe o bloco; as novas, ao nascer. As
    * que ja existiam tambem precisam (o Windows faz isso no LoadLibrary desde
    * o Vista): sem ele o chromecompaneros.dll, carregado com o navegador ja
@@ -565,6 +702,22 @@ struct wmod* pe_load(const char* name, int is_exe) {
   }
   if (find_file(name, path, (int)sizeof(path)) != 0) {
     if (is_exe) wsay("nao achei ", name);
+    else { /* runtime do Visual C (msvcr71, msvcr90...) que o programa nao trouxe:
+            * o msvcrt embutido atende (o que estiver na pasta tem preferencia) */
+      char n[WMOD_NAME];
+      int k = 5;
+      norm_name(n, name);
+      wlower(n, n, (int)sizeof(n));
+      if (strncmp(n, "msvcr", 5) == 0 && n[5] >= '0' && n[5] <= '9') {
+        while (n[k] >= '0' && n[k] <= '9') k++;
+        if (strcmp(n + k, ".dll") == 0 && (m = mod_new(name)) != 0) {
+          m->builtin = 1;
+          m->is_dll = 1;
+          wlog("runtime do Visual C ausente, usa o msvcrt embutido: ", n);
+          return m;
+        }
+      }
+    }
     return 0;
   }
   fsz = k_fsize(path);
@@ -657,7 +810,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
   m->size = pi.size_image;
   m->entry = pi.entry ? (uint64_t)(uintptr_t)(base + pi.entry) : 0;
   m->is_dll = !is_exe;
-  m->stack_reserve = (uint32_t)RD64(pi.opt + 72);
+  m->stack_reserve = (uint32_t)OPT_STACK(pi.opt);
   dir_of(&pi, DIR_EXCEPTION, &m->pdata_rva, &m->pdata_size);
   vm_register_image(base, pi.size_image);
   { /* VirtualQuery responde a protecao de cada secao (o Chromium confere a
@@ -672,9 +825,10 @@ struct wmod* pe_load(const char* name, int is_exe) {
   }
   if (is_exe) {
     wp()->exe = m;
-    *(uint64_t*)(wp()->peb + PEB_IMAGEBASE) = (uint64_t)(uintptr_t)base;
+    *(uintptr_t*)(wp()->peb + PEB_IMAGEBASE) = (uint64_t)(uintptr_t)base;
   }
   wlog("carregado ", path);
+  if (wine_debug) wlogx("  base ", (uint64_t)(uintptr_t)base);
   if (resolve_imports(m, &pi) != 0) return 0;
   tls_setup(m);
   if (m->is_dll) {

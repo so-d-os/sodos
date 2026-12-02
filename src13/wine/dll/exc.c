@@ -289,7 +289,8 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
 }
 
 static void exc_fatal(const struct exc_record* rec, const uint8_t* ctx) {
-  wlock_drop_mine(); /* obj.c: falha no WINE.DLL com a trava; o wexit a pede de novo */
+  /* obj.c: falha no WINE.DLL com a trava; o wexit a pede de novo */
+  wlock_drop_mine("excecao fatal com a trava global na mao; solta. tid ");
   exc_report("excecao nao tratada, codigo ", rec, ctx);
   k_puts("wine: excecao do Windows nao tratada (detalhes na serial)\n");
   wterminate((int)rec->code);
@@ -347,7 +348,19 @@ void wine_fault_dispatch(const uint64_t* fr, uint64_t cr2, uint8_t* ctx) {
     case 17: rec.code = 0x80000002; break;         /* DATATYPE_MISALIGNMENT */
     default: rec.code = 0xC0000090; break;         /* FLT_INVALID_OPERATION */
   }
-  if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
+  /* Falta da CPU dentro do WINE.DLL com a trava global na mao (ex.: memcpy
+   * para a memoria de um processo que ja acabou): os handlers e o filtro do
+   * programa (crashpad) chamam a API do WINE, que pede a trava de novo; ela
+   * nao e reentrante e a thread esperava por ela mesma, parando todos os EXEs
+   * do Windows (Claude Desktop, 01/12/2026). A funcao que falhou nao vai
+   * terminar normalmente: solta antes de chamar o programa. */
+  {
+    int dropped = wlock_drop_mine("falta da CPU com a trava global na mao; solta antes dos handlers. tid ");
+    if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
+    /* um handler mandou repetir a mesma instrucao: a funcao do WINE.DLL
+     * segue de onde estava e vai soltar a trava, entao ela volta a ser dela */
+    if (dropped && *(const uint64_t*)(ctx + CTX_RIP) == fr[F_RIP]) wlock();
+  }
   /* volta para a entrada em asm, que retoma ctx */
 }
 

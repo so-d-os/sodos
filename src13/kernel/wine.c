@@ -237,7 +237,11 @@ static void sdec(uint32_t v) {
 }
 
 static void unload_inst(int k) {
+  void ufree_owner(uint32_t owner);
   if (k < 0 || k >= WI_MAX || !wi[k].handle) return;
+  /* a memoria compartilhada desta copia (so os EXEs dela a usavam) */
+  ufree_owner(WINE_SHARED_OWNER + 1u + (uint32_t)k);
+  hm_free_owner(WINE_SHARED_OWNER + 1u + (uint32_t)k);
   mod_dll_free(wi[k].handle);
   serial_puts("[wine] WINE.DLL descarregado (copia ");
   sdec(wi[k].num);
@@ -325,6 +329,13 @@ static int pid_inst(uint32_t pid) {
   for (i = 0; i < WP_MAX; i++)
     if (wp_tab[i].pid == pid) return wp_tab[i].inst;
   return -1;
+}
+
+uint32_t wine_shared_owner(uint32_t pid) {
+  int k = pid ? pid_inst(pid) : -1;
+  return k >= 0 && k < WI_MAX && WINE_SHARED_OWNER + 1u + (uint32_t)k <= WINE_SHARED_OWNER_LAST
+             ? WINE_SHARED_OWNER + 1u + (uint32_t)k
+             : WINE_SHARED_OWNER;
 }
 
 static int pid_add(uint32_t pid, int k) {
@@ -445,8 +456,13 @@ int wine_reset_if_idle(void) {
   void ufree_owner(uint32_t owner);
   if (w_busy) return 0;
   unload_all();
-  ufree_owner(WINE_SHARED_OWNER);
-  hm_free_owner(WINE_SHARED_OWNER); /* o compartilhado acima de 4 GB (k_hmalloc_shared) */
+  {
+    uint32_t o;
+    for (o = WINE_SHARED_OWNER; o <= WINE_SHARED_OWNER_LAST; o++) {
+      ufree_owner(o);
+      hm_free_owner(o); /* o compartilhado acima de 4 GB (k_hmalloc_shared) */
+    }
+  }
   kuser_off();
   serial_puts("[wine] sem EXE do Windows: WINE.DLL e memoria compartilhada soltos\n");
   return 1;
@@ -545,6 +561,53 @@ int wine_estado(char* out, int max) {
   if (!any) bs(&b, "WINE.DLL: nao carregado\n");
   out[b.n] = 0;
   return b.n;
+}
+
+/* ---------- KILL WINE ---------- */
+int wine_pids(uint32_t* out, int max) {
+  int i, n = 0;
+  for (i = 0; i < WP_MAX && n < max; i++)
+    if (wp_tab[i].pid) out[n++] = wp_tab[i].pid;
+  return n;
+}
+
+int wine_reload(char* msg, int max) {
+  struct wb b;
+  int k;
+  b.p = msg;
+  b.n = 0;
+  b.max = max;
+  if (w_busy) {
+    bs(&b, "Ainda ha ");
+    bd(&b, (uint32_t)w_busy);
+    bs(&b, " EXE(s) do Windows rodando: o WINE.DLL fica na memoria.\n");
+    msg[b.n] = 0;
+    return -1;
+  }
+  (void)wine_reset_if_idle();
+  ws_clear();   /* pedidos de filho em paralelo das copias que sairam */
+  bs(&b, "WINE.DLL e memoria compartilhada soltos.\n");
+  if (!wanted()) {
+    bs(&b, "SET WINE desligado: o WINE.DLL nao foi carregado de novo.\n");
+    msg[b.n] = 0;
+    return 0;
+  }
+  k = load(0);
+  if (k < 0) {
+    bs(&b, "Nao carreguei o WINE.DLL de novo: ");
+    bs(&b, mod_last_error());
+    bs(&b, "\nO proximo EXE do Windows tenta outra vez.\n");
+    msg[b.n] = 0;
+    return 0;
+  }
+  wi_cur = k;
+  bs(&b, "WINE.DLL carregado de novo de ");
+  bs(&b, wi[k].path);
+  bs(&b, " (copia ");
+  bd(&b, wi[k].num);
+  bs(&b, ").\n");
+  msg[b.n] = 0;
+  return 0;
 }
 
 /* ---------- reconhecimento de PE ---------- */

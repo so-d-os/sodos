@@ -3,9 +3,11 @@
  * X:\SODOS\DRV, como os drivers de video de docs/GPU.md).
  *
  * O kernel so entende FAT12/FAT16 (fs/fat.c). Quando acha outro formato
- * (hoje: FAT32, tipo 0x0B/0x0C ou BPB com FATSz16 = 0) ele carrega o driver
- * (FAT32.DLL), pede fs_driver() e monta a unidade com ops->mount. Sem
- * particao FAT32 nada daqui roda e nenhum DLL e lido.
+ * (FAT32: tipo 0x0B/0x0C ou BPB com FATSz16 = 0; NTFS: "NTFS    " no setor
+ * de boot, fsdrv_dll_for) ele carrega o driver (FAT32.DLL, NTFS.DLL), pede
+ * fs_driver() e monta a unidade com ops->mount. Sem particao desses
+ * formatos nada daqui roda e nenhum DLL e lido. Um driver sem as funcoes de
+ * gravacao (NTFS.DLL) deixa a unidade somente leitura.
  *
  * O driver roda no contexto do kernel (gcc -m64 -mno-sse -mno-red-zone, sem
  * libc) e nao importa nada de KERNEL: tudo que precisa vem em fsdrv_host.
@@ -123,6 +125,10 @@ typedef const struct fsdrv_ops* (*fsdrv_entry_fn)(void);
 /* ---- lado do kernel (fs/fsdrv.c) ---- */
 /* 1 se o setor de boot e FAT32 (FATSz16 = 0 e FATSz32 != 0). */
 int fsdrv_is_fat32(const uint8_t* boot);
+/* 1 se o setor de boot e NTFS ("NTFS    " no offset 3). */
+int fsdrv_is_ntfs(const uint8_t* boot);
+/* DLL do formato do setor de boot ("NTFS.DLL", "FAT32.DLL"); 0 se nenhum. */
+const char* fsdrv_dll_for(const uint8_t* boot);
 /* Driver do formato (carrega o DLL na primeira vez). Ordem: a variavel de
  * ambiente (FAT32.DLL -> %FAT32DLL%, caminho completo), depois
  * X:\SODOS\DRV\<dll> em Z: (SODOS.PAK), D:, ... e U:. skip = unidade onde

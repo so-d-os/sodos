@@ -11,7 +11,7 @@
 #include "gui_int.h"
 
 #define DWLP_MSGRESULT 0
-#define DWLP_DLGPROC 8
+#define DWLP_DLGPROC ((int)sizeof(intptr_t)) /* 8 no x64, 4 no x86 */
 #define DM_GETDEFID (WM_USER + 0)
 #define DM_SETDEFID (WM_USER + 1)
 #define IDOK 1

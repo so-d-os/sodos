@@ -217,7 +217,7 @@ static void hm_hex64(uint64_t v) {
 }
 
 static void hm_owner_name(uint32_t owner) {
-  serial_puts(owner == 0 ? "kernel" : owner == 0xFFFFFF00u ? "WINE-compartilhado" : mod_pid_name(owner));
+  serial_puts(owner == 0 ? "kernel" : (owner >= 0xFFFFFF00u && owner <= 0xFFFFFF08u) ? "WINE-compartilhado" : mod_pid_name(owner));
 }
 
 static void hm_note(uint32_t op, const struct hm_hdr* h, uint64_t size, uint32_t owner) {
@@ -1482,7 +1482,9 @@ void mm_walk(mm_walk_fn fn, void* arg) {
     const struct harena* a = &hm_arenas[i];
     struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
     while (hm_ok(a, h)) {
-      fn(arg, 2, (uint64_t)(uintptr_t)h, h->size, !h->free, 0);
+      /* com o dono (antes 0): o k_ps soma a memoria alta de cada EXE do
+       * Windows ao programa (TOP, GUARDIAN), e nao so ao MEM>4GB */
+      fn(arg, 2, (uint64_t)(uintptr_t)h, h->size, !h->free, h->free ? 0 : h->owner);
       h = (struct hm_hdr*)((uint8_t*)h + h->size);
     }
   }

@@ -434,8 +434,7 @@ static WINAPI DWORD GetExplicitEntriesFromAclW(const struct acl* a, DWORD* n, vo
 struct sd_abs {
   uint8_t rev, sbz1;
   uint16_t control;
-  uint32_t pad;
-  uint8_t* owner;
+  uint8_t* owner; /* 4 no x86, 8 no x64 (o compilador alinha) */
   uint8_t* group;
   struct acl* sacl;
   struct acl* dacl;

@@ -17,6 +17,9 @@ Fica de fora tudo o que depende de uma versão específica (kernel, drivers, DLL
 | `CURL/` | `CURL.EXE`, cliente HTTP/HTTPS no estilo do curl (escrito para o SODOS, não é port), pela `TLS.DLL`: GET, HEAD, POST, `-o`/`-O`, `-L`, `-H`. Veja `CURL/LEIA.TXT`. | fontes em `D:\DEVELOP\CURL`, `CURL.EXE` na raiz do `D:` |
 | `DISCO/` | Utilitários de disco, só leitura: `PCILS.EXE` (controladores NVMe/SATA/USB no PCI) e `GPTLS.EXE` (partições de todos os SSDs NVMe e o sistema de arquivos de cada uma: ext4, NTFS, FAT, swap e hibernação). Os números que o `GPTLS` mostra são os do `-b` do `WSL.EXE`, que liga uma partição ext4 à VM; o caminho inteiro e os riscos estão em `src13/docs/DISCOS.md`. Veja `DISCO/LEIA.TXT`. | fontes em `D:\DEVELOP\DISCO`, os `.EXE` na raiz do `D:` |
 
+| `guardian/` | `GUARDIAN.EXE`, vigia a memória (arena baixa, HIMEM, memória de cada programa do WINE) e grava uma linha a cada 10 s em `D:\LOG\GUARDIAN\AAAAMMDD-HHMMSS.LOG`, uma por execução; `D:\LOG\GUARDIAN.LOG` é o índice e diz se a execução anterior terminou com REBOOT/DESLIGA ou travou. O `AUTOEXEC.BAT` o abre com `WIN D:\GUARDIAN.EXE`. Veja `guardian/LEIA.TXT`. | fontes em `D:\DEVELOP\GUARDIAN`, `GUARDIAN.EXE` na raiz do `D:` |
+| `SPART/` | `SPART.EXE`, particionador e montador no padrão de telas do `TOP`: todos os SSDs NVMe numa lista só, com mapa; monta NTFS/FAT32 (só leitura), cria/apaga/renomeia partições GPT em memória e grava com `F9` (quando o kernel tiver `k_nvme_disk_write`). Veja `SPART/LEIA.TXT`. | fontes em `D:\DEVELOP\SPART` |
+
 ## Regras para um programa ficar aqui
 
 1. **Só a interface pública.** Use apenas os headers do `cc` (`src13/c_compiler/include`, que vão para `D:\`), a `LIBC.DLL`, a `POSIX.DLL` e o que o `KERNEL.IMP` exporta. Nada de incluir headers do kernel nem chamar funções internas: elas mudam de uma versão para outra.

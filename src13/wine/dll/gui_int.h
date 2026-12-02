@@ -124,6 +124,8 @@ struct wgdi {
   wchar16 face[32]; /* fonte: lfFaceName pedido (o GetObject devolve; o Chromium le o system-ui por ai) */
   struct surf s;    /* bitmap */
   void* sec;        /* DIB sobre secao: referencia (map.c), solta no DeleteObject */
+  int isdib;        /* CreateDIBSection: GetObject devolve DIBSECTION */
+  struct dibsh* dsh; /* DIB de 1/4/8/16/24 bits: os bits do programa (gdi.c) */
   int rl, rt, rr, rb; /* regiao (so retangulo: o que o Chromium/Skia usa) */
 };
 
@@ -141,6 +143,9 @@ struct wdc {
   int ox, oy;             /* origem (0,0 do cliente) na superficie */
   struct rect clip;       /* em coordenadas da superficie */
   int cur_x, cur_y;       /* MoveToEx */
+  int worg_x, worg_y;     /* SetWindowOrgEx: ja descontada em ox/oy */
+  int vorg_x, vorg_y;     /* SetViewportOrgEx: idem */
+  int rop2;               /* SetROP2 (guardado, desenho sempre R2_COPYPEN) */
   DWORD align;
   struct wgui* xgui;      /* GetDC de janela de outro processo: gui do dono */
 };
@@ -150,7 +155,7 @@ struct wdc {
 
 /* classes embutidas (controles do Windows) */
 enum { CK_APP = 0, CK_BUTTON, CK_STATIC, CK_EDIT, CK_LISTBOX, CK_COMBO, CK_PROGRESS, CK_DIALOG, CK_LINK,
-       CK_LISTVIEW, CK_TOOLBAR, CK_STATUS, CK_REBAR, CK_OTHER };
+       CK_LISTVIEW, CK_TOOLBAR, CK_STATUS, CK_REBAR, CK_TAB, CK_OTHER };
 
 struct wclass {
   struct wclass* next;
@@ -161,6 +166,9 @@ struct wclass {
   int extra;              /* cbWndExtra */
   int kind;
   uint16_t atom;          /* devolvido pelo RegisterClass (MAKEINTATOM) */
+  int sub;                /* registrada pelo programa com o wndproc de um controle
+                           * embutido (subclasse: TButton do Delphi sobre Button);
+                           * kind e o do controle, mas o proc e do programa */
 };
 
 #define WEXTRA 128
@@ -326,6 +334,8 @@ intptr_t comctl_proc(struct wwin* w, DWORD m, uintptr_t wp, intptr_t lp);
 int comboex_msg(struct wwin* w, DWORD m, uintptr_t wp, intptr_t lp, intptr_t* res);
 /* ctl.c */
 intptr_t WINAPI ctl_proc(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
+wndproc_fn ctl_proc_kind(int kind);   /* ctl.c: wndproc proprio de cada tipo de controle */
+int ctl_kind_of_proc(wndproc_fn p);   /* o tipo daquele wndproc, ou -1 */
 /* dlg.c */
 intptr_t WINAPI wDefDlgProcW(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
 intptr_t WINAPI wDefWindowProcW(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);

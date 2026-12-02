@@ -30,7 +30,9 @@ static int h_read(uint32_t disk, uint32_t lba, uint32_t n, void* buf) {
   while (n > 0) {
     uint32_t k = n > 128u ? 128u : n;
     /* Abaixo de 1 MB o ATA so aceita a janela baixa; o driver usa o heap. */
-    if ((uintptr_t)dst < 0x100000u && disk != DISK_USB && disk != DISK_RAM && disk != DISK_NVME) return -1;
+    if ((uintptr_t)dst < 0x100000u && disk != DISK_USB && disk != DISK_RAM && disk != DISK_NVME &&
+        !DISK_IS_NVMEP(disk))
+      return -1;
     if (disk_read_sectors(disk, lba, k, dst) != 0) return -1;
     dst += k * 512u;
     lba += k;
@@ -80,6 +82,21 @@ int fsdrv_is_fat32(const uint8_t* b) {
   if (!b || (b[0] != 0xEB && b[0] != 0xE9)) return 0;
   if (rd16(b + 11) != 512 || b[13] == 0 || b[16] == 0) return 0;
   return rd16(b + 22) == 0 && rd32(b + 36) != 0;
+}
+
+int fsdrv_is_ntfs(const uint8_t* b) {
+  static const char sig[8] = { 'N', 'T', 'F', 'S', ' ', ' ', ' ', ' ' };
+  int i;
+  if (!b) return 0;
+  for (i = 0; i < 8; i++)
+    if (b[3 + i] != (uint8_t)sig[i]) return 0;
+  return b[510] == 0x55 && b[511] == 0xAA;
+}
+
+const char* fsdrv_dll_for(const uint8_t* b) {
+  if (fsdrv_is_ntfs(b)) return "NTFS.DLL";
+  if (fsdrv_is_fat32(b)) return "FAT32.DLL";
+  return 0;
 }
 
 /* Drivers ja carregados, por caminho. Um driver trocado (SET FAT32DLL=...)
@@ -210,6 +227,18 @@ int fsdrv_retire(const char* dll) {
   return n;
 }
 
+/* Unidade de onde se pode ler o driver dll: FAT do kernel, ou de um driver
+ * cujo nome nao e o de dll ("FAT32" serve para "NTFS.DLL", nao para
+ * "FAT32.DLL"). RAM e "nao montado" ficam de fora. */
+static int kind_ok(const char* kind, const char* dll) {
+  int i;
+  if (str_eq(kind, "FAT")) return 1;
+  if (str_eq(kind, "RAM") || str_eq(kind, "nao montado")) return 0;
+  for (i = 0; kind[i] && dll[i] && dll[i] != '.'; i++)
+    if (upc(kind[i]) != upc(dll[i])) return 1;
+  return !(kind[i] == 0 && (dll[i] == '.' || dll[i] == 0));
+}
+
 const struct fsdrv_ops* fsdrv_get(const char* dll, char skip) {
   /* Z: tem o que veio no SODOS.PAK; depois os discos. U: monta sozinho ao
    * ser tocado e pode ser justamente quem pediu o driver: fica por ultimo. */
@@ -239,7 +268,9 @@ const struct fsdrv_ops* fsdrv_get(const char* dll, char skip) {
   for (i = 0; order[i] && !ops; i++) {
     char L = order[i];
     if (L == skip || L == 'C') continue;
-    if (!drives_is_mounted(L) || !str_eq(drives_kind_name(L), "FAT")) continue;
+    /* FAT do kernel, ou uma unidade de outro driver (o NTFS.DLL vem de um
+     * D: FAT32); nunca de uma unidade do proprio driver pedido */
+    if (!drives_is_mounted(L) || !kind_ok(drives_kind_name(L), dll)) continue;
     ops = load_std(L, dll);
   }
   if (!ops && skip != 'U' && drives_is_mounted('U')) ops = load_std('U', dll);

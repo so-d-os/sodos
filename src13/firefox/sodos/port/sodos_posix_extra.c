@@ -261,6 +261,18 @@ int mincore(void* addr, size_t len, unsigned char* vec)
   return -1;
 }
 
+/* inotify (sys/inotify.h): nao ha no SODOS. A captura de video do WebRTC
+ * trata a falha e segue sem aviso de camera ligada depois da partida. */
+int inotify_init(void) { errno = ENOSYS; return -1; }
+int inotify_init1(int flags) { (void)flags; errno = ENOSYS; return -1; }
+int inotify_add_watch(int fd, const char* path, unsigned int mask)
+{
+  (void)fd; (void)path; (void)mask;
+  errno = ENOSYS;
+  return -1;
+}
+int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; errno = ENOSYS; return -1; }
+
 /* ---- math --------------------------------------------------------------- */
 /* Em double o produto de dois float e exato, entao so ha um arredondamento a
  * mais no fim (o fma de float de verdade arredondaria uma vez). */

@@ -932,7 +932,9 @@ void vt_limpa_finish(void (*entry)(void)) {
 /* Primeira coisa da tela 1 nova: encerra os programas das telas largadas e
  * solta as pilhas delas. */
 void vt_limpa_after(void) {
+  extern void shell_break_reset(void);
   int i;
+  shell_break_reset();
   for (i = 0; i < limpa_npid; i++) {
     serial_puts("[vt] LIMPA: encerrando pid ");
     serial_hex32(limpa_pid[i]);

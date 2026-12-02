@@ -372,8 +372,10 @@ HANDLE wbash_start(int argc, char** argv, const char* dir, const HANDLE* std, DW
 }
 
 /* TerminateProcess de um destes: pede ao agente para matar o comando. 1 se era. */
-int wbash_terminate(HANDLE h, DWORD code) {
-  struct wobj* o = wh_get(h, OBJ_PROCESS);
+int wbash_terminate_obj(struct wobj* o, DWORD code);
+int wbash_terminate(HANDLE h, DWORD code) { return wbash_terminate_obj(wh_get(h, OBJ_PROCESS), code); }
+/* o mesmo pelo objeto (proc.c: fim de um Job) */
+int wbash_terminate_obj(struct wobj* o, DWORD code) {
   int r = 0;
   if (!o || o->p2 != &bash_tag) return 0;
   wlock();

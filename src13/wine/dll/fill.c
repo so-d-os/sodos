@@ -7,6 +7,7 @@
 #include <so.h>
 #include <string.h>
 #include "wine_int.h"
+#define PROPVAR_SZ (sizeof(void*) == 8 ? 24u : 16u) /* PROPVARIANT do Windows */
 
 #define LOOKF(t, n) ((t)builtin_lookup(n))
 
@@ -22,45 +23,54 @@ static void sl_take(void) {
 }
 static void sl_give(void) { wgunlock(&sl_lock); }
 
-static WINAPI struct slist_entry* InterlockedPushEntrySList(uint64_t* head, struct slist_entry* e) {
+/* SLIST_HEADER: x64 = {Next 8, Depth 2 em +8, ...} (16 bytes); x86 =
+ * {Next 4, Depth 2, Sequence 2} (8 bytes) */
+#ifdef __i386__
+#define SL_NEXT(h) (((uint32_t*)(h))[0])
+#define SL_DEPTH(h) (((uint16_t*)(h))[2])
+#else
+#define SL_NEXT(h) (((uint64_t*)(h))[0])
+#define SL_DEPTH(h) (*(uint16_t*)((uint64_t*)(h) + 1))
+#endif
+static WINAPI struct slist_entry* InterlockedPushEntrySList(void* head, struct slist_entry* e) {
   struct slist_entry* old;
   sl_take();
-  old = (struct slist_entry*)(uintptr_t)head[0];
+  old = (struct slist_entry*)(uintptr_t)SL_NEXT(head);
   e->next = old;
-  head[0] = (uint64_t)(uintptr_t)e;
-  head[1] = (head[1] & ~0xFFFFull) | ((head[1] + 1) & 0xFFFF);
+  SL_NEXT(head) = (uintptr_t)e;
+  SL_DEPTH(head)++;
   sl_give();
   return old;
 }
-static WINAPI struct slist_entry* InterlockedPopEntrySList(uint64_t* head) {
+static WINAPI struct slist_entry* InterlockedPopEntrySList(void* head) {
   struct slist_entry* e;
   sl_take();
-  e = (struct slist_entry*)(uintptr_t)head[0];
+  e = (struct slist_entry*)(uintptr_t)SL_NEXT(head);
   if (e) {
-    head[0] = (uint64_t)(uintptr_t)e->next;
-    head[1] = (head[1] & ~0xFFFFull) | ((head[1] - 1) & 0xFFFF);
+    SL_NEXT(head) = (uintptr_t)e->next;
+    SL_DEPTH(head)--;
   }
   sl_give();
   return e;
 }
-static WINAPI struct slist_entry* InterlockedFlushSList(uint64_t* head) {
+static WINAPI struct slist_entry* InterlockedFlushSList(void* head) {
   struct slist_entry* e;
   sl_take();
-  e = (struct slist_entry*)(uintptr_t)head[0];
-  head[0] = 0;
-  head[1] &= ~0xFFFFull;
+  e = (struct slist_entry*)(uintptr_t)SL_NEXT(head);
+  SL_NEXT(head) = 0;
+  SL_DEPTH(head) = 0;
   sl_give();
   return e;
 }
-static WINAPI uint16_t QueryDepthSList(uint64_t* head) { return (uint16_t)(head[1] & 0xFFFF); }
-static WINAPI struct slist_entry* InterlockedPushListSListEx(uint64_t* head, struct slist_entry* first,
+static WINAPI uint16_t QueryDepthSList(void* head) { return SL_DEPTH(head); }
+static WINAPI struct slist_entry* InterlockedPushListSListEx(void* head, struct slist_entry* first,
                                                             struct slist_entry* last, DWORD count) {
   struct slist_entry* old;
   sl_take();
-  old = (struct slist_entry*)(uintptr_t)head[0];
+  old = (struct slist_entry*)(uintptr_t)SL_NEXT(head);
   last->next = old;
-  head[0] = (uint64_t)(uintptr_t)first;
-  head[1] = (head[1] & ~0xFFFFull) | ((head[1] + count) & 0xFFFF);
+  SL_NEXT(head) = (uintptr_t)first;
+  SL_DEPTH(head) = (uint16_t)(SL_DEPTH(head) + count);
   sl_give();
   return old;
 }
@@ -491,7 +501,7 @@ static WINAPI BOOL GetCursorInfo(DWORD* ci) {
   if (!ci) return 0;
   ci[1] = 1; /* CURSOR_SHOWING */
   *(HANDLE*)(ci + 2) = 0;
-  if (f) f((int32_t*)(ci + 4));
+  if (f) f((int32_t*)((uint8_t*)ci + 8 + sizeof(HANDLE))); /* CURSORINFO.ptScreenPos */
   return 1;
 }
 static WINAPI DWORD GetGuiResources(HANDLE p, DWORD fl) {
@@ -720,12 +730,12 @@ static WINAPI BOOL IsOS(DWORD os) {
   }
 }
 static WINAPI long PropVariantClear(void* pv) {
-  if (pv) memset(pv, 0, 24);
+  if (pv) memset(pv, 0, PROPVAR_SZ);
   return 0;
 }
 static WINAPI long PropVariantCopy(void* d, const void* s) {
   if (!d || !s) return (long)0x80070057;
-  memcpy(d, s, 24);
+  memcpy(d, s, PROPVAR_SZ);
   return 0;
 }
 static WINAPI long CoRegisterInitializeSpy(void* spy, uint64_t* cookie) {
@@ -907,6 +917,7 @@ static const char* obj_type_name(HANDLE h) {
     case OBJ_KEY: return "Key";
     case OBJ_PROCESS: return "Process";
     case OBJ_SECTION: return "Section";
+    case OBJ_JOB: return "Job";
     case OBJ_FILE:
     case OBJ_FIND:
     case OBJ_SOCKET:
@@ -1102,7 +1113,7 @@ static WINAPI long UiaGetReservedNotSupportedValue(void** out) {
 }
 static WINAPI long InitPropVariantFromCLSID(const void* clsid, uint8_t* pv) {
   (void)clsid;
-  if (pv) memset(pv, 0, 24);
+  if (pv) memset(pv, 0, PROPVAR_SZ);
   return E_NOTIMPL_;
 }
 static WINAPI long PSCreateMemoryPropertyStore(const void* iid, void** out) {
@@ -1380,6 +1391,14 @@ static WINAPI BOOL StartServiceW(HANDLE s, DWORD n, const wchar16** a) {
   return 0;
 }
 static WINAPI long DwmFlush(void) { return 0; }
+/* Ligada, como em todo Windows 8+. O Delphi XE+ escolhe por isto o
+ * BeginBufferedPaint (desenha direto na janela, uimisc.c); desligada, ele
+ * desenharia num bitmap e o copiaria por cima do que os controles embutidos
+ * pintam na janela. O stub nao gravava o BOOL. */
+static WINAPI long DwmIsCompositionEnabled(BOOL* on) {
+  if (on) *on = 1;
+  return 0;
+}
 static WINAPI DWORD GetExtendedTcpTable(void* t, DWORD* sz, BOOL order, DWORD af, int cls, DWORD r) {
   (void)t; (void)order; (void)af; (void)cls; (void)r;
   if (sz) *sz = 0;
@@ -1536,7 +1555,7 @@ const struct wine_sym fill_syms[] = {
     S(NtOpenFile), {"ZwOpenFile", (void*)NtOpenFile}, S(NtQueryAttributesFile), S(NtClose), {"ZwClose", (void*)NtClose},
     S(NtQuerySecurityObject), S(NtSetSecurityObject), S(NtOpenDirectoryObject), S(NtFsControlFile),
     S(NtCreateNamedPipeFile), S(RtlUnwind), S(IsApiSetImplemented), S(QueryUnbiasedInterruptTime), S(IsProcessInJob),
-    S(GetApplicationUserModelId), S(UnregisterApplicationRestart), S(OpenFileById), S(StartServiceW), S(DwmFlush),
+    S(GetApplicationUserModelId), S(UnregisterApplicationRestart), S(OpenFileById), S(StartServiceW), S(DwmFlush), S(DwmIsCompositionEnabled),
     S(GetExtendedTcpTable), S(WNetOpenEnumW), S(WNetEnumResourceW), S(WNetCloseEnum), S(NCryptOpenStorageProvider),
     S(NCryptOpenKey), S(NCryptCreatePersistedKey), S(NCryptFinalizeKey), S(NCryptExportKey), S(NCryptSignHash),
     S(NCryptFreeObject), S(GetPwrCapabilities), S(PowerGetActiveScheme), S(PowerReadACValueIndex),

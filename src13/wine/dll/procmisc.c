@@ -90,7 +90,7 @@ static WINAPI BOOL SetThreadPriorityBoost(HANDLE h, BOOL b) {
   return 1;
 }
 struct group_affinity {
-  uint64_t mask;
+  uintptr_t mask; /* KAFFINITY */
   uint16_t group, res[3];
 };
 static WINAPI BOOL GetThreadGroupAffinity(HANDLE h, struct group_affinity* a) {
@@ -181,33 +181,248 @@ static WINAPI BOOL TryAcquireSRWLockShared(void* l) {
 }
 
 /* ---------- jobs e atributos de processo ---------- */
+/* Job: lista de objetos de processo (com uma referencia em cada) e o
+ * LimitFlags. So o JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE e o TerminateJobObject
+ * fazem algo; os outros limites ficam guardados para o Query. O Node/libuv
+ * (Claude Desktop, Bun do Claude Code) cria um Job com KILL_ON_JOB_CLOSE,
+ * poe nele cada filho e nunca fecha o handle: o fim do processo fecha
+ * (wh_proc_exit_pipes, obj.c) e os filhos vao junto. */
+#define JOB_KILL_ON_CLOSE 0x2000u
+#define JOB_CAP_MAX 1024
+#define JOB_GONE_DONE (1ull << 40) /* em u2: o fim do dono ja encerrou os processos */
+/* Jobs abertos (desta copia do WINE.DLL), com o pid do SODOS do dono em p2:
+ * o dono encerrado pelo kernel (KILL, janela fechada pelo WIN) nao passa pelo
+ * wh_proc_exit_pipes, e o wjob_pid_gone faz o KILL_ON_JOB_CLOSE por ele. */
+#define JOB_REG_MAX 256
+static struct wobj* job_reg[JOB_REG_MAX];
+static int job_count(const struct wobj* j) { return (int)(uint32_t)j->u1; }
+static int job_cap(const struct wobj* j) { return (int)(uint32_t)(j->u1 >> 32); }
+
 static WINAPI HANDLE CreateJobObjectW(void* sa, const wchar16* name) {
-  typedef HANDLE(WINAPI * ce)(void*, BOOL, BOOL, const wchar16*);
-  ce f = LOOK(ce, "CreateEventW");
+  struct wobj* o = wobj_new(OBJ_JOB);
+  HANDLE h;
   (void)sa;
+  (void)name; /* Job com nome: ninguem abre pelo nome aqui */
+  if (!o) {
+    wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+  }
+  o->p2 = (void*)(uintptr_t)wp()->kpid;
+  h = wh_new(o);
+  if (!h) {
+    k_free(o);
+    return 0;
+  }
+  {
+    int i;
+    wlock();
+    for (i = 0; i < JOB_REG_MAX; i++)
+      if (!job_reg[i]) {
+        job_reg[i] = o;
+        break;
+      }
+    wunlock();
+  }
+  if (wine_debug) wlogx("Job criado, handle ", (uint64_t)(uintptr_t)h);
+  return h;
+}
+static WINAPI HANDLE CreateJobObjectA(void* sa, const char* name) {
   (void)name;
-  return f ? f(0, 1, 0, 0) : 0; /* um objeto qualquer: so precisa fechar */
+  return CreateJobObjectW(sa, 0);
 }
 static WINAPI BOOL AssignProcessToJobObject(HANDLE j, HANDLE p) {
-  (void)j;
-  (void)p;
+  struct wobj* job = wh_get(j, OBJ_JOB);
+  struct wobj* po;
+  struct wobj** a;
+  int i, n, cap;
+  if (!job) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  if (wh_is_self(p)) return 1; /* o proprio processo: o fim dele ja e o fim */
+  po = wh_get(p, OBJ_PROCESS);
+  if (!po) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  wlock();
+  a = (struct wobj**)job->p1;
+  n = job_count(job);
+  cap = job_cap(job);
+  for (i = 0; i < n; i++)
+    if (a[i] == po) {
+      wunlock();
+      return 1;
+    }
+  if (n == cap) {
+    /* cresce fora do lock (k_malloc_shared pode demorar): tenta de novo */
+    wunlock();
+    {
+      int ncap = cap ? cap * 2 : 16;
+      struct wobj** na;
+      if (ncap > JOB_CAP_MAX) {
+        /* cheio: processos que ja sairam saem da lista e abrem espaco */
+        struct wobj** gone = (struct wobj**)k_malloc((unsigned)cap * sizeof(struct wobj*));
+        int k = 0, g = 0;
+        if (!gone) {
+          wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+          return 0;
+        }
+        wlock();
+        a = (struct wobj**)job->p1;
+        n = job_count(job);
+        for (i = 0; i < n; i++) {
+          if (a[i]->exited) gone[g++] = a[i];
+          else a[k++] = a[i];
+        }
+        job->u1 = (uint64_t)k | ((uint64_t)job_cap(job) << 32);
+        wunlock();
+        for (i = 0; i < g; i++) wobj_unref(gone[i]);
+        k_free(gone);
+        if (!g) {
+          wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+          return 0;
+        }
+        return AssignProcessToJobObject(j, p);
+      }
+      na = (struct wobj**)k_malloc_shared((uint32_t)(ncap * sizeof(struct wobj*)));
+      if (!na) {
+        wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+      }
+      wlock();
+      if (job_cap(job) != cap) { /* outra thread cresceu antes */
+        wunlock();
+        k_free(na);
+        return AssignProcessToJobObject(j, p);
+      }
+      a = (struct wobj**)job->p1;
+      n = job_count(job);
+      if (n) memcpy(na, a, (size_t)n * sizeof(struct wobj*));
+      job->p1 = na;
+      job->u1 = (uint64_t)n | ((uint64_t)ncap << 32);
+      wunlock();
+      if (a) k_free(a);
+      return AssignProcessToJobObject(j, p);
+    }
+  }
+  a[n] = po;
+  po->refs++;
+  job->u1 = (uint64_t)(n + 1) | ((uint64_t)cap << 32);
+  wunlock();
+  if (wine_debug) wlogx("Job: processo incluido, pid ", po->u2);
   return 1;
 }
 static WINAPI BOOL SetInformationJobObject(HANDLE j, int cls, void* buf, DWORD n) {
-  (void)j; (void)cls; (void)buf; (void)n;
+  struct wobj* job = wh_get(j, OBJ_JOB);
+  if (!job) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  /* JobObjectBasicLimitInformation (2) e JobObjectExtendedLimitInformation
+   * (9) comecam iguais: LimitFlags no byte 16, em 32 e em 64 bits */
+  if ((cls == 2 || cls == 9) && buf && n >= 20) {
+    DWORD fl;
+    memcpy(&fl, (uint8_t*)buf + 16, 4);
+    job->u2 = fl;
+    wlogx("Job: LimitFlags ", fl);
+  }
   return 1;
 }
 static WINAPI BOOL QueryInformationJobObject(HANDLE j, int cls, void* buf, DWORD n, DWORD* ret) {
-  (void)j;
-  (void)cls;
+  struct wobj* job = j ? wh_get(j, OBJ_JOB) : 0;
   if (buf && n) memset(buf, 0, n);
+  if (job && (cls == 2 || cls == 9) && buf && n >= 20) {
+    DWORD fl = (DWORD)job->u2;
+    memcpy((uint8_t*)buf + 16, &fl, 4);
+  }
   if (ret) *ret = n;
   return 1;
 }
+/* Pede o fim de cada processo do Job e espera ate wait_ms; quem nao sair
+ * e encerrado pelo kernel (wproc_terminate_wait, proc.c). */
+static void job_kill_all(struct wobj* job, DWORD code, uint32_t wait_ms) {
+  struct wobj** t;
+  struct wobj** a;
+  int i, n;
+  wlock();
+  n = job_count(job);
+  a = (struct wobj**)job->p1;
+  t = n ? (struct wobj**)k_malloc((unsigned)n * sizeof(struct wobj*)) : 0;
+  if (t)
+    for (i = 0; i < n; i++) {
+      t[i] = a[i];
+      t[i]->refs++; /* fora do lock, o Job pode fechar em outra thread */
+    }
+  wunlock();
+  if (!t) return;
+  {
+    int live = 0;
+    for (i = 0; i < n; i++)
+      if (!t[i]->exited) {
+        live++;
+        wproc_terminate(t[i], code);
+      }
+    if (live) wlogx("Job: processos encerrados ", (uint64_t)live);
+    if (live && wait_ms) wproc_terminate_wait(t, n, wait_ms);
+  }
+  for (i = 0; i < n; i++) wobj_unref(t[i]);
+  k_free(t);
+}
 static WINAPI BOOL TerminateJobObject(HANDLE j, DWORD code) {
-  (void)j;
-  (void)code;
+  struct wobj* job = wh_get(j, OBJ_JOB);
+  if (!job) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  job_kill_all(job, code, 3000);
   return 1;
+}
+/* Ultima referencia do Job (wobj_unref): KILL_ON_JOB_CLOSE encerra os
+ * processos; depois solta as referencias. O objeto e solto por quem chama. */
+void wjob_close(struct wobj* o) {
+  struct wobj** a;
+  int i, n;
+  wlock();
+  for (i = 0; i < JOB_REG_MAX; i++)
+    if (job_reg[i] == o) job_reg[i] = 0;
+  wunlock();
+  a = (struct wobj**)o->p1;
+  n = job_count(o);
+  if ((o->u2 & JOB_KILL_ON_CLOSE) && !(o->u2 & JOB_GONE_DONE) && n) job_kill_all(o, 1, 3000);
+  for (i = 0; i < n; i++) wobj_unref(a[i]);
+  if (a) k_free(a);
+  o->p1 = 0;
+  o->u1 = 0;
+}
+/* util.c (wine_pid_gone): o processo kpid acabou sem fechar os handles
+ * (encerrado pelo kernel). Os Jobs dele com KILL_ON_JOB_CLOSE que so ele
+ * segurava encerram os processos: so o pedido, sem esperar (aqui pode ser o
+ * laco do WIN). Os objetos ficam: a referencia era da tabela dele. */
+void wjob_pid_gone(uint32_t kpid) {
+  struct wobj* hit[16];
+  int i, n = 0;
+  if (!kpid) return;
+  wlock();
+  for (i = 0; i < JOB_REG_MAX && n < 16; i++) {
+    struct wobj* o = job_reg[i];
+    if (!o || (uint32_t)(uintptr_t)o->p2 != kpid) continue;
+    job_reg[i] = 0;
+    if ((o->u2 & JOB_KILL_ON_CLOSE) && !(o->u2 & JOB_GONE_DONE) && o->refs == 1 && job_count(o)) {
+      o->u2 |= JOB_GONE_DONE;
+      o->refs++; /* fora do lock */
+      hit[n++] = o;
+    }
+  }
+  wunlock();
+  for (i = 0; i < n; i++) {
+    wlogx("Job de um processo encerrado pelo kernel: fecha, pid ", kpid);
+    job_kill_all(hit[i], 1, 0);
+    /* a nossa e a da tabela do processo que acabou (ninguem mais a solta):
+     * o Job fecha e solta os processos */
+    wobj_unref(hit[i]);
+    wobj_unref(hit[i]);
+  }
 }
 /* Lista de atributos: [0] quantos, [1] capacidade; a partir do byte 48,
  * {atributo, ponteiro, tamanho} de 24 bytes. O CreateProcess le a
@@ -433,7 +648,7 @@ struct procmem {
 };
 static WINAPI BOOL K32GetProcessMemoryInfo(HANDLE h, struct procmem* m, DWORD cb) {
   (void)h;
-  if (!m || cb < 72) return 0;
+  if (!m || cb < 8 + 8 * sizeof(size_t)) return 0; /* PROCESS_MEMORY_COUNTERS: 72 x64, 40 x86 */
   memset(m, 0, cb);
   m->cb = cb;
   m->ws = m->peak_ws = 64u << 20;
@@ -853,7 +1068,7 @@ static int ncpu(void) {
   int n = 1;
   if (f) {
     f(si);
-    n = (int)*(DWORD*)(si + 32);
+    n = (int)*(DWORD*)(si + (sizeof(void*) == 8 ? 32 : 20)); /* dwNumberOfProcessors */
   }
   return n < 1 ? 1 : n > 64 ? 64 : n;
 }
@@ -1099,6 +1314,7 @@ const struct wine_sym procmisc_syms[] = {
     S(RtlCaptureStackBackTrace), S(RtlDeleteFunctionTable), S(VerSetConditionMask), S(VerifyVersionInfoW),
     S(InitOnceBeginInitialize), S(InitOnceComplete), S(TryAcquireSRWLockShared), S(CreateJobObjectW),
     S(AssignProcessToJobObject), S(SetInformationJobObject), S(QueryInformationJobObject), S(TerminateJobObject),
+    S(CreateJobObjectA),
     S(InitializeProcThreadAttributeList), S(UpdateProcThreadAttribute), S(DeleteProcThreadAttributeList),
     S(RegisterWaitForSingleObject), S(UnregisterWaitEx), S(UnregisterWait), S(DiscardVirtualMemory),
     S(PrefetchVirtualMemory), S(VirtualUnlock), S(VirtualFreeEx), S(VirtualProtectEx), S(HeapSetInformation),

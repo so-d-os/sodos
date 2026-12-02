@@ -39,12 +39,16 @@ static WINAPI BOOL TerminateProcess(HANDLE h, DWORD code) {
     int wbash_terminate(HANDLE h, DWORD code); /* bashbox.c: bash do Claude Code */
     if (wbash_terminate(h, code)) return 1;
   }
+  /* filho nosso em paralelo: pede o fim (proc.c); no Windows o
+   * TerminateProcess tambem volta antes de o processo acabar */
+  if (wproc_terminate(wh_get(h, OBJ_PROCESS), code)) return 1;
+  wset_lasterr(ERROR_ACCESS_DENIED);
   return 0;
 }
 static WINAPI HANDLE GetCurrentProcess(void) { return H_PROCESS; }
 static WINAPI HANDLE GetCurrentThread(void) { return H_THREAD; }
-static WINAPI DWORD GetCurrentProcessId(void) { return (DWORD) * (uint64_t*)(wteb() + TEB_PID); }
-static WINAPI DWORD GetCurrentThreadId(void) { return (DWORD) * (uint64_t*)(wteb() + TEB_TID); }
+static WINAPI DWORD GetCurrentProcessId(void) { return (DWORD) * (uintptr_t*)(wteb() + TEB_PID); }
+static WINAPI DWORD GetCurrentThreadId(void) { return (DWORD) * (uintptr_t*)(wteb() + TEB_TID); }
 static WINAPI DWORD GetLastError(void) { return wget_lasterr(); }
 static WINAPI void SetLastError(DWORD e) { wset_lasterr(e); }
 static WINAPI char* GetCommandLineA(void) { return wp()->cmdline; }
@@ -207,6 +211,51 @@ static WINAPI uintptr_t api_notimpl(const char* name) {
   wset_lasterr(120); /* ERROR_CALL_NOT_IMPLEMENTED */
   return rv;
 }
+#ifdef __i386__
+/* bytes de argumentos de uma funcao stdcall do Win32 (w32args.c, gerado das
+ * bibliotecas do mingw); -1 se o nome nao esta la */
+int w32_argbytes(const char* name) {
+  extern const uint32_t w32args_n, w32args_hash[];
+  extern const uint8_t w32args_dw[];
+  uint32_t h = 0x811C9DC5u, lo = 0, hi = w32args_n;
+  const unsigned char* c;
+  for (c = (const unsigned char*)name; *c; c++) h = (h ^ *c) * 0x01000193u;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if (w32args_hash[mid] < h) lo = mid + 1;
+    else if (w32args_hash[mid] > h) hi = mid;
+    else return w32args_dw[mid] * 4;
+  }
+  return -1;
+}
+/* i386: 68 <nome> push; B8 <alvo> mov eax; FF D0 call eax (alvo stdcall de 1
+ * argumento); C2 <N> ret N com os bytes da funcao que falta (0 se nao se
+ * sabe: cdecl) */
+static void* gen_stub_n(const char* name, void* target, int nb) {
+  size_t n = strlen(name);
+  uint8_t* p = (uint8_t*)k_malloc((unsigned)(16 + n + 1));
+  uint32_t v;
+  if (!p) return 0;
+  if (nb < 0) nb = 0;
+  memcpy(p + 16, name, n + 1);
+  p[0] = 0x68;
+  v = (uint32_t)(uintptr_t)(p + 16);
+  memcpy(p + 1, &v, 4);
+  p[5] = 0xB8;
+  v = (uint32_t)(uintptr_t)target;
+  memcpy(p + 6, &v, 4);
+  p[10] = 0xFF;
+  p[11] = 0xD0;
+  p[12] = 0xC2;
+  p[13] = (uint8_t)nb;
+  p[14] = (uint8_t)(nb >> 8);
+  return p;
+}
+static void* gen_stub(const char* name, void* target) {
+  const char* b = strchr(name, '#') ? 0 : name;
+  return gen_stub_n(name, target, b ? w32_argbytes(b) : 0);
+}
+#else
 static void* gen_stub(const char* name, void* target) {
   /* 48 B9 imm64  mov rcx, nome ; 48 B8 imm64  mov rax, alvo ; FF E0  jmp rax */
   size_t n = strlen(name);
@@ -226,11 +275,18 @@ static void* gen_stub(const char* name, void* target) {
   p[21] = 0xE0;
   return p;
 }
+#endif
 /* funcoes que o programa usa "se existir" e cuja ausencia ele sabe tratar:
  * ficam ausentes (NULL), senao o "devolve 0" vira um ponteiro NULL usado */
 static int keep_absent(const char* n) {
   static const char* const absent[] = {"VirtualAlloc2", "VirtualAlloc2FromApp", "MapViewOfFile3",
-                                       "MapViewOfFile3FromApp", "UnmapViewOfFile2", "MapViewOfFileNuma2", 0};
+                                       "MapViewOfFile3FromApp", "UnmapViewOfFile2", "MapViewOfFileNuma2",
+#ifdef __i386__
+                                       /* o msvcr80/90 da pasta do programa so confere o manifesto
+                                        * (R6034) se a funcao existe */
+                                       "FindActCtxSectionStringW", /* a A existe (exc32.c) */
+#endif
+                                       0};
   int i;
   for (i = 0; absent[i]; i++)
     if (strcmp(n, absent[i]) == 0) return 1;
@@ -246,7 +302,18 @@ static int api_dll(const char* m) {
 void* wine_api_stub(const char* dll, const char* name) {
   char low[24];
   wlower(low, dll, (int)sizeof(low));
-  if (!api_dll(low) || (uintptr_t)name <= 0xFFFF) return 0;
+  if ((uintptr_t)name <= 0xFFFF) return 0;
+#ifdef __i386__
+  /* 32 bits: qualquer DLL do sistema, se o tamanho dos argumentos e conhecido
+   * (sem ele o ret desalinharia a pilha; entao o stub que encerra) */
+  if (!api_dll(low) && w32_argbytes(name) < 0) {
+    /* runtimes do C (msvcrt, msvcrNN, ucrtbase): tudo cdecl, ret sem bytes */
+    if (strncmp(low, "msvcr", 5) == 0 || strncmp(low, "ucrtbase", 8) == 0) return gen_stub_n(name, (void*)api_notimpl, 0);
+    return 0;
+  }
+#else
+  if (!api_dll(low)) return 0;
+#endif
   return gen_stub(name, (void*)api_notimpl);
 }
 
@@ -262,6 +329,9 @@ static int nt_absent(const char* n) {
   return 0;
 }
 
+#ifdef __i386__
+static void* nt_stub(const char* name) { return gen_stub(name, (void*)nt_notimpl); }
+#else
 static void* nt_stub(const char* name) {
   /* 48 B9 imm64  mov rcx, nome ; 48 B8 imm64  mov rax, nt_notimpl ; FF E0  jmp rax */
   size_t n = strlen(name);
@@ -281,6 +351,8 @@ static void* nt_stub(const char* name) {
   p[21] = 0xE0;
   return p;
 }
+
+#endif
 
 static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
   struct wmod* m = pe_from_handle(h);
@@ -901,15 +973,20 @@ static WINAPI wchar16* GetEnvironmentStringsW(void) {
  * o Bun (Zig) le o ambiente direto do PEB, sem GetEnvironmentStringsW */
 void wenv_publish(void) {
   struct wproc* p = wp();
-  uint8_t* pp = (uint8_t*)(uintptr_t) * (uint64_t*)(p->peb + PEB_PARAMS);
+  uint8_t* pp = (uint8_t*)(uintptr_t) * (uintptr_t*)(p->peb + PEB_PARAMS);
   wchar16* w;
   size_t n = 0;
   if (!pp) return;
   w = GetEnvironmentStringsW();
   if (!w) return;
   while (w[n] || w[n + 1]) n++;
+#ifdef __i386__
+  *(uint32_t*)(pp + 0x48) = (uint32_t)(uintptr_t)w;  /* Environment (x86) */
+  *(uint32_t*)(pp + 0x290) = (uint32_t)(n + 2) * 2;  /* EnvironmentSize (x86) */
+#else
   *(uint64_t*)(pp + 0x80) = (uint64_t)(uintptr_t)w;
   *(uint64_t*)(pp + 0x3F0) = (uint64_t)(n + 2) * 2;
+#endif
 }
 /* %NOME% -> valor */
 static WINAPI DWORD ExpandEnvironmentStringsW(const wchar16* src, wchar16* dst, DWORD n) {
@@ -953,13 +1030,14 @@ static WINAPI BOOL FreeEnvironmentStringsW(wchar16* p) {
   k_free(p);
   return 1;
 }
+/* STARTUPINFO: 104 bytes no x64, 68 no x86 (ponteiros e HANDLEs) */
 struct startupinfo {
   DWORD cb;
-  uint8_t rest[100];
+  uint8_t rest[sizeof(void*) == 8 ? 100 : 64];
 };
 static WINAPI void GetStartupInfoA(struct startupinfo* s) {
   memset(s, 0, sizeof(*s));
-  s->cb = 104;
+  s->cb = (DWORD)sizeof(*s);
 }
 static WINAPI void GetStartupInfoW(struct startupinfo* s) { GetStartupInfoA(s); }
 struct sysinfo {
@@ -973,13 +1051,18 @@ struct sysinfo {
 };
 static WINAPI void GetSystemInfo(struct sysinfo* s) {
   memset(s, 0, sizeof(*s));
-  s->arch = 9; /* AMD64 */
   s->page = 0x1000;
   s->minaddr = (void*)0x10000;
+#ifdef __i386__
+  s->arch = 0; /* INTEL */
+  s->maxaddr = (void*)0x7FFEFFFFu;
+#else
+  s->arch = 9; /* AMD64 */
   s->maxaddr = (void*)0x7FFFFFFEFFFFull;
+#endif
   s->mask = (uintptr_t)wcpu_mask();
   s->ncpu = (DWORD)wcpu_count();
-  s->type = 8664;
+  s->type = sizeof(void*) == 8 ? 8664 : 586;
   s->gran = 0x10000;
   s->level = 6;
 }
@@ -1101,7 +1184,7 @@ static WINAPI int lstrcmpW(const wchar16* a, const wchar16* b) {
 static WINAPI int lstrlenA(const char* s) { return s ? (int)strlen(s) : 0; }
 static WINAPI int lstrlenW(const wchar16* s) { return s ? (int)wstrlen16(s) : 0; }
 
-static WINAPI void InitializeSListHead(void* h) { memset(h, 0, 16); }
+static WINAPI void InitializeSListHead(void* h) { memset(h, 0, 2 * sizeof(void*)); } /* SLIST_HEADER */
 static WINAPI DWORD FlsAlloc(void* cb) {
   (void)cb;
   return TlsAlloc();
@@ -1110,8 +1193,8 @@ static WINAPI void* FlsGetValue(DWORD i) { return TlsGetValue(i); }
 static WINAPI void* FlsGetValue2(DWORD i) { return TlsGetValue(i); }
 static WINAPI BOOL FlsSetValue(DWORD i, void* v) { return TlsSetValue(i, v); }
 static WINAPI BOOL FlsFree(DWORD i) { return TlsFree(i); }
-static WINAPI uint64_t EncodePointer(uint64_t p) { return p; }
-static WINAPI uint64_t DecodePointer(uint64_t p) { return p; }
+static WINAPI uintptr_t EncodePointer(uintptr_t p) { return p; }
+static WINAPI uintptr_t DecodePointer(uintptr_t p) { return p; }
 
 #define S(n) {#n, (void*)n}
 

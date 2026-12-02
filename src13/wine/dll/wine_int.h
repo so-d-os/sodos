@@ -13,15 +13,59 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __i386__
+/* WINE32 (wow.c, docs/07-32bits.md): o mesmo codigo compilado em i386 para
+ * EXEs de 32 bits. stdcall na API; o CRT (msvcrt) e cdecl. */
+#define WINAPI __attribute__((stdcall))
+#define WCDECL __attribute__((cdecl))
+/* reticencias da ABI MS (crt.c): no i386 sao as de sempre */
+#define __builtin_ms_va_list __builtin_va_list
+#define __builtin_ms_va_start __builtin_va_start
+#define __builtin_ms_va_end __builtin_va_end
+#define __builtin_ms_va_copy __builtin_va_copy
+#else
 #define WINAPI __attribute__((ms_abi))
+#define WCDECL __attribute__((ms_abi))
+#endif
 
 typedef uint16_t wchar16;
 typedef uint32_t DWORD;
 typedef int BOOL;
 typedef void* HANDLE;
 
-/* ---------- TEB / PEB (layout x64 do Windows, so os campos usados) ---------- */
+/* ---------- TEB / PEB (layout do Windows, so os campos usados) ---------- */
+#ifdef __i386__
+/* Bloco de 0x4000: TEB64 (base do GS, o kernel escreve TEB+0/+0x18 e le
+ * +0x1900) e o TEB32 em +0x2000 (base do FS), como no WoW64. Os ponteiros
+ * de TEB do codigo sao do TEB32. */
+#define TEB_SIZE 0x4000u
+#define TEB32_OFS 0x2000u
+#define TEB_EXCLIST 0x00      /* NT_TIB.ExceptionList: cadeia do SEH */
+#define TEB_STACKBASE 0x04
+#define TEB_STACKLIMIT 0x08
+#define TEB_SELF 0x18
+#define TEB_PID 0x20
+#define TEB_TID 0x24
+#define TEB_TLSPTR 0x2C
+#define TEB_PEB 0x30
+#define TEB_LASTERR 0x34
+#define TEB_TLSSLOTS 0xE10    /* 64 ponteiros */
+#define TEB_DEALLOC 0xE0C     /* DeallocationStack */
+#define TEB_OLE 0xF80         /* ReservedForOle */
+#define TEB_WTHREAD 0x1800    /* nosso: struct wobj da thread */
+#define TEB_COINITS 0x1838
+#define TEB_OLEDATA 0x1840
+#define TEB_NOKILL (0x1900 - (int)TEB32_OFS) /* no TEB64, onde o kernel le */
+#define TLS_SLOTS 64
+
+#define PEB_IMAGEBASE 0x08
+#define PEB_LDR 0x0C
+#define PEB_PARAMS 0x10
+#define PEB_HEAP 0x18
+#define PEB_SIZE 0x800u
+#else
 #define TEB_SIZE 0x2000u
+#define TEB32_OFS 0u
 #define TEB_STACKBASE 0x08    /* topo da pilha (o kernel usa TEB+0 e TEB+0x18) */
 #define TEB_STACKLIMIT 0x10
 #define TEB_SELF 0x30
@@ -44,6 +88,7 @@ typedef void* HANDLE;
 #define PEB_PARAMS 0x20
 #define PEB_HEAP 0x30
 #define PEB_SIZE 0x800u
+#endif
 
 /* ---------- erros ---------- */
 #define ERROR_FILE_NOT_FOUND 2
@@ -120,7 +165,9 @@ struct ramfile {
 
 /* ---------- objetos (obj.c) ---------- */
 enum { OBJ_NONE, OBJ_EVENT, OBJ_THREAD, OBJ_MUTEX, OBJ_SEM, OBJ_TIMER, OBJ_IOCP, OBJ_FILE, OBJ_FIND,
-       OBJ_KEY, OBJ_SOCKET, OBJ_MISC, OBJ_PROCESS, OBJ_SECTION, OBJ_PIPE };
+       OBJ_KEY, OBJ_SOCKET, OBJ_MISC, OBJ_PROCESS, OBJ_SECTION, OBJ_PIPE,
+       OBJ_JOB /* procmisc.c: p1 = processos (struct wobj*[]), u1 = quantos | capacidade << 32,
+                * u2 = LimitFlags */ };
 
 struct iocp_ent {
   DWORD bytes;
@@ -247,7 +294,19 @@ struct wproc {
   uint32_t kpid;                /* pid do SODOS (k_getpid na tarefa do loader) */
 };
 
-/* Processo corrente: PEB = gs:0x60. */
+/* Processo corrente: PEB = gs:0x60 (fs:0x30 no WINE32). */
+#ifdef __i386__
+static inline struct wproc* wp(void) {
+  struct wproc* p;
+  __asm__ volatile("mov %%fs:0x30, %0" : "=r"(p));
+  return p;
+}
+static inline uint8_t* wteb(void) {
+  uint8_t* t;
+  __asm__ volatile("mov %%fs:0x18, %0" : "=r"(t));
+  return t;
+}
+#else
 static inline struct wproc* wp(void) {
   struct wproc* p;
   __asm__ volatile("mov %%gs:0x60, %0" : "=r"(p));
@@ -258,6 +317,29 @@ static inline uint8_t* wteb(void) {
   __asm__ volatile("mov %%gs:0x30, %0" : "=r"(t));
   return t;
 }
+#endif
+/* TEB novo, zerado: o bloco de TEB_SIZE e alocado alinhado; o ponteiro de
+ * TEB do codigo e o do TEB32 no WINE32 (bloco + TEB32_OFS, base do FS) e o
+ * k_win_teb recebe o bloco (teb - TEB32_OFS, base do GS). */
+void* k_malloc_aligned(unsigned n, unsigned align);
+void* memset(void* d, int c, size_t n);
+static inline uint8_t* wteb_alloc(void) {
+  uint8_t* b = (uint8_t*)k_malloc_aligned(TEB_SIZE, 64);
+  uint8_t* t;
+  if (!b) return 0;
+  memset(b, 0, TEB_SIZE);
+  t = b + TEB32_OFS;
+  *(uintptr_t*)(t + TEB_SELF) = (uintptr_t)t;
+#ifdef __i386__
+  *(uint32_t*)(t + TEB_EXCLIST) = 0xFFFFFFFFu; /* fim da cadeia do SEH */
+  *(uint32_t*)(b + 0x30) = (uint32_t)(uintptr_t)b; /* TEB64.Self */
+#endif
+  return t;
+}
+#ifdef __i386__
+/* wow32.S: fn(a, b, c, d) sem confiar na convencao de fn (o esp volta pelo ebp) */
+int wow_call_handler(void* fn, void* a, void* b, void* c, void* d);
+#endif
 static inline void wset_lasterr(uint32_t e) { *(uint32_t*)(wteb() + TEB_LASTERR) = e; }
 static inline uint32_t wget_lasterr(void) { return *(uint32_t*)(wteb() + TEB_LASTERR); }
 static inline struct wobj* wthread(void) { return *(struct wobj**)(wteb() + TEB_WTHREAD); }
@@ -348,7 +430,11 @@ void wh_proc_exit_pipes(void);   /* obj.c: fim do processo, fecha os handles de 
  * um ponteiro limpo do V8 derrubava o processo dentro do WINE.DLL. */
 static inline int wptr_ok(const void* p) {
   uintptr_t v = (uintptr_t)p;
+#ifdef __i386__
+  return v >= 0x10000 && !(v & 3);
+#else
   return v >= 0x10000 && v < 0x0000800000000000ull && !(v & 3);
+#endif
 }
 void* k_malloc_shared(uint32_t n); /* memoria sem dono, vista por todos os processos */
 void k_free_shared(void* p);
@@ -362,6 +448,7 @@ const char* ordinal_name(const char* dll, unsigned ord); /* ordtab.c */
 void* uimisc_ordinal(const char* dll, unsigned ord); /* uimisc.c */
 int builtin_known(const char* lname);              /* nome sem .dll */
 void* builtin_lookup(const char* name);
+extern const struct wine_sym api32_syms[]; /* api32.c (WINE32) */
 void* builtin_ordinal(const char* dll, unsigned ord);   /* compat.c */
 
 /* ---------- vm.c ---------- */
@@ -375,7 +462,8 @@ void wlock(void);
 void wunlock(void);
 int wlock_state(uint32_t* kpid, uint32_t* tid);   /* [wine-dump]: 0 livre, 1/2 presa */
 void wlock_pid_gone(uint32_t kpid);                /* solta a trava de quem acabou */
-void wlock_drop_mine(void);                        /* exc_fatal: solta se esta comigo */
+int wlock_try_ms(uint32_t ms);                     /* trava com prazo (wine_pid_gone) */
+int wlock_drop_mine(const char* why);              /* exc_fatal e faltas: solta se esta comigo */
 int waudio_cocreate(const void* clsid, void** out); /* wasapi.c: CLSID_MMDeviceEnumerator */
 void waudio_pid_gone(uint32_t kpid);               /* wasapi.c: fim do processo */
 void wsignal(void);                               /* gen++ e acorda as esperas */
@@ -388,6 +476,11 @@ char* wenv_snapshot(uint32_t* len);
 void wenv_publish(void); /* k32.c: ProcessParameters->Environment no PEB */
 char* wenv_snapshot(uint32_t* len); /* k32.c: bloco do ambiente atual (k_malloc_shared) */   /* no inicio do filho */
 void wspawn_exit(int code);                   /* na saida de qualquer processo */
+/* proc.c: TerminateProcess de um filho (objeto de processo do pai). Pede o
+ * fim; com wait_ms, espera e encerra pelo kernel quem nao saiu. 1 = era filho */
+int wproc_terminate(struct wobj* o, DWORD code);
+void wproc_terminate_wait(struct wobj** objs, int n, uint32_t wait_ms);
+void wjob_close(struct wobj* o);              /* procmisc.c: ultimo handle do Job */
 DWORD wnew_pid(void);
 void wimg_cache_proc(int delta); /* pe.c */
 struct wobj* wh_get(HANDLE h, int type);           /* type 0 = qualquer */
