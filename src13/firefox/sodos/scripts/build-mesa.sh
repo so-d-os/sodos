@@ -34,7 +34,8 @@ fetch() { [ -f "$F/dl/$2" ] || curl -sSL -o "$F/dl/$2" "$1/$2"; }
 if [ ! -d "$F/mesa-src/mesa-$MESA_V" ]; then
   fetch https://archive.mesa3d.org mesa-$MESA_V.tar.xz
   tar xf "$F/dl/mesa-$MESA_V.tar.xz" -C "$F/mesa-src"
-  patch -d "$F/mesa-src/mesa-$MESA_V" -p1 < "$S/patches/mesa-0001-sodos.patch"
+  patch -d "$F/mesa-src/mesa-$MESA_V" -p1 < "$S/patches/mesa-0001-sodos.patch" ||
+    { rm -rf "$F/mesa-src/mesa-$MESA_V"; echo "patch do Mesa falhou (falta o patch?)" >&2; exit 1; }
 fi
 LLVM_V=18.1.8
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V
@@ -45,7 +46,8 @@ if [ "$DRIVER" = llvmpipe ] && [ ! -d "$F/llvm18/llvm" ]; then
     tar xf "$F/dl/$c-$LLVM_V.src.tar.xz" -C "$F/llvm18"
     mv "$F/llvm18/$c-$LLVM_V.src" "$F/llvm18/$c"
   done
-  patch -d "$F/llvm18/llvm" -p1 < "$S/patches/llvm-0001-sodos.patch"
+  patch -d "$F/llvm18/llvm" -p1 < "$S/patches/llvm-0001-sodos.patch" ||
+    { rm -rf "$F/llvm18"; echo "patch do LLVM falhou (falta o patch?)" >&2; exit 1; }
 fi
 if [ ! -d "$F/mesa-src/libdrm-$DRM_V" ]; then
   fetch https://dri.freedesktop.org/libdrm libdrm-$DRM_V.tar.xz
