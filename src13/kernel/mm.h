@@ -18,6 +18,31 @@ uint32_t mm_heap_start(void);
 uint32_t mm_heap_end(void);
 void mm_stats(uint32_t* total, uint32_t* used, uint32_t* free_bytes, uint32_t* largest);
 
+/* Dono dos blocos do kmalloc: KM_TAG + (chamador - kmalloc + KM_BIAS), nas
+ * duas arenas (pedidos de KM_BIG ou mais vao direto para a arena alta, e os
+ * menores sobem quando os 2 MB nao tem lugar). Faixa
+ * 0xA0000000-0xAFFFFFFF: nao cruza pid nem os donos do WINE (0xFFFFFF00+). */
+#define KM_TAG    0xA0000000u
+#define KM_BIAS   0x08000000u
+#define KM_IS(o)  (((o) & 0xF0000000u) == KM_TAG)
+#define KM_OUTROS 1u            /* linha que junta os chamadores que nao couberam */
+#define KM_MAXROWS 128
+#define KM_BIG (16u * 1024u)   /* kmalloc deste tamanho em diante vai direto para a alta */
+/* Iguais a struct k_kheap / k_kheap_row do so.h (aba Kernel do TOP). */
+struct km_info {
+  uint32_t low_total, low_used, low_free, low_largest; /* heap do kernel (2 MB) */
+  uint32_t high_used, high_blocks; /* kmalloc que subiu para a arena alta */
+  uint32_t spills, fails;          /* subidas e falhas desde o boot */
+  uint64_t anchor;                 /* endereco do kmalloc neste kernel */
+  uint32_t callers, diretos;       /* diretos: kmalloc >= KM_BIG, direto na alta */
+};
+struct km_row {
+  uint32_t tag; /* 0 = sem marca, KM_OUTROS, ou KM_TAG + deslocamento */
+  uint32_t low_bytes, low_n, high_bytes, high_n;
+};
+int km_report(struct km_info* info, struct km_row* rows, int max);
+uint32_t km_alta_bytes(void); /* bytes do kmalloc na arena alta agora */
+
 /* Cada bloco alto guarda um dono (id do programa). 0 = kernel/DLL compartilhada. */
 int um_ready(void);
 uint32_t um_start(void);

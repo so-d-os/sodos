@@ -3899,7 +3899,10 @@ static void draw_win_desktop(uint32_t col_desk, uint32_t col_win, uint32_t col_t
   *text_y1 = (uint32_t)(win_y + win_h - 8);
 }
 
-#define WM_MAX 24
+/* Janelas do WIN (Command, Gerenciador, pastas, RUN). Eram 24: com programas
+ * abertos pelo command (cada um ocupa um Command) acabavam (02/12/2026). */
+#define WM_MAX 64
+#define WM_MAX_TXT "64"
 #define WM_KIND_MGR  0
 #define WM_KIND_NOTE 1
 #define WM_KIND_APP  2
@@ -6000,6 +6003,7 @@ static int wm_alloc(struct wm_win* wins) {
       wins[i].min = 0;
       return i;
     }
+  serial_puts("[visual] janelas do WIN: as " WM_MAX_TXT " estao em uso; a nova nao abriu\n");
   return -1;
 }
 
@@ -6180,7 +6184,13 @@ static void wm_run_status(struct wm_win* w, int rc) {
  * Varios .EXE (navegador, fontes avancadas, ...) ficam abertos juntos.
  * Cada um tem o seu retangulo e a sua fila. Quem espera tecla ou rede
  * devolve o turno ao desktop; um clique traz essa janela para a frente. */
-#define GUI_MAX 16
+/* Janelas de programa (gui_open). Eram 16: com NOTEPADs, BROWSERs, o Firefox,
+ * os paineis e as janelas do WINE acabavam, e o programa seguinte saia sem
+ * janela (02/12/2026). Cada vaga tem ~1,2 KB (filas de eventos); a imagem da
+ * janela so e alocada quando ela abre. */
+#define GUI_MAX 64
+#define GUI_MAX_TXT "64"
+static void cons_puts(const char* s);
 #define GUI_Q 64   /* com entrada crua cada tecla sao 2+ bytes */
 #define TASK_MAX 4096 /* Claude (WINE): Electron + claude-code abrem 17+ processos em paralelo */
 /* Tarefas: a tabela, a pilha, a tela de texto e o SSE/AVX salvo saem da arena
@@ -6730,7 +6740,14 @@ int gui_open(const char* title) {
     if (gwins[i].open) n++;
     else if (slot < 0) slot = i;
   }
-  if (slot < 0) return -1;
+  if (slot < 0) {
+    /* sem vaga: antes o programa saia calado (o Command dele fica escondido) */
+    serial_puts("[visual] janelas de programa: as " GUI_MAX_TXT " estao em uso; '");
+    serial_puts(title ? title : "?");
+    serial_puts("' ficou sem janela\n");
+    cons_puts("WIN: as " GUI_MAX_TXT " janelas de programa estao em uso. Feche uma e abra de novo.\n");
+    return -1;
+  }
   gui_ix = slot;
   if (task_cur >= 0) gtasks[task_cur].gid = slot;
   /* Tela estendida: o tamanho e a posicao padrao saem da primeira tela,
@@ -13463,7 +13480,9 @@ static uint32_t rit_focus_pid(void) {
 }
 
 static int win_wm_run_u(void) {
-  struct wm_win wins[WM_MAX];
+  /* estatico: com WM_MAX 64 sao ~4,6 KB, demais para a pilha do WIN; o laco
+   * abaixo zera as vagas a cada vez que o WIN abre (so existe um WIN) */
+  static struct wm_win wins[WM_MAX];
   int focus = 0;
   int menu_open = 0;
   int menu_cfg = 0;

@@ -1,6 +1,7 @@
 /* top.c - TOP do SODOS. Cinco telas: Processos (o que esta na memoria e
  * quanto ocupa), Mapa (a RAM toda num quadro), Video (placa e VRAM) e CPU
- * (as CPUs do SMP, uso e estado) e Temp (temperatura, carga, memoria). F3 ou Tab passa para a proxima.
+ * (as CPUs do SMP, uso e estado), Temp (temperatura, carga, memoria) e Kernel (o heap do
+ * kernel por quem chamou o kmalloc). F3 ou Tab passa para a proxima.
  * Fora da tela de texto (WIN, saida desviada) ou com -l imprime a lista. */
 #include "top.h"
 
@@ -37,9 +38,10 @@ int main(int argc, char** argv) {
   }
   for (;;) {
     int r = aba == 0 ? tela_procs(&destaque) : aba == 1 ? tela_mapa(&destaque)
-            : aba == 2 ? tela_video() : aba == 3 ? tela_cpu() : tela_temp();
+            : aba == 2 ? tela_video() : aba == 3 ? tela_cpu() : aba == 4 ? tela_temp()
+            : tela_kernel();
     if (!r) break;
-    aba = (aba + 1) % 5;
+    aba = (aba + 1) % 6;
   }
   tela_fim();
   return 0;

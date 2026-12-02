@@ -1446,6 +1446,7 @@ static void ps_walk(void* arg, int area, uint64_t addr, uint64_t size, int used,
   if (!used) return;
   if (area == 0) { a->klow += size; return; }
   if (area == 2) { a->high += size; return; }
+  if (KM_IS(owner)) { a->klow += size; return; } /* kmalloc que subiu: e do kernel */
   m = top_block_mod(addr);
   if (m >= 0) { a->image[m] += size; return; }
   m = owner ? top_exe_of(owner) : -1;
@@ -1482,6 +1483,12 @@ static void ps_walk_owner(void* arg, int area, uint64_t addr, uint64_t size, int
 }
 
 static struct ps_acc ps_tmp;
+
+/* Aba Kernel do TOP: heap do kernel e o kmalloc que subiu para a arena alta,
+ * somados por chamador (struct k_kheap / k_kheap_row do so.h). */
+static int k_kheap(struct km_info* info, struct km_row* rows, int max) {
+  return km_report(info, rows, max);
+}
 
 /* Programas, DLLs, partes do kernel e servicos. Devolve quantos gravou. */
 static int k_ps(struct k_proc* out, int max) {
@@ -1902,6 +1909,7 @@ static const struct kexp table[] = {
   EXP(k_msize),
   EXP(k_meminfo),
   EXP(k_ps),
+  EXP(k_kheap),
   EXP(k_kill),
   EXP(k_memmap),
   EXP(k_vram),

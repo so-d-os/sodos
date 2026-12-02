@@ -139,6 +139,29 @@ struct k_proc {
 };
 /* Devolve quantas entradas gravou em out. */
 int k_ps(struct k_proc* out, int max);
+
+/* TOP, aba Kernel: o heap do kernel (kmalloc, 2 MB) e o que o kmalloc pos na
+ * arena alta (16 KB ou mais direto; menores quando os 2 MB encheram),
+ * somados por quem chamou o kmalloc.
+ * tag: 0 = bloco sem marca, 1 = os demais (a tabela encheu), ou
+ * K_KHEAP_TAG + (endereco de quem chamou - anchor + K_KHEAP_BIAS). */
+#define K_KHEAP_TAG 0xA0000000u
+#define K_KHEAP_BIAS 0x08000000u
+#define K_KHEAP_OUTROS 1u
+struct k_kheap {
+  unsigned low_total, low_used, low_free, low_largest; /* bytes, heap do kernel */
+  unsigned high_used, high_blocks; /* kmalloc na arena alta agora */
+  unsigned spills, fails;          /* subidas por falta e falhas desde o boot */
+  unsigned long long anchor;       /* endereco do kmalloc no kernel que roda */
+  unsigned callers, diretos;       /* diretos: pedidos >= 16 KB, direto na alta */
+};
+struct k_kheap_row {
+  unsigned tag;
+  unsigned low_bytes, low_n;   /* no heap do kernel */
+  unsigned high_bytes, high_n; /* na arena alta */
+};
+/* Devolve quantas linhas gravou (maior total primeiro). Kernel antigo: nao existe. */
+int k_kheap(struct k_kheap* info, struct k_kheap_row* rows, int max);
 /* Encerra a forca o programa pid (janelas e toda a memoria que reservou) ou,
  * com all=1, todos menos os de inicio e quem chamou (KILLALL). Devolve
  * quantos encerrou; -1 sem o WIN aberto, -2 o WIN nao respondeu.

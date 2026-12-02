@@ -165,23 +165,24 @@ void fundo(void) {
 
 /* Como o menu do MC: abas na barra ciano, a ativa em preto. */
 void menu_topo(int aba) {
-  static const char* abas[5] = { " Processos ", " Mapa ", " Video ", " CPU ", " Temp " };
+  static const char* abas[6] = { " Processos ", " Mapa ", " Video ", " CPU ", " Temp ", " Kernel " };
   char buf[32];
   int c = 7, i, t;
   linha(0, 0, COLS, ' ', C_MENU);
   texto(0, 1, "TOP", COR(CIANO, BRANCO));
-  for (i = 0; i < 5; i++) {
+  for (i = 0; i < 6; i++) {
     int cor = i == aba ? C_MENUSEL : C_MENU;
     texto(0, c, abas[i], cor);
     poe(0, c + 1, (unsigned char)abas[i][1], i == aba ? COR(PRETO, AMARELO) : C_MENUHOT);
     c += tam(abas[i]) + 1;
   }
+  /* relogios so onde nao cobrem as abas (80 colunas: so a hora) */
   t = k_time();
-  if (t >= 0) {
+  if (t >= 0 && c <= COLS - 14) {
     sprintf(buf, "%02d:%02d:%02d UTC", t / 10000, t / 100 % 100, t % 100);
     texto(0, COLS - 14, buf, C_MENU);
   }
-  {
+  if (c <= COLS - 31) {
     unsigned s = k_ms() / 1000;
     sprintf(buf, "ligado %u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
     texto(0, COLS - 31, buf, C_MENU);

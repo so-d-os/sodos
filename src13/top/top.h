@@ -2,7 +2,7 @@
  * Telas no padrao do SPECIAL (Doutor de Disco): janelas com sombra, bordas e
  * blocos desenhados com k_font_set; barras de cima e de teclas como no MC.
  * Compila com o CC do proprio sistema:
- *   cc -o TOP.EXE top.c tela.c dados.c procs.c mapa.c video.c cpu.c temp.c */
+ *   cc -o TOP.EXE top.c tela.c dados.c procs.c mapa.c video.c cpu.c temp.c kernel.c */
 #ifndef TOP_H
 #define TOP_H
 
@@ -112,7 +112,7 @@ void linha(int r, int c, int n, int ch, int cor);
 void pinta(int r, int c, int n, int cor);   /* troca so a cor */
 int tam(const char* s);
 void fundo(void);
-/* barra de cima: abas e relogio; aba = 0 processos, 1 mapa, 2 video, 3 cpu, 4 temp */
+/* barra de cima: abas e relogio; aba = 0 processos, 1 mapa, 2 video, 3 cpu, 4 temp, 5 kernel */
 void menu_topo(int aba);
 /* barra de teclas do MC: rotulos[0] e o F1 */
 void teclas(const char* const* rotulos);
@@ -191,5 +191,9 @@ int tela_cpu(void);
 /* ---------- temp.c ---------- */
 /* Temperatura da CPU e do SSD, carga, memoria e historico. 1 = proxima aba. */
 int tela_temp(void);
+
+/* ---------- kernel.c ---------- */
+/* Heap do kernel e o kmalloc que subiu para a arena alta, por chamador. 1 = proxima aba. */
+int tela_kernel(void);
 
 #endif

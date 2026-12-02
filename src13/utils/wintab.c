@@ -10,13 +10,16 @@
  *
  * Alt segurado + Tab (Shift+Tab volta) anda na pilha; soltar o Alt escolhe.
  * Setas tambem andam, Enter escolhe, Esc desiste, clique escolhe a janela.
+ * Mostra no maximo WT_VIS cartoes; a pagina anda com a selecao, e a
+ * miniatura de cada janela so e pedida quando o cartao dela aparece.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <so.h>
 
-#define MAXW 32
+#define MAXW 128 /* WM_MAX + GUI_MAX = 128 no WIN */
+#define WT_VIS 16 /* cartoes de uma vez */
 #define EV_NONE 0
 #define EV_DOWN 1
 #define EV_KEY 2
@@ -40,6 +43,7 @@ static int g_cw, g_chh;         /* fonte */
 static unsigned char* g_bg;     /* fundo do painel ja escurecido, RGBA */
 static unsigned char* g_frame;  /* quadro montado, RGBA */
 static unsigned char* g_th[MAXW];
+static unsigned char g_th_ok[MAXW]; /* 1 = miniatura ja pedida (pode ter falhado) */
 static int g_tw[MAXW], g_tht[MAXW]; /* tamanho de cada miniatura no cartao */
 static int g_box_w, g_box_h;    /* area da miniatura no cartao */
 static int g_card_h;
@@ -125,16 +129,17 @@ static void make_bg(void) {
 }
 
 static void layout(void) {
-  int i, avail;
+  int i, avail, cabem = g_n < WT_VIS ? g_n : WT_VIS;
   g_box_w = g_pw - 2 * PAD - 12;
   g_box_h = g_box_w * 10 / 16;
   g_card_h = 6 + g_box_h + 6 + g_chh + 8;
-  avail = g_ph - HEAD - PAD;
-  /* muitas janelas: cartoes menores antes de precisar rolar */
-  while (g_n * (g_card_h + GAP) > avail && g_box_h > 60) {
+  avail = g_ph - HEAD - PAD - g_chh;  /* g_chh: linha "mais N" embaixo */
+  /* muitas janelas: cartoes menores, ate caberem WT_VIS; o resto rola */
+  while (cabem * (g_card_h + GAP) > avail && g_box_h > 60) {
     g_box_h -= 10;
     g_card_h = 6 + g_box_h + 6 + g_chh + 8;
   }
+  /* so o tamanho de cada miniatura; a imagem vem em thumb(), quando aparece */
   for (i = 0; i < g_n; i++) {
     int tw = g_box_w, th;
     th = g_w[i].tw > 0 ? tw * g_w[i].th / g_w[i].tw : g_box_h;
@@ -146,26 +151,34 @@ static void layout(void) {
     if (th < 1) th = 1;
     g_tw[i] = tw;
     g_tht[i] = th;
-    g_th[i] = (unsigned char*)malloc((size_t)tw * th * 4);
-    if (g_th[i] && k_win_thumb(i, g_th[i], tw, th) != 0) {
-      free(g_th[i]);
-      g_th[i] = 0;
-    }
+  }
+}
+
+/* Miniatura da janela i, pedida ao kernel na primeira vez que aparece. */
+static void thumb(int i) {
+  if (g_th_ok[i]) return;
+  g_th_ok[i] = 1;
+  g_th[i] = (unsigned char*)malloc((size_t)g_tw[i] * g_tht[i] * 4);
+  if (g_th[i] && k_win_thumb(i, g_th[i], g_tw[i], g_tht[i]) != 0) {
+    free(g_th[i]);
+    g_th[i] = 0;
   }
 }
 
 static int card_y(int i) { return HEAD + (i - g_top) * (g_card_h + GAP); }
 
 static int visible(void) {
-  int v = (g_ph - HEAD - PAD + GAP) / (g_card_h + GAP);
+  int v = (g_ph - HEAD - PAD - g_chh + GAP) / (g_card_h + GAP);
+  if (v > WT_VIS) v = WT_VIS;
   return v < 1 ? 1 : v;
 }
 
 static void draw(int sel) {
   int i, v = visible();
-  char head[48];
+  char head[64];
   if (sel < g_top) g_top = sel;
   if (sel >= g_top + v) g_top = sel - v + 1;
+  for (i = g_top; i < g_n && i < g_top + v; i++) thumb(i);
   if (g_bg) memcpy(g_frame, g_bg, (size_t)g_pw * g_ph * 4);
   else fill(0, 0, g_pw, g_ph, C_TINT);
   /* risco claro na beira direita do vidro */
@@ -188,7 +201,12 @@ static void draw(int sel) {
   }
   k_gui_pixels(0, 0, g_pw, g_ph, g_frame, g_pw * 4);
   sprintf(head, "Janelas  %d/%d", sel + 1, g_n);
+  if (g_top > 0) sprintf(head + strlen(head), "   mais %d acima", g_top);
   k_gui_text(PAD, (HEAD - g_chh) / 2, head, (int)strlen(head), C_TEXT, 0, TEXT_NOBG);
+  if (g_top + v < g_n) {
+    sprintf(head, "mais %d abaixo", g_n - g_top - v);
+    k_gui_text(PAD, card_y(g_top + v), head, (int)strlen(head), C_DIM, 0, TEXT_NOBG);
+  }
   for (i = g_top; i < g_n && i < g_top + v; i++) {
     int y = card_y(i) + 6 + g_box_h + 6;
     int maxc = (g_pw - 2 * PAD - 12) / g_cw;
@@ -222,7 +240,7 @@ static void session(void) {
   g_top = 0;
   g_bg = 0;
   g_frame = 0;
-  for (i = 0; i < MAXW; i++) g_th[i] = 0;
+  for (i = 0; i < MAXW; i++) g_th[i] = 0, g_th_ok[i] = 0;
   g_n = k_win_list(g_w, MAXW);
   if (g_n > MAXW) g_n = MAXW;
   if (g_n < 2) return;

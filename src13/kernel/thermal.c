@@ -602,7 +602,9 @@ static void th_line(char* line, int t) {
   s_num(line, (int)kh_free_kb, 1);
   s_cat(line, " KB maior ");
   s_num(line, (int)kh_big_kb, 1);
-  s_cat(line, " cpus ");
+  s_cat(line, " KB kalta ");
+  s_num(line, (int)(km_alta_bytes() >> 10), 1);
+  s_cat(line, " KB cpus ");
   s_num(line, kt_cpu_cap(), 1);
   s_cat(line, "/");
   s_num(line, kt_online_count(), 1);

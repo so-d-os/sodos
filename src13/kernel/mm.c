@@ -1227,8 +1227,154 @@ static void arena_stats(const struct arena* a, uint32_t* total, uint32_t* used,
   if (largest) *largest = big;
 }
 
-void* kmalloc(uint32_t nbytes) { return arena_alloc(&low, nbytes, 0); }
-void kfree(void* ptr) { arena_free(&low, ptr); }
+/* kmalloc: o dono do bloco guarda quem chamou (KM_TAG + deslocamento a partir
+ * do proprio kmalloc, que vale tambem num kernel trocado em outro endereco).
+ * Pedidos de KM_BIG (16 KB) ou mais vao direto para a arena alta; os menores
+ * so sobem quando os 2 MB do heap do kernel nao tem lugar. Mesma marca nas
+ * duas: o TOP (aba Kernel) mostra o que esta em cada uma e por quem.
+ * O kfree so solta na arena alta um bloco com a marca: um kfree errado num
+ * bloco de programa continua sem efeito, como antes. */
+static uint32_t km_spills, km_fails, km_spill_log, km_alta, km_diretos;
+
+uint32_t km_alta_bytes(void) { return km_alta; }
+
+static void km_dec(uint32_t v) {
+  char b[11];
+  int i = 10;
+  b[i] = 0;
+  do b[--i] = (char)('0' + v % 10u); while ((v /= 10u) && i);
+  serial_puts(b + i);
+}
+
+static uint32_t km_tag(uintptr_t caller) {
+  int64_t d = (int64_t)caller - (int64_t)(uintptr_t)kmalloc;
+  if (d < -(int64_t)KM_BIAS || d >= (int64_t)KM_BIAS) return KM_TAG; /* fora do kernel */
+  return KM_TAG + (uint32_t)(d + (int64_t)KM_BIAS);
+}
+
+/* Na arena alta, do fim (umalloc_top, como os caches do kernel): nao pica o
+ * comeco, onde os programas pedem blocos grandes e contiguos. */
+static void* km_alta_alloc(uint32_t nbytes, uint32_t tag) {
+  void* p = umalloc_top(nbytes);
+  struct mm_hdr* h = arena_hdr(&high, p);
+  if (!h) return 0;
+  h->owner = tag;
+  km_alta += h->size;
+  return p;
+}
+
+void* kmalloc(uint32_t nbytes) {
+  uint32_t tag = km_tag((uintptr_t)__builtin_return_address(0));
+  void* p;
+  if (!nbytes) return 0;
+  /* buffers grandes (telas, janelas, DIR, filas de DMA PCIe) nao picam os
+   * 2 MB: vao direto para a alta, que tambem fica abaixo de 4 GB com o mapa
+   * de identidade. Nenhum usuario do kmalloc faz DMA ISA (< 16 MB). */
+  if (nbytes >= KM_BIG && high.ready) {
+    p = km_alta_alloc(nbytes, tag);
+    if (p) {
+      km_diretos++;
+      return p;
+    }
+  }
+  p = arena_alloc(&low, nbytes, tag);
+  if (p) return p;
+  p = km_alta_alloc(nbytes, tag);
+  if (!p) {
+    km_fails++;
+    return 0;
+  }
+  km_spills++;
+  if (km_spills == 1 || km_spills >= km_spill_log) {
+    km_spill_log = km_spills * 2u;
+    serial_puts("[kheap] cheio: kmalloc de ");
+    km_dec(nbytes);
+    serial_puts(" bytes foi para a arena alta (chamador +");
+    serial_hex32(tag - KM_TAG);
+    serial_puts("), ");
+    km_dec(km_spills);
+    serial_puts(" vezes desde o boot\n");
+  }
+  return p;
+}
+
+void kfree(void* ptr) {
+  uint32_t p = (uint32_t)(uintptr_t)ptr;
+  struct mm_hdr* h;
+  if (p >= MM_HEAP_START && p < MM_HEAP_END) {
+    arena_free(&low, ptr);
+    return;
+  }
+  h = arena_hdr(&high, ptr);
+  if (h && KM_IS(h->owner)) {
+    km_alta -= h->size < km_alta ? h->size : km_alta;
+    arena_free(&high, ptr);
+  }
+}
+
+/* Soma os blocos do kmalloc por chamador, nas duas arenas (aba Kernel do TOP).
+ * rows ordenadas do maior para o menor; devolve quantas gravou. */
+static struct km_row km_tab[KM_MAXROWS];
+static uint32_t km_n;
+
+static void km_add(uint32_t tag, int alta, uint32_t size) {
+  uint32_t i;
+  for (i = 0; i < km_n; i++)
+    if (km_tab[i].tag == tag) break;
+  if (i == km_n) {
+    if (km_n < KM_MAXROWS - 1) {
+      km_tab[km_n++].tag = tag;
+    } else { /* tabela cheia: a ultima linha junta os demais */
+      i = KM_MAXROWS - 1;
+      if (km_n < KM_MAXROWS) km_n = KM_MAXROWS;
+      km_tab[i].tag = KM_OUTROS;
+    }
+  }
+  if (alta) km_tab[i].high_n++, km_tab[i].high_bytes += size;
+  else km_tab[i].low_n++, km_tab[i].low_bytes += size;
+}
+
+static void km_walk_arena(const struct arena* a, int alta) {
+  struct mm_hdr* h;
+  if (!a->ready) return;
+  h = blk_at(a->start);
+  while (range_ok(a, h)) {
+    if (!h->free && (!alta || KM_IS(h->owner))) km_add(KM_IS(h->owner) ? h->owner : 0, alta, h->size);
+    h = blk_at((uint32_t)h + h->size);
+  }
+}
+
+int km_report(struct km_info* info, struct km_row* rows, int max) {
+  uint32_t i, j;
+  for (i = 0; i < KM_MAXROWS; i++) {
+    km_tab[i].tag = 0;
+    km_tab[i].low_n = km_tab[i].high_n = 0;
+    km_tab[i].low_bytes = km_tab[i].high_bytes = 0;
+  }
+  km_n = 0;
+  km_walk_arena(&low, 0);
+  km_walk_arena(&high, 1);
+  /* maior total primeiro */
+  for (i = 1; i < km_n; i++) {
+    struct km_row t = km_tab[i];
+    uint32_t tt = t.low_bytes + t.high_bytes;
+    for (j = i; j > 0 && km_tab[j - 1].low_bytes + km_tab[j - 1].high_bytes < tt; j--) km_tab[j] = km_tab[j - 1];
+    km_tab[j] = t;
+  }
+  if (info) {
+    arena_stats(&low, &info->low_total, &info->low_used, &info->low_free, &info->low_largest);
+    info->high_used = info->high_blocks = 0;
+    for (i = 0; i < km_n; i++) info->high_used += km_tab[i].high_bytes, info->high_blocks += km_tab[i].high_n;
+    info->spills = km_spills;
+    info->fails = km_fails;
+    info->anchor = (uint64_t)(uintptr_t)kmalloc;
+    info->callers = km_n;
+    info->diretos = km_diretos;
+  }
+  if (!rows || max <= 0) return 0;
+  for (i = 0; i < km_n && (int)i < max; i++) rows[i] = km_tab[i];
+  return (int)i;
+}
 
 void mm_stats(uint32_t* total, uint32_t* used, uint32_t* free_bytes, uint32_t* largest) {
   arena_stats(&low, total, used, free_bytes, largest);

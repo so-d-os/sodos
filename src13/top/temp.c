@@ -177,7 +177,7 @@ static void ajuda(void) {
         "\n"
         "Verde < 80 C, amarelo 80-89 C, vermelho >= 90 C.\n"
         "\n"
-        "F3 ou Tab vai aos processos   F5 atualiza   F10 ou ESC sai");
+        "F3 ou Tab vai ao Kernel   F5 atualiza   F10 ou ESC sai");
 }
 
 int tela_temp(void) {
