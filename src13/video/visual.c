@@ -34,6 +34,7 @@
 #include "gpu.h"
 #include "wfont.h"
 #include "linkext.h"
+#include "rec.h"
 #include "smp.h"
 #include "c_compiler/sox.h"
 const char* sodos_version(void); /* kernel/version.c */
@@ -1871,6 +1872,7 @@ static void gfx_frame_begin(void) {
 }
 
 static void gfx_gpu_frame(void);   /* abaixo, depois do cursor */
+static void shot_sync(const struct gpu_rect* r, int n);   /* captura (k_win_shot), abaixo */
 
 static void gfx_frame_end(void) {
   if (gfx_dbuf) {
@@ -1891,6 +1893,7 @@ static void gfx_frame_end(void) {
       gfx_gpu_frame();
       return;
     }
+    shot_sync(0, 0);
     gfx_copy_back();
     gfx_offscreen = 0;
   }
@@ -2602,11 +2605,63 @@ static void gfx_dmg_add(int x, int y, int w, int h) {
   gfx_dmg_n++;
 }
 
+/* ---------- captura da tela (k_win_shot: RECVID) ----------
+ * O back buffer nem sempre e a tela: no meio da montagem de um quadro uma
+ * janela de tras pode estar desenhada inteira, por cima das da frente, ate o
+ * WIN as redesenhar. O k_win_shot lia o back buffer na hora e o RECVID
+ * gravava esses estados (02/12/26: Commands e o Explorer de tras aparecendo e
+ * sumindo por cima do Claude). Agora cada apresentacao copia o que foi
+ * mostrado (as areas apresentadas, dentro do retangulo pedido) para shot_buf,
+ * e o k_win_shot le dali: so quadros que foram para a tela. */
+static struct {
+  int x, y, w, h;
+  uint32_t* buf;        /* w * h, 0x00RRGGBB como o back buffer */
+  uint32_t t_req;       /* ultimo k_win_shot (irq_ticks) */
+  int valid;            /* buf tem um quadro apresentado inteiro */
+} shot;
+
+static void shot_rows(int x0, int y0, int x1, int y1) {
+  int y;
+  if (x0 < shot.x) x0 = shot.x;
+  if (y0 < shot.y) y0 = shot.y;
+  if (x1 > shot.x + shot.w) x1 = shot.x + shot.w;
+  if (y1 > shot.y + shot.h) y1 = shot.y + shot.h;
+  if (x1 > (int)gfx_w) x1 = (int)gfx_w;
+  if (y1 > (int)gfx_h) y1 = (int)gfx_h;
+  for (y = y0; y < y1 && x0 < x1; y++) {
+    const uint32_t* src = (const uint32_t*)(const void*)gfx_back + (uint32_t)y * gfx_w + (uint32_t)x0;
+    uint32_t* dst = shot.buf + (uint32_t)(y - shot.y) * (uint32_t)shot.w + (uint32_t)(x0 - shot.x);
+    uint32_t n = (uint32_t)(x1 - x0);
+    __asm__ volatile ("rep movsl" : "+S"(src), "+D"(dst), "+c"(n) : : "memory");
+  }
+}
+
+/* Na apresentacao: r/n = as areas mostradas (0 = a tela inteira). */
+static void shot_sync(const struct gpu_rect* r, int n) {
+  int i;
+  if (!shot.buf) return;
+  if ((uint32_t)irq_ticks() - shot.t_req > 5000u) {   /* ninguem mais captura */
+    ufree(shot.buf);
+    shot.buf = 0;
+    shot.valid = 0;
+    return;
+  }
+  if (!gfx_back) return;
+  if (!r || n <= 0 || !shot.valid) {
+    shot_rows(shot.x, shot.y, shot.x + shot.w, shot.y + shot.h);
+    shot.valid = 1;
+    return;
+  }
+  for (i = 0; i < n; i++) shot_rows(r[i].x, r[i].y, r[i].x + r[i].w, r[i].y + r[i].h);
+}
+
 /* Mostra o back buffer pela placa; se o driver cair, pela CPU. */
 static int win_api_dirty;   /* definida mais abaixo */
 
 static void gfx_gpu_show(const struct gpu_rect* r, int n) {
-  int rc = gpu_present(r, n);
+  int rc;
+  shot_sync(r, n);
+  rc = gpu_present(r, n);
   if (rc == 0 && rit_run) {
     /* o present pos o back buffer (sem a seta) por cima: a seta da RIT volta */
     uint64_t f = rc_take();
@@ -3677,8 +3732,25 @@ static int rit_take(uint8_t packet[3], int* abs_pos) {
   return 1;
 }
 
+/* Gravacao de tela (kernel/rec.h): 0 = sem gravacao, 1 = ponto REC aceso,
+ * 2 = apagado (pisca). Desligada, rec_win_fn e 0 e so o teste roda. Fica
+ * aqui, no input_poll (chamado a cada volta do laco do WIN), e nao no laco:
+ * o laco nunca volta, e um TROCA KERNEL so troca as funcoes que ele chama. */
+static int rec_ponto;
+
+static void rec_vigia(void) {
+  int rf;
+  if (!rec_win_fn && !rec_ponto) return;
+  rf = rec_win_fn ? rec_win_fn() : 0;
+  if (rf != rec_ponto) {
+    rec_ponto = rf;
+    win_api_dirty = 1;   /* o laco redesenha a barra */
+  }
+}
+
 static int input_poll(uint8_t packet[3], int* pkt_idx, uint8_t* sc, int* abs_pos) {
   uint8_t data;
+  rec_vigia();
   *abs_pos = 0;
   {
     /* A placa de rede no maximo uma vez por tick (1 ms): cada volta do laco
@@ -6164,8 +6236,12 @@ struct gui_win {
   /* k_gui_transp bit 2: antes de desenhar esta janela o quadro inteiro (o
    * que esta atras dela) vira preto e branco; ela e a barra ficam coloridas. */
   int cinza;
+  /* k_gui_menu: painel de menu (o da bandeja do WINE); um clique fora dele
+   * manda GUI_EV_FORA uma vez, e o programa fecha o menu */
+  int menu;
 };
 
+static void menu_fora(int x, int y);   /* clique fora do painel de menu */
 static int (*task_pending_cmd)(int, char**); /* proximo task_spawn roda isto */
 
 /* Estado do shell (shell_out, exec, flush, pipe) de um lado da troca. */
@@ -6197,6 +6273,7 @@ struct gui_task {
   uint32_t wait_until;     /* ... ou quando irq_ticks passar disto */
   char path[80];
   char args[TASK_ARGBUF]; /* argc textos seguidos, cada um com o seu NUL */
+  struct task_redir* redir; /* "PROG > arquivo" no Command (0 = sem) */
 };
 
 static struct gui_win* gwins;
@@ -6760,6 +6837,7 @@ int gui_open(const char* title) {
   gui.min = 0;
   gui.transp = 0;
   gui.cinza = 0;
+  gui.menu = 0;
   gui.pid = mod_current_pid();
   gui.z = ++zseq;
   gui_focus = gui_ix;
@@ -7263,9 +7341,81 @@ static void console_detach(struct gui_task* t) {
   cons_cap = 0;
 }
 
+/* "PROG > arquivo" no Command: a saida da tarefa vai para buf e o arquivo e
+ * gravado quando ela acaba (task_reap). */
+#define TASK_REDIR_MAX (256u * 1024u)
+struct task_redir {
+  char* buf;
+  uint32_t len;
+  int full, discard;
+  char name[DRV_PATH];
+};
+static void cons_puts(const char* s);
+
+static void task_redir_putc(char c) {
+  struct task_redir* r;
+  if (!gtasks || task_cur < 0 || c == '\f') return;
+  r = gtasks[task_cur].redir;
+  if (!r) return;
+  if (r->len < TASK_REDIR_MAX) r->buf[r->len++] = c;
+  else r->full = 1;
+}
+
+/* Fim de uma tarefa com "> arquivo": grava o que ela escreveu. */
+static void task_redir_save(struct gui_task* t) {
+  struct task_redir* r = t->redir;
+  int bad = 0;
+  if (!r) return;
+  t->redir = 0;
+  if (!r->discard && file_save(r->name, r->buf, (int)r->len) < 0) bad = 1;
+  serial_puts(bad ? "[visual] redirecao: nao gravou " : "[visual] redirecao gravada: ");
+  serial_puts(r->name);
+  serial_puts("\n");
+  if (t->con && (bad || r->full)) {
+    struct cmd_con* save = cons_cap;
+    cons_cap = t->con;
+    if (r->full) cons_puts("redirecao: saida cortada em 256 KB\n");
+    if (bad) {
+      cons_puts("redirecao: nao gravou ");
+      cons_puts(r->name);
+      cons_puts("\n");
+    }
+    cons_cap = save;
+  }
+  task_free(r->buf);
+  task_free(r);
+}
+
+/* Na abertura da tarefa: a linha do Command tinha "> arquivo"? */
+static void task_redir_take(struct gui_task* t) {
+  struct task_redir* r;
+  if (!shell_redir_task.name || shell_redir_task.taken) return;
+  r = (struct task_redir*)task_mem(sizeof(struct task_redir));
+  if (!r) return;
+  r->buf = (char*)task_mem(TASK_REDIR_MAX + 1u);
+  if (!r->buf) {
+    task_free(r);
+    return;
+  }
+  r->len = 0;
+  r->full = 0;
+  r->discard = shell_redir_task.discard;
+  wm_copy_str(r->name, (int)sizeof(r->name), shell_redir_task.name);
+  if (shell_redir_task.append && !r->discard) {
+    int had = file_load(r->name, r->buf, (int)TASK_REDIR_MAX + 1);
+    if (had > 0) r->len = (uint32_t)(had > (int)TASK_REDIR_MAX ? (int)TASK_REDIR_MAX : had);
+  }
+  t->redir = r;
+  shell_redir_task.taken = 1;
+}
+
 static void console_attach(struct gui_task* t) {
   if (!t) return;
-  if (t->con) {
+  if (t->redir) {
+    /* saida para o arquivo; sem tela de texto (como o "> arq" fora do WIN) */
+    cons_cap = 0;
+    kexp_set_console_hook(task_redir_putc);
+  } else if (t->con) {
     cons_cap = t->con;
     kexp_set_console_hook(cons_emit);
     if (t->tty) kexp_set_textscr(&tty_ops);
@@ -7348,6 +7498,16 @@ int gui_coop_wait(volatile int* addr, int val, uint32_t ms) {
   t = &gtasks[task_cur];
   t->wait_addr = 0;
   return 1;
+}
+
+/* HANG.LOG (kt_hang_text): onde o WIN estava quando o mundo parou. */
+void gui_hang_state(int* tc, int* ho, int* wake, const char** path) {
+  *tc = task_cur;
+  *ho = host_on;
+  if (gtasks && task_cur >= 0 && task_cur < TASK_MAX) {
+    *wake = gtasks[task_cur].wake;
+    *path = gtasks[task_cur].path;
+  }
 }
 
 /* WAKE_WAIT pronta: o valor mudou ou o prazo venceu */
@@ -7806,6 +7966,7 @@ static void gui_idle(void) {
     {
       int left = gui.pkt[0] & 1;
       int right = (gui.pkt[0] >> 1) & 1;
+      if ((left || right) && !gui.prev_left) menu_fora((int)sys_mx, (int)sys_my);
       if ((left || right) && !gui.prev_left) {
         int close_s = gui.title_h - 4;
         int x = (int)sys_mx - gui.ox;
@@ -8025,6 +8186,7 @@ static struct drives_state* gui_thread_drv(void) {
 
 static void task_reap(int ti) {
   struct gui_task* t = &gtasks[ti];
+  task_redir_save(t);
   if (t->gid >= 0 && t->gid < GUI_MAX && gwins[t->gid].open) {
     int save = gui_ix;
     gui_ix = t->gid;
@@ -8428,6 +8590,9 @@ static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path
   t->con_col = 0;
   t->rsp = 0;
   t->xs_raw = 0;
+  /* .EXE de "PROG > arquivo" no Command (exec_redir no kernel.c) */
+  t->redir = 0;
+  if (con) task_redir_take(t);
   /* pastas do programa: as do Command (em uso no cmd_run_in), as de quem
    * pediu a abertura (launch_drv_note) ou as do desktop */
   task_drv_new(ti, con == 0);
@@ -8446,6 +8611,12 @@ static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path
     if (con) con->tty = 0;
     t->tty = 0;
     task_drv_free(ti);
+    if (t->redir) {               /* a linha grava o arquivo como antes */
+      task_free(t->redir->buf);
+      task_free(t->redir);
+      t->redir = 0;
+      shell_redir_task.taken = 0;
+    }
     t->used = 0;
     t->con = 0;
     serial_puts("[visual] sem pilha para o programa\n");
@@ -11129,6 +11300,36 @@ int win_shot_api(int x, int y, int w, int h, void* rgba) {
   uint8_t* d = (uint8_t*)rgba;
   int px, py;
   if (!gfx_live || !d || w < 1 || h < 1) return -1;
+  if (at_back_ok() && x >= 0 && y >= 0 && x + w <= (int)gfx_w && y + h <= (int)gfx_h) {
+    /* o ultimo quadro apresentado (shot_sync), nao o back buffer de agora */
+    if (!shot.buf || shot.x != x || shot.y != y || shot.w != w || shot.h != h) {
+      if (shot.buf) ufree(shot.buf);
+      shot.buf = (uint32_t*)umalloc_top((uint32_t)w * (uint32_t)h * 4u);
+      shot.x = x;
+      shot.y = y;
+      shot.w = w;
+      shot.h = h;
+      shot.valid = 0;
+    }
+    shot.t_req = (uint32_t)irq_ticks();
+    if (shot.buf && !shot.valid) {   /* o primeiro: espera um quadro inteiro */
+      win_api_dirty = 1;
+      shot_rows(x, y, x + w, y + h);   /* o de agora, ate a proxima apresentacao */
+    }
+    if (shot.buf) {
+      const uint32_t* s = shot.buf;
+      uint32_t k, n = (uint32_t)w * (uint32_t)h;
+      for (k = 0; k < n; k++) {
+        uint32_t c = s[k];
+        d[0] = (uint8_t)(c >> 16);
+        d[1] = (uint8_t)(c >> 8);
+        d[2] = (uint8_t)c;
+        d[3] = 255;
+        d += 4;
+      }
+      return 0;
+    }
+  }
   for (py = y; py < y + h; py++)
     for (px = x; px < x + w; px++) {
       uint32_t c = at_rgb(px, py);
@@ -11164,6 +11365,27 @@ int alttab_wait_api(int seq, int ms) {
 }
 
 /* Janela sem barra de titulo nem moldura, no retangulo pedido (painel). */
+/* k_gui_menu: o painel do programa vira menu (ou deixa de ser). */
+int gui_menu_set(int on) {
+  if (!gui_ok()) return -1;
+  gui.menu = on ? 1 : 0;
+  return 0;
+}
+
+/* Clique novo em (x, y) da tela: cada painel de menu aberto que nao foi
+ * clicado recebe GUI_EV_FORA (uma vez so) e o programa fecha o menu. */
+static void gq_push(struct gui_win* w, int type, int x, int y, int key);
+static void menu_fora(int x, int y) {
+  int i;
+  for (i = 0; gwins && i < GUI_MAX; i++) {
+    struct gui_win* g = &gwins[i];
+    if (!g->open || !g->menu) continue;
+    if (wm_pt(x, y, g->ox, g->oy, g->cw, g->title_h + g->ch)) continue;
+    g->menu = 0;
+    gq_push(g, GUI_EV_FORA, 0, 0, 0);
+  }
+}
+
 int gui_panel_open(const char* title, int x, int y, int w, int h) {
   int rc = gui_open(title);
   uint32_t* pix;
@@ -11186,6 +11408,7 @@ int gui_panel_open(const char* title, int x, int y, int w, int h) {
   gui.ch = h;
   gui.title_h = 0;
   gui.panel = 1;
+  gui.menu = 0;
   if (at_on) at_gid = gui_ix;
   win_api_dirty = 1;
   return 0;
@@ -11621,6 +11844,20 @@ static int tb_x0(int w, int scale) {
 
 static int tb_lado(int bar_h) { return bar_h - 12 > 16 ? bar_h - 12 : 16; }
 
+/* Tela estendida: x onde comeca a segunda tela (0 = uma tela so). */
+static int tela2_x(void) {
+  return (gfx_wide && gfx_wide_x2 && (int)gfx_wide_x2 < (int)gfx_w) ? (int)gfx_wide_x2 : 0;
+}
+
+/* Gravacao de tela (kernel/rec.h): onde comeca a segunda tela (0 = uma so). */
+int win_tela2_x(void) { return tela2_x(); }
+
+/* Os botoes param antes do relogio da tela principal. */
+static int tb_lim(int w) {
+  int x2 = tela2_x();
+  return (x2 ? x2 : w) - 320;
+}
+
 /* botao sob (x, y); -1 = nenhum */
 static int tb_em(int x, int y) {
   int w = (int)gfx_w, h = (int)gfx_h, bh = c_bar_h, s, i, x0;
@@ -11660,7 +11897,7 @@ static void tb_icone(const struct tb_item* t, int x, int y, int s, int scale) {
 }
 
 static void tb_desenha(int w, int h, int bar_h, int scale) {
-  int s = tb_lado(bar_h), x = tb_x0(w, scale), by = h - bar_h, i, lim = w - 320;
+  int s = tb_lado(bar_h), x = tb_x0(w, scale), by = h - bar_h, i, lim = tb_lim(w);
   if (!c_wins) return;
   tb_monta();
   for (i = 0; i < tb_n && x + s < lim; i++, x += s + 12) {
@@ -11689,7 +11926,7 @@ static int tb_botao(const char* key, int* bx, int* by, int* bs) {
   *bs = s;
   *by = h - bh + (bh - s) / 2 - 1;
   tb_monta();
-  for (i = 0; i < tb_n && x + s < w - 320; i++, x += s + 12)
+  for (i = 0; i < tb_n && x + s < tb_lim(w); i++, x += s + 12)
     if (tb_eq(tb[i].key, key)) {
       *bx = x;
       return 1;
@@ -11970,32 +12207,183 @@ static void dnd_desenha(struct wm_win* wins, const char* path, int dir, int src,
   }
 }
 
-/* Barra de tarefas: logo "S" (abre o menu), marca, programas e data/hora. */
-static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w) {
+/* ---------------------------------------------------------------------------
+ * Bandeja (2026-12-02): icones que os programas do Windows poem com o
+ * Shell_NotifyIconW (WINE.DLL), a esquerda da data. So com SET BANDEJA=1:
+ * desligada, o k_tray recusa e o WINE.DLL nem guarda o icone. O Chrome e o
+ * Claude Desktop, ao fechar a janela, continuam rodando "na bandeja"; sem o
+ * icone nao havia como chegar ao menu deles (Sair) e o processo ficava na
+ * memoria com a arena baixa presa. O clique vai para uma fila; o WINE.DLL do
+ * programa busca (BJ_EVENTO) e manda a mensagem que o programa pediu.
+ * Tudo sob o BKL (as threads do WINE entram no kernel com ele).
+ * ------------------------------------------------------------------------- */
+#define BJ_MAX  12
+#define BJ_FILA 16
+#define BJ_LIGADA 0   /* k_tray: 1 = SET BANDEJA ligado */
+#define BJ_POE    1   /* poe ou troca o icone id do programa */
+#define BJ_TIRA   2   /* tira o icone id */
+#define BJ_LIMPA  3   /* tira todos os do programa */
+#define BJ_EVENTO 4   /* proximo clique: devolve o id (0 = nenhum), ev = botao, x, y */
+struct bj_item {
+  int usado;
+  uint32_t pid, id;
+  char nome[16];   /* nome do EXE, sem .exe: icone do tema (CHROME, CLAUDE...) */
+  char dica[64];   /* szTip, em CP850 */
+  int x[2];        /* posicao do ultimo desenho em cada tela; -1 = nao coube */
+};
+static struct bj_item bj[BJ_MAX];
+static struct {
+  uint32_t pid, id;
+  int botao, x, y;
+} bj_fila[BJ_FILA];
+static int bj_nfila;
+static int bj_lado_px;   /* lado do icone no ultimo desenho */
+
+static int bandeja_ligada(void) {
+  const char* v = env_get("BANDEJA");
+  return v && v[0] && v[0] != '0';
+}
+
+static void bj_copia(char* d, const char* s, int max) {
+  int i = 0;
+  if (s)
+    for (; s[i] && i < max - 1; i++) d[i] = s[i];
+  d[i] = 0;
+}
+
+static void bj_fila_tira(int i) {
+  for (; i + 1 < bj_nfila; i++) bj_fila[i] = bj_fila[i + 1];
+  bj_nfila--;
+}
+
+/* Fim do processo (module.c): os icones e os cliques dele saem. */
+void bandeja_pid_gone(uint32_t pid) {
+  int i, mudou = 0;
+  for (i = 0; i < BJ_MAX; i++)
+    if (bj[i].usado && bj[i].pid == pid) {
+      bj[i].usado = 0;
+      mudou = 1;
+    }
+  for (i = 0; i < bj_nfila;)
+    if (bj_fila[i].pid == pid) bj_fila_tira(i);
+    else i++;
+  if (mudou) win_api_dirty = 1;
+}
+
+int bandeja_api(uint32_t pid, int op, uint32_t id, const char* nome, const char* dica, int* ev) {
+  int i, livre = -1;
+  if (op == BJ_LIGADA) return bandeja_ligada();
+  if (!pid) return -1;
+  if (op == BJ_LIMPA) {
+    bandeja_pid_gone(pid);
+    return 0;
+  }
+  if (op == BJ_EVENTO) {
+    for (i = 0; i < bj_nfila; i++) {
+      uint32_t r;
+      if (bj_fila[i].pid != pid) continue;
+      r = bj_fila[i].id;
+      if (ev) {
+        ev[0] = bj_fila[i].botao;
+        ev[1] = bj_fila[i].x;
+        ev[2] = bj_fila[i].y;
+      }
+      bj_fila_tira(i);
+      return (int)r;
+    }
+    return 0;
+  }
+  for (i = 0; i < BJ_MAX; i++) {
+    if (!bj[i].usado) {
+      if (livre < 0) livre = i;
+      continue;
+    }
+    if (bj[i].pid == pid && bj[i].id == id) break;
+  }
+  if (op == BJ_TIRA) {
+    if (i < BJ_MAX) {
+      bj[i].usado = 0;
+      win_api_dirty = 1;
+    }
+    return 0;
+  }
+  if (op != BJ_POE || !bandeja_ligada() || !id) return -1;
+  if (i == BJ_MAX) {
+    if (livre < 0) return -1;
+    i = livre;
+    bj[i].usado = 1;
+    bj[i].pid = pid;
+    bj[i].id = id;
+    bj[i].x[0] = bj[i].x[1] = -1;
+    serial_puts("[bandeja] icone novo de ");
+    serial_puts(nome ? nome : "?");
+    serial_puts("\n");
+  }
+  if (nome) bj_copia(bj[i].nome, nome, (int)sizeof(bj[i].nome));
+  if (dica) bj_copia(bj[i].dica, dica, (int)sizeof(bj[i].dica));
+  win_api_dirty = 1;
+  return 0;
+}
+
+static void tb_icone(const struct tb_item* t, int x, int y, int s, int scale);
+
+/* Desenha os icones da direita (xr) para a esquerda, sem passar de xmin, na
+ * tela (0 = principal, 1 = segunda). Devolve o x que sobra. */
+static int bj_desenha(int xr, int xmin, int by, int bar_h, int scale, int tela) {
+  int i, s = tb_lado(bar_h) - 4;
+  if (s < 14) s = 14;
+  bj_lado_px = s;
+  for (i = BJ_MAX - 1; i >= 0; i--) {
+    struct tb_item t;
+    if (!bj[i].usado) continue;
+    bj[i].x[tela] = -1;
+    if (xr - s < xmin) continue;
+    xr -= s;
+    {
+      char* z = (char*)&t;
+      unsigned k;
+      for (k = 0; k < sizeof(t); k++) z[k] = 0;
+    }
+    t.key[0] = '#';
+    bj_copia(t.nome, bj[i].nome[0] ? bj[i].nome : "?", (int)sizeof(t.nome));
+    tb_icone(&t, xr, by + (bar_h - s) / 2, s, scale);
+    bj[i].x[tela] = xr;
+    xr -= 8;
+  }
+  return xr;
+}
+
+/* Clique na bandeja: botao 1 = esquerdo, 2 = direito. 1 = era um icone. */
+static int bj_clique(int x, int y, int botao) {
+  int i, bh = c_bar_h, s = bj_lado_px;
+  if (bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h) return 0;
+  for (i = 0; i < BJ_MAX; i++) {
+    int k, em = 0;
+    if (!bj[i].usado) continue;
+    for (k = 0; k < 2; k++)
+      if (bj[i].x[k] >= 0 && x >= bj[i].x[k] - 3 && x < bj[i].x[k] + s + 3) em = 1;
+    if (!em) continue;
+    if (bj_nfila == BJ_FILA) bj_fila_tira(0);
+    bj_fila[bj_nfila].pid = bj[i].pid;
+    bj_fila[bj_nfila].id = bj[i].id;
+    bj_fila[bj_nfila].botao = botao;
+    bj_fila[bj_nfila].x = x;
+    bj_fila[bj_nfila].y = y;
+    bj_nfila++;
+    if (bj[i].dica[0]) app_status_set(bj[i].dica);
+    return 1;
+  }
+  return 0;
+}
+
+/* Fim de uma tela na barra (xr = borda direita): "mostrar desktop", hora,
+ * data e bandeja, da direita para a esquerda, sem passar de xmin. */
+static void bar_direita(int xr, int xmin, int by, int bar_h, int ty, int cw, int scale, int tela) {
   static const char* mon[12] = {"JAN", "FEV", "MAR", "ABR", "MAI", "JUN",
                                 "JUL", "AGO", "SET", "OUT", "NOV", "DEZ"};
-  int by = h - bar_h;
-  int ty = by + (bar_h - ch) / 2;
-  int lw = start_w > 0 ? start_w : 44;
-  int cw = FONT_W * scale;
-  int t, d, x;
+  int t, d, x = xr - sd_larg(bar_h) - 10 - 5 * cw;
   char clk[8];
   char dat[12];
-
-  int lx = ui_logo_x(w, lw);
-  if (ui_th.modern && gfx_bochs && UI_BAR_A < 255)
-    fill_rect_a(0, by, w, bar_h, gui_col(UI_BAR), UI_BAR_A);
-  else
-    fill_rect(0, by, w, bar_h, gui_col(UI_BAR));
-  fill_rect(0, by, w, 1, gui_col(UI_BORDER));
-  fill_round(lx, by + 5, lw, bar_h - 10, UI_RADIUS, gui_col(UI_ACCENT));
-  draw_text_t(lx + (lw - cw) / 2, by + (bar_h - ch) / 2, "S",
-              gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
-  if (ui_menu_pos == 1)
-    draw_text_t(lx - 14 - 5 * cw, ty, "SODOS", gui_col(UI_TEXT), scale);
-  else
-    draw_text_t(lx + lw + 14, ty, "SODOS", gui_col(UI_TEXT), scale);
-
   t = rtc_time();
   if (t >= 0 && t <= 235959) {
     int hh = t / 10000, mm = (t / 100) % 100;
@@ -12005,7 +12393,6 @@ static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w
     clk[3] = (char)('0' + (mm / 10) % 10);
     clk[4] = (char)('0' + mm % 10);
     clk[5] = 0;
-    x = w - sd_larg(bar_h) - 10 - 5 * cw;
     draw_text_t(x, ty, clk, gui_col(UI_TEXT), scale);
     d = rtc_date();
     if (d > 0) {
@@ -12023,11 +12410,12 @@ static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w
       draw_text_t(x, ty, dat, gui_col(UI_DIM), scale);
     }
   }
-  tb_desenha(w, h, bar_h, scale);
+  /* bandeja (SET BANDEJA=1), a esquerda da data */
+  (void)bj_desenha(x - 14, xmin, by, bar_h, scale, tela);
   {
     /* "Mostrar desktop" no canto direito: separador e uma telinha; aceso
      * enquanto as janelas estao escondidas por ele (estado 1). */
-    int sw = sd_larg(bar_h), sx = w - sw, on = sd_ligado();
+    int sw = sd_larg(bar_h), sx = xr - sw, on = sd_ligado();
     int gw = sw - 12 < 10 ? 10 : sw - 12, gh = gw * 2 / 3, t2 = scale > 1 ? 2 : 1;
     int gx = sx + (sw - gw) / 2, gy = by + (bar_h - gh) / 2 - 2;
     uint32_t c = gui_col(on ? UI_ACCENT : UI_DIM);
@@ -12039,7 +12427,42 @@ static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w
     fill_rect(gx + gw - t2, gy, t2, gh, c);
     if (on) fill_rect(gx + t2, gy + t2, gw - 2 * t2, gh - 2 * t2, gui_col(UI_ACCENT));
     fill_rect(gx + gw / 3, gy + gh + 2, gw - 2 * (gw / 3), t2, c);
+    if (rec_ponto == 1) {
+      /* gravando (kernel/rec.h): ponto vermelho no canto esquerdo de cima */
+      int d = 4 * t2 + 2;
+      fill_round(gx - d / 2, gy - d / 2, d, d, d / 2, gui_col(0xE8202A));   /* 0xRRGGBB -> tela */
+    }
   }
+}
+
+/* Barra de tarefas: logo "S" (abre o menu), marca, programas e data/hora. */
+static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w) {
+  int by = h - bar_h;
+  int ty = by + (bar_h - ch) / 2;
+  int lw = start_w > 0 ? start_w : 44;
+  int cw = FONT_W * scale;
+
+  int lx = ui_logo_x(w, lw);
+  if (ui_th.modern && gfx_bochs && UI_BAR_A < 255)
+    fill_rect_a(0, by, w, bar_h, gui_col(UI_BAR), UI_BAR_A);
+  else
+    fill_rect(0, by, w, bar_h, gui_col(UI_BAR));
+  fill_rect(0, by, w, 1, gui_col(UI_BORDER));
+  fill_round(lx, by + 5, lw, bar_h - 10, UI_RADIUS, gui_col(UI_ACCENT));
+  draw_text_t(lx + (lw - cw) / 2, by + (bar_h - ch) / 2, "S",
+              gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
+  if (ui_menu_pos == 1)
+    draw_text_t(lx - 14 - 5 * cw, ty, "SODOS", gui_col(UI_TEXT), scale);
+  else
+    draw_text_t(lx + lw + 14, ty, "SODOS", gui_col(UI_TEXT), scale);
+
+  {
+    /* Tela estendida: relogio, bandeja e "mostrar desktop" no fim de cada tela */
+    int x2 = tela2_x();
+    if (x2) bar_direita(x2, x2 / 2, by, bar_h, ty, cw, scale, 0);
+    bar_direita(w, x2 ? x2 + (w - x2) / 2 : w / 2, by, bar_h, ty, cw, scale, x2 ? 1 : 0);
+  }
+  tb_desenha(w, h, bar_h, scale);
 }
 
 /* ---------------------------------------------------------------------------
@@ -12401,7 +12824,9 @@ static void sd_alterna(void) {
 /* Clique esquerdo no canto da barra. 1 = era o botao. */
 static int sd_clique(int x, int y) {
   int bh = c_bar_h;
-  if (!c_wins || bh <= 0 || y < (int)gfx_h - bh || x < (int)gfx_w - sd_larg(bh)) return 0;
+  int x2 = tela2_x();
+  if (!c_wins || bh <= 0 || y < (int)gfx_h - bh) return 0;
+  if (x < (int)gfx_w - sd_larg(bh) && !(x2 && x >= x2 - sd_larg(bh) && x < x2)) return 0;
   sd_alterna();
   return 1;
 }
@@ -12772,6 +13197,7 @@ static int chrome_on_click(int x, int y) {
     *c_tela = 0;
     return 1;
   }
+  if (!*chrome_menu && bj_clique(x, y, tb_direito ? 2 : 1)) return 1;
   if (!*chrome_menu && tb_clique(x, y)) return 1;
   if (*chrome_menu) {
     *chrome_menu = 0;
@@ -13761,6 +14187,7 @@ static int win_wm_run_u(void) {
           }
         }
         left = packet[0] & 1;
+        if ((left && !prev_left) || (((packet[0] >> 1) & 1) && !prev_right)) menu_fora((int)mx, (int)my);
         if (!left && prev_left && desk_press >= 0 && !desk_arr) {
           desk_soltou = desk_press;   /* clique simples: abre como antes */
           desk_press = -1;
@@ -13943,6 +14370,9 @@ static int win_wm_run_u(void) {
             menu_cfg = 0;
             menu_tela = 0;
             note_file_menu = 0;
+            handled = 1;
+            need_draw = 1;
+          } else if (!menu_open && left && bj_clique((int)mx, (int)my, 1)) {
             handled = 1;
             need_draw = 1;
           } else if (!menu_open && left && sd_clique((int)mx, (int)my)) {
@@ -14412,7 +14842,9 @@ static int win_wm_run_u(void) {
             prev_right = right;
             continue;
           }
-          if (right && !prev_right && !note_dlg && !menu_open && tb_em((int)mx, (int)my) >= 0) {
+          if (right && !prev_right && !note_dlg && !menu_open && bj_clique((int)mx, (int)my, 2)) {
+            need_draw = 1;
+          } else if (right && !prev_right && !note_dlg && !menu_open && tb_em((int)mx, (int)my) >= 0) {
             tb_direito = 1;
             (void)tb_clique((int)mx, (int)my);
             tb_direito = 0;

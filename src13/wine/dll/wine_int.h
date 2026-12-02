@@ -287,6 +287,14 @@ struct wproc {
    * variaveis do SODOS (processo de cima) */
   char* envb;
   uint32_t envlen;
+  uint32_t envcap;              /* bytes alocados em envb (0 = so envlen) */
+  /* sem envb: o que o processo mudou com SetEnvironmentVariable fica aqui,
+   * por cima do ambiente padrao, sem ir para o SET do SODOS (k32.c). Mesmo
+   * formato; "\1NOME=" marca variavel apagada no processo. */
+  char* envo;
+  uint32_t envolen, envocap;
+  void* envpub;                 /* bloco UTF-16 posto no PEB (wenv_publish) */
+  volatile int envlock;
   char* spawn_env;              /* para o filho (k_malloc_shared) */
   char* spawn_dir;              /* lpCurrentDirectory do filho (k_malloc_shared) */
   HANDLE spawn_std[3];          /* STARTUPINFO hStdInput/Output/Error para o filho */

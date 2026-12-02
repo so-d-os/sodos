@@ -14,6 +14,7 @@
 #include "shell.h"
 #include "env.h"
 #include "irq.h"
+#include "rec.h"
 
 #define VT_CELLS (80 * 25)
 #define VT_STACK (64 * 1024)
@@ -943,4 +944,17 @@ void vt_limpa_after(void) {
   }
   for (i = 0; i < limpa_nstk; i++) kfree(limpa_stk[i]);
   limpa_npid = limpa_nstk = 0;
+}
+
+/* Gravacao de tela (kernel/rec.h, REC.DLL): o texto e a fonte da tela i
+ * (0..5 = Ctrl+F1..F6), para gravar uma tela de texto com o WIN na frente.
+ * So leitura; 0 se a tela nao esta em uso. */
+const uint16_t* vt_text_cells(int i) {
+  if (!vt_on || i < 0 || i >= 6 || vts[i].state == VS_FREE) return 0;
+  return i == vt_fg ? (const uint16_t*)vt_hw : vts[i].cells;
+}
+
+const uint8_t* vt_text_font(int i) {
+  if (!vt_on || i < 0 || i >= 6 || vts[i].state == VS_FREE) return 0;
+  return &vts[i].font[0][0];
 }

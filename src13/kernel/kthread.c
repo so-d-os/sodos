@@ -1015,6 +1015,21 @@ static void hb_task(struct hb* b, const struct task* t) {
   }
 }
 
+/* A ultima espera de futex do mundo, para o HANG.LOG e o GUARDIAN (02/12/26:
+ * o WIN parou com o mundo "bloqueado" e nada dizia em que ele esperava).
+ * ww_coop conta as voltas que cederam ao WIN; ww_lend, as que so
+ * emprestaram a CPU0 (o WIN nao anda nelas). */
+static volatile int* ww_addr;
+static int ww_val, ww_timeout, ww_in;
+static uint32_t ww_t0, ww_coop, ww_lend, ww_ret;
+static uint64_t ww_caller;
+
+/* RSP salvo do mundo (0 se ele esta numa CPU agora): o HANG.LOG mostra a pilha. */
+uint64_t kt_world_saved_rsp(void) {
+  if (world.on_cpu || world.state == T_RUNNING) return 0;
+  return world.rsp;
+}
+
 int kt_hang_text(char* out, int max) {
   struct hb b = { out, 0, max };
   struct task* o = bkl_owner;
@@ -1057,6 +1072,58 @@ int kt_hang_text(char* out, int max) {
   if (world.last_exp) {
     hb_s(&b, ", ultimo k_* ");
     hb_addr(&b, world.last_exp);
+  }
+  hb_s(&b, ", agora ");
+  hb_u(&b, (uint32_t)irq_ticks());
+  if (world.fw_listed) {
+    hb_s(&b, "\r\n       dorme no futex 0x");
+    hb_x(&b, (uint64_t)(uintptr_t)world.fw_addr, 8);
+    if (world.fw_addr == &world_idle_word) hb_s(&b, " (laco do WIN ocioso)");
+    else if (world.fw_addr == (volatile int*)&bkl_lock) hb_s(&b, " (o BKL)");
+    hb_s(&b, " ate ");
+    hb_u(&b, world.fw_deadline);
+  } else if (world.state == T_BLOCKED) {
+    hb_s(&b, "\r\n       BLOQUEADO FORA DA LISTA DE FUTEX (despertar perdido?)");
+  }
+  hb_s(&b, "\r\n       world_wait: ");
+  hb_s(&b, ww_in ? "DENTRO" : "fora");
+  hb_s(&b, ", futex 0x");
+  hb_x(&b, (uint64_t)(uintptr_t)ww_addr, 8);
+  hb_s(&b, " val ");
+  hb_u(&b, (uint32_t)ww_val);
+  hb_s(&b, " prazo ");
+  if (ww_timeout < 0) hb_s(&b, "sem");
+  else hb_u(&b, (uint32_t)ww_timeout);
+  hb_s(&b, " desde ");
+  hb_u(&b, ww_t0);
+  hb_s(&b, ", cedeu ao WIN ");
+  hb_u(&b, ww_coop);
+  hb_s(&b, ", so emprestou ");
+  hb_u(&b, ww_lend);
+  hb_s(&b, ", saiu da anterior em ");
+  hb_u(&b, ww_ret);
+  if (ww_caller) {
+    hb_s(&b, ", k_* ");
+    hb_addr(&b, ww_caller);
+  }
+  {
+    int tc = -1, ho = 0, wk = 0;
+    const char* pa = 0;
+    gui_hang_state(&tc, &ho, &wk, &pa);
+    hb_s(&b, "\r\n       WIN: host ");
+    hb_s(&b, ho ? "ligado" : "DESLIGADO");
+    hb_s(&b, ", tarefa atual ");
+    if (tc < 0) {
+      hb_s(&b, "nenhuma (o laco do WIN)");
+    } else {
+      hb_u(&b, (uint32_t)tc);
+      hb_s(&b, " wake ");
+      hb_u(&b, (uint32_t)wk);
+      if (pa) {
+        hb_c(&b, ' ');
+        hb_s(&b, pa);
+      }
+    }
   }
   hb_s(&b, "\r\nlimite de CPUs ");
   hb_u(&b, (uint32_t)kt_cpu_cap());
@@ -1376,19 +1443,34 @@ void kt_world_idle(uint32_t ms) {
 
 static int world_wait(volatile int* addr, int val, int timeout_ms) {
   uint32_t t0 = (uint32_t)irq_ticks();
+  ww_addr = addr;
+  ww_val = val;
+  ww_timeout = timeout_ms;
+  ww_t0 = t0;
+  ww_coop = ww_lend = 0;
+  ww_caller = world.last_exp;
+  ww_in = 1;
   for (;;) {
     uint32_t lim = LEND_MS;
     uint32_t el;
-    if (*addr != val) return 0;
+    if (*addr != val) break;
     el = (uint32_t)irq_ticks() - t0;
     if (timeout_ms >= 0) {
-      if (el >= (uint32_t)timeout_ms) return E_TIMEDOUT;
+      if (el >= (uint32_t)timeout_ms) {
+        ww_in = 0;
+        ww_ret = (uint32_t)irq_ticks();
+        return E_TIMEDOUT;
+      }
       if ((uint32_t)timeout_ms - el < lim) lim = (uint32_t)timeout_ms - el;
     }
     con_break_poll();                 /* Ctrl+C no console: pode nao voltar */
     /* dentro do WIN: o desktop roda; a tarefa volta quando *addr mudar ou
      * o prazo vencer, sem contar como "calculando" (laco do WIN faz hlt) */
-    if (gui_coop_wait(addr, val, lim)) continue;
+    if (gui_coop_wait(addr, val, lim)) {
+      ww_coop++;
+      continue;
+    }
+    ww_lend++;
     /* Tela de texto esperando (WSL exec esperando a VM, por exemplo): as
      * outras telas andam - as de fundo se esta e a visivel (o servico WSL na
      * Ctrl+F10, o DISKSYNC), a visivel se esta e de fundo. Antes o futex
@@ -1398,9 +1480,12 @@ static int world_wait(volatile int* addr, int val, int timeout_ms) {
       if (vt_bg()) vt_yield_poll();   /* ao fundo: a tela visivel anda */
       else vt_idle();
     }
-    if (*addr != val) return 0;
+    if (*addr != val) break;
     world_lend(addr, val, lim);
   }
+  ww_in = 0;
+  ww_ret = (uint32_t)irq_ticks();
+  return 0;
 }
 
 int kt_futex_wait(volatile int* addr, int val, int timeout_ms) {
@@ -1483,6 +1568,25 @@ static void kt_die(struct task* t) {
   for (;;) __asm__ volatile ("cli; hlt");
 }
 
+/* fn(arg) com o arg no RDI (gcc: WINE.DLL, kernel) e tambem na pilha, logo
+ * acima do endereco de volta: o cc do SODOS le os parametros de la
+ * ([rbp+0x10]). So com o RDI, toda thread de um programa do cc recebia o
+ * mesmo lixo como arg (02/12/26: as 8 faixas do RECVID faziam todas a
+ * faixa 0 e a principal esperava as outras para sempre). */
+static int call_thread_fn(int (*fn)(void*), void* arg) {
+  long r;
+  __asm__ volatile (
+    "sub $16, %%rsp\n\t"
+    "mov %2, (%%rsp)\n\t"
+    "mov %2, %%rdi\n\t"
+    "call *%1\n\t"
+    "add $16, %%rsp\n\t"
+    : "=a"(r)
+    : "r"(fn), "r"(arg)
+    : "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory", "cc");
+  return (int)r;
+}
+
 static void kt_entry(void) {
   struct cpu* c = this_cpu();
   struct task* t = c->curr;
@@ -1491,7 +1595,7 @@ static void kt_entry(void) {
   fpu_restore(t);
   fs_write(t->fs);
   __asm__ volatile ("sti");
-  if (!t->killed) t->exit_code = t->fn(t->arg);
+  if (!t->killed) t->exit_code = call_thread_fn(t->fn, t->arg);
   kt_die(t);
 }
 

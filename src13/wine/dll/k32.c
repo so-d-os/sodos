@@ -754,7 +754,18 @@ static const struct env_fix env_fixed[] = {
     {"PATH", "SYSTEM32", 1},
     {0, 0, 0}};
 
-/* ---- ambiente do processo (wp()->envb) ---- */
+/* ---- ambiente do processo ----
+ * envb: o bloco inteiro do processo (o pai passou no CreateProcess ou ele
+ * herdou). Sem envb, envo guarda so o que o processo mudou, por cima do
+ * padrao (conjunto fixo + SET do SODOS). SetEnvironmentVariable fica no
+ * processo, como no Windows: antes, sem envb, gravava no SET do SODOS, e cada
+ * Claude Code deixava umas 10 variaveis la. Os filhos herdam (wenv_snapshot).
+ * Sem limite de quantidade: cada bloco vai ate ENV_SPACE_MAX bytes. */
+#define ENV_SPACE_MAX (512u << 20)
+
+static void env_lock(void) { wglock(&wp()->envlock); }
+static void env_unlock(void) { wgunlock(&wp()->envlock); }
+
 static int envname_eq(const char* e, const char* name) { /* "NOME=..." x nome, sem caixa */
   while (*name && *e && *e != '=') {
     char a = *e, b = *name;
@@ -766,58 +777,104 @@ static int envname_eq(const char* e, const char* name) { /* "NOME=..." x nome, s
   }
   return !*name && *e == '=';
 }
-/* entrada "NOME=valor" no bloco (o '=' inicial de "=C:=C:\" faz parte do nome) */
-static const char* envb_find(const char* name) {
-  struct wproc* p = wp();
+/* nome da entrada: sem a marca de apagada (\1); o '=' inicial de "=C:=/c//"
+ * faz parte do nome */
+static const char* ent_name(const char* e, int* del) {
+  int d = *e == 1;
+  if (d) e++;
+  if (del) *del = d;
+  return e + (*e == '=' ? 1 : 0);
+}
+/* valor de name no bloco (0 = nao tem); *del = 1 na marca de apagada */
+static const char* blk_find(const char* b, uint32_t len, const char* name, int* del) {
   const char* e;
-  if (!p->envb) return 0;
-  for (e = p->envb; e < p->envb + p->envlen && *e; e += strlen(e) + 1) {
-    const char* s = e + (*e == '=' ? 1 : 0);
-    if (envname_eq(s, name)) return strchr(s, '=') + 1;
+  for (e = b; b && e < b + len && *e; e += strlen(e) + 1) {
+    int d;
+    const char* s = ent_name(e, &d);
+    if (envname_eq(s, name)) {
+      if (del) *del = d;
+      return strchr(s, '=') + 1;
+    }
   }
   return 0;
 }
-static void envb_set(const char* name, const char* val) {
-  struct wproc* p = wp();
-  size_t nl = strlen(name), vl = val ? strlen(val) : 0, cap = p->envlen + nl + vl + 4;
-  char* nb = (char*)k_malloc((unsigned)cap);
-  size_t o = 0;
-  const char* e;
-  if (!nb) return;
-  for (e = p->envb; e && e < p->envb + p->envlen && *e; e += strlen(e) + 1) {
-    const char* s = e + (*e == '=' ? 1 : 0);
-    size_t l = strlen(e);
-    if (envname_eq(s, name)) continue;
-    memcpy(nb + o, e, l + 1);
-    o += l + 1;
+/* Tira name do bloco e poe "name=val" no fim; val 0 so tira, ou com mark poe
+ * a marca de apagada. Cresce dobrando. 0 ok; -1 sem espaco (nada muda). */
+static int blk_set(char** pb, uint32_t* plen, uint32_t* pcap, const char* name, const char* val, int mark) {
+  char* b = *pb;
+  uint32_t len = b ? *plen : 0;
+  size_t cap = b ? (*pcap > *plen ? *pcap : *plen) : 0;
+  size_t nl = strlen(name), vl = val ? strlen(val) : 0, add, need, o;
+  char* e;
+  add = val ? nl + vl + 2 : (mark ? nl + 3 : 0);
+  need = (size_t)(len ? len : 1) + add;
+  if (need > ENV_SPACE_MAX) return -1;
+  if (need > cap) {
+    size_t nc = cap * 2;
+    char* nb;
+    if (nc < need) nc = need;
+    if (nc < 4096) nc = 4096;
+    if (nc > ENV_SPACE_MAX) nc = ENV_SPACE_MAX;
+    nb = (char*)k_malloc((unsigned)nc);
+    if (!nb) return -1;
+    if (len) memcpy(nb, b, len);
+    k_free(b);
+    b = nb;
+    cap = nc;
   }
+  for (e = b; len && e < b + len && *e;) {
+    size_t l = strlen(e) + 1;
+    if (envname_eq(ent_name(e, 0), name)) {
+      memmove(e, e + l, (size_t)(b + len - (e + l)));
+      len -= (uint32_t)l;
+    } else {
+      e += l;
+    }
+  }
+  o = len ? len - 1 : 0; /* em cima do 0 final */
   if (val) {
-    memcpy(nb + o, name, nl);
+    memcpy(b + o, name, nl);
     o += nl;
-    nb[o++] = '=';
-    memcpy(nb + o, val, vl + 1);
+    b[o++] = '=';
+    memcpy(b + o, val, vl + 1);
     o += vl + 1;
+  } else if (mark) {
+    b[o++] = 1;
+    memcpy(b + o, name, nl);
+    o += nl;
+    b[o++] = '=';
+    b[o++] = 0;
   }
-  nb[o++] = 0;
-  k_free(p->envb);
-  p->envb = nb;
-  p->envlen = (uint32_t)o;
+  b[o++] = 0;
+  *pb = b;
+  *plen = (uint32_t)o;
+  *pcap = (uint32_t)cap;
+  return 0;
 }
 
-static int env_get(const char* name, char* out, int max) {
-  int i, len;
-  {
-    const char* v = envb_find(name);
-    if (v) {
-      len = (int)strlen(v);
-      if (len >= max) len = max - 1;
-      memcpy(out, v, (size_t)len);
-      out[len] = 0;
-      return len;
-    }
-    /* com bloco proprio, so o conjunto fixo completa (como o Windows) */
-    if (wp()->envb) goto fixed;
+/* Copia ate max-1 bytes de v em out (pode ser 0). Devolve o tamanho todo. */
+static int env_copy(const char* v, char* out, int max) {
+  int len = (int)strlen(v);
+  if (out && max > 0) {
+    int c = len < max - 1 ? len : max - 1;
+    memcpy(out, v, (size_t)c);
+    out[c] = 0;
   }
+  return len;
+}
+/* Valor de name: tamanho todo (out recebe ate max-1); -1 se nao existe.
+ * Com env_lock. */
+static int env_get_nl(const char* name, char* out, int max) {
+  struct wproc* p = wp();
+  const char* v;
+  int i, len, del = 0;
+  if (p->envb) {
+    v = blk_find(p->envb, p->envlen, name, 0);
+    if (v) return env_copy(v, out, max);
+    goto fixed; /* com bloco proprio, so o conjunto fixo completa (como o Windows) */
+  }
+  v = blk_find(p->envo, p->envolen, name, &del);
+  if (v) return del ? -1 : env_copy(v, out, max);
   /* PATH do SODOS tem outro formato: fica o do conjunto fixo */
   if (!wstreq(name, "PATH")) {
     len = k_getenv(name, out, max);
@@ -825,127 +882,202 @@ static int env_get(const char* name, char* out, int max) {
   }
 fixed:
   for (i = 0; env_fixed[i].name; i++) {
-    const char* v;
     if (!wstreq(name, env_fixed[i].name)) continue;
     v = env_fixed[i].dir ? wine_dir(env_fixed[i].val) : env_fixed[i].val;
-    len = (int)strlen(v);
-    if (len >= max) len = max - 1;
-    memcpy(out, v, (size_t)len);
-    out[len] = 0;
-    return len;
+    return env_copy(v, out, max);
   }
   return -1;
 }
+static int env_get(const char* name, char* out, int max) {
+  int r;
+  env_lock();
+  r = env_get_nl(name, out, max);
+  env_unlock();
+  return r;
+}
 static WINAPI DWORD GetEnvironmentVariableA(const char* name, char* buf, DWORD n) {
-  char tmp[300];
-  int len = env_get(name, tmp, (int)sizeof(tmp));
+  int len;
+  if (!name) return 0;
+  env_lock();
+  len = env_get_nl(name, 0, 0);
+  if (len >= 0 && (DWORD)len + 1 <= n && buf) env_get_nl(name, buf, (int)n);
+  env_unlock();
   if (len < 0) {
     wset_lasterr(ERROR_ENVVAR_NOT_FOUND);
     return 0;
   }
-  if ((DWORD)len + 1 > n) return (DWORD)len + 1;
-  memcpy(buf, tmp, (size_t)len + 1);
+  if ((DWORD)len + 1 > n || !buf) return (DWORD)len + 1;
   return (DWORD)len;
 }
 static WINAPI DWORD GetEnvironmentVariableW(const wchar16* name, wchar16* buf, DWORD n) {
-  char* nm = wdup16to8(name);
-  char tmp[300];
-  int len = nm ? env_get(nm, tmp, (int)sizeof(tmp)) : -1;
-  int w;
+  char* nm = name ? wdup16to8(name) : 0;
+  char* tmp = 0;
+  int len = -1, w;
+  if (nm) {
+    env_lock();
+    len = env_get_nl(nm, 0, 0);
+    if (len >= 0) {
+      tmp = (char*)k_malloc((unsigned)len + 1);
+      if (tmp) env_get_nl(nm, tmp, len + 1);
+      else len = -1;
+    }
+    env_unlock();
+  }
   k_free(nm);
   if (len < 0) {
     wset_lasterr(ERROR_ENVVAR_NOT_FOUND);
     return 0;
   }
   w = wutf8_to_16(tmp, len, 0, 0);
-  if ((DWORD)w + 1 > n) return (DWORD)w + 1;
+  if ((DWORD)w + 1 > n || !buf) {
+    k_free(tmp);
+    return (DWORD)w + 1;
+  }
   wutf8_to_16(tmp, len, buf, w);
   buf[w] = 0;
+  k_free(tmp);
   return (DWORD)w;
 }
-static WINAPI BOOL SetEnvironmentVariableA(const char* name, const char* v) {
-  if (!name) return 0;
-  if (wp()->envb) {
-    envb_set(name, v);
-    wenv_publish();
-    return 1;
+/* val 0 apaga (so no processo) */
+static BOOL env_setv(const char* name, const char* v) {
+  struct wproc* p = wp();
+  int r;
+  if (!name || !*name) {
+    wset_lasterr(ERROR_INVALID_PARAMETER);
+    return 0;
   }
-  return k_setenv(name, v ? v : "") == 0;
+  env_lock();
+  if (p->envb) r = blk_set(&p->envb, &p->envlen, &p->envcap, name, v, 0);
+  else r = blk_set(&p->envo, &p->envolen, &p->envocap, name, v, 1);
+  env_unlock();
+  if (r) {
+    wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+  }
+  wenv_publish();
+  return 1;
 }
+static WINAPI BOOL SetEnvironmentVariableA(const char* name, const char* v) { return env_setv(name, v); }
 static WINAPI BOOL SetEnvironmentVariableW(const wchar16* name, const wchar16* v) {
-  char* n8 = wdup16to8(name);
+  char* n8 = name ? wdup16to8(name) : 0;
   char* v8 = v ? wdup16to8(v) : 0;
-  BOOL r;
-  if (n8 && wp()->envb) {
-    envb_set(n8, v8);
-    wenv_publish();
-    r = 1;
-  } else {
-    r = n8 ? k_setenv(n8, v8 ? v8 : "") == 0 : 0;
-  }
+  BOOL r = (n8 && (v8 || !v)) ? env_setv(n8, v8) : 0;
+  if (n8 && v && !v8) wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
   k_free(n8);
   k_free(v8);
   return r;
 }
-/* Bloco "NOME=valor\0...\0\0": o conjunto fixo e as variaveis do Go do SODOS. */
-static size_t env_add(char* b, size_t o, const char* name) {
-  char tmp[300];
-  int len = env_get(name, tmp, (int)sizeof(tmp));
-  size_t nl = strlen(name);
-  if (len < 0 || o + nl + (size_t)len + 4 > 4096) return o;
-  memcpy(b + o, name, nl);
-  o += nl;
-  b[o++] = '=';
-  memcpy(b + o, tmp, (size_t)len + 1);
-  return o + (size_t)len + 1;
-}
-static char* env_block(size_t* size) {
+/* Bloco "NOME=valor\0...\0" que cresce (env_block). */
+struct ebuf {
   char* b;
-  size_t o = 0;
+  size_t o, cap;
+  int bad;
+};
+static void eb_put(struct ebuf* e, const char* s, size_t n) {
+  if (e->bad) return;
+  if (e->o + n + 2 > e->cap) {
+    size_t nc = e->cap ? e->cap * 2 : 4096;
+    char* nb;
+    while (nc < e->o + n + 2) nc *= 2;
+    nb = (char*)wzalloc(nc);
+    if (!nb) {
+      e->bad = 1;
+      return;
+    }
+    if (e->b) memcpy(nb, e->b, e->o);
+    k_free(e->b);
+    e->b = nb;
+    e->cap = nc;
+  }
+  memcpy(e->b + e->o, s, n);
+  e->o += n;
+}
+/* Uma variavel do padrao (fixo ou SET); a que o processo mudou vai depois. */
+static void env_add(struct ebuf* e, const char* name) {
+  struct wproc* p = wp();
+  char* v;
+  int len;
+  if (blk_find(p->envo, p->envolen, name, 0)) return;
+  if (blk_find(e->b, (uint32_t)e->o, name, 0)) return; /* ja entrou */
+  len = env_get_nl(name, 0, 0);
+  if (len < 0) return;
+  v = (char*)k_malloc((unsigned)len + 1);
+  if (!v) return;
+  env_get_nl(name, v, len + 1);
+  eb_put(e, name, strlen(name));
+  eb_put(e, "=", 1);
+  eb_put(e, v, (size_t)len + 1);
+  k_free(v);
+}
+/* Bloco do processo: o conjunto fixo, as variaveis do Go do SODOS, as do
+ * WINEENV e as que o processo mudou. Com env_lock. */
+static char* env_block_nl(size_t* size) {
+  struct ebuf e = {0, 0, 0, 0};
   int i;
   static const char* const extra[] = {"GODEBUG", "GOMAXPROCS", "GOTRACEBACK", 0};
   struct wproc* p = wp();
   if (p->envb) {
-    b = (char*)wzalloc(p->envlen + 2);
+    char* b = (char*)wzalloc(p->envlen + 2);
     if (!b) return 0;
     memcpy(b, p->envb, p->envlen);
     *size = p->envlen;
     return b;
   }
-  b = (char*)wzalloc(4096);
-  if (!b) return 0;
-  for (i = 0; env_fixed[i].name; i++) o = env_add(b, o, env_fixed[i].name);
-  for (i = 0; extra[i]; i++) o = env_add(b, o, extra[i]);
+  for (i = 0; env_fixed[i].name; i++) env_add(&e, env_fixed[i].name);
+  for (i = 0; extra[i]; i++) env_add(&e, extra[i]);
   /* SET WINEENV=NOME1;NOME2: variaveis do SODOS que entram no ambiente dos
    * programas do Windows (ex.: CLAUDE_CODE_GIT_BASH_PATH) */
   {
-    char list[300], nm[64];
-    int n = k_getenv("WINEENV", list, (int)sizeof(list)), k = 0;
-    for (i = 0; n > 0 && i <= n; i++) {
+    int n = k_getenv("WINEENV", 0, 0), k = 0;
+    char* list = n > 0 ? (char*)k_malloc((unsigned)n + 1) : 0;
+    char nm[64];
+    if (list) k_getenv("WINEENV", list, n + 1);
+    for (i = 0; list && i <= n; i++) {
       char c = i < n ? list[i] : 0;
       if (c == ';' || c == ',' || c == ' ' || c == 0) {
         nm[k] = 0;
-        if (k) o = env_add(b, o, nm);
+        if (k) env_add(&e, nm);
         k = 0;
       } else if (k < 63) {
         nm[k++] = c;
       }
     }
+    k_free(list);
   }
-  b[o++] = 0;
-  *size = o;
+  {
+    const char* x;
+    for (x = p->envo; x && x < p->envo + p->envolen && *x; x += strlen(x) + 1)
+      if (*x != 1) eb_put(&e, x, strlen(x) + 1);
+  }
+  eb_put(&e, "", 1);
+  if (e.bad) {
+    k_free(e.b);
+    return 0;
+  }
+  *size = e.o;
+  return e.b;
+}
+static char* env_block(size_t* size) {
+  char* b;
+  env_lock();
+  b = env_block_nl(size);
+  env_unlock();
   return b;
 }
 /* proc.c (CreateProcess sem lpEnvironment): o filho herda este ambiente */
 char* wenv_snapshot(uint32_t* len) {
+  struct wproc* p = wp();
   size_t n = 0;
   char* b;
   char* s;
-  if (!wp()->envb) {
+  env_lock();
+  if (!p->envb && !p->envolen) {
+    env_unlock();
     *len = 0;
-    return 0; /* o filho usa o padrao, como hoje */
+    return 0; /* nada mudou: o filho usa o padrao */
   }
-  b = env_block(&n);
+  b = env_block_nl(&n);
+  env_unlock();
   if (!b) return 0;
   s = (char*)k_malloc_shared((uint32_t)n + 2);
   if (s) memcpy(s, b, n);
@@ -960,7 +1092,7 @@ static WINAPI char* GetEnvironmentStringsA(void) {
 static WINAPI wchar16* GetEnvironmentStringsW(void) {
   size_t n = 0, i;
   char* b = env_block(&n);
-  wchar16* w = (wchar16*)wzalloc((n + 2) * 2);
+  wchar16* w = b ? (wchar16*)wzalloc((n + 2) * 2) : 0;
   if (b && w) {
     int m = wutf8_to_16(b, (int)n, w, (int)n + 1);
     if (m < 0)
@@ -970,16 +1102,19 @@ static WINAPI wchar16* GetEnvironmentStringsW(void) {
   return w;
 }
 /* RTL_USER_PROCESS_PARAMETERS.Environment (+0x80) e EnvironmentSize (+0x3F0):
- * o Bun (Zig) le o ambiente direto do PEB, sem GetEnvironmentStringsW */
+ * o Bun (Zig) le o ambiente direto do PEB, sem GetEnvironmentStringsW. O
+ * bloco anterior sai (antes ficava um por SetEnvironmentVariable). */
 void wenv_publish(void) {
   struct wproc* p = wp();
   uint8_t* pp = (uint8_t*)(uintptr_t) * (uintptr_t*)(p->peb + PEB_PARAMS);
   wchar16* w;
+  void* old;
   size_t n = 0;
   if (!pp) return;
   w = GetEnvironmentStringsW();
   if (!w) return;
   while (w[n] || w[n + 1]) n++;
+  env_lock();
 #ifdef __i386__
   *(uint32_t*)(pp + 0x48) = (uint32_t)(uintptr_t)w;  /* Environment (x86) */
   *(uint32_t*)(pp + 0x290) = (uint32_t)(n + 2) * 2;  /* EnvironmentSize (x86) */
@@ -987,6 +1122,10 @@ void wenv_publish(void) {
   *(uint64_t*)(pp + 0x80) = (uint64_t)(uintptr_t)w;
   *(uint64_t*)(pp + 0x3F0) = (uint64_t)(n + 2) * 2;
 #endif
+  old = p->envpub;
+  p->envpub = w;
+  env_unlock();
+  k_free(old);
 }
 /* %NOME% -> valor */
 static WINAPI DWORD ExpandEnvironmentStringsW(const wchar16* src, wchar16* dst, DWORD n) {

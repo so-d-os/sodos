@@ -7,7 +7,8 @@
 
 /* Valor ou 0 se nao existe. */
 const char* env_get(const char* name);
-/* val vazio ou 0 apaga. 0 ok, -1 nome invalido, -2 tabela cheia. */
+/* val vazio ou 0 apaga. 0 ok, -1 nome invalido, -2 sem espaco (a tabela
+ * cresce de 1024 em 1024 entradas ate 512 MB, env.c). */
 int env_set(const char* name, const char* val);
 /* Muda a cada env_set que altera algo. */
 uint32_t env_gen(void);

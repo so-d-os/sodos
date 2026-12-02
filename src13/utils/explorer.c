@@ -2906,10 +2906,12 @@ int main(int argc, char** argv) {
   gui_event_t ev;
   char lastpath[PATHMAX];
   char pick_init[PATHMAX];
+  char marcar[PATHMAX];
   int scr_w = 0, scr_h = 0, need = 1;
   int (*k_hov)(int) = 0; /* k_: o cc passa o argumento em registrador */
   const char* title;
 
+  marcar[0] = 0;
   if (argc > 1 && argv[1] && argv[1][0] == '@') {
     /* argumento longo num arquivo (o WIN corta argumentos em 192 bytes) */
     static char argf[1800];
@@ -2983,6 +2985,12 @@ int main(int argc, char** argv) {
     gui_title(g_path);
   } else if (argc > 1 && argv[1] && argv[1][0]) {
     path_resolve(argv[1], g_path);
+    /* um arquivo: abre a pasta dele com ele marcado (o "Abrir pasta" do
+     * RECVID, como o explorer /select do Windows) */
+    if ((int)strlen(g_path) > 3 && !dir_exists(g_path) && k_fsize(g_path) >= 0) {
+      copy_str(marcar, base_name(g_path), PATHMAX);
+      path_parent(g_path);
+    }
     gui_title(g_path);
   }
   k_pwd(lastpath, PATHMAX);
@@ -3009,6 +3017,7 @@ int main(int argc, char** argv) {
   places_init();
   hist_push(g_path);
   load_dir(g_path);
+  if (marcar[0]) select_name(marcar);
 
   while (run) {
     int t;

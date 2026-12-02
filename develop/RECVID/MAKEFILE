@@ -1,0 +1,11 @@
+# Makefile do RECVID do SODOS, para o MAKE.EXE (so recompila o que mudou).
+#   cd \develop\recvid   e depois   make
+# Sem o MAKE.EXE, ou se o make falhar: use o BUILD.BAT (compila tudo).
+# CC, CFLAGS, SYSINC e SYSLIB ja vem definidos pelo make.
+
+OBJS = main.obj controle.obj grava.obj rectela.obj recwebcm.obj recaudio.obj recvideo.obj jpeg.obj faixas.obj relogio.obj
+
+RECVID.EXE: $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS)
+
+$(OBJS): recvid.h

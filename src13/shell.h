@@ -31,6 +31,16 @@ void (*shell_get_out(void))(char c);
 /* Enquanto fn nao e nulo, o .EXE achado por shell_exec_line vai para fn.
  * fn devolve 0 quando nao quer o programa, e ai roda o mod_exec de sempre. */
 void shell_set_exec(int (*fn)(const char* path, int argc, char** argv));
+/* "PROG > arquivo" com o exec acima ligado (Command do WIN): name fica aqui
+ * enquanto a linha roda. Quem abre o .EXE como tarefa (cmd_spawn) guarda a
+ * saida dela e grava o arquivo quando ela acaba, e marca taken: o shell entao
+ * nao grava nada. Antes o .EXE rodava dentro do laco do WIN, que parava ate
+ * ele sair (02/12/26: RECVID /B e GUARDIAN travaram o desktop). */
+struct shell_redir_req {
+  const char* name;
+  int append, discard, taken;
+};
+extern struct shell_redir_req shell_redir_task;
 /* Comando interno de tela cheia (EDIT): enquanto fn nao e nulo, vai para fn,
  * que o roda como tarefa na janela do Command. 0 = roda aqui como sempre. */
 void shell_set_screen_exec(int (*fn)(int (*cmd)(int, char**), int argc, char** argv));

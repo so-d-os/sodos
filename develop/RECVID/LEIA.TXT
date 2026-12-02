@@ -1,0 +1,119 @@
+RECVID - grava a tela, uma janela ou a webcam, com o microfone, em AVI
+
+Escrito para o SODOS (nao e port). Sem dependencias: so a LIBC.DLL e o
+kernel. O primeiro passo de um gravador estilo OBS; o caminho daqui em
+diante esta em "Proximos passos".
+
+Janela de controle (recvid sem argumentos)
+  Escolha o que gravar e clique REC (ou Espaco/Enter):
+    1  Tela 1, 2  Tela 2...   cada tela do monitor (tela estendida)
+    n  Janela  < titulo >     uma janela do WIN (as setas trocam)
+    n  Ambiente completo      todas as telas juntas
+    n  Ambiente texto F1..F6  uma tela de texto Ctrl+F1..F6, mesmo com o
+                              WIN na frente (precisa do REC.DLL)
+    [x] Microfone  [x] Metade do tamanho
+  O botao vira PARAR. Enquanto grava, o "mostrar desktop" (canto direito
+  da barra de tarefas) tem um ponto vermelho piscando, como um REC.
+  Esc fecha (parando antes). O arquivo vai para D:\TEMP\RChhmmss.AVI.
+  Ao lado do nome do arquivo, "Abrir pasta" abre o EXPLORER na pasta dele
+  com o arquivo marcado (EXPLORER arquivo; EXPLORER.EXE de 02/12/26).
+
+Indicador e telas de texto: REC.DLL (src13\drivers\rec, kernel\rec.h)
+  Fica em D:\SODOS\DRV\REC.DLL e so entra na memoria do kernel enquanto
+  um programa grava (k_rec(K_REC_LIGA)); ao parar, sai. Desligado nao pesa
+  nada: o WIN so testa um ponteiro. Se o RECVID morrer sem parar, o ponto
+  apaga sozinho em 3 s. Kernel antes do build 315 (sem k_rec): grava igual,
+  sem o ponto e sem as telas de texto.
+
+Uso (num Command do WIN)
+  recvid /S:10              a tela principal inteira (metade do tamanho se
+                            ela tiver mais de 1280 pixels de largura)
+  recvid /M:2               a segunda tela do monitor
+  recvid /A                 o ambiente completo (todas as telas)
+  recvid /F:2               a tela de texto Ctrl+F2
+  recvid /J:texto           a janela cujo titulo contem texto (segue a
+                            janela se ela mudar de lugar)
+  recvid /R:x,y,l,a         so o retangulo x, y, largura, altura
+  recvid /W                 a webcam USB (/WR:1280x720 escolhe o tamanho)
+  recvid /L                 lista janelas, modos da webcam e microfones
+  recvid /?                 todas as opcoes
+
+  Outras opcoes: /E:pct escala da tela (10..100), /Q:n quadros por segundo
+  (padrao 10; webcam 15), /C:n qualidade do JPEG (padrao 75), /S:n para
+  depois de n segundos, /T:n espera n segundos antes de comecar, /N sem som,
+  /HZ:n taxa do som (padrao 48000), /ST som estereo.
+
+  Esc ou Q para a gravacao. Sem nome de arquivo: D:\TEMP\RChhmmss.AVI
+  (hora UTC).
+
+  O som vem do microfone escolhido com SET MIC=n (MIC /L lista). Com
+  SET MIC=0 o RECVID avisa e grava so o video.
+
+Exemplos
+  recvid /S:30 /T:3 D:\TEMP\AULA.AVI     30 s da tela, comecando em 3 s
+  recvid /J:Notepad /Q:15                a janela do Notepad a 15 q/s
+  recvid /W /N                           a webcam, sem som
+
+O arquivo
+  AVI 1.0: video MJPEG (cada quadro e um JPEG) e som PCM de 16 bits. Toca
+  no VIDPLAY (so o video), no VLC e no ffmpeg. Para MP4 (H.264 + AAC, para
+  celular e internet), no Linux do WSL:
+    sh /d/develop/ffmpeg/linux/AVI2MP4.SH /d/TEMP/AULA.AVI
+  (develop\FFMPEG\LEIA.TXT).
+  Tamanho: a tela em 960x540 a 10 q/s da ~30 MB por minuto (cada quadro e
+  um JPEG inteiro); o MP4 fica bem menor.
+  Limite de 1,9 GB por arquivo (AVI 1.0).
+
+Como funciona (um fonte por parte)
+  MAIN.C      opcoes e o laco do Command; sem argumentos, a janela
+  CONTROLE.C  a janela de controle (o que gravar e o botao REC)
+  GRAVA.C     o motor: liga origem, som, arquivo e o indicador REC e
+              grava um passo por vez (usado pelos dois acima)
+  RECTELA.C   tela, retangulo ou janela: k_win_shot (RGBA) -> YCbCr 4:2:0;
+              a 50% cada pixel e a media de 2x2 (o texto fica legivel). A
+              janela e achada pelo comando JANELAS (k_shell_capture), que
+              mostra as janelas como estao agora.
+  RECWEBCM.C  webcam (k_cam_*): MJPEG vai direto para o AVI (so ganha a
+              tabela de Huffman quando a camera nao manda); YUY2 vira
+              4:2:0 e passa pelo JPEG.C.
+  RECAUDIO.C  microfone (k_mic_*): PCM como chega.
+  RECVIDEO.C  o arquivo AVI: cabecalho fixo de 512 bytes (regravado no fim
+              com os totais), pedacos 00dc/01wb e o indice idx1. Grava em
+              partes com k_fwrite_at (o fopen da libc guarda o arquivo
+              inteiro na memoria ate o fclose).
+  JPEG.C      codificador JPEG baseline 4:2:0, so inteiros.
+  RELOGIO.C   relogio pelo TSC calibrado pelo CMOS (o k_ms atrasa com
+              carga; ideia do develop\PLAY).
+  RECVID.H    o que as partes dividem.
+
+  O laco: le o som; pelo relogio ve quantos quadros o video ja devia ter;
+  se falta, captura, codifica e grava; se o quadro demorou, repete o ultimo
+  ate alcancar o relogio (o video fica do tamanho certo e casa com o som).
+
+Velocidade (02/12/26, build 313)
+  Tela 3840x1080 estendida, tela principal 1920x1080 a 50% (960x540),
+  qualidade 75: 10 q/s com 3 quadros repetidos em 5 s (~50 KB por quadro).
+  Janela 1536x864 a 50%: 10 q/s sem repetir.
+  Tamanho cheio (/E:100) custa 4 vezes mais. Se a linha de status mostrar
+  muitos repetidos, baixe /E, /Q ou /C.
+  Com microfone, cada volta do laco precisa durar menos de 1 s (o anel do
+  kernel guarda 1 s; o resto e descartado).
+
+Limites
+  - A janela do Claude e outros programas do WINE nao aparecem no JANELAS:
+    grave-os com /R ou com a tela inteira.
+  - Sem pausa, sem tela + webcam juntas, sem som do sistema (so microfone).
+  - O tamanho do video e o do comeco: se a janela mudar de tamanho, o
+    quadro continua o mesmo retangulo.
+
+Compilar
+  No SODOS:  cd \develop\recvid  e  build  (ou make, com o MAKE.EXE).
+  No Linux (src13):  make -C c_compiler out/RECVID.EXE
+
+Proximos passos (rumo a um gravador estilo OBS)
+  1. Pausa e uma janela de controle (GUI.DLL) com botao e contador.
+  2. Webcam por cima da tela (picture-in-picture): os dois quadros ja sao
+     YCbCr 4:2:0, e so copiar o menor para um canto.
+  3. Som do sistema: precisa de loopback no AUDIO do kernel.
+  4. Gravar direto em MP4/H.264: com as bibliotecas do develop\FFMPEG
+     compiladas para o SODOS (ver o LEIA.TXT de la).

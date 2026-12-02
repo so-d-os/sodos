@@ -17,6 +17,8 @@ int gui_coop_pause(void);
 /* Futex do mundo dentro de uma tarefa do WIN: cede sem pedir CPU ate *addr
  * mudar ou ms passarem (visual.c). 0 = fora do WIN. */
 int gui_coop_wait(volatile int* addr, int val, uint32_t ms);
+/* HANG.LOG: tarefa do WIN atual (-1 = o laco do WIN) e se o host esta ligado */
+void gui_hang_state(int* task_cur, int* host_on, int* wake, const char** path);
 /* fn devolve 1 quando a tarefa acabou. No maximo uma por yield. */
 int sched_post(int (*fn)(void*), void* arg);
 /* Excecao fatal: sched_yield nao faz mais nada (ver isr.c). */

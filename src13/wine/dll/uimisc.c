@@ -1536,11 +1536,9 @@ static WINAPI long EnableThemeDialogTexture(HANDLE h, DWORD fl) {
 }
 
 /* ---------- shell32 ---------- */
-static WINAPI BOOL Shell_NotifyIconW(DWORD msg, void* data) {
-  (void)msg;
-  (void)data;
-  return 1;
-}
+/* Bandeja: o WIN mostra o icone ao lado do relogio (SET BANDEJA=1); sem o
+ * SET, finge que pos (como antes). Ver wtray_notify em user.c. */
+static WINAPI BOOL Shell_NotifyIconW(DWORD msg, void* data) { return wtray_notify(msg, data); }
 static WINAPI void SHAddToRecentDocs(DWORD fl, const void* pv) {
   (void)fl;
   (void)pv;

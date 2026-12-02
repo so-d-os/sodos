@@ -78,9 +78,16 @@ int k_mic_state(void) {
   return xhci_mic_count() > 0 ? n : -n;
 }
 
+/* Dono do microfone: numa thread de programa, o pid dela; no mundo, o do
+ * programa que o mundo roda (um_owner, como o exp_owner do kexports.c). O
+ * kt_cur_pid() no mundo e 0: o RECVID abria pelo mundo (dono 0) e a thread
+ * de captura dele (pid do RECVID) nunca podia ler (02/12/26: AVIs com a
+ * trilha de som vazia). */
+static uint32_t mic_pid(void) { return kt_in_thread() ? kt_cur_pid() : um_owner(); }
+
 int k_mic_open(int rate, int channels, int bits) {
   struct mic_src* s = xhci_mic_src();
-  uint32_t pid = kt_cur_pid();
+  uint32_t pid = mic_pid();
   int r, n;
   char err[64];
   if (rate < 8000 || rate > 192000 || channels < 1 || channels > 2 || (bits != 8 && bits != 16)) return -1;
@@ -188,7 +195,7 @@ int mic_read(void* buf, int bytes, int timeout_ms) {
   for (;;) {
     int cur = s->seq;
     uint32_t el;
-    if (!mc.opened || mc.owner != kt_cur_pid()) return -1;
+    if (!mc.opened || mc.owner != mic_pid()) return -1;
     if (!s->run) return -2;
     s->last_read = net_ms_fast();
     lk();
@@ -203,7 +210,7 @@ int mic_read(void* buf, int bytes, int timeout_ms) {
 
 int k_mic_close(void) {
   if (!mc.opened) return 0;
-  if (mc.owner != kt_cur_pid()) return -2;
+  if (mc.owner != mic_pid()) return -2;
   mc.opened = 0;
   mc.owner = 0;
   xhci_mic_stop();

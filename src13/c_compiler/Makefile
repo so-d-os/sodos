@@ -43,7 +43,7 @@ all: $(LINK) $(SOXRUN) $(HCC) $(O)/KERNEL.IMP $(O)/LIBC.DLL $(O)/CRT0.OBJ $(O)/H
 	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/WINTAB.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/SOMDIAG.EXE \
 	$(O)/WGET.EXE $(O)/BAT.EXE $(O)/POSIX.DLL $(O)/LIBCX.DLL $(O)/XHELLO.EXE \
 	$(O)/TERM.DLL $(O)/TTERM.EXE $(O)/GLIB.DLL $(O)/TGLIB.EXE \
-	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE \
+	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE $(O)/RECVID.EXE \
 	$(O)/AGENT.EXE $(O)/LLAMA.EXE $(O)/FFLAUNCH.EXE $(O)/SMPT.EXE $(O)/TROCA.EXE $(O)/TESTKERNEL.EXE $(O)/INSTCHRM.EXE \
 	drivers
 
@@ -276,6 +276,13 @@ SPART_SRC = $(addprefix $(SPART_DIR)/,SPART.C TELA.C DISCO.C GRAVA.C PARTES.C MO
 $(O)/SPART.EXE: $(SPART_SRC) $(SPART_DIR)/SPART.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(SPART_SRC)
 
+# RECVID.EXE (../../develop/RECVID): grava tela, janela ou webcam com o
+# microfone em AVI (MJPEG + PCM). O BUILD.BAT e o MAKEFILE da pasta fazem o mesmo.
+RECVID_DIR = ../../develop/RECVID
+RECVID_SRC = $(addprefix $(RECVID_DIR)/,MAIN.C CONTROLE.C GRAVA.C RECTELA.C RECWEBCM.C RECAUDIO.C RECVIDEO.C JPEG.C FAIXAS.C RELOGIO.C)
+$(O)/RECVID.EXE: $(RECVID_SRC) $(RECVID_DIR)/RECVID.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
+	$(HCC) -o $@ $(RECVID_SRC)
+
 $(HCC): $(CC_SRC) cc/cc.h sox.h | $(B)
 	$(HOSTCC) $(HCFLAGS) -o $@ $(CC_SRC)
 
@@ -388,6 +395,13 @@ $(B)/drv_linkext.o: ../drivers/linkext/linkext.c ../kernel/linkext.h | $(B)
 $(DRV)/LINKEXT.DLL: $(B)/drv_linkext.o $(LINK64) | $(DRV)
 	$(LINK64) /dll /export:linkext_driver /out:$@ $(B)/drv_linkext.o
 
+# REC.DLL (kernel/rec.h): indicador REC e capturas da gravacao de tela;
+# carregado so enquanto um programa grava (k_rec(K_REC_LIGA)).
+$(B)/drv_rec.o: ../drivers/rec/rec.c ../kernel/rec.h | $(B)
+	$(DRVCC) -I../kernel -c $< -o $@
+$(DRV)/REC.DLL: $(B)/drv_rec.o $(LINK64) | $(DRV)
+	$(LINK64) /dll /export:rec_driver /out:$@ $(B)/drv_rec.o
+
 # AUDIO.DLL (kernel/audio.h): driver HD Audio, carregado so com SET AUDIO=1
 # (PATHSODOS\DRV ou D:\SODOS\DRV). docs/AUDIO.md.
 $(B)/drv_audio.o: ../drivers/audio/hda.c ../kernel/audio.h | $(B)
@@ -395,7 +409,7 @@ $(B)/drv_audio.o: ../drivers/audio/hda.c ../kernel/audio.h | $(B)
 $(DRV)/AUDIO.DLL: $(B)/drv_audio.o $(LINK64) | $(DRV)
 	$(LINK64) /dll /export:audio_driver /out:$@ $(B)/drv_audio.o
 
-drivers: $(DRV)/LINKEXT.DLL $(DRV)/AUDIO.DLL $(DRV)/FAT32.DLL $(DRV)/NTFS.DLL $(DRV)/GPUTEST.DLL $(DRV)/GPUFAIL.DLL $(DRV)/VIRTGPU.DLL $(DRV)/AMDGOP.DLL $(DRV)/AMDCUR.DLL $(DRV)/AMDSMC.DLL $(DRV)/AMDSDMA.DLL $(DRV)/AMDDUAL.DLL
+drivers: $(DRV)/LINKEXT.DLL $(DRV)/REC.DLL $(DRV)/AUDIO.DLL $(DRV)/FAT32.DLL $(DRV)/NTFS.DLL $(DRV)/GPUTEST.DLL $(DRV)/GPUFAIL.DLL $(DRV)/VIRTGPU.DLL $(DRV)/AMDGOP.DLL $(DRV)/AMDCUR.DLL $(DRV)/AMDSMC.DLL $(DRV)/AMDSDMA.DLL $(DRV)/AMDDUAL.DLL
 
 # LIBCX64 estatica: mesma libc, compilada -m64, ligada no HELLO64C.
 LIBC64_SRC = string ctype stdlib stdio printf scanf fpconv math time misc sigfault64 wchar setjmp64 ctors64

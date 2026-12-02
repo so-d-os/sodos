@@ -2013,6 +2013,8 @@ static char* find_redir(char* line) {
   return 0;
 }
 
+struct shell_redir_req shell_redir_task;
+
 static int exec_redir(char* line, char* gt) {
   void (*prev)(char) = shell_out_fn;
   int (*prev_exec)(const char*, int, char**) = shell_exec_fn;
@@ -2059,14 +2061,25 @@ static int exec_redir(char* line, char* gt) {
     int had = file_load(name, redir_buf, (int)REDIR_MAX + 1);
     if (had > 0) redir_len = (uint32_t)had;
   }
-  /* Tudo pelo putc: no WIN o .EXE nao abre janela e nao usa a hook. */
+  /* Comandos internos: tudo pelo putc. Um .EXE no Command do WIN (prev_exec)
+   * continua virando tarefa, com a saida no arquivo (shell_redir_task); fora
+   * do WIN roda aqui, pelo putc, sem janela. */
   kexp_set_console_hook(0);
-  shell_exec_fn = 0;
+  shell_redir_task.name = prev_exec ? name : 0;
+  shell_redir_task.append = append;
+  shell_redir_task.discard = discard;
+  shell_redir_task.taken = 0;
   shell_out_fn = redir_out;
   rc = exec_line(line, 0);
   shell_out_fn = prev;
   shell_exec_fn = prev_exec;
   kexp_set_console_hook(hook);
+  shell_redir_task.name = 0;
+  if (shell_redir_task.taken) {   /* a tarefa grava o arquivo quando acabar */
+    shell_redir_task.taken = 0;
+    redir_busy = 0;
+    return rc;
+  }
   if (redir_full) puts_k("redirecao: saida cortada em 256 KB\n");
   if (!discard && file_save(name, redir_buf, (int)redir_len) < 0) {
     puts_k("redirecao: nao gravou ");

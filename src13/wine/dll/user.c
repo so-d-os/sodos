@@ -423,7 +423,16 @@ static int world_request(struct wgui* g, int req) {
 void wgui_world_service(void) {
   struct wgui* g = (struct wgui*)wp()->user;
   if (!g || !g->req) return;
-  if (g->req == 1) {
+  if (g->req == 1 && g->req_panel) {
+    /* menu da bandeja: painel sem moldura do WIN no ponto do clique; um
+     * clique fora dele chega como evento 11 (k_gui_menu) */
+    typedef int (*menu_fn)(int);
+    menu_fn mf = (menu_fn)k_dl_sym(0, "k_gui_menu", 0);
+    int rc = k_gui_panel(g->req_title, g->req_x, g->req_y, g->req_w, g->req_h);
+    if (rc == 0 && mf) mf(1);
+    g->req_rc = rc;
+    if (rc != 0) wlogx("k_gui_panel falhou: ", (uint64_t)(int64_t)rc);
+  } else if (g->req == 1) {
     int sw = 0, sh = 0, rc, wpc, hpc;
     if (k_win_primary(&sw, &sh) != 0) k_win_size(&sw, &sh); /* % da tela principal (o WIN abre nela) */
     if (sw <= 0 || sh <= 0) {
@@ -583,6 +592,35 @@ static void main_log(struct wwin* m) {
   wlogx("  altura ", (uint64_t)(uint32_t)m->s.h);
 }
 
+/* Pop-up aberto logo depois de um clique na bandeja (o menu do programa):
+ * vai num painel sem moldura com o canto de baixo onde o mouse clicou,
+ * dentro da tela do clique. O programa so conhece a tela principal e
+ * calcula o menu por la; o painel fica no ponto do clique de qualquer
+ * jeito, e scr_dx/dy mantem o GetCursorPos nas coordenadas dele. */
+static void tray_menu_pos(struct wgui* g, struct wwin* main) {
+  int sw = 0, sh = 0, pw = 0, ph = 0, lo, hi, x, y;
+  g->req_panel = 0;
+  g->canvas_panel = 0;
+  g->scr_dx = g->scr_dy = 0;
+  if (!g->tray_at || wnow_ms() - g->tray_at > 3000 || !win_popup(main)) return;
+  k_win_size(&sw, &sh);
+  if (k_win_primary(&pw, &ph) != 0 || pw <= 0 || pw > sw) pw = sw;
+  lo = g->tray_cx >= pw ? pw : 0;
+  hi = g->tray_cx >= pw ? sw : pw;
+  x = g->tray_cx;
+  y = g->tray_cy - main->s.h;
+  if (x + main->s.w > hi) x = hi - main->s.w;
+  if (x < lo) x = lo;
+  if (y < 0) y = 0;
+  g->req_panel = 1;
+  g->req_x = x;
+  g->req_y = y;
+  g->canvas_panel = 1;
+  g->scr_dx = main->x;
+  g->scr_dy = main->y;
+  g->tray_at = 0;
+}
+
 /* Abre, troca ou fecha a janela do WIN conforme as janelas de topo visiveis. */
 static void canvas_update(struct wgui* g) {
   struct wwin* v[32];
@@ -614,6 +652,11 @@ static void canvas_update(struct wgui* g) {
     g->canvas_main = 0;
   }
   main = g->canvas_main ? g->canvas_main : main_pick(v, n);
+  /* o menu da bandeja estava aberto num painel e apareceu janela de verdade */
+  if (g->canvas_open && g->canvas_panel && !win_popup(main)) {
+    world_request(g, 2);
+    g->canvas_open = 0;
+  }
   if (g->canvas_open && main != g->canvas_main &&
       (main->s.w > g->canvas.w || main->s.h > g->canvas.h || main->s.w < g->canvas.w / 2)) {
     world_request(g, 2); /* a nova principal nao cabe (ou sobra demais): reabre */
@@ -634,6 +677,7 @@ static void canvas_update(struct wgui* g) {
     g->req_title[n8] = 0;
     for (i2 = 0; i2 < n8; i2++)
       if (g->req_title[i2] == '&') g->req_title[i2] = ' ';
+    tray_menu_pos(g, main);
     if (world_request(g, 1) != 0) return;
     k_gui_size(&cw, &ch);
     if (cw < main->s.w) cw = main->s.w;
@@ -1756,8 +1800,185 @@ static void mouse_msg(struct wgui* g, DWORD m, int key, int cxp, int cyp) {
   q_push(g, target, m, (uintptr_t)key, ((intptr_t)(y & 0xFFFF) << 16) | (x & 0xFFFF), 0);
 }
 
+/* ---------- bandeja (Shell_NotifyIconW) ----------
+ * Com SET BANDEJA=1 o icone vai para a barra do WIN (k_tray, visual.c) e o
+ * clique volta como a mensagem que o programa pediu (uCallbackMessage). O
+ * Chrome e o Claude Desktop continuam rodando "na bandeja" depois de fechar
+ * a janela: sem o icone nao havia como chegar ao Sair deles, e o processo
+ * ficava na memoria. Sem o SET (ou em kernel sem k_tray) finge que pos,
+ * como antes. Deslocamentos no NOTIFYICONDATAW (64 e 32 bits). */
+#if UINTPTR_MAX > 0xFFFFFFFFu
+#define NI_HWND 8
+#define NI_UID 16
+#define NI_FLAGS 20
+#define NI_CBMSG 24
+#define NI_TIP 40
+#define NI_VERSION 816
+#define NI_GUID 952
+#else
+#define NI_HWND 4
+#define NI_UID 8
+#define NI_FLAGS 12
+#define NI_CBMSG 16
+#define NI_TIP 24
+#define NI_VERSION 800
+#define NI_GUID 936
+#endif
+typedef int (*tray_fn)(int op, uint32_t id, const char* nome, const char* dica, int* ev);
+static tray_fn tray_k;
+static int tray_k_tried;
+static tray_fn tray_kernel(void) {
+  if (!tray_k_tried) {
+    tray_k = (tray_fn)k_dl_sym(0, "k_tray", 0);
+    tray_k_tried = 1;
+  }
+  return tray_k;
+}
+
+static int tray_find(struct wgui* g, const uint8_t* d, DWORD cb, DWORD fl) {
+  int i, guid = cb >= NI_GUID + 16 && (fl & 0x20);
+  for (i = 0; i < 8; i++) {
+    struct wtray* t = &g->tray[i];
+    if (!t->used) continue;
+    if (guid) {
+      if (t->has_guid && !memcmp(t->guid, d + NI_GUID, 16)) return i;
+    } else if ((uintptr_t)t->w == *(const uintptr_t*)(d + NI_HWND) && t->uid == *(const uint32_t*)(d + NI_UID)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* nome do EXE em maiusculas, sem .exe: o WIN usa o icone do tema com esse nome */
+static void tray_nome(char* o, int max) {
+  struct wmod* e = wp()->exe;
+  const char* n = e ? e->name : "?";
+  int i;
+  for (i = 0; n[i] && n[i] != '.' && i < max - 1; i++) o[i] = (n[i] >= 'a' && n[i] <= 'z') ? (char)(n[i] - 32) : n[i];
+  o[i] = 0;
+}
+
+BOOL wtray_notify(DWORD msg, const void* data) {
+  const uint8_t* d = (const uint8_t*)data;
+  tray_fn k = tray_kernel();
+  struct wgui* g;
+  DWORD cb, fl;
+  int i;
+  char nome[16], dica[64];
+  if (!d) return 0;
+  if (!k || k(0, 0, 0, 0, 0) != 1) return 1; /* bandeja desligada: finge que pos */
+  g = gui_get();
+  if (!g) return 1;
+  cb = *(const DWORD*)d;
+  fl = *(const DWORD*)(d + NI_FLAGS);
+  wlock();
+  i = tray_find(g, d, cb, fl);
+  if (msg == 4) { /* NIM_SETVERSION */
+    if (i >= 0 && cb >= NI_VERSION + 4) g->tray[i].version = (int)*(const DWORD*)(d + NI_VERSION);
+    wunlock();
+    return i >= 0;
+  }
+  if (msg == 2) { /* NIM_DELETE */
+    if (i >= 0) {
+      g->tray[i].used = 0;
+      g->tray_n--;
+    }
+    wunlock();
+    if (i >= 0) k(2, (uint32_t)i + 1, 0, 0, 0);
+    return i >= 0;
+  }
+  if (msg == 3) { /* NIM_SETFOCUS */
+    wunlock();
+    return 1;
+  }
+  if (msg == 0) { /* NIM_ADD */
+    if (i >= 0) {
+      wunlock();
+      return 0;
+    }
+    for (i = 0; i < 8 && g->tray[i].used; i++) {
+    }
+    if (i == 8) {
+      wunlock();
+      return 0;
+    }
+    memset(&g->tray[i], 0, sizeof(g->tray[i]));
+    g->tray[i].used = 1;
+    g->tray[i].w = (struct wwin*)*(const uintptr_t*)(d + NI_HWND);
+    g->tray[i].uid = *(const uint32_t*)(d + NI_UID);
+    if (cb >= NI_GUID + 16 && (fl & 0x20)) {
+      g->tray[i].has_guid = 1;
+      memcpy(g->tray[i].guid, d + NI_GUID, 16);
+    }
+    g->tray_n++;
+  } else if (msg != 1 || i < 0) { /* NIM_MODIFY de icone que nao existe */
+    wunlock();
+    return 0;
+  }
+  if (fl & 1) g->tray[i].cbmsg = *(const uint32_t*)(d + NI_CBMSG);
+  wunlock();
+  tray_nome(nome, (int)sizeof(nome));
+  dica[0] = 0;
+  if (fl & 4) {
+    int n = title_850((const wchar16*)(d + NI_TIP), dica, (int)sizeof(dica) - 1);
+    dica[n] = 0;
+  }
+  if (k(1, (uint32_t)i + 1, nome, (fl & 4) ? dica : 0, 0) != 0) wlogx("bandeja: o WIN recusou o icone ", (uint64_t)i);
+  return 1;
+}
+
+static void tray_send(struct wgui* g, struct wwin* w, const struct wtray* t, DWORD m, int x, int y) {
+  if (t->version >= 4)
+    q_push(g, w, t->cbmsg, (uintptr_t)((uint32_t)(x & 0xFFFF) | ((uint32_t)(y & 0xFFFF) << 16)),
+           (intptr_t)((m & 0xFFFF) | ((t->uid & 0xFFFF) << 16)), 0);
+  else
+    q_push(g, w, t->cbmsg, (uintptr_t)t->uid, (intptr_t)m, 0);
+}
+
+/* Cliques na bandeja (a cada 30 ms, mesmo sem janela aberta): como no
+ * Windows, botao descendo e subindo; na versao 4 tambem o WM_CONTEXTMENU
+ * (direito) ou o NIN_SELECT (esquerdo). */
+static void tray_pump(struct wgui* g) {
+  tray_fn k = tray_kernel();
+  uint64_t now = wnow_ms();
+  int n, ev[3];
+  if (!k || now < g->tray_next) return;
+  g->tray_next = now + 30;
+  for (n = 0; n < 4; n++) {
+    struct wtray t;
+    struct wwin* w;
+    int id = k(4, 0, 0, 0, ev), dir;
+    if (id <= 0 || id > 8) break;
+    wlock();
+    t = g->tray[id - 1];
+    wunlock();
+    if (!t.used || !t.cbmsg) continue;
+    w = win_of((HANDLE)t.w);
+    if (!w) continue;
+    dir = ev[0] == 2;
+    {
+      /* o menu do programa abre onde o mouse clicou (tray_menu_pos); o
+       * GetCursorPos responde o clique, na tela principal que ele conhece */
+      int sw = 0, sh = 0, pw = 0, ph = 0;
+      k_win_size(&sw, &sh);
+      if (k_win_primary(&pw, &ph) != 0 || pw <= 0) pw = sw;
+      g->tray_cx = ev[1];
+      g->tray_cy = ev[2];
+      g->tray_at = wnow_ms();
+      g->scr_dx = g->scr_dy = 0;
+      mouse_sx = ev[1] >= pw ? ev[1] - pw : ev[1];
+      mouse_sy = ev[2];
+      ev[1] = mouse_sx;
+    }
+    tray_send(g, w, &t, dir ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, ev[1], ev[2]);
+    tray_send(g, w, &t, dir ? WM_RBUTTONUP : WM_LBUTTONUP, ev[1], ev[2]);
+    if (t.version >= 4) tray_send(g, w, &t, dir ? 0x007B : 0x0400, ev[1], ev[2]);
+  }
+}
+
 static void pump_events(struct wgui* g) {
   int ev[4], n;
+  if (g->tray_n) tray_pump(g);
   if (!g->canvas_open) return;
   for (n = 0; n < 32; n++) {
     int t = k_gui_event(ev, 0);
@@ -1865,6 +2086,14 @@ static void pump_events(struct wgui* g) {
         struct wwin* a = top_active(g);
         if (a && a->enabled) q_push(g, a, WM_SYSCOMMAND, 0xF060, 0, 0);
         else if (g->canvas_main) q_push(g, g->canvas_main, WM_SYSCOMMAND, 0xF060, 0, 0);
+        break;
+      }
+      case 11: { /* FORA: clique fora do painel do menu (k_gui_menu) */
+        struct wwin* c = g->capture ? g->capture : g->canvas_main;
+        g->capture = 0;
+        if (c) q_push(g, c, 0x0215, 0, 0, 0);                      /* WM_CAPTURECHANGED */
+        if (g->canvas_main) q_push(g, g->canvas_main, 0x001F, 0, 0, 0); /* WM_CANCELMODE */
+        if (g->canvas_main) q_push(g, g->canvas_main, 0x001C, 0, 0, 0); /* WM_ACTIVATEAPP, sai */
         break;
       }
       case 9: /* RESIZE */
@@ -2420,8 +2649,9 @@ static WINAPI BOOL DrawIconEx(HANDLE dc, int x, int y, HANDLE icon, int cx, int 
 static WINAPI BOOL DrawIcon(HANDLE dc, int x, int y, HANDLE icon) { return DrawIconEx(dc, x, y, icon, 0, 0, 0, 0, 3); }
 static WINAPI HANDLE SetCursor(HANDLE c) { return c; }
 static WINAPI BOOL GetCursorPos(struct point* p) {
-  p->x = mouse_sx;
-  p->y = mouse_sy;
+  struct wgui* g = (struct wgui*)wp()->user;
+  p->x = mouse_sx + (g ? g->scr_dx : 0);
+  p->y = mouse_sy + (g ? g->scr_dy : 0);
   return 1;
 }
 /* Janela mais funda no ponto (tela = canvas). O Chromium a pergunta para cada

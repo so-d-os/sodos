@@ -22,6 +22,7 @@
 #include "smp.h"
 #include "kthread.h"
 #include "linkext.h"
+#include "rec.h"
 #include "nvme.h"
 #include "reboot.h"
 #include "wine.h"
@@ -1343,6 +1344,22 @@ static int k_gui_max(int op) {
   gui_thread_leave(g);
   return r;
 }
+/* Bandeja do WIN (SET BANDEJA=1): o Shell_NotifyIconW do WINE.DLL poe o
+ * icone do programa e busca os cliques nele (op BJ_* em visual.c). */
+/* O painel do programa vira menu: clique fora manda GUI_EV_FORA (11). */
+static int k_gui_menu(int on) { return kt_in_thread() ? -1 : gui_menu_set(on); }
+/* Gravacao de tela (kernel/rec.h): so do mundo, como o resto do WIN. */
+/* Numa thread so o que le (TEXTO, TELAS, VIVO, ESTADO; com o BKL do thunk):
+ * o RECVID grava uma tela de texto numa thread, que segue com o WIN fora da
+ * tela (as tarefas do WIN param). LIGA e DESLIGA carregam e soltam o DLL: so
+ * no mundo. */
+static int k_rec(int op, int a, void* buf, int max) {
+  if (kt_in_thread() && op != 5 && op != 4 && op != 3 && op != 6) return -1;   /* REC_TEXTO, TELAS, VIVO, ESTADO */
+  return rec_api(op, a, buf, max);
+}
+static int k_tray(int op, uint32_t id, const char* nome, const char* dica, int* ev) {
+  return bandeja_api(kt_in_thread() ? kt_cur_pid() : mod_current_pid(), op, id, nome, dica, ev);
+}
 static int k_win_size(int* w, int* h) { return win_screen_size(w, h) ? 0 : -1; }
 static int k_win_primary(int* w, int* h) { return win_primary_size(w, h) ? 0 : -1; }
 static int k_gui_panel(const char* title, int x, int y, int w, int h) {
@@ -1708,6 +1725,13 @@ static int k_thread_tls(unsigned long long fs) { return kt_thread_tls(fs); }
 static int k_sched_ctl(int op, unsigned a, unsigned b, void* out, int max) {
   return kt_sched_ctl(op, a, b, out, max);
 }
+/* GUARDIAN: o mesmo texto de threads/BKL/mundo do HANG.LOG, na hora em que
+ * ele ve "WIN PARADO" (sem BKL: o mundo parado pode estar com ele). */
+int kt_hang_text(char* out, int max);
+static int k_hang_text(char* out, int max) {
+  if (!out || max <= 0) return -1;
+  return kt_hang_text(out, max);
+}
 void kt_if_check(const char* onde, uint64_t marca);
 static int k_futex_wait(volatile int* addr, int val, int timeout_ms) {
   int r;
@@ -1960,6 +1984,7 @@ static const struct kexp table[] = {
   EXP_NOLOCK(k_thread_yield),
   EXP_NOLOCK(k_thread_tls),
   EXP_NOLOCK(k_futex_wait),
+  EXP_NOLOCK(k_hang_text),
   EXP_NOLOCK(k_futex_wake),
   EXP(k_open_file),
   EXP(k_pendrive),
@@ -2003,6 +2028,10 @@ static const struct kexp table[] = {
   EXP(k_gui_transp),
   /* ampliar/restaurar a janela do programa (build 76) */
   EXP(k_gui_max),
+  EXP(k_tray),
+  EXP(k_gui_menu),
+  /* gravacao de tela: indicador REC e capturas do REC.DLL (kernel/rec.h) */
+  EXP(k_rec),
   /* webcam USB (build 79) */
   EXP(k_cam_modes),
   EXP(k_cam_open),

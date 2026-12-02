@@ -53,6 +53,7 @@ uint64_t kt_ms_robust(void);
 void kt_bkl_steal(void);
 uint32_t kt_online_mask(void);
 int kt_hang_text(char* out, int max);
+uint64_t kt_world_saved_rsp(void);
 uint32_t ps2in_world_idle_ms(void);
 int vt_fg_index(void);
 int vt_cur_index(void);
@@ -391,6 +392,37 @@ static void t_cpu(int i) {
   }
 }
 
+/* Pilha salva do mundo (ele fora da CPU): so as palavras que apontam para
+ * codigo, de baixo para cima - mostra em que k_* / funcao ele dorme. */
+static void t_world_stack(void) {
+  uint64_t rsp = kt_world_saved_rsp(), a;
+  int k, n = 0;
+  if (!rsp) return;
+  ts("pilha salva do mundo (RSP ");
+  tx(rsp, 16);
+  ts("), so os enderecos de codigo:\r\n");
+  for (k = 0; k < 512 && n < 40; k++) {
+    uint64_t v;
+    int mark;
+    a = rsp + (uint64_t)k * 8u;
+    if ((k == 0 || (a & 0xFFFu) == 0) && !isr_va_mapped(a)) break;
+    v = *(volatile uint64_t*)(uintptr_t)a;
+    mark = hn;
+    ts("    +");
+    tx((uint64_t)k * 8u, 3);
+    tc(' ');
+    tx(v, 16);
+    ts("  ");
+    if (!twhere(v)) {
+      hn = mark;
+      continue;
+    }
+    n++;
+    tnl();
+  }
+  tnl();
+}
+
 static void build_text(const char* why, int shots_ok) {
   struct mod_info m;
   uint32_t mask = kt_online_mask(), idle = ps2in_world_idle_ms();
@@ -466,6 +498,7 @@ static void build_text(const char* why, int shots_ok) {
   ts("\r\n\r\n");
   hn += kt_hang_text(ht + hn, (int)HT_MAX - hn - 1);
   tnl();
+  t_world_stack();
   if (shots_ok) {
     ts("CPUs (NMI, fotos com ~20 ms entre elas):\r\n");
     for (i = 0; i < KT_CPU_MAX; i++) {

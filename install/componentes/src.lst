@@ -30,7 +30,7 @@ copia  src13/cmd/xcopy/BUILD.BAT  D:\SRC\CMD\XCOPY\
 copia  src13/cmd/xcopy/MAKEFILE   D:\SRC\CMD\XCOPY\
 
 # Ferramentas de develop/ (fora do src13): D:\DEVELOP\<FERRAMENTA>. O MAKE.EXE
-# o CURL.EXE, o PCILS.EXE, o GPTLS.EXE, o SPART.EXE e o GUARDIAN.EXE vao para a raiz do D: com os outros .EXE.
+# o CURL.EXE, o PCILS.EXE, o GPTLS.EXE, o SPART.EXE, o GUARDIAN.EXE e o RECVID.EXE vao para a raiz do D: com os outros .EXE.
 copia  develop/make/*.c        D:\DEVELOP\MAKE\
 copia  develop/make/*.h        D:\DEVELOP\MAKE\
 copia  develop/make/BUILD.BAT  D:\DEVELOP\MAKE\
@@ -60,3 +60,10 @@ copia  develop/SPART/SPART.H   D:\DEVELOP\SPART\
 copia  develop/SPART/BUILD.BAT D:\DEVELOP\SPART\
 copia  develop/SPART/MAKEFILE  D:\DEVELOP\SPART\
 copia  develop/SPART/LEIA.TXT  D:\DEVELOP\SPART\
+copia  develop/RECVID/*.C       D:\DEVELOP\RECVID\
+copia  develop/RECVID/RECVID.H  D:\DEVELOP\RECVID\
+copia  develop/RECVID/BUILD.BAT D:\DEVELOP\RECVID\
+copia  develop/RECVID/MAKEFILE  D:\DEVELOP\RECVID\
+copia  develop/RECVID/LEIA.TXT  D:\DEVELOP\RECVID\
+copia  develop/FFMPEG/LEIA.TXT    D:\DEVELOP\FFMPEG\
+copia  develop/FFMPEG/LINUX/*.SH  D:\DEVELOP\FFMPEG\LINUX\

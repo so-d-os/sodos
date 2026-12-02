@@ -1,0 +1,53 @@
+FFMPEG - o ffmpeg dos programas do SODOS
+
+Uma pasta so para o FFmpeg (ffmpeg.org, LGPL; GPL com o x264), para servir a
+varios projetos: o RECVID (gravar e converter video), o PLAY (YouTube) e os
+proximos. O que cada projeto precisa do ffmpeg entra aqui, nao na pasta dele.
+
+Hoje o SODOS usa o FFmpeg de tres jeitos:
+
+  1. No Linux do WSL (esta pasta, LINUX\)
+     ffmpeg e ffprobe estaticos para x86_64, com x264 (H.264) e AAC. Os
+     programas do SODOS chamam pela VM do WSL. E o caminho mais simples:
+     nada precisa ser portado.
+       LINUX\BUILD.SH    compila (x264 + ffmpeg 9.1) e poe em LINUX\BIN\
+       LINUX\AVI2MP4.SH  AVI do RECVID -> MP4 H.264 + AAC
+     Uso, no Linux do WSL:
+       sh /d/develop/ffmpeg/linux/BUILD.SH          (uma vez, ~15 min)
+       sh /d/develop/ffmpeg/linux/AVI2MP4.SH /d/TEMP/RC123456.AVI
+     O conjunto de formatos esta em BUILD.SH (SEL=...): AVI/MOV/MP4/MKV,
+     MJPEG/H.264/VP9/AAC/MP3/PCM, escala e corte. FF_COMPLETO=1 compila
+     tudo (mais de uma hora numa CPU).
+     O BIN\ fica no D: (FAT, sem bit de execucao): os scripts copiam o
+     binario para /tmp antes de rodar.
+     Cuidado ao gravar no D: direto da VM: o ffmpeg que reescreve a saida
+     no lugar (MP4 com +faststart) gerou arquivos corrompidos ("Invalid NAL
+     unit size"). Gere em /tmp e copie, como o AVI2MP4.SH faz.
+     Conferido (02/12/26): os AVI do RECVID (tela, janela e webcam, com e
+     sem som) passam no ffprobe e viram MP4 que decodifica inteiro; 6 s de
+     tela 960x540 com som: AVI 4,3 MB -> MP4 160 KB; 6 s de webcam 1280x720:
+     8 MB -> 1,7 MB.
+     O BUILD.SH baixa os fontes (ffmpeg.org e code.videolan.org) e compila
+     em /root/ffbuild, fora do D:. Precisa de gcc, make, nasm, curl,
+     pkg-config, bzip2 e xz na VM:
+       apt-get install -y --no-install-recommends gcc make nasm curl \
+         pkg-config bzip2 xz-utils libc6-dev
+
+  2. Dentro do FIREFOX.EXE (src13\firefox\sodos\scripts\build-ffmpeg.sh)
+     libavcodec e libavutil estaticas para o SODOS 64 bits, so com
+     decodificadores (H.264, HEVC, AAC, VP9...), compiladas com o
+     x86_64-sodos-gcc64 do port do Firefox. Ficam la porque precisam ser da
+     mesma revisao que o Gecko espera.
+
+  3. O ffmpeg minimo do PLAY (develop\PLAY\linux\)
+     Decodifica o video do YouTube para MJPEG. Pode passar a usar o do
+     item 1 (tem tudo o que ele usa).
+
+Proximo passo: o FFmpeg nativo do SODOS
+  Para um programa do SODOS gravar MP4/H.264 sem a VM (o RECVID direto em
+  MP4, ou um gravador estilo OBS), as bibliotecas precisam rodar no proprio
+  SODOS. O caminho e o do item 2: o mesmo toolchain do Firefox
+  (x86_64-sodos-gcc64, a camada POSIX de src13\firefox\sodos\port), agora
+  com x264, libavformat, libswscale e libswresample. Isso vai para
+  develop\FFMPEG\SODOS64\ quando for feito, e cada programa liga as .a
+  estaticas. O cc do SODOS (32 bits, C simples) nao compila o FFmpeg.

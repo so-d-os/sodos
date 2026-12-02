@@ -560,6 +560,27 @@ int k_mic_state(void);
  *   Devolve os bytes, 0 se nao chegou, -1 se a webcam esta desligada. Comece
  *   com *seq = 0. Sem ninguem chamando por 5 s, o kernel desliga a webcam.
  * k_cam_close: desliga (0); -2 se quem ligou foi outro programa. */
+/* Gravacao de tela (kernel/rec.h, REC.DLL). Desligada nao pesa nada: o DLL
+ * so entra na memoria com K_REC_LIGA e sai com K_REC_DESLIGA.
+ * K_REC_LIGA: carrega o REC.DLL e acende o ponto vermelho piscando no
+ *   "mostrar desktop" da barra. 0 ok, -1 sem REC.DLL. Enquanto grava, chame
+ *   k_rec ao menos a cada 3 s (K_REC_VIVO): se o programa sumir, o ponto apaga.
+ * K_REC_TELAS: buf = int[4 * n] com x, y, largura, altura de cada tela do
+ *   monitor (1 = principal); devolve n.
+ * K_REC_TEXTO: a = 1..6 (Ctrl+F1..F6); buf recebe a tela de texto em RGBA
+ *   640x400 (max >= K_REC_TEXTO_BYTES). 0 ok, -1 tela sem uso.
+ * K_REC_ESTADO: 1 ligado, 0 desligado. Kernels antes do build 315 nao tem:
+ *   procure com k_dl_sym(0, "k_rec", 0). */
+#define K_REC_LIGA     1
+#define K_REC_DESLIGA  2
+#define K_REC_VIVO     3
+#define K_REC_TELAS    4
+#define K_REC_TEXTO    5
+#define K_REC_ESTADO   6
+#define K_REC_TEXTO_W  640
+#define K_REC_TEXTO_H  400
+#define K_REC_TEXTO_BYTES (640 * 400 * 4)
+int k_rec(int op, int a, void* buf, int max);
 int k_cam_modes(unsigned int* out, int max);
 int k_cam_open(int kind, int w, int h, int* maxlen);
 int k_cam_frame(void* buf, int max, int* seq, int timeout_ms);

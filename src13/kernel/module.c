@@ -17,6 +17,7 @@
 #include "wine.h"
 #include "audio.h"
 #include "mic.h"
+#include "visual.h"
 
 void* kexport_find(const char* name);
 int mod_call_entry(void* fn, int argc, char** argv, void* stack_top);
@@ -776,6 +777,7 @@ static void exec_release(uint32_t pid, int id) {
   wine_pid_gone(pid);    /* registro de esperas do WINE.DLL (antes do ufree_owner) */
   audio_pid_gone(pid);   /* som aberto pelo programa: para */
   mic_pid_gone(pid);     /* microfone aberto pelo programa: solta */
+  bandeja_pid_gone(pid); /* icones da bandeja do WIN (WINE.DLL) */
   dyn_release_pid(pid);
   kexp_release_pid(pid);
   unload(id);

@@ -89,15 +89,17 @@ void limpa_env_snapshot(void) {
 }
 
 static void env_restore(void) {
-  char names[SNAP_N][ENV_NAME_MAX];
   const char* n;
   const char* v;
-  int i, k, m = 0;
+  int i = 0, k;
   if (L.snap_n < 0) return;
-  for (i = 0; m < SNAP_N && env_at(i, &n, &v); i++) cp(names[m++], n, ENV_NAME_MAX);
-  for (i = 0; i < m; i++) {
-    for (k = 0; k < L.snap_n && !ieq(names[i], L.snap_name[k]); k++) { }
-    if (k == L.snap_n) env_set(names[i], "");   /* veio depois do boot */
+  /* a tabela nao tem limite de entradas (env.c): apaga uma a uma, sem lista */
+  while (env_at(i, &n, &v)) {
+    char name[ENV_NAME_MAX];
+    cp(name, n, ENV_NAME_MAX);
+    for (k = 0; k < L.snap_n && !ieq(name, L.snap_name[k]); k++) { }
+    if (k == L.snap_n) env_set(name, "");   /* veio depois do boot: a i-esima passa a ser a seguinte */
+    else i++;
   }
   for (k = 0; k < L.snap_n; k++) {
     const char* now = env_get(L.snap_name[k]);

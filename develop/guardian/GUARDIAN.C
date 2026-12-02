@@ -132,6 +132,12 @@ static int eh_guardian(const char* nome) {
 
 static int (*k_fwat)(const char*, unsigned, const char*, int, unsigned);
 static void (*k_hmi)(unsigned*, unsigned*, unsigned*);
+/* k_hang_text (kernel build 318+): o estado do mundo, do BKL e das threads,
+ * o mesmo do HANG.LOG. Gravado quando o WIN para (e de novo com 60 s), para
+ * saber em que o mundo esperava mesmo sem Ctrl+Alt+Del. */
+static int (*k_ht)(char*, int);
+static char htxt[32768];
+static int parado_fotos;   /* fotos neste "WIN PARADO" (0 com o WIN vivo) */
 static char arq[96];          /* D:\LOG\GUARDIAN\AAAAMMDD-HHMMSS.LOG */
 static unsigned arq_tam;      /* bytes ja gravados */
 static char* copia;           /* sem k_fwrite_at: o arquivo inteiro */
@@ -416,6 +422,20 @@ static int vigia(void* arg) {
       l_s(" s");
     }
     grava_linha();
+    if (agora - bat_t <= 3000) {
+      parado_fotos = 0;
+    } else if (k_ht && (parado_fotos == 0 || (parado_fotos == 1 && agora - bat_t >= 60000))) {
+      int n = k_ht(htxt, (int)sizeof(htxt));
+      parado_fotos++;
+      if (n > 0) {
+        l_ini();
+        l_hora(hora);
+        l_s(" estado do mundo (WIN PARADO):\r\n");
+        grava(linha, ln);
+        grava(htxt, n);
+        grava("\r\n", 2);
+      }
+    }
 
     if (!ultima_lista || agora - ultima_lista >= 60000) {
       ultima_lista = agora;
@@ -462,8 +482,8 @@ static char tbuf[65536];
 
 /* Como terminou a execucao anterior (a de nome maior antes desta). */
 static void anterior(const char* atual) {
-  char ant[32], path[96], ultimo[16], quando[24], fim_boot[160];
-  char* res = 0;
+  char ant[32], path[96], ultimo[16], quando[24], fim_boot[160], res[256];
+  char* rp = 0;
   int i, n = k_dir_long(DIR_LOG, dl, 256), r;
   char* p;
   ant[0] = 0;
@@ -488,14 +508,20 @@ static void anterior(const char* atual) {
     if (e - p >= 8 && eh_dig(p[0]) && eh_dig(p[1]) && p[2] == ':' && eh_dig(p[3]) && p[5] == ':') {
       memcpy(ultimo, p, 8);
       ultimo[8] = 0;
-      if (e - p > 18 && !strncmp(p + 8, " resumo:", 8)) res = p + 9;
+      if (e - p > 18 && !strncmp(p + 8, " resumo:", 8)) rp = p + 9;
     }
     p = e + 1;
   }
-  if (res) {
-    char* e = res;
-    while (*e && *e != '\r' && *e != '\n') e++;
-    *e = 0;
+  /* copia: o tbuf vai receber o BOOT.LOG logo abaixo (02/12/26: o resumo
+   * apontava para dentro dele e o indice ganhou 8 KB do BOOT.LOG) */
+  res[0] = 0;
+  if (rp) {
+    int k = 0;
+    while (rp + k < tbuf + r && rp[k] && rp[k] != '\r' && rp[k] != '\n' && k < (int)sizeof(res) - 1) {
+      res[k] = rp[k];
+      k++;
+    }
+    res[k] = 0;
   }
   /* BOOT.LOG: REBOOT ou DESLIGA depois do inicio da anterior? */
   quando[0] = 0;
@@ -544,7 +570,7 @@ static void anterior(const char* atual) {
     l_s("; SEM REBOOT/DESLIGA no BOOT.LOG depois dela: TRAVOU ou foi desligada no botao");
   }
   l_s("\r\n");
-  if (res) {
+  if (res[0]) {
     l_s("    ");
     l_s(res);
     l_s("\r\n");
@@ -571,9 +597,11 @@ static void boot_atual(char* out, int max) {
 /* pid do GUARDIAN que ja roda (0 = nenhum) */
 static unsigned outro(void) {
   int i;
+  unsigned eu = (unsigned)k_getpid();   /* aberto por um Command, o estado nao e 'R' */
   nps = k_ps(ps, MAXP);
   for (i = 0; i < nps; i++)
-    if (ps[i].kind == KP_EXE && ps[i].state != 'R' && eh_guardian(ps[i].name)) return ps[i].pid;
+    if (ps[i].kind == KP_EXE && ps[i].state != 'R' && ps[i].pid != eu && eh_guardian(ps[i].name))
+      return ps[i].pid;
   return 0;
 }
 
@@ -650,6 +678,7 @@ int main(int argc, char** argv) {
 
   k_fwat = (int (*)(const char*, unsigned, const char*, int, unsigned))k_dl_sym(0, "k_fwrite_at", 0);
   k_hmi = (void (*)(unsigned*, unsigned*, unsigned*))k_dl_sym(0, "k_hminfo", 0);
+  k_ht = (int (*)(char*, int))k_dl_sym(0, "k_hang_text", 0);
 
   d = k_date();
   h = k_time();

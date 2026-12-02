@@ -37,6 +37,7 @@ void vga_force_text_mode(void);
  * (ou do desktop) aqui. ev[1]=x ev[2]=y ev[3]=1 pasta; o caminho vem do
  * k_gui_dnd(3, buf, max). */
 #define GUI_EV_DROP  10
+#define GUI_EV_FORA  11 /* k_gui_menu: clique fora do painel (o menu fecha) */
 #define GUI_KEY_UP    0x101
 #define GUI_KEY_DOWN  0x102
 #define GUI_KEY_LEFT  0x103
@@ -82,6 +83,11 @@ void gui_pixels(int x, int y, int w, int h, const void* rgba, int stride);
 /* Thread de programa (outra CPU) em volta de um gui_*: a janela corrente
  * passa a ser a do programa dela. enter devolve o que leave repoe (-1: nada
  * a repor). Fora de uma thread os dois nao fazem nada. */
+/* Bandeja do WIN (SET BANDEJA=1): icones do Shell_NotifyIconW do WINE.DLL */
+int bandeja_api(uint32_t pid, int op, uint32_t id, const char* nome, const char* dica, int* ev);
+void bandeja_pid_gone(uint32_t pid);
+/* Painel de menu (k_gui_menu): clique fora dele manda GUI_EV_FORA */
+int gui_menu_set(int on);
 int gui_thread_enter(void);
 void gui_thread_leave(int save);
 /* chamado pelo WIN em volta de mod_exec: so ai a janela pode abrir */

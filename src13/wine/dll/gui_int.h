@@ -275,12 +275,28 @@ struct wgui {
   int mouse_down;
   struct wgdi stock[20];
   struct wgdi sysbrush[31];
+  /* bandeja (Shell_NotifyIconW, so com SET BANDEJA=1): id no kernel = indice + 1 */
+  struct wtray {
+    int used, version, has_guid;
+    struct wwin* w;
+    uint32_t uid, cbmsg;
+    uint8_t guid[16];
+  } tray[8];
+  int tray_n;
+  uint64_t tray_next;   /* proxima busca de cliques (k_tray BJ_EVENTO) */
+  uint64_t tray_at;     /* hora do ultimo clique na bandeja */
+  int tray_cx, tray_cy; /* onde foi (tela do WIN) */
+  /* menu da bandeja: painel sem moldura do WIN no ponto do clique */
+  int canvas_panel;
+  int scr_dx, scr_dy;   /* canvas (0,0) em coordenadas de tela do programa */
+  int req_panel, req_x, req_y;
 };
 
 struct wgui* gui_get(void);
 struct wwin* win_of(HANDLE h);
 struct wwin* win_any(HANDLE h, struct wgui** gp); /* HWND de qualquer processo */
 void wgui_proc_exit(void);
+BOOL wtray_notify(DWORD msg, const void* data); /* Shell_NotifyIconW */
 struct wwin* win_top(struct wwin* w);
 intptr_t wsend(struct wwin* w, DWORD m, uintptr_t wp, intptr_t lp);
 void win_invalidate(struct wwin* w);

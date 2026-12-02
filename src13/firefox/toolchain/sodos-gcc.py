@@ -29,7 +29,11 @@ GCC_INCLUDE = subprocess.check_output(["gcc", "-print-file-name=include"], text=
 CRT = os.path.join(C, "build", "x_crt0.o")
 CRT64 = os.path.join(C, "build", "x_crt0_64.o")
 LIBCX = os.path.join(C, "out", "LIBCX.DLL")
-KERNEL = os.path.join(C, "out", "KERNEL.IMP")
+# SODOS_KERNEL_IMP: outra lista de exports. Um programa 64 bits ganha um stub
+# para CADA export da lista, e o loader recusa o .EXE se o kernel rodando nao
+# tiver algum ("falta k_..."): com um kernel mais velho que o KERNEL.IMP do
+# c_compiler, aponte para a lista do kernel que vai rodar o programa.
+KERNEL = os.environ.get("SODOS_KERNEL_IMP") or os.path.join(C, "out", "KERNEL.IMP")
 POSIXX = os.path.join(C, "out", "POSIXX.DLL")
 SODOS = os.path.join(ROOT, "build", "out", "SODOS.DLL")
 LIBCXX = os.path.join(ROOT, "build", "libcxx", "LIBCXX.LIB")
