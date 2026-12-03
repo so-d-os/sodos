@@ -25,6 +25,9 @@ void k_free_shared(void* p);
 /* Registro de nomes do kernel: o servico publica, o cliente acha. */
 int k_svc_set(const char* name, void* p);
 void* k_svc_get(const char* name);
+/* len bytes em off no lugar; o tamanho fica nsize (~0u = cresce se preciso).
+ * 0 ok; -9 a unidade nao sabe (use k_fsave); -2 disco cheio. */
+int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize);
 /* 1 se este programa esta numa tela de texto ao fundo. */
 int k_vt_bg(void);
 

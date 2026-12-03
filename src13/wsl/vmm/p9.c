@@ -5,7 +5,10 @@
  * como no WSL. Cada fid guarda o caminho do SODOS ("D:\WINE\USERS"); tudo
  * passa pela API de arquivos do kernel (k_fread, k_fsave, k_dir_long...).
  *
- * Escrita: o k_fsave grava o arquivo inteiro, entao o arquivo aberto para
+ * Escrita: na unidade que grava no lugar (k_fwrite_at, o FAT32.DLL), as
+ * escritas em sequencia juntam num buffer de ate P9_WBUF e vao ao disco aos
+ * pedacos, entao o tamanho do arquivo nao depende da memoria. Na unidade sem
+ * k_fwrite_at (-9) o k_fsave grava o arquivo inteiro: o arquivo aberto para
  * escrita fica em RAM (carregado na primeira escrita) e vai ao disco no
  * clunk/fsync. Datas: as do FAT (nao muda mtime: a API nao tem). Donos: root.
  * Roda na thread da CPU da VM (a fila do virtio), como o disco. */
@@ -18,6 +21,9 @@
 #define P9_MSIZE (256u * 1024u)
 #define P9_FIDS 1024
 #define P9_PATH 300
+/* Buffer de escrita do modo direto. Cada k_fwrite_at anda a cadeia de
+ * clusters desde o comeco: pedacos grandes deixam isso raro. */
+#define P9_WBUF (8u << 20)
 
 enum {
   E_PERM = 1, E_NOENT = 2, E_IO = 5, E_BADF = 9, E_NOMEM = 12, E_EXIST = 17, E_NOTDIR = 20,
@@ -33,6 +39,11 @@ struct p9fid {
   uint8_t* data;
   uint32_t size, cap;
   int loaded, dirty;
+  /* escrita direta: 1 = k_fwrite_at; -1 = a unidade nao sabe (RAM); 0 = nao testado */
+  int direct;
+  uint32_t dsize;     /* tamanho no disco */
+  uint8_t* wb;        /* escritas em sequencia ainda nao gravadas (P9_WBUF) */
+  uint32_t woff, wlen;
   /* readdir: retrato da pasta */
   struct k_direntl* ents;
   int nents;
@@ -215,8 +226,86 @@ static struct p9fid* fid_get(uint32_t f) {
   return &fids[f];
 }
 
+static int werr(int r) { return r == -2 ? -E_NOSPC : -E_IO; }
+
+/* Modo direto: o buffer vai ao disco. Uma escrita depois do fim primeiro
+ * estende o arquivo com zeros (o write_at pede off <= tamanho). */
+static int fid_wflush(struct p9fid* f) {
+  int r;
+  uint32_t n = f->wlen;
+  if (!n) return 0;
+  f->wlen = 0;
+  dc_drop();
+  if (f->woff > f->dsize) {
+    if ((r = k_fwrite_at(f->path, f->dsize, "", 0, f->woff)) != 0) return werr(r);
+    f->dsize = f->woff;
+  }
+  if ((r = k_fwrite_at(f->path, f->woff, (const char*)f->wb, (int)n, ~0u)) != 0) return werr(r);
+  if (f->woff + n > f->dsize) f->dsize = f->woff + n;
+  return 0;
+}
+
+/* 1 se o fid grava direto no disco. Testa a unidade uma vez (um write_at
+ * vazio no fim do arquivo); o arquivo ja carregado na RAM fica na RAM. */
+static int fid_direct(struct p9fid* f) {
+  int n;
+  if (f->direct) return f->direct > 0;
+  if (f->loaded) {
+    f->direct = -1;
+    return 0;
+  }
+  n = k_fsize(f->path);
+  if (n < 0) n = 0;
+  if (k_fwrite_at(f->path, (uint32_t)n, "", 0, ~0u) != 0) {
+    f->direct = -1;
+    return 0;
+  }
+  f->direct = 1;
+  f->dsize = (uint32_t)n;
+  return 1;
+}
+
+/* Modo direto: cnt bytes em off. Em sequencia junta no buffer; senao o
+ * buffer vai ao disco e comeca outro. Sem memoria, grava na hora. */
+static int fid_dwrite(struct p9fid* f, uint64_t off, const uint8_t* p, uint32_t cnt) {
+  int e;
+  if (f->wlen && off == (uint64_t)f->woff + f->wlen && f->wlen + cnt <= P9_WBUF) {
+    memcpy(f->wb + f->wlen, p, cnt);
+    f->wlen += cnt;
+    return 0;
+  }
+  if ((e = fid_wflush(f))) return e;
+  if (!f->wb) f->wb = (uint8_t*)malloc(P9_WBUF);
+  if (!f->wb || cnt > P9_WBUF) {
+    int r;
+    if (off > f->dsize) {
+      if ((r = k_fwrite_at(f->path, f->dsize, "", 0, (uint32_t)off)) != 0) return werr(r);
+      f->dsize = (uint32_t)off;
+    }
+    dc_drop();
+    if ((r = k_fwrite_at(f->path, (uint32_t)off, (const char*)p, (int)cnt, ~0u)) != 0) return werr(r);
+    if (off + cnt > f->dsize) f->dsize = (uint32_t)(off + cnt);
+    return 0;
+  }
+  memcpy(f->wb, p, cnt);
+  f->woff = (uint32_t)off;
+  f->wlen = cnt;
+  return 0;
+}
+
+/* Modo direto: o tamanho fica sz (cresce com zeros ou encolhe). */
+static int fid_dtrunc(struct p9fid* f, uint32_t sz) {
+  int e, r;
+  if ((e = fid_wflush(f))) return e;
+  dc_drop();
+  if ((r = k_fwrite_at(f->path, 0, "", 0, sz)) != 0) return werr(r);
+  f->dsize = sz;
+  return 0;
+}
+
 static int fid_flush(struct p9fid* f) {
   int rc = 0;
+  if (f->direct > 0) return fid_wflush(f);
   if (f->dirty) {
     if (k_fsave(f->path, (const char*)(f->data ? f->data : (uint8_t*)""), (int)f->size) < 0) rc = -E_IO;
     f->dirty = 0;
@@ -228,6 +317,7 @@ static int fid_flush(struct p9fid* f) {
 static void fid_free(struct p9fid* f) {
   fid_flush(f);
   free(f->data);
+  free(f->wb);
   free(f->ents);
   memset(f, 0, sizeof *f);
 }
@@ -396,6 +486,10 @@ static uint32_t handle(uint32_t len) {
     e = pstat(f->path, &st);
     if (e) return rerr(tag, -e);
     if (f->loaded && !st.dir) st.size = f->size;
+    if (f->direct > 0 && !st.dir) {
+      st.size = f->dsize;
+      if (f->wlen && f->woff + f->wlen > st.size) st.size = f->woff + f->wlen;
+    }
     o = attr(o, f->path, &st);
     return rhdr(25, tag, o);
   }
@@ -407,6 +501,10 @@ static uint32_t handle(uint32_t len) {
       uint64_t sz = g64(a + 20);
       int e;
       if (sz > 0x7FFFFFF0ull) return rerr(tag, E_INVAL);
+      if (fid_direct(f)) {
+        if ((e = fid_dtrunc(f, (uint32_t)sz))) return rerr(tag, -e);
+        return rhdr(27, tag, o);
+      }
       if ((e = fid_load(f)) || (e = fid_resize(f, (uint32_t)sz))) return rerr(tag, -e);
       if (!f->open && (e = fid_flush(f))) return rerr(tag, -e);
     }
@@ -421,7 +519,10 @@ static uint32_t handle(uint32_t len) {
     e = pstat(f->path, &st);
     if (e) return rerr(tag, -e);
     f->open = 1;
-    if (!st.dir && (fl & 01000)) { /* O_TRUNC */
+    if (!st.dir && (fl & 01000) && fid_direct(f)) { /* O_TRUNC no lugar */
+      f->wlen = 0;
+      if ((e = fid_dtrunc(f, 0))) return rerr(tag, -e);
+    } else if (!st.dir && (fl & 01000)) { /* O_TRUNC na RAM */
       free(f->data);
       f->data = 0;
       f->size = f->cap = 0;
@@ -445,8 +546,7 @@ static uint32_t handle(uint32_t len) {
     free(f->ents);
     memset(f, 0, sizeof *f);
     f->used = 1;
-    f->open = 1;
-    f->loaded = 1;
+    f->open = 1; /* vazio no disco: a primeira escrita escolhe direto ou RAM */
     strcpy(f->path, np);
     o = pqid(o, 0, np);
     p32(o, 0);
@@ -458,6 +558,10 @@ static uint32_t handle(uint32_t len) {
     uint32_t cnt = g32(a + 12), n = 0;
     if (!f) return rerr(tag, E_BADF);
     if (cnt > msize - 11) cnt = msize - 11;
+    if (f->direct > 0 && f->wlen) {
+      int e = fid_wflush(f);
+      if (e) return rerr(tag, -e);
+    }
     if (f->loaded) {
       if (off < f->size) {
         n = f->size - (uint32_t)off;
@@ -483,6 +587,11 @@ static uint32_t handle(uint32_t len) {
     int e;
     if (!f) return rerr(tag, E_BADF);
     if (a + 16 + cnt > end || off + cnt > 0x7FFFFFF0ull) return rerr(tag, E_INVAL);
+    if (fid_direct(f)) {
+      if ((e = fid_dwrite(f, off, a + 16, cnt))) return rerr(tag, -e);
+      p32(o, cnt);
+      return rhdr(119, tag, o + 4);
+    }
     if ((e = fid_load(f))) return rerr(tag, -e);
     if (off + cnt > f->size && (e = fid_resize(f, (uint32_t)(off + cnt)))) return rerr(tag, -e);
     memcpy(f->data + off, a + 16, cnt);
@@ -618,6 +727,7 @@ static uint32_t handle(uint32_t len) {
     if (!f) return rerr(tag, E_BADF);
     r = pstat(f->path, &st) ? -1 : st.dir ? k_rmdir(f->path) : k_fdelete(f->path);
     f->dirty = 0;
+    f->wlen = 0;
     fid_free(f);
     dc_drop();
     if (r < 0) return rerr(tag, E_NOENT);
