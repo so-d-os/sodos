@@ -546,7 +546,7 @@ static void tls_setup(struct wmod* m) {
   const uint8_t* td = tls_dir(m);
   struct wproc* p = wp();
   if (!td) return;
-  if (p->tls_next >= TLS_SLOTS) {
+  if (p->tls_next >= TLS_MODS) {
     wsay(m->name, ": TLS demais");
     return;
   }
@@ -763,6 +763,19 @@ struct wmod* pe_load(const char* name, int is_exe) {
         return 0;
       }
       fixed = 1;
+    } else if (!rrva || !rsz || (pi.chars & 1)) {
+      /* x64 sem relocacoes, base acima de 4 GB (o padrao do link x64 e
+       * 0x140000000, ex.: instaladores NSIS): bloco do hm exatamente ali. O
+       * kernel deixa 0x140000000..0x150000000 livre para isso (mm.c). */
+      void* (*hm_at)(uint64_t, uint64_t) = (void* (*)(uint64_t, uint64_t))k_dl_sym(0, "k_hmalloc_at", 0);
+      base = hm_at && (pi.image_base & 0xFFFFull) == 0 ? (uint8_t*)hm_at(pi.image_base, pi.size_image) : 0;
+      if (!base) {
+        wsay(path, hm_at ? ": base fixa e o endereco nao esta livre no SODOS (outro EXE de base fixa rodando, ou sem RAM ali)"
+                         : ": sem relocacoes (base fixa acima de 4 GB); o kernel precisa do k_hmalloc_at");
+        if (!cached) img_file_free(file, fsz);
+        return 0;
+      }
+      high = 1;
     } else {
       /* acima de 4 GB quando der (codigo x64 com relocacoes roda em qualquer
        * endereco): a arena baixa e pouca para 4 processos do Chromium com
