@@ -752,6 +752,10 @@ static const struct env_fix env_fixed[] = {
     {"NUMBER_OF_PROCESSORS", "1", 0},
     {"PATHEXT", ".COM;.EXE;.BAT;.CMD", 0},
     {"PATH", "SYSTEM32", 1},
+    /* GetACP e 65001, mas o GLib (gnulib localcharset) traduz isso como
+     * "CP65001" e o libiconv dele nao converte: o Inkscape morria com
+     * Glib::ConvertError. O GLib le CHARSET antes de tudo. */
+    {"CHARSET", "UTF-8", 0},
     {0, 0, 0}};
 
 /* ---- ambiente do processo ----
