@@ -974,36 +974,471 @@ static WINAPI char* CharLowerBuffA_(char* p, DWORD n) {
   for (i = 0; p && i < n; i++) p[i] = (char)wlow((uint8_t)p[i]);
   return p;
 }
-/* wsprintfA/W: reticencias (cdecl) */
-static WCDECL int wsprintfA(char* buf, const char* fmt, ...) {
-  typedef int(WCDECL * fn)(char*, size_t, const char*, __builtin_va_list);
+/* wsprintfA/W e wvsprintfA/W: no maximo 1024 caracteres, como no Windows.
+ * O va_list e o da ABI do Windows (no x64, char* de 8 em 8 bytes). */
+static WINAPI int wvsprintfA(char* buf, const char* fmt, __builtin_ms_va_list ap) {
+  typedef int(WCDECL * fn)(char*, size_t, const char*, __builtin_ms_va_list);
   fn f = W("_vsnprintf", fn);
-  __builtin_va_list ap;
   int r;
-  if (!f) return 0;
-  __builtin_va_start(ap, fmt);
+  if (!f || !buf) return 0;
   r = f(buf, 1024, fmt, ap);
-  __builtin_va_end(ap);
   if (r < 0 || r >= 1024) {
     buf[1023] = 0;
     r = 1023;
   }
   return r;
 }
-static WCDECL int wsprintfW(wchar16* buf, const wchar16* fmt, ...) {
-  typedef int(WCDECL * fn)(uint64_t, wchar16*, size_t, const wchar16*, void*, __builtin_va_list);
+static WINAPI int wvsprintfW(wchar16* buf, const wchar16* fmt, __builtin_ms_va_list ap) {
+  typedef int(WCDECL * fn)(uint64_t, wchar16*, size_t, const wchar16*, void*, __builtin_ms_va_list);
   fn f = W("__stdio_common_vswprintf", fn);
-  __builtin_va_list ap;
   int r;
-  if (!f) return 0;
-  __builtin_va_start(ap, fmt);
+  if (!f || !buf) return 0;
   r = f(2, buf, 1024, fmt, 0, ap); /* _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION */
-  __builtin_va_end(ap);
   if (r < 0 || r >= 1024) {
     buf[1023] = 0;
     r = 1023;
   }
   return r;
+}
+static WCDECL int wsprintfA(char* buf, const char* fmt, ...) {
+  __builtin_ms_va_list ap;
+  int r;
+  __builtin_ms_va_start(ap, fmt);
+  r = wvsprintfA(buf, fmt, ap);
+  __builtin_ms_va_end(ap);
+  return r;
+}
+static WCDECL int wsprintfW(wchar16* buf, const wchar16* fmt, ...) {
+  __builtin_ms_va_list ap;
+  int r;
+  __builtin_ms_va_start(ap, fmt);
+  r = wvsprintfW(buf, fmt, ap);
+  __builtin_ms_va_end(ap);
+  return r;
+}
+
+/* ---------- o que os instaladores NSIS (x64) importam ---------- */
+static WINAPI wchar16* CharPrevW(const wchar16* start, const wchar16* p) {
+  return (wchar16*)(p && start && p > start ? p - 1 : start);
+}
+static WINAPI long RegEnumKeyW(HANDLE h, DWORD idx, wchar16* name, DWORD cch) {
+  typedef long(WINAPI * fn)(HANDLE, DWORD, wchar16*, DWORD*, DWORD*, wchar16*, DWORD*, void*);
+  fn f = W("RegEnumKeyExW", fn);
+  DWORD n = cch;
+  return f ? f(h, idx, name, &n, 0, 0, 0, 0) : 259; /* ERROR_NO_MORE_ITEMS */
+}
+/* MSGBOXPARAMSW: so texto, titulo e estilo (sem icone proprio nem ajuda) */
+struct msgboxparamsw {
+  DWORD cb;
+  HANDLE owner, inst;
+  const wchar16 *text, *caption;
+  DWORD style;
+};
+static WINAPI int MessageBoxIndirectW(const struct msgboxparamsw* p) {
+  typedef int(WINAPI * fn)(HANDLE, const wchar16*, const wchar16*, DWORD);
+  fn f = W("MessageBoxW", fn);
+  if (!p || !f) return 0;
+  return f(p->owner, p->text, p->caption, p->style & 0xFFFF7FFFu); /* sem MB_USERICON */
+}
+static WINAPI long SHCLSIDFromString(const wchar16* s, uint8_t* out) {
+  typedef long(WINAPI * fn)(const wchar16*, uint8_t*);
+  fn f = W("CLSIDFromString", fn);
+  return f ? f(s, out) : (long)0x800401F3; /* CO_E_CLASSSTRING */
+}
+/* ---------- o que o GDK (GTK do Inkscape) pede na partida ---------- */
+typedef void(WINAPI* setlasterr_fn)(DWORD);
+static void set_err(DWORD e) {
+  setlasterr_fn f = W("SetLastError", setlasterr_fn);
+  if (f) f(e);
+}
+/* setupapi: nenhum dispositivo (o GDK procura os monitores para ler o EDID) */
+static WINAPI HANDLE SetupDiGetClassDevsA(const void* guid, const char* en, HANDLE w, DWORD fl) {
+  (void)guid; (void)en; (void)w; (void)fl;
+  set_err(13); /* ERROR_INVALID_DATA */
+  return (HANDLE)(intptr_t)-1;
+}
+static WINAPI BOOL SetupDiEnumDeviceInfo(HANDLE set, DWORD i, void* data) {
+  (void)set; (void)i; (void)data;
+  set_err(259); /* ERROR_NO_MORE_ITEMS */
+  return 0;
+}
+static WINAPI BOOL SetupDiDestroyDeviceInfoList(HANDLE set) {
+  (void)set;
+  return 1;
+}
+static WINAPI BOOL SetupDiGetDevicePropertyW(HANDLE set, void* d, const void* key, DWORD* type, void* buf,
+                                             DWORD size, DWORD* req, DWORD fl) {
+  (void)set; (void)d; (void)key; (void)type; (void)buf; (void)size; (void)req; (void)fl;
+  set_err(1168); /* ERROR_NOT_FOUND */
+  return 0;
+}
+static WINAPI unsigned RegisterClipboardFormatA(const char* name) {
+  typedef unsigned(WINAPI * fn)(const wchar16*);
+  fn f = W("RegisterClipboardFormatW", fn);
+  wchar16 w[256];
+  if (!f || !name) return 0;
+  a2w(w, name, 256);
+  return f(w);
+}
+static WINAPI BOOL GetKeyboardLayoutNameA(char* out) {
+  if (!out) return 0;
+  strcpy(out, "00000416"); /* pt-BR, como o ActivateKeyboardLayout daqui */
+  return 1;
+}
+static WINAPI long GetProcessDpiAwareness(HANDLE h, int* v) {
+  (void)h;
+  if (!v) return (long)0x80070057;
+  *v = 1; /* PROCESS_SYSTEM_DPI_AWARE */
+  return 0;
+}
+/* o fontconfig pergunta as pastas do Windows nas versoes A (UTF-8: GetACP = 65001) */
+static DWORD put_a(const wchar16* w, char* out, DWORD n) {
+  char tmp[600];
+  int k = wutf16_to_8(w, (int)wstrlen16(w), tmp, (int)sizeof(tmp) - 1);
+  if (k < 0) k = 0;
+  tmp[k] = 0;
+  if (!out || (DWORD)k + 1 > n) return (DWORD)k + 1;
+  memcpy(out, tmp, (size_t)k + 1);
+  return (DWORD)k;
+}
+static WINAPI unsigned GetSystemWindowsDirectoryA(char* out, unsigned n) {
+  typedef unsigned(WINAPI * fn)(wchar16*, unsigned);
+  fn f = W("GetSystemWindowsDirectoryW", fn);
+  wchar16 w[300];
+  if (!f || !f(w, 300)) return 0;
+  return put_a(w, out, n);
+}
+static WINAPI long SHGetFolderPathA(HANDLE wnd, int csidl, HANDLE tok, DWORD fl, char* out) {
+  typedef long(WINAPI * fn)(HANDLE, int, HANDLE, DWORD, wchar16*);
+  fn f = W("SHGetFolderPathW", fn);
+  wchar16 w[300];
+  long r;
+  if (!f || !out) return (long)0x80070057;
+  r = f(wnd, csidl, tok, fl, w);
+  if (r) return r;
+  put_a(w, out, 260);
+  return 0;
+}
+
+static WINAPI BOOL GetFileAttributesExA(const char* path, int level, void* out) {
+  typedef BOOL(WINAPI * fn)(const wchar16*, int, void*);
+  fn f = W("GetFileAttributesExW", fn);
+  wchar16* w;
+  BOOL r;
+  if (!f || !path) return 0;
+  w = wdup8to16(path);
+  if (!w) return 0;
+  r = f(w, level, out);
+  k_free(w);
+  return r;
+}
+
+/* nomes longos ja sao os nomes do SODOS: confere que existe e devolve o mesmo */
+static WINAPI DWORD GetLongPathNameA(const char* in, char* out, DWORD n) {
+  typedef DWORD(WINAPI * fn)(const wchar16*);
+  fn ga = W("GetFileAttributesW", fn);
+  wchar16* w;
+  DWORD k;
+  if (!in) return 0;
+  w = wdup8to16(in);
+  if (!w) return 0;
+  k = ga ? ga(w) : 0;
+  k_free(w);
+  if (k == 0xFFFFFFFFu) {
+    set_err(2);
+    return 0;
+  }
+  k = (DWORD)strlen(in);
+  if (!out || k + 1 > n) return k + 1;
+  if (out != in) memmove(out, in, k + 1);
+  return k;
+}
+
+/* icones de dentro de EXE/DLL: nenhum (o GDK pede o do programa) */
+static WINAPI unsigned ExtractIconExW(const wchar16* file, int idx, HANDLE* large, HANDLE* small, unsigned n) {
+  unsigned i;
+  (void)file;
+  if (idx == -1) return 0; /* quantos icones ha */
+  for (i = 0; i < n; i++) {
+    if (large) large[i] = 0;
+    if (small) small[i] = 0;
+  }
+  return 0;
+}
+static WINAPI unsigned ExtractIconExA(const char* file, int idx, HANDLE* large, HANDLE* small, unsigned n) {
+  (void)file;
+  return ExtractIconExW(0, idx, large, small, n);
+}
+static WINAPI BOOL SystemParametersInfoA(unsigned act, unsigned up, void* pv, unsigned wini) {
+  typedef BOOL(WINAPI * fn)(unsigned, unsigned, void*, unsigned);
+  fn f = W("SystemParametersInfoW", fn);
+  return f ? f(act, up, pv, wini) : 0;
+}
+static WINAPI BOOL GetUserObjectInformationA(HANDLE h, int i, void* buf, DWORD n, DWORD* need) {
+  typedef BOOL(WINAPI * fn)(HANDLE, int, void*, DWORD, DWORD*);
+  fn f = W("GetUserObjectInformationW", fn);
+  wchar16 w[260];
+  BOOL r;
+  if (!f) return 0;
+  if (i != 2 /* UOI_NAME */ && i != 3 /* UOI_TYPE */) return f(h, i, buf, n, need);
+  r = f(h, i, w, sizeof(w), need);
+  if (r && buf && n) {
+    w2a((char*)buf, w, (int)n);
+    if (need) *need = (DWORD)strlen((char*)buf) + 1;
+  }
+  return r;
+}
+/* WNDCLASSA -> WNDCLASSW (so os dois nomes mudam) */
+struct wndclass_ {
+  unsigned style;
+  void* proc;
+  int cls_extra, wnd_extra;
+  HANDLE inst, icon, cursor, brush;
+  const void* menu;
+  const void* name;
+};
+static WINAPI uint16_t RegisterClassA(const struct wndclass_* wc) {
+  typedef uint16_t(WINAPI * fn)(const struct wndclass_*);
+  fn f = W("RegisterClassW", fn);
+  struct wndclass_ w;
+  wchar16 menu[128], name[128];
+  if (!f || !wc) return 0;
+  w = *wc;
+  if ((uintptr_t)wc->menu > 0xFFFF) {
+    a2w(menu, (const char*)wc->menu, 128);
+    w.menu = menu;
+  }
+  if ((uintptr_t)wc->name > 0xFFFF) {
+    a2w(name, (const char*)wc->name, 128);
+    w.name = name;
+  }
+  return f(&w);
+}
+
+static WINAPI intptr_t GetWindowLongPtrA(HANDLE h, int i) {
+  typedef intptr_t(WINAPI * fn)(HANDLE, int);
+  fn f = W("GetWindowLongPtrW", fn);
+  return f ? f(h, i) : 0;
+}
+static WINAPI intptr_t SetWindowLongPtrA(HANDLE h, int i, intptr_t v) {
+  typedef intptr_t(WINAPI * fn)(HANDLE, int, intptr_t);
+  fn f = W("SetWindowLongPtrW", fn);
+  return f ? f(h, i, v) : 0;
+}
+static WINAPI BOOL GetMessageA(void* msg, HANDLE h, DWORD a, DWORD b) {
+  typedef BOOL(WINAPI * fn)(void*, HANDLE, DWORD, DWORD);
+  fn f = W("GetMessageW", fn);
+  return f ? f(msg, h, a, b) : 0;
+}
+/* MEMORYSTATUS (x64) tem o mesmo comeco do MEMORYSTATUSEX */
+static WINAPI void GlobalMemoryStatus(uint8_t* ms) {
+  typedef BOOL(WINAPI * fn)(void*);
+  fn f = W("GlobalMemoryStatusEx", fn);
+  uint8_t ex[64];
+  if (!ms) return;
+  memset(ex, 0, sizeof(ex));
+  *(DWORD*)ex = sizeof(ex);
+  if (f) f(ex);
+  memcpy(ms + 4, ex + 4, sizeof(void*) == 8 ? 52 : 28);
+  *(DWORD*)ms = sizeof(void*) == 8 ? 56 : 32;
+}
+
+/* dwmapi: sem composicao com desfoque; o GDK so pede */
+static WINAPI long DwmEnableBlurBehindWindow(HANDLE w, const void* bb) {
+  (void)w; (void)bb;
+  return 0;
+}
+static WINAPI HANDLE LoadCursorA(HANDLE inst, const char* name) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, const wchar16*);
+  fn f = W("LoadCursorW", fn);
+  wchar16 w[128];
+  if (!f) return 0;
+  if ((uintptr_t)name <= 0xFFFF) return f(inst, (const wchar16*)name);
+  a2w(w, name, 128);
+  return f(inst, w);
+}
+static WINAPI HANDLE LoadImageA(HANDLE inst, const char* name, unsigned type, int cx, int cy, unsigned fl) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, const wchar16*, unsigned, int, int, unsigned);
+  fn f = W("LoadImageW", fn);
+  wchar16 w[260];
+  if (!f) return 0;
+  if ((uintptr_t)name <= 0xFFFF) return f(inst, (const wchar16*)name, type, cx, cy, fl);
+  a2w(w, name, 260);
+  return f(inst, w, type, cx, cy, fl);
+}
+
+/* ---------- o resto do que o GDK pede com a janela aberta ---------- */
+/* cursores sao handles fixos (0x10020 = seta, uimisc.c): um cursor feito
+ * pelo programa vira a seta, em vez de falhar (o GDK avisava a cada um) */
+static WINAPI HANDLE CreateCursor(HANDLE inst, int xh, int yh, int w, int h, const void* a, const void* x) {
+  (void)inst; (void)xh; (void)yh; (void)w; (void)h; (void)a; (void)x;
+  return (HANDLE)(uintptr_t)0x10020;
+}
+/* sem regiao invalida guardada: a area cliente inteira */
+static WINAPI int GetUpdateRgn(HANDLE wnd, HANDLE rgn, BOOL erase) {
+  typedef BOOL(WINAPI * gcr_fn)(HANDLE, int32_t*);
+  typedef BOOL(WINAPI * srr_fn)(HANDLE, int, int, int, int);
+  gcr_fn gcr = W("GetClientRect", gcr_fn);
+  srr_fn srr = W("SetRectRgn", srr_fn);
+  int32_t r[4] = {0, 0, 0, 0};
+  (void)erase;
+  if (!gcr || !srr || !gcr(wnd, r)) return 0; /* ERROR */
+  srr(rgn, r[0], r[1], r[2], r[3]);
+  return r[2] > r[0] && r[3] > r[1] ? 2 /* SIMPLEREGION */ : 1 /* NULLREGION */;
+}
+static WINAPI int GetGraphicsMode(HANDLE dc) {
+  (void)dc;
+  return 1; /* GM_COMPATIBLE, como o SetGraphicsMode daqui responde */
+}
+struct pt_ {
+  int32_t x, y;
+};
+static WINAPI HANDLE ChildWindowFromPoint(HANDLE h, struct pt_ p) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, struct pt_, DWORD);
+  fn f = W("ChildWindowFromPointEx", fn);
+  return f ? f(h, p, 0) : h;
+}
+static WINAPI BOOL ShowOwnedPopups(HANDLE h, BOOL show) {
+  (void)h; (void)show;
+  return 1;
+}
+static WINAPI BOOL SetWindowFeedbackSetting(HANDLE h, int fb, DWORD fl, unsigned sz, const void* cfg) {
+  (void)h; (void)fb; (void)fl; (void)sz; (void)cfg;
+  return 1;
+}
+
+/* mscms: pasta dos perfis de cor (o Inkscape lista os .icc; ela pode estar vazia) */
+static WINAPI BOOL GetColorDirectoryW(const wchar16* machine, wchar16* buf, DWORD* size) {
+  typedef unsigned(WINAPI * fn)(wchar16*, unsigned);
+  fn f = W("GetSystemDirectoryW", fn);
+  static const char tail[] = "\\spool\\drivers\\color";
+  wchar16 p[300];
+  unsigned n, i;
+  (void)machine;
+  if (!size) return 0;
+  n = f ? f(p, 260) : 0;
+  if (!n) return 0;
+  for (i = 0; tail[i] && n < 299; i++) p[n++] = (wchar16)tail[i];
+  p[n] = 0;
+  if (!buf || *size < (n + 1) * 2) {
+    *size = (n + 1) * 2;
+    set_err(122); /* ERROR_INSUFFICIENT_BUFFER */
+    return 0;
+  }
+  memcpy(buf, p, (n + 1) * 2);
+  *size = (n + 1) * 2;
+  return 1;
+}
+static WINAPI DWORD SetThreadErrorMode(DWORD m, DWORD* old) {
+  if (old) *old = 0;
+  (void)m;
+  return 1;
+}
+
+/* imm32: sem IME (o teclado do SODOS ja entrega o caractere pronto). Um
+ * contexto 0 faz o GTK pular a composicao. */
+static WINAPI HANDLE ImmGetContext(HANDLE w) {
+  (void)w;
+  return 0;
+}
+static WINAPI BOOL imm_true2(HANDLE a, HANDLE b) {
+  (void)a; (void)b;
+  return 1;
+}
+static WINAPI BOOL imm_false(HANDLE a) {
+  (void)a;
+  return 0;
+}
+static WINAPI BOOL ImmNotifyIME(HANDLE c, DWORD act, DWORD idx, DWORD v) {
+  (void)c; (void)act; (void)idx; (void)v;
+  return 0;
+}
+static WINAPI BOOL imm_set2(HANDLE c, const void* p) {
+  (void)c; (void)p;
+  return 0;
+}
+static WINAPI long ImmGetCompositionStringW(HANDLE c, DWORD i, void* buf, DWORD n) {
+  (void)c; (void)i; (void)buf; (void)n;
+  return 0;
+}
+static WINAPI HANDLE ImmAssociateContext(HANDLE w, HANDLE c) {
+  (void)w; (void)c;
+  return 0;
+}
+static WINAPI BOOL ImmAssociateContextEx(HANDLE w, HANDLE c, DWORD f) {
+  (void)w; (void)c; (void)f;
+  return 1;
+}
+
+/* Toolhelp: sem lista de modulos de outro processo */
+static WINAPI BOOL Module32FirstW(HANDLE snap, void* me) {
+  (void)snap; (void)me;
+  set_err(18); /* ERROR_NO_MORE_FILES */
+  return 0;
+}
+
+/* SearchPathW: na lista dada ou na pasta do EXE, na atual e no SYSTEM32 */
+static int sp_try(const wchar16* dir, int dn, const wchar16* file, const wchar16* ext, wchar16* buf, DWORD len,
+                  wchar16** part) {
+  typedef DWORD(WINAPI * attr_fn)(const wchar16*);
+  typedef DWORD(WINAPI * full_fn)(const wchar16*, DWORD, wchar16*, wchar16**);
+  attr_fn ga = W("GetFileAttributesW", attr_fn);
+  full_fn gf = W("GetFullPathNameW", full_fn);
+  wchar16 p[520];
+  int n = 0, k, dot = 0;
+  DWORD r;
+  if (!ga || !gf) return 0;
+  for (k = 0; k < dn && n < 260; k++) p[n++] = dir[k];
+  if (n && p[n - 1] != '\\' && p[n - 1] != '/') p[n++] = '\\';
+  for (k = 0; file[k] && n < 500; k++) {
+    if (file[k] == '.') dot = 1;
+    else if (file[k] == '\\' || file[k] == '/') dot = 0;
+    p[n++] = file[k];
+  }
+  if (!dot && ext)
+    for (k = 0; ext[k] && n < 518; k++) p[n++] = ext[k];
+  p[n] = 0;
+  if (ga(p) == 0xFFFFFFFFu) return 0;
+  r = gf(p, len, buf, part);
+  return r ? (int)r : 0;
+}
+static WINAPI DWORD SearchPathW(const wchar16* path, const wchar16* file, const wchar16* ext, DWORD len,
+                                wchar16* buf, wchar16** part) {
+  typedef DWORD(WINAPI * modname_fn)(HANDLE, wchar16*, DWORD);
+  typedef unsigned(WINAPI * sysdir_fn)(wchar16*, unsigned);
+  modname_fn gm = W("GetModuleFileNameW", modname_fn);
+  sysdir_fn gs = W("GetSystemDirectoryW", sysdir_fn);
+  typedef void(WINAPI * err_fn)(DWORD);
+  err_fn se = W("SetLastError", err_fn);
+  wchar16 d[300];
+  int n, k, r;
+  if (!file || !*file) goto none;
+  /* com pasta no nome: so ele */
+  for (k = 0; file[k]; k++)
+    if (file[k] == '\\' || file[k] == '/' || file[k] == ':') {
+      if ((r = sp_try(0, 0, file, ext, buf, len, part)) != 0) return (DWORD)r;
+      goto none;
+    }
+  if (path) {
+    const wchar16* s = path;
+    while (*s) {
+      n = 0;
+      while (s[n] && s[n] != ';') n++;
+      if (n && (r = sp_try(s, n, file, ext, buf, len, part)) != 0) return (DWORD)r;
+      s += n;
+      if (*s) s++;
+    }
+    goto none;
+  }
+  if (gm && (n = (int)gm(0, d, 300)) > 0) {
+    while (n > 0 && d[n - 1] != '\\' && d[n - 1] != '/') n--;
+    if (n && (r = sp_try(d, n, file, ext, buf, len, part)) != 0) return (DWORD)r;
+  }
+  if ((r = sp_try(0, 0, file, ext, buf, len, part)) != 0) return (DWORD)r;
+  if (gs && (n = (int)gs(d, 300)) > 0 && (r = sp_try(d, n, file, ext, buf, len, part)) != 0) return (DWORD)r;
+none:
+  if (se) se(2); /* ERROR_FILE_NOT_FOUND */
+  return 0;
 }
 
 /* ---------- msvcrt (cdecl) ---------- */
@@ -1163,4 +1598,27 @@ const struct wine_sym api32_syms[] = {
     {"_encoded_null", (void*)ms_encoded_null}, {"__iob_func", (void*)ms_iob_func}, {"_malloc_crt", (void*)ms_malloc_crt},
     {"_crt_debugger_hook", (void*)ms_nop}, {"__clean_type_info_names_internal", (void*)ms_nop},
     {"__CppXcptFilter", (void*)ms_cppxcptfilter}, {"_except_handler4_common", (void*)ms_except_handler4_common},
-    {"_adjust_fdiv", (void*)&ms_adjust_fdiv}, {0, 0}};
+    {"_adjust_fdiv", (void*)&ms_adjust_fdiv}, S(wvsprintfA), S(wvsprintfW), S(CharPrevW), S(RegEnumKeyW),
+    S(MessageBoxIndirectW), S(SearchPathW), {0, 0}};
+
+/* No x64 so o que ainda faltava la (instaladores NSIS de 64 bits) */
+const struct wine_sym api64_syms[] = {
+    S(GetPrivateProfileStringW), S(GetProfileStringW), S(GetPrivateProfileIntW), S(WritePrivateProfileStringW),
+    S(WriteProfileStringW), S(GetPrivateProfileSectionNamesW), S(CharNextW), S(CharPrevW), S(CharUpperBuffW),
+    S(CharLowerBuffW), S(wsprintfA), S(wsprintfW), S(wvsprintfA), S(wvsprintfW), S(RegEnumKeyW),
+    S(MessageBoxIndirectW), S(SHCLSIDFromString), S(SearchPathW), S(SetupDiGetClassDevsA),
+    S(SetupDiEnumDeviceInfo), S(SetupDiDestroyDeviceInfoList), S(SetupDiGetDevicePropertyW),
+    S(RegisterClipboardFormatA), S(GetKeyboardLayoutNameA), S(GetProcessDpiAwareness), S(Module32FirstW),
+    {"Module32NextW", (void*)Module32FirstW}, S(GetLocaleInfoA), S(ActivateKeyboardLayout), S(GetSystemWindowsDirectoryA),
+    S(SHGetFolderPathA), S(GetFileAttributesExA), S(GetLongPathNameA), S(ExtractIconExW), S(ExtractIconExA),
+    S(SystemParametersInfoA), S(GetUserObjectInformationA), S(RegisterClassA), S(SendMessageA), S(PostMessageA),
+    S(DefWindowProcA), S(CallWindowProcA), S(PeekMessageA), S(DispatchMessageA), S(IsDialogMessageA),
+    S(GetWindowLongA), S(SetWindowLongA), S(GetWindowLongPtrA), S(SetWindowLongPtrA), S(GetMessageA),
+    S(GlobalMemoryStatus), S(DwmEnableBlurBehindWindow), S(LoadCursorA), S(LoadImageA), S(GlobalAddAtomA),
+    S(GlobalAddAtomW), S(GlobalFindAtomW), S(GlobalDeleteAtom), S(GlobalGetAtomNameW), S(GetCursor),
+    S(CreateCursor), {"DestroyCursor", (void*)caret_ok1}, S(GetUpdateRgn), S(GetGraphicsMode), S(ChildWindowFromPoint),
+    S(ShowOwnedPopups), S(SetWindowFeedbackSetting), S(GetColorDirectoryW), S(SetThreadErrorMode),
+    S(ImmGetContext), {"ImmReleaseContext", (void*)imm_true2}, {"ImmGetOpenStatus", (void*)imm_false},
+    S(ImmNotifyIME), {"ImmSetCandidateWindow", (void*)imm_set2}, {"ImmSetCompositionFontA", (void*)imm_set2},
+    {"ImmSetCompositionFontW", (void*)imm_set2}, {"ImmSetCompositionWindow", (void*)imm_set2},
+    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx), {0, 0}};
