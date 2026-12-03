@@ -205,9 +205,30 @@ static uintptr_t notimpl_value(const char* n) {
   if (strncmp(n, "NCrypt", 6) == 0) return 0x80090029u; /* NTE_NOT_SUPPORTED */
   return 0;
 }
+/* Uma linha por nome (nao por chamada): o serial e lento, e o GTK chamava
+ * InSendMessage a cada evento (o Inkscape ficava lento so de escrever no log). */
+static int notimpl_seen(const char* name) {
+  /* so o hash do nome (o texto e do programa e some quando ele sai) */
+  static volatile unsigned seen[256];
+  unsigned h = 2166136261u, i;
+  const char* p;
+  for (p = name; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+  if (!h) h = 1;
+  for (i = 0; i < 256; i++) {
+    unsigned k = (h + i) & 255u;
+    unsigned s = seen[k];
+    if (!s) {
+      if (__sync_bool_compare_and_swap(&seen[k], 0, h)) return 0; /* primeira vez */
+      s = seen[k];
+    }
+    if (s == h) return 1;
+  }
+  return 1; /* tabela cheia: nao loga mais */
+}
 static WINAPI uintptr_t api_notimpl(const char* name) {
   uintptr_t rv = notimpl_value(name);
-  wlog(rv ? "API sem implementacao (devolve erro): " : "API sem implementacao (devolve 0): ", name);
+  if (!notimpl_seen(name))
+    wlog(rv ? "API sem implementacao (devolve erro): " : "API sem implementacao (devolve 0): ", name);
   wset_lasterr(120); /* ERROR_CALL_NOT_IMPLEMENTED */
   return rv;
 }

@@ -461,6 +461,7 @@ int builtin_known(const char* lname);              /* nome sem .dll */
 void* builtin_lookup(const char* name);
 extern const struct wine_sym api32_syms[]; /* api32.c (WINE32) */
 extern const struct wine_sym api64_syms[]; /* api32.c, a parte do x64 */
+extern const struct wine_sym kbd_syms[];   /* kbd.c (x64): KBDBR.DLL */
 extern const struct wine_sym ucrt_syms[];  /* ucrt.c (x64): antes da crt_syms */
 void* builtin_ordinal(const char* dll, unsigned ord);   /* compat.c */
 

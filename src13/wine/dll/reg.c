@@ -109,6 +109,23 @@ static struct wreg* reg_get(void) {
     set_dw(k, "UBR", 5131);
   }
   key_make(r, "hklm\\software");
+  {
+    /* layout de teclado: o GDK (GTK) carrega a DLL do "Layout File" e le as
+     * tabelas dela (kbd.c, embutida); sem isso nenhum atalho do Inkscape */
+    static const char* const ids[] = {"00000416", "00000409", 0};
+    int i;
+    char kp[96];
+    for (i = 0; ids[i]; i++) {
+      strcpy(kp, "hklm\\system\\currentcontrolset\\control\\keyboard layouts\\");
+      strcat(kp, ids[i]);
+      k = key_make(r, kp);
+      if (k) {
+        set_sz(k, "Layout File", "KBDBR.DLL");
+        set_sz(k, "Layout Text", i ? "US" : "Portuguese (Brazil ABNT)");
+      }
+    }
+    key_make(r, "hkcu\\keyboard layout\\substitutes");
+  }
   key_make(r, "hkcu\\software");
   k = key_make(r, "hklm\\software\\microsoft\\windows\\currentversion");
   if (k) {

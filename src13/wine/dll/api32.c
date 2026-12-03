@@ -1370,6 +1370,9 @@ static WINAPI BOOL ImmAssociateContextEx(HANDLE w, HANDLE c, DWORD f) {
   return 1;
 }
 
+/* mensagem entre threads nao chega por SendMessage aqui: nunca "dentro" de uma */
+static WINAPI BOOL InSendMessage(void) { return 0; }
+
 /* Toolhelp: sem lista de modulos de outro processo */
 static WINAPI BOOL Module32FirstW(HANDLE snap, void* me) {
   (void)snap; (void)me;
@@ -1621,4 +1624,4 @@ const struct wine_sym api64_syms[] = {
     S(ImmGetContext), {"ImmReleaseContext", (void*)imm_true2}, {"ImmGetOpenStatus", (void*)imm_false},
     S(ImmNotifyIME), {"ImmSetCandidateWindow", (void*)imm_set2}, {"ImmSetCompositionFontA", (void*)imm_set2},
     {"ImmSetCompositionFontW", (void*)imm_set2}, {"ImmSetCompositionWindow", (void*)imm_set2},
-    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx), {0, 0}};
+    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx), S(InSendMessage), {0, 0}};

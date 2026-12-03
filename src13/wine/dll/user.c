@@ -2247,18 +2247,36 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
         /* Ctrl+letra (o WIN manda 1..26; com k_gui_clip(1) o Ctrl+V tambem):
          * Ctrl, letra, solta letra, solta Ctrl. 8/9/10/13 sao Backspace/Tab/
          * Enter (vk_of). */
+        /* F1..F12 (o WIN manda 0x111 + n, com Shift/Ctrl no ev[1]) e
+         * Ctrl+H/I/J/M (0x148, 0x149, 0x14A, 0x14D: sem virar Backspace, Tab
+         * e Enter): VK de verdade, com os modificadores em volta. Antes o
+         * vk_of nao conhecia estes codigos e o F8 do Inkscape nao chegava. */
+        if ((ev[3] >= 0x111 && ev[3] <= 0x11C) || (ev[3] >= 0x141 && ev[3] <= 0x15A)) {
+          int sh = ev[1] & 1, ct = (ev[1] & 2) || ev[3] >= 0x141;
+          int v = ev[3] <= 0x11C ? 0x70 + (ev[3] - 0x111) : 'A' + (ev[3] - 0x141);
+          if (sh) q_push(g, f, WM_KEYDOWN, 0x10, 1, 0);
+          if (ct) q_push(g, f, WM_KEYDOWN, 0x11, 1, 0);
+          q_push(g, f, WM_KEYDOWN, (uintptr_t)v, 1, 0);
+          q_push(g, f, WM_KEYUP, (uintptr_t)v, (intptr_t)0xC0000001, 0);
+          if (ct) q_push(g, f, WM_KEYUP, 0x11, (intptr_t)0xC0000001, 0);
+          if (sh) q_push(g, f, WM_KEYUP, 0x10, (intptr_t)0xC0000001, 0);
+          break;
+        }
         if (ev[3] >= 1 && ev[3] <= 26 && ev[3] != 8 && ev[3] != 9 && ev[3] != 10 && ev[3] != 13) {
           int L = 'A' + ev[3] - 1;
+          int sh = ev[1] & 1; /* Ctrl+Shift+letra: o WIN manda o Shift no ev[1] */
           static int ctrl_trace;
           if (ctrl_trace < 32 || wine_debug) {
             ctrl_trace++;
             wlogx("clip: tecla Ctrl+letra do WIN (22 = Ctrl+V), hwnd foco ", (uint64_t)(uintptr_t)f);
             wlogx("clip:   codigo ", (uint64_t)ev[3]);
           }
+          if (sh) q_push(g, f, WM_KEYDOWN, 0x10, 1, 0);
           q_push(g, f, WM_KEYDOWN, 0x11, 1, 0);
           q_push(g, f, WM_KEYDOWN, (uintptr_t)L, 1, 0);
           q_push(g, f, WM_KEYUP, (uintptr_t)L, (intptr_t)0xC0000001, 0);
           q_push(g, f, WM_KEYUP, 0x11, (intptr_t)0xC0000001, 0);
+          if (sh) q_push(g, f, WM_KEYUP, 0x10, (intptr_t)0xC0000001, 0);
           break;
         }
         /* Setas, Home, End, PgUp/PgDn, Del: o WIN (build 77) manda no ev[1]

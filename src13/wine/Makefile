@@ -19,7 +19,7 @@ CFLAGS = -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffree
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd
 OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(B)/wowk64.o $(B)/wow32bin.o
 
 # ---------- WINE32 (EXEs de 32 bits, docs/07-32bits.md) ----------
@@ -30,7 +30,7 @@ CFLAGS32 = -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath=sse -
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 ucrt,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 ucrt kbd,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
   $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC))

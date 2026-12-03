@@ -19,6 +19,8 @@ static const char* const known[] = {
     "vcruntime140", "vcruntime140_1", "msvcp140", "dwrite", "dxgi", "d3d11", "dcomp", "oleacc", "uiautomationcore", "propsys", "mpr", "ncrypt", "wevtapi",
     /* fontconfig do Inkscape: LoadLibrary("shfolder.dll") + SHGetFolderPathA */
     "shfolder", "mscms", "comdlg32",
+    /* layout de teclado do GDK (kbd.c) */
+    "kbdbr", "kbdus",
     /* carga atrasada do Claude Code (claude.exe/Bun): sem estas o LoadLibrary
      * falhava e o delay-load lancava 0xC06D007E logo na partida */
     "wsock32", "dbghelp", "tdh", "fwpuclnt",
@@ -36,6 +38,7 @@ static const struct wine_sym* const tables[] = {
                                                 api32_syms, /* api32.c: so o WINE32 */
 #else
                                                 api64_syms, /* api32.c: o pedaco que o x64 tambem usa */
+                                                kbd_syms,   /* kbd.c: KBDBR.DLL */
 #endif
                                                 0};
 

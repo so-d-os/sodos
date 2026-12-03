@@ -348,10 +348,7 @@ static WCDECL int u_read(int fd, void* buf, unsigned n) {
     return -1;
   }
   d = &s->fd[fd];
-  if (!n) {
-    if (wine_debug) wlogx("ucrt _read 0 bytes fd ", (uint64_t)fd);
-    return 0;
-  }
+  if (!n) return 0;
   h = fd_handle(fd);
   if (h == (HANDLE)-1) {
     set_errno(U_EBADF);
@@ -474,13 +471,6 @@ static int open_common(const wchar16* path, int flags, int share, int pmode) {
   }
   fd = fd_new(h, flags);
   if (fd < 0) u_CloseHandle(h);
-  if (wine_debug) {
-    char* a = to8(path);
-    wlog("ucrt _open ", a ? a : "?");
-    wlogx("  fd ", (uint64_t)fd);
-    wlogx("  flags ", (uint64_t)flags);
-    k_free(a);
-  }
   return fd;
 }
 static WCDECL int u_wopen(const wchar16* path, int flags, ...) {
