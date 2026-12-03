@@ -831,6 +831,28 @@ static WINAPI int GetRgnBox(HANDLE h, int32_t* r) {
   r[0] = o->rl; r[1] = o->rt; r[2] = o->rr; r[3] = o->rb;
   return rgn_kind(o);
 }
+/* RGNDATA: cabecalho (32 bytes) + os retangulos (aqui 0 ou 1). O GDK le a
+ * regiao invalida assim no WM_PAINT; sem isto o cairo caia com dados vazios. */
+static WINAPI DWORD GetRegionData(HANDLE h, DWORD size, uint8_t* d) {
+  struct wgdi* o = gdi_of(h);
+  DWORD n, need;
+  if (!o || o->kind != G_RGN) return 0;
+  n = rgn_kind(o) == SIMPLEREGION ? 1 : 0;
+  need = 32 + n * 16;
+  if (!d) return need;
+  if (size < need) return 0;
+  memset(d, 0, need);
+  ((DWORD*)d)[0] = 32;     /* dwSize */
+  ((DWORD*)d)[1] = 1;      /* RDH_RECTANGLES */
+  ((DWORD*)d)[2] = n;      /* nCount */
+  ((DWORD*)d)[3] = n * 16; /* nRgnSize */
+  ((int32_t*)d)[4] = o->rl;
+  ((int32_t*)d)[5] = o->rt;
+  ((int32_t*)d)[6] = o->rr;
+  ((int32_t*)d)[7] = o->rb;
+  if (n) memcpy(d + 32, d + 16, 16);
+  return need;
+}
 static WINAPI int CombineRgn(HANDLE dst, HANDLE a, HANDLE b, int mode) {
   struct wgdi* d = gdi_of(dst);
   struct wgdi* x = gdi_of(a);
@@ -1538,7 +1560,7 @@ static WINAPI void GdipFree(void* p) {
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym gdi_syms[] = {
-    S(CreateRectRgn), S(CreateRectRgnIndirect), S(SetRectRgn), S(GetRgnBox), S(CombineRgn), S(EqualRgn),
+    S(CreateRectRgn), S(CreateRectRgnIndirect), S(SetRectRgn), S(GetRgnBox), S(GetRegionData), S(CombineRgn), S(EqualRgn),
     S(ExtSelectClipRgn), S(GetClipBox), S(GetClipRgn), S(SetGraphicsMode), S(SetWorldTransform),
     S(ModifyWorldTransform), S(GetWorldTransform), S(GetDIBits), S(SetDIBits), {"GdiAlphaBlend", (void*)AlphaBlend},
     S(GetDC), S(GetWindowDC), S(CreateDCW), S(CreateDCA), S(ReleaseDC), S(CreateCompatibleDC), S(DeleteDC), S(SaveDC), S(RestoreDC),
