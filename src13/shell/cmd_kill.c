@@ -8,6 +8,11 @@
  *   kill wine        encerra todos os EXEs do Windows (o Claude Code tambem),
  *                    solta o WINE.DLL e a memoria compartilhada e le o
  *                    WINE.DLL do disco de novo; kill wine /t so mostra
+ *   kill win         desmonta o WIN inteiro sem depender do laco dele (o WIN
+ *                    preso): encerra os programas que ele abriu, solta
+ *                    janelas, desktop, tela em memoria e driver da placa, e
+ *                    larga a tarefa do WIN; o Ctrl+F7 abre um WIN novo.
+ *                    Rode numa tela de texto (Ctrl+F1). kill win /t so mostra
  *
  * Quem fecha as janelas e solta pilha, heap, DLLs, threads e soquetes e o
  * laco do WIN (visual.c, win_kill); fora do WIN nao ha outro programa rodando.
@@ -17,6 +22,8 @@
 #include "module.h"
 #include "mm.h"
 #include "wine.h"
+#include "vt.h"
+#include "kthread.h"
 
 static void put_n(int n) {
   char b[16];
@@ -138,15 +145,66 @@ static int kill_wine(int so_mostra) {
   return rc;
 }
 
+/* KILL WIN: o WIN preso nao atende o kill/killall/LIMPA (todos pedem ao laco
+ * dele). Daqui ele e desmontado de fora (visual.c, win_kill_hard). */
+int limpa_pending(void);                 /* cmd_limpa.c */
+void limpa_boot_entry(void);
+static int kill_win(int so_mostra) {
+  char nomes[48][32];
+  uint32_t pids[48];
+  int i, n;
+  if (!win_open()) {
+    puts_k("O WIN nao esta aberto.\n");
+    return 1;
+  }
+  n = win_task_list(nomes, pids, 48);
+  if (so_mostra) {
+    puts_k("KILL WIN /T: nada foi fechado. Sairiam o WIN, o modo grafico /e//n");
+    for (i = 0; i < n; i++) {
+      puts_k("  pid ");
+      put_n((int)pids[i]);
+      puts_k("  ");
+      puts_k(nomes[i]);
+      puts_k("\n");
+    }
+    if (n <= 0) puts_k("  (nenhum programa)\n");
+    if (win_was_rescued()) puts_k("O WIN esta parado por um Ctrl+Alt+Del.\n");
+    return 0;
+  }
+  if (kt_in_thread()) {
+    puts_k("KILL WIN: rode no prompt de uma tela de texto (Ctrl+F1).\n");
+    return 1;
+  }
+  n = win_kill_hard();
+  if (n == -3) {
+    puts_k("KILL WIN: o WIN esta na tela. Va para uma tela de texto (Ctrl+F1) e repita.\n");
+    return 1;
+  }
+  if (n < 0) return report(n);
+  if (vt_cur_index() == VT_WIN) {
+    puts_k("KILL WIN: programas encerrados; o WIN fecha agora.\n");
+    return 0;
+  }
+  puts_k("WIN desmontado: modo grafico, janelas e desktop soltos. Ctrl+F7 abre um WIN novo.\n");
+  (void)report(n);
+  if (limpa_pending()) {
+    /* um LIMPA pedido antes esperava o WIN preso: continua sem ele */
+    puts_k("LIMPA pendente: recomecando as telas agora.\n");
+    vt_limpa_finish(limpa_boot_entry);
+  }
+  return 0;
+}
+
 int cmd_kill(int argc, char** argv) {
   const char* a;
   uint32_t pid = 0, pids[16];
   int i, n, total = 0;
   if (argc < 2) {
-    puts_k("Uso: kill <pid> | kill <nome> | kill wine [/t]   (killall: todos menos os de inicio)\n");
+    puts_k("Uso: kill <pid> | kill <nome> | kill wine [/t] | kill win [/t]   (killall: todos menos os de inicio)\n");
     return 1;
   }
   a = argv[1];
+  if (ieq(a, "win")) return kill_win(argc >= 3 && (ieq(argv[2], "/t") || ieq(argv[2], "-t")));
   if (ieq(a, "wine")) return kill_wine(argc >= 3 && (ieq(argv[2], "/t") || ieq(argv[2], "-t")));
   if (a[0] == '*' && !a[1]) return report(win_kill(0, 1));
   for (i = 0; a[i] >= '0' && a[i] <= '9'; i++) pid = pid * 10u + (uint32_t)(a[i] - '0');
