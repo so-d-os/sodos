@@ -1511,7 +1511,19 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
      * dela e o usuario, pela janela do WIN): o pedido do programa so vale
      * para as outras. O Chromium tira a moldura no WM_NCCALCSIZE e pede o
      * tamanho de fora: sobrava uma faixa vazia embaixo e a direita. */
-    if (w == g->canvas_main && g->canvas_open) {
+    if (w == g->canvas_main && g->canvas_open && win_popup(w) && !g->canvas_panel &&
+        (cx > g->canvas.w || cy > g->canvas.h || cx + 64 < g->canvas.w || cy + 64 < g->canvas.h)) {
+      /* pop-up que e a principal (o GTK desenha a propria moldura) e mudou de
+       * tamanho: a janela do WIN tinha aberto com o primeiro palpite do
+       * programa (o Inkscape pedia 752x291 e depois o tamanho de verdade, e a
+       * tela de boas-vindas ficava cortada). Reabre no tamanho novo. */
+      world_request(g, 2);
+      g->canvas_open = 0;
+      top_resize(w, cx, cy, 0);
+      canvas_update(g);
+      cx = g->canvas_open ? g->canvas.w : cx;
+      cy = g->canvas_open ? g->canvas.h : cy;
+    } else if (w == g->canvas_main && g->canvas_open) {
       cx = g->canvas.w;
       cy = g->canvas.h;
     } else if (xtra_of(g, w) && xtra_of(g, w)->c.px) { /* idem numa janela a mais */
@@ -2910,6 +2922,13 @@ static WINAPI BOOL GetMonitorInfoW(HANDLE m, DWORD* mi) {
   r.bottom -= 40;
   memcpy(mi + 5, &r, sizeof(r));
   mi[9] = 1; /* MONITORINFOF_PRIMARY */
+  if (mi[0] >= 104) { /* MONITORINFOEXW: o GDK casa o szDevice com o EnumDisplayDevicesW */
+    static const char dev[] = "\\\\.\\DISPLAY1";
+    wchar16* d = (wchar16*)(mi + 10);
+    int i;
+    for (i = 0; dev[i]; i++) d[i] = (wchar16)dev[i];
+    d[i] = 0;
+  }
   return 1;
 }
 static WINAPI BOOL MessageBeep(DWORD t) {
