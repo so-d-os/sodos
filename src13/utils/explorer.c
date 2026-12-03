@@ -1868,15 +1868,32 @@ static void places_init(void) {
   int L;
   npl = 0;
   pl_add("Acesso r\xc3\xa1pido", "", 0);
-  if (desktop_dir(d, PATHMAX) == 0) pl_add("\xc3\x81rea de Trabalho", d, 1);
-  if (g_pick == PK_DIR) {
-    static const char* const pk[3] = {"D:\\REPO\\", "D:\\SRC\\", "D:\\WINE\\USERS\\SODOS\\"};
-    static const char* const pkl[3] = {"Reposit\xc3\xb3rios", "Fontes (SRC)", "Usu\xc3\xa1rio do WINE"};
+  if (desktop_dir(d, PATHMAX) == 0) {
+    /* as pastas do usuario do sistema, ao lado da Area de Trabalho
+     * (D:\USER\DEFAULT\...): as mesmas do Firefox e dos programas do
+     * Windows (o WINE.DLL aponta Downloads, Documentos e Imagens para ca) */
+    static const char* const up[3] = {"DOWNLOADS\\", "DOCUMENTS\\", "IMAGES\\"};
+    static const char* const upl[3] = {"Downloads", "Documentos", "Imagens"};
+    char u[PATHMAX];
     int i;
-    for (i = 0; i < 3; i++)
+    pl_add("\xc3\x81rea de Trabalho", d, 1);
+    copy_str(u, d, PATHMAX);
+    path_parent(u); /* ...\USER\DEFAULT\ */
+    for (i = 0; i < 3; i++) {
+      char p[PATHMAX];
+      copy_str(p, u, PATHMAX);
+      cat_str(p, up[i], PATHMAX);
+      if (dir_exists(p)) pl_add(upl[i], p, 2);
+    }
+    pl_add("Usu\xc3\xa1rio", u, 2);
+  }
+  if (g_pick == PK_DIR) {
+    static const char* const pk[2] = {"D:\\REPO\\", "D:\\SRC\\"};
+    static const char* const pkl[2] = {"Reposit\xc3\xb3rios", "Fontes (SRC)"};
+    int i;
+    for (i = 0; i < 2; i++)
       if (dir_exists(pk[i])) pl_add(pkl[i], pk[i], 2);
   } else {
-    if (dir_exists("D:\\USER\\DEFAULT\\")) pl_add("Usu\xc3\xa1rio", "D:\\USER\\DEFAULT\\", 2);
     if (dir_exists("D:\\SODOS\\")) pl_add("Sistema (SODOS)", "D:\\SODOS\\", 2);
   }
   pl_add("Este computador", "", 0);
