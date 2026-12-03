@@ -159,6 +159,9 @@ static int is_explorer(const char* path) {
     if (*q == '\\' || *q == '/' || *q == ':') b = q + 1;
   return wstreq(b, "explorer.exe") || wstreq(b, "explorer");
 }
+/* mais abaixo: o Explorer do SODOS mostra pastas e arquivos */
+static void shell_request(char kind, const char* path);
+static int explorer_args_path(const char* a, char* out, int max);
 
 /* valor do atributo attr dentro da tag que comeca em t */
 static int tag_attr(const char* t, const char* attr, char* out, int max) {
@@ -1056,7 +1059,15 @@ void wspawn_world_service(void) {
         wpath(target, path, (int)sizeof(path));
         argc = 1;
       } else {
-        wlog("explorer.exe: nada a abrir para ", argc > 1 ? argv[1] : "(sem argumento)");
+        /* pasta ou "/select,arquivo": o Explorer do SODOS mostra */
+        char args[400], q[400];
+        args[0] = 0;
+        for (i = 1; i < argc; i++) {
+          if (i > 1) strncat(args, " ", sizeof(args) - strlen(args) - 1);
+          strncat(args, argv[i], sizeof(args) - strlen(args) - 1);
+        }
+        if (!explorer_args_path(args, q, (int)sizeof(q))) q[0] = 0;
+        shell_request('S', q);
         path[0] = 0;
       }
     }
@@ -1353,6 +1364,7 @@ struct shexinfo {
  * sem associacao, SET WINEBROWSER. */
 int k_open_file(const char* path);
 int k_win_launch_arg(const char* exe, const char* arg);
+static void wshell_world_service(void);
 static char url_q[2048];
 static struct wproc* url_owner;
 static volatile int url_lock;
@@ -1374,6 +1386,7 @@ void wurl_world_service(void) {
   char u[2048];
   char b[264];
   int n;
+  wshell_world_service();
   if (url_owner != wp() || !url_q[0]) return;
   wglock(&url_lock);
   strcpy(u, url_q);
@@ -1390,6 +1403,135 @@ void wurl_world_service(void) {
     return;
   }
   if (k_win_launch_arg(b, u) != 0) wlog("ShellExecute: nao consegui abrir o navegador para ", u);
+}
+
+/* ---------- pastas e documentos (ShellExecute, explorer.exe, SHOpenFolder...)
+ * Quem mostra pasta no SODOS e o EXPLORER.EXE: "EXPLORER pasta" abre a pasta
+ * e "EXPLORER arquivo" abre a pasta dele com o arquivo marcado (como o
+ * explorer /select do Windows). Documento (nao .exe) abre pelo "Abrir com"
+ * (LINKEXT); sem programa associado, o Explorer mostra o arquivo. Como no
+ * endereco, a thread so deixa o pedido e a tarefa principal abre. */
+#define SHQ_N 8
+struct shq {
+  struct wproc* owner;
+  char kind; /* 'S' mostrar no Explorer, 'O' abrir o documento */
+  char path[400];
+};
+static struct shq sh_q[SHQ_N];
+static volatile int sh_lock;
+static int sh_tries;
+
+static void shell_request(char kind, const char* path) {
+  int i;
+  wglock(&sh_lock);
+  for (i = 0; i < SHQ_N; i++)
+    if (!sh_q[i].owner) {
+      sh_q[i].owner = wp();
+      sh_q[i].kind = kind;
+      strncpy(sh_q[i].path, path, sizeof(sh_q[i].path) - 1);
+      sh_q[i].path[sizeof(sh_q[i].path) - 1] = 0;
+      break;
+    }
+  wgunlock(&sh_lock);
+  wlog(kind == 'O' ? "ShellExecute: abrir documento " : "Explorer: mostrar ", path);
+}
+void wshow_in_explorer(const char* path) {
+  char p[400];
+  wpath(path, p, (int)sizeof(p));
+  if (p[0]) shell_request('S', p);
+}
+
+/* D:\EXPLORER.EXE; sem D: (pendrive), o da unidade do .EXE */
+static int explorer_exe(char* out) {
+  int d;
+  strcpy(out, "D:\\EXPLORER.EXE");
+  if (k_fsize(out) > 0) return 1;
+  d = k_exe_drive();
+  if (d) {
+    out[0] = (char)d;
+    if (k_fsize(out) > 0) return 1;
+  }
+  return 0;
+}
+/* 0 = aberto; -1 = o WIN tem um pedido na frente (tentar de novo); 1 = sem
+ * EXPLORER.EXE. O WIN corta argumentos longos: vao num arquivo ("@Z:\...",
+ * o Explorer le e apaga). */
+static int explorer_launch(const char* path) {
+  char exe[24], arg[48];
+  const char* a = path;
+  if (!explorer_exe(exe)) return 1;
+  if (strlen(path) > 180) {
+    static unsigned seq;
+    snprintf(arg, sizeof(arg), "@Z:\\EXPL%u.TXT", (unsigned)(k_ms() % 100000u) * 10u + (++seq % 10u));
+    if (k_fsave(arg + 1, path, (int)strlen(path)) < 0) return 1;
+    a = arg;
+  }
+  if (k_win_launch_arg(exe, a) != 0) {
+    if (a == arg) k_fdelete(arg + 1);
+    return -1;
+  }
+  return 0;
+}
+/* Na tarefa principal (wurl_world_service, laco do main.c). */
+static void wshell_world_service(void) {
+  struct shq q;
+  int i, rc;
+  for (i = 0; i < SHQ_N; i++)
+    if (sh_q[i].owner == wp()) break;
+  if (i == SHQ_N) return;
+  wglock(&sh_lock);
+  q = sh_q[i];
+  wgunlock(&sh_lock);
+  if (q.kind == 'O' && k_open_file(q.path) == 0) {
+    rc = 0; /* LINKEXT achou o programa */
+  } else {
+    if (q.kind == 'O') wlog("ShellExecute: sem programa associado; o Explorer mostra ", q.path);
+    rc = explorer_launch(q.path);
+  }
+  if (rc < 0 && ++sh_tries < 150) return; /* o WIN esta ocupado: na proxima volta */
+  if (rc) wlog("Explorer: nao consegui abrir ", q.path);
+  sh_tries = 0;
+  wglock(&sh_lock);
+  sh_q[i].owner = 0;
+  wgunlock(&sh_lock);
+}
+
+static int hexval(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if ((c | 32) >= 'a' && (c | 32) <= 'f') return (c | 32) - 'a' + 10;
+  return -1;
+}
+
+/* Argumentos do explorer.exe do Windows -> pasta ou arquivo a mostrar:
+ * "pasta", "/select,arquivo", "/e,pasta", "/n,/root,pasta"... com ou sem
+ * aspas. 0 = nenhum caminho (abre o Explorer na pasta inicial). */
+static int explorer_args_path(const char* a, char* out, int max) {
+  char t[400];
+  int n = 0;
+  out[0] = 0;
+  while (a && *a) {
+    while (*a == ' ' || *a == ',' || *a == '\t') a++;
+    if (*a == '/' && a[1] && a[1] != '/') {
+      /* /select /e /n /root /separate: chave, o caminho vem depois */
+      while (*a && *a != ',' && *a != ' ') a++;
+      continue;
+    }
+    if (!*a) break;
+    n = 0;
+    if (*a == '"') {
+      a++;
+      while (*a && *a != '"' && n < (int)sizeof(t) - 1) t[n++] = *a++;
+      if (*a == '"') a++;
+    } else {
+      while (*a && *a != ',' && n < (int)sizeof(t) - 1) t[n++] = *a++;
+      while (n > 0 && t[n - 1] == ' ') n--;
+    }
+    t[n] = 0;
+  }
+  if (!n) return 0;
+  if (strncmp(t, "file:///", 8) == 0) memmove(t, t + 8, strlen(t + 8) + 1);
+  wpath(t, out, max);
+  return out[0] != 0;
 }
 
 static WINAPI BOOL ShellExecuteExW(struct shexinfo* i) {
@@ -1409,9 +1551,44 @@ static WINAPI BOOL ShellExecuteExW(struct shexinfo* i) {
       f[n - 2] = 0;
       n -= 2;
     }
+    if (strncmp(f, "file:///", 8) == 0) {
+      /* file:///C:/pasta%20x/arq -> C:\pasta x\arq (pasta ou documento) */
+      char* r = f + 8;
+      char* w = f;
+      while (*r) {
+        int h1 = r[0] == '%' ? hexval(r[1]) : -1, h2 = h1 >= 0 ? hexval(r[2]) : -1;
+        if (h1 >= 0 && h2 >= 0) {
+          *w++ = (char)(h1 * 16 + h2);
+          r += 3;
+        } else {
+          *w++ = *r++;
+        }
+      }
+      *w = 0;
+      n = strlen(f);
+    }
     wpath(f, p, (int)sizeof(p));
     if (is_url(f)) {
       url_request(f);
+      k_free(f);
+      k_free(par);
+      i->inst = (HANDLE)(uintptr_t)42;
+      if (i->mask & 0x40) i->process = 0;
+      return 1;
+    }
+    if (is_explorer(f) || (wpath_kind(p) != 0 && !(n > 4 && wstreq(f + n - 4, ".exe")))) {
+      /* pasta, documento ou "explorer.exe /select,arquivo": o Explorer do
+       * SODOS (ou o programa associado ao documento). Verbos "open",
+       * "explore", "opennew" e o padrao fazem o mesmo; "edit", "print" e o
+       * "openas" tambem abrem pelo programa associado. */
+      char q[400];
+      int kind = wpath_kind(p);
+      if (is_explorer(f)) {
+        if (!explorer_args_path(par, q, (int)sizeof(q))) q[0] = 0;
+        shell_request('S', q);
+      } else {
+        shell_request(kind == 2 ? 'S' : 'O', p);
+      }
       k_free(f);
       k_free(par);
       i->inst = (HANDLE)(uintptr_t)42;

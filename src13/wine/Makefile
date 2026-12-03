@@ -131,6 +131,10 @@ $(B)/tests/EXPLTEST.EXE: tests/explorer.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/EXPLTEST.pdb
 
+$(B)/tests/SHOWFOLD.EXE: tests/showfold.c | $(B)/tests
+	$(ZIG) cc -target x86_64-windows-gnu -O2 -municode $< -o $@ -lshell32 -lole32
+	rm -f $(B)/tests/SHOWFOLD.pdb
+
 $(B)/tests/VMTEST.EXE: tests/vmtest.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/VMTEST.pdb

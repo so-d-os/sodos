@@ -408,6 +408,88 @@ static WINAPI long SHCreateItemFromIDList(const void* pidl, const void* iid, voi
   return S_OK;
 }
 
+/* ---------- "Mostrar na pasta": o Explorer do SODOS ----------
+ * O Chrome e o Electron (showItemInFolder) pedem ao IShellFolder da area de
+ * trabalho o PIDL da pasta e o do arquivo (ParseDisplayName) e chamam
+ * SHOpenFolderAndSelectItems. Outros programas usam ILCreateFromPath ou
+ * SHParseDisplayName. O PIDL e o nosso (PIDL_MAGIC + caminho completo), e o
+ * Explorer abre a pasta com o arquivo marcado (proc.c: wshow_in_explorer). */
+static uint32_t* pidl_new16(const wchar16* path) {
+  size_t n = wstrlen16(path);
+  uint32_t* p = (uint32_t*)k_malloc((unsigned)(4 + (n + 1) * 2));
+  if (!p) return 0;
+  p[0] = PIDL_MAGIC;
+  memcpy(p + 1, path, (n + 1) * 2);
+  return p;
+}
+static WINAPI void* ILCreateFromPathW(const wchar16* path) { return path ? pidl_new16(path) : 0; }
+static WINAPI void* ILCreateFromPathA(const char* path) {
+  wchar16* w = path ? wdup8to16(path) : 0;
+  void* p = w ? pidl_new16(w) : 0;
+  k_free(w);
+  return p;
+}
+static WINAPI long SHParseDisplayName(const wchar16* name, void* bc, void** pidl, DWORD want, DWORD* got) {
+  (void)bc;
+  (void)want;
+  if (got) *got = 0;
+  if (!pidl) return E_POINTER;
+  *pidl = name ? pidl_new16(name) : 0;
+  return *pidl ? S_OK : E_FAIL;
+}
+static WINAPI long SHOpenFolderAndSelectItems(const void* folder, unsigned n, const void** items, DWORD fl) {
+  const uint32_t* p = n > 0 && items ? (const uint32_t*)items[0] : (const uint32_t*)folder;
+  char* s;
+  (void)fl;
+  if (!p || p[0] != PIDL_MAGIC) p = (const uint32_t*)folder;
+  if (!p || p[0] != PIDL_MAGIC) return E_FAIL;
+  s = wdup16to8((const wchar16*)(p + 1));
+  if (!s) return E_FAIL;
+  wshow_in_explorer(s);
+  k_free(s);
+  return S_OK;
+}
+
+/* IShellFolder da area de trabalho: so o ParseDisplayName (o resto E_NOTIMPL;
+ * no x64 quem chama limpa a pilha, entao uma funcao serve a todos). */
+static WINAPI long sf_qi(void* self, const void* iid, void** out) {
+  (void)iid;
+  if (!out) return E_POINTER;
+  *out = self;
+  return S_OK;
+}
+static WINAPI DWORD sf_ref(void* self) {
+  (void)self;
+  return 1;
+}
+static WINAPI long sf_parse(void* self, HANDLE w, void* bc, const wchar16* name, DWORD* eaten, void** pidl,
+                            DWORD* attr) {
+  (void)self;
+  (void)w;
+  if (eaten) *eaten = name ? (DWORD)wstrlen16(name) : 0;
+  return SHParseDisplayName(name, bc, pidl, 0, attr);
+}
+static WINAPI long sf_notimpl(void) { return E_NOTIMPL; }
+#ifndef __i386__
+static void* const sf_vtbl[13] = {(void*)sf_qi,      (void*)sf_ref,     (void*)sf_ref,     (void*)sf_parse,
+                                  (void*)sf_notimpl, (void*)sf_notimpl, (void*)sf_notimpl, (void*)sf_notimpl,
+                                  (void*)sf_notimpl, (void*)sf_notimpl, (void*)sf_notimpl, (void*)sf_notimpl,
+                                  (void*)sf_notimpl};
+static const void* sf_desktop = sf_vtbl;
+static WINAPI long SHGetDesktopFolder(void** out) {
+  if (!out) return E_POINTER;
+  *out = (void*)&sf_desktop;
+  return S_OK;
+}
+#endif
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym picker_syms[] = {S(SHCreateItemFromParsingName), S(SHBrowseForFolderW),
-                                       S(SHBrowseForFolderA), S(SHCreateItemFromIDList), {0, 0}};
+                                       S(SHBrowseForFolderA), S(SHCreateItemFromIDList),
+                                       S(ILCreateFromPathW), S(ILCreateFromPathA), S(SHParseDisplayName),
+                                       S(SHOpenFolderAndSelectItems),
+#ifndef __i386__
+                                       /* stdcall (WINE32): o sf_notimpl desmontaria a pilha */
+                                       S(SHGetDesktopFolder),
+#endif
+                                       {0, 0}};

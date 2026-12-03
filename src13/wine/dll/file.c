@@ -969,6 +969,8 @@ static volatile unsigned fs_trace_n;
 static void fs_trace(const char* what, const char* path) {
   if (wine_debug && (__sync_add_and_fetch(&fs_trace_n, 1) % 200u) == 0) wlog(what, path);
 }
+/* 0 = nao existe, 1 = arquivo, 2 = pasta (proc.c: ShellExecute de pasta) */
+int wpath_kind(const char* path) { return wstat(path, 0); }
 static DWORD attrs_of(const char* path, uint32_t* size) {
   int st;
   fs_trace("amostra GetFileAttributes ", path);

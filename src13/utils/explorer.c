@@ -2988,7 +2988,11 @@ int main(int argc, char** argv) {
     /* um arquivo: abre a pasta dele com ele marcado (o "Abrir pasta" do
      * RECVID, como o explorer /select do Windows) */
     if ((int)strlen(g_path) > 3 && !dir_exists(g_path) && k_fsize(g_path) >= 0) {
+      int ml;
       copy_str(marcar, base_name(g_path), PATHMAX);
+      /* o path_resolve poe "\" no fim: "ARQ.TXT\" nao casava com nada */
+      ml = (int)strlen(marcar);
+      while (ml > 0 && marcar[ml - 1] == '\\') marcar[--ml] = 0;
       path_parent(g_path);
     }
     gui_title(g_path);

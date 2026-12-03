@@ -566,6 +566,10 @@ void wpick_world_service(void); /* picker.c: abre o Explorer no modo selecionar 
 int wpick_folder(const char* title, const char* init, char* out, int max);
 int wpicker_create(const void* clsid, void** out); /* CLSID_FileOpenDialog */
 void wurl_world_service(void); /* proc.c: abre o navegador pedido por ShellExecute */
+/* proc.c: mostrar no Explorer do SODOS (de qualquer thread). Pasta: abre
+ * ela; arquivo: abre a pasta dele com ele marcado. */
+void wshow_in_explorer(const char* path);
+int wpath_kind(const char* path); /* file.c: 0 nao existe, 1 arquivo, 2 pasta */
 void wwait_note(const char* what, void* caller, uint64_t waited_ms); /* util.c */
 /* Registro de esperas (util.c): cada thread do Windows tem uma vaga com o que
  * esta esperando agora; o REBOOT do SODOS chama wine_dump e tudo vai para a

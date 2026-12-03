@@ -1,0 +1,164 @@
+Fase: integracao com o sistema (downloads).
+Arquivos: xpcom/io/nsLocalFileUnix.cpp, uriloader/exthandler/unix/nsMIMEInfoUnix.cpp
+Teste: baixar um arquivo e clicar em "Mostrar na pasta" no painel de downloads
+(abre o D:\EXPLORER.EXE com o arquivo marcado) e no proprio arquivo (abre pelo
+"Abrir com" do SODOS, LINKEXT; sem programa associado, o Explorer mostra).
+
+nsLocalFile::Reveal/Launch no SODOS: sem GIO, os dois falhavam e o
+"Mostrar na pasta" e o "Abrir" dos downloads nao faziam nada. Agora pastas e
+arquivos vao para o EXPLORER.EXE (k_win_launch_arg) e documentos para o
+k_open_file. nsMIMEInfoUnix diz que ha programa padrao para arquivos e abre
+pelo nsLocalFile::Launch.
+
+nsLocalFile::IsExecutable no SODOS e pela extensao (.EXE, .BAT, .COM): o FAT
+da todo arquivo como executavel e o Firefox avisava ao abrir um .txt.
+
+--- a/xpcom/io/nsLocalFileUnix.cpp
++++ b/xpcom/io/nsLocalFileUnix.cpp
+@@ -1981,6 +1981,19 @@
+     }
+   }
+ 
++#ifdef MOZ_WIDGET_SODOS
++  // FAT: todo arquivo vem com o bit de execucao. Executavel e .EXE, .BAT e
++  // .COM; sem isso o Firefox avisava "executavel" ao abrir um .txt baixado.
++  *aResult = false;
++  if (dotIdx != kNotFound) {
++    nsDependentSubstring ext = Substring(path, dotIdx);
++    *aResult = ext.LowerCaseEqualsLiteral(".exe") ||
++               ext.LowerCaseEqualsLiteral(".bat") ||
++               ext.LowerCaseEqualsLiteral(".com");
++  }
++  return NS_OK;
++#endif
++
+ #ifdef MOZ_WIDGET_COCOA
+   // Certain Mac applications, such as Classic applications, which
+   // run under Rosetta, might not have the +x mode bit but are still
+@@ -2321,13 +2334,74 @@
+   return InitWithNativePath(aPersistentDescriptor);
+ }
+ 
++#ifdef MOZ_WIDGET_SODOS
++// SODOS: pastas e arquivos abrem pelo EXPLORER.EXE do sistema. "EXPLORER
++// pasta" abre a pasta; "EXPLORER arquivo" abre a pasta dele com o arquivo
++// marcado (o "Mostrar na pasta" dos downloads). Documentos vao pelo "Abrir
++// com" do SODOS (LINKEXT, k_open_file); sem programa associado, o Explorer
++// mostra o arquivo.
++extern "C" {
++int k_win_launch_arg(const char* exe, const char* arg);
++int k_open_file(const char* path);
++int k_fsize(const char* path);
++int k_fsave(const char* path, const char* data, int size);
++int k_exe_drive(void);
++unsigned k_ms(void);
++}
++
++// "/D/USER/x" (caminho do port) -> "D:\USER\x"
++static void SodosDosPath(const nsACString& aPath, nsACString& aOut) {
++  const char* s = aPath.BeginReading();
++  aOut.Truncate();
++  if (s[0] == '/' && ((s[1] | 32) >= 'a' && (s[1] | 32) <= 'z') &&
++      (s[2] == '/' || s[2] == 0)) {
++    aOut.Append(char(s[1] >= 'a' ? s[1] - 32 : s[1]));
++    aOut.Append(':');
++    s += 2;
++    if (!*s) aOut.Append('\\');
++  }
++  for (; *s; s++) aOut.Append(*s == '/' ? '\\' : *s);
++}
++
++// O WIN atende um pedido por quadro: -1 = ocupado, tenta por ~2 s.
++static bool SodosLaunch(const char* aExe, const char* aArg) {
++  for (int i = 0; i < 100; i++) {
++    if (k_win_launch_arg(aExe, aArg) == 0) return true;
++    usleep(20000);
++  }
++  return false;
++}
++
++static nsresult SodosExplorer(const nsACString& aPath) {
++  nsAutoCString dos;
++  SodosDosPath(aPath, dos);
++  char exe[] = "D:\\EXPLORER.EXE";
++  if (k_fsize(exe) <= 0) {
++    exe[0] = char(k_exe_drive());
++    if (!exe[0] || k_fsize(exe) <= 0) return NS_ERROR_FILE_NOT_FOUND;
++  }
++  // o WIN corta argumentos longos: vao num arquivo (o Explorer le e apaga)
++  nsAutoCString arg(dos);
++  if (dos.Length() > 180) {
++    char f[40];
++    snprintf(f, sizeof(f), "Z:\\FFEXPL%u.TXT", k_ms() % 1000000u);
++    if (k_fsave(f, dos.get(), int(dos.Length())) < 0) return NS_ERROR_FAILURE;
++    arg.Assign('@');
++    arg.Append(f);
++  }
++  return SodosLaunch(exe, arg.get()) ? NS_OK : NS_ERROR_FAILURE;
++}
++#endif
++
+ NS_IMETHODIMP
+ nsLocalFile::Reveal() {
+   if (!FilePreferences::IsAllowedPath(mPath)) {
+     return NS_ERROR_FILE_ACCESS_DENIED;
+   }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#ifdef MOZ_WIDGET_SODOS
++  return SodosExplorer(mPath);
++#elif defined(MOZ_WIDGET_GTK)
+   nsCOMPtr<nsIGIOService> giovfs = do_GetService(NS_GIOSERVICE_CONTRACTID);
+   if (!giovfs) {
+     return NS_ERROR_FAILURE;
+@@ -2352,7 +2426,22 @@
+     return NS_ERROR_FILE_ACCESS_DENIED;
+   }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#ifdef MOZ_WIDGET_SODOS
++  bool isDir = false;
++  if (NS_SUCCEEDED(IsDirectory(&isDir)) && isDir) {
++    return SodosExplorer(mPath);
++  }
++  nsAutoCString dos;
++  SodosDosPath(mPath, dos);
++  const char* ext = strrchr(dos.get(), '.');
++  if (ext && (!strcasecmp(ext, ".exe") || !strcasecmp(ext, ".bat"))) {
++    return SodosLaunch(dos.get(), "") ? NS_OK : NS_ERROR_FAILURE;
++  }
++  if (k_open_file(dos.get()) == 0) {
++    return NS_OK;  // o programa associado a extensao (LINKEXT)
++  }
++  return SodosExplorer(mPath);
++#elif defined(MOZ_WIDGET_GTK)
+   nsCOMPtr<nsIGIOService> giovfs = do_GetService(NS_GIOSERVICE_CONTRACTID);
+   if (!giovfs) {
+     return NS_ERROR_FAILURE;
+--- a/uriloader/exthandler/unix/nsMIMEInfoUnix.cpp
++++ b/uriloader/exthandler/unix/nsMIMEInfoUnix.cpp
+@@ -36,6 +36,13 @@
+ 
+   *_retval = false;
+ 
++#ifdef MOZ_WIDGET_SODOS
++  // arquivos: o "Abrir com" do SODOS (LINKEXT) ou o Explorer
++  // (nsLocalFile::Launch); protocolos externos nao
++  *_retval = mClass != eProtocolInfo;
++  return NS_OK;
++#endif
++
+   if (mClass == eProtocolInfo) {
+     *_retval = nsGNOMERegistry::HandlerExists(mSchemeOrType.get());
+   } else {
+@@ -64,6 +71,10 @@
+     return nsMIMEInfoImpl::LaunchDefaultWithFile(aFile);
+   }
+ 
++#ifdef MOZ_WIDGET_SODOS
++  return aFile->Launch();
++#endif
++
+   nsAutoCString nativePath;
+   aFile->GetNativePath(nativePath);
+ 
