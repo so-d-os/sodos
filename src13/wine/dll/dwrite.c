@@ -1435,12 +1435,105 @@ static HRESULT_ WINAPI fa_analysis2(struct dw_obj* o, const struct glyph_run* ru
   return r;
 }
 
+/* ---------- IDWriteGdiInterop ----------
+ * O GTK/Pango no Windows pede ao iniciar (sem ela o Inkscape morre com
+ * "GetGdiInterop failed"): LOGFONT <-> IDWriteFont e a face da fonte de um HDC.
+ * O bitmap render target (texto do DirectWrite num HDC) ainda nao existe. */
+struct logfontw {
+  int32_t height, width, escapement, orientation, weight;
+  uint8_t italic, underline, strikeout, charset, outprec, clipprec, quality, pitch;
+  wchar16 face[32];
+};
+#define DWRITE_E_NOFONT ((long)0x88985002)
+QI_SIMPLE(gi_qi, 0x1edd9491, 0x9853, 0x4299, 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a)
+/* a fonte da familia que mais se parece com o pedido (peso, italico) */
+static int font_for_logfont(const struct logfontw* lf) {
+  int fam, k, best = -1, bs = 1 << 30;
+  fonts_load();
+  fam = lf->face[0] ? fam_find(lf->face) : -1;
+  if (fam < 0 && !lf->face[0] && F.nfams) fam = 0;
+  if (fam < 0) return -1;
+  for (k = 0; k < F.fams[fam].nfonts; k++) {
+    int f = F.fams[fam].fonts[k];
+    int s = match_score(&F.fonts[f], lf->weight ? lf->weight : 400, 5, lf->italic ? 2 : 0);
+    if (s < bs) {
+      bs = s;
+      best = f;
+    }
+  }
+  return best;
+}
+static HRESULT_ WINAPI gi_fromlogfont(struct dw_obj* o, const struct logfontw* lf, struct dw_font** out) {
+  int f;
+  (void)o;
+  if (!lf || !out) return E_INVALIDARG_;
+  *out = 0;
+  f = font_for_logfont(lf);
+  if (f < 0) return DWRITE_E_NOFONT;
+  *out = font_new(f);
+  return *out ? S_OK_ : E_OUTOFMEMORY_;
+}
+static void logfont_of(int font, struct logfontw* lf) {
+  const struct ttfont* t = &F.fonts[font].tt;
+  memset(lf, 0, sizeof(*lf));
+  lf->weight = t->weight;
+  lf->italic = t->italic ? 1 : 0;
+  lf->charset = 1; /* DEFAULT_CHARSET */
+  lf->outprec = 4; /* OUT_TT_PRECIS */
+  wcs_cpy(lf->face, F.fams[F.fonts[font].family].name, 32);
+}
+static HRESULT_ WINAPI gi_tologfont(struct dw_obj* o, struct dw_font* font, struct logfontw* lf, BOOL* sys) {
+  (void)o;
+  if (!font || !lf) return E_INVALIDARG_;
+  logfont_of(font->font, lf);
+  if (sys) *sys = 1;
+  return S_OK_;
+}
+static HRESULT_ WINAPI gi_facetologfont(struct dw_obj* o, struct dw_face* face, struct logfontw* lf) {
+  (void)o;
+  if (!face || !lf) return E_INVALIDARG_;
+  logfont_of(face->font, lf);
+  return S_OK_;
+}
+static HRESULT_ WINAPI gi_facefromhdc(struct dw_obj* o, HANDLE dc, struct dw_face** out) {
+  typedef HANDLE(WINAPI * cur_fn)(HANDLE, unsigned);
+  typedef int(WINAPI * obj_fn)(HANDLE, int, void*);
+  cur_fn cur = (cur_fn)builtin_lookup("GetCurrentObject");
+  obj_fn get = (obj_fn)builtin_lookup("GetObjectW");
+  struct logfontw lf;
+  HANDLE hf;
+  int f;
+  (void)o;
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  memset(&lf, 0, sizeof(lf));
+  hf = cur ? cur(dc, 6 /* OBJ_FONT */) : 0;
+  if (!hf || !get || get(hf, (int)sizeof(lf), &lf) <= 0) memset(&lf, 0, sizeof(lf));
+  f = font_for_logfont(&lf);
+  if (f < 0) f = font_for_logfont(&(struct logfontw){0});
+  if (f < 0) return DWRITE_E_NOFONT;
+  *out = face_new(f);
+  return *out ? S_OK_ : E_OUTOFMEMORY_;
+}
+static const void* const gi_vtbl[] = {gi_qi,           o_addref,        o_release_static, gi_fromlogfont,
+                                      gi_tologfont,    gi_facetologfont, gi_facefromhdc,
+                                      fa_notimpl /* CreateBitmapRenderTarget */,
+                                      /* IDWriteGdiInterop1 */ fa_notimpl, fa_notimpl, fa_notimpl, fa_notimpl};
+static struct dw_obj gdi_interop = {gi_vtbl, 1};
+static HRESULT_ WINAPI fa_gdiinterop(struct dw_obj* o, void** out) {
+  (void)o;
+  if (!out) return E_INVALIDARG_;
+  fonts_load();
+  *out = &gdi_interop;
+  return S_OK_;
+}
+
 static const void* const fa_vtbl[] = {
     fa_qi,       o_addref,        o_release_static, fa_syscoll,   fa_customcoll,
     fa_ok /* RegisterFontCollectionLoader */, fa_ok /* UnregisterFontCollectionLoader */, fa_fileref,
     fa_customref, fa_face,        fa_params,        fa_monparams, fa_customparams,
     fa_ok /* RegisterFontFileLoader */, fa_ok /* UnregisterFontFileLoader */,
-    fa_notimpl /* CreateTextFormat */, fa_notimpl /* CreateTypography */, fa_notimpl /* GetGdiInterop */,
+    fa_notimpl /* CreateTextFormat */, fa_notimpl /* CreateTypography */, fa_gdiinterop,
     fa_notimpl /* CreateTextLayout */, fa_notimpl /* CreateGdiCompatibleTextLayout */,
     fa_notimpl /* CreateEllipsisTrimmingSign */, fa_notimpl /* CreateTextAnalyzer */,
     fa_numsubst, fa_analysis,
