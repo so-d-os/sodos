@@ -426,6 +426,12 @@ static WINAPI long SHGetSpecialFolderLocation(HANDLE w, int csidl, void** out) {
   *out = p;
   return 0;
 }
+/* shell32 ordinal 89 (o NSIS chama por numero) */
+static WINAPI void* SHCloneSpecialIDList(HANDLE w, int csidl, BOOL create) {
+  void* p = 0;
+  (void)create;
+  return SHGetSpecialFolderLocation(w, csidl & 0xFF, &p) == 0 ? p : 0;
+}
 static WINAPI void ILFree(void* p) {
   if (p) k_free(p);
 }
@@ -583,7 +589,7 @@ const struct wine_sym shell_syms[] = {
     S(WakeAllConditionVariable), S(SleepConditionVariableSRW), S(SleepConditionVariableCS), S(AcquireSRWLockShared),
     S(ReleaseSRWLockShared), S(TryAcquireSRWLockExclusive), S(InitOnceExecuteOnce), S(RtlPcToFileHeader),
     S(SetThreadExecutionState), S(InitializeSecurityDescriptor), S(SetSecurityDescriptorDacl), S(SetEntriesInAclW),
-    S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(ILFree), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
+    S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
     S(SHChangeNotify), S(SHAutoComplete), S(SHGetMalloc), S(CoGetMalloc), S(OleInitialize), S(OleUninitialize),
     S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls),
     {"ShellExecuteExA", (void*)ShellExecuteExA_stub},
