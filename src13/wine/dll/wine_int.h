@@ -57,6 +57,7 @@ typedef void* HANDLE;
 #define TEB_OLEDATA 0x1840
 #define TEB_NOKILL (0x1900 - (int)TEB32_OFS) /* no TEB64, onde o kernel le */
 #define TLS_SLOTS 64
+#define TLS_MODS 512         /* DLLs com .tls (ThreadLocalStoragePointer): o Inkscape traz ~150 */
 
 #define PEB_IMAGEBASE 0x08
 #define PEB_LDR 0x0C
@@ -82,6 +83,7 @@ typedef void* HANDLE;
 #define TEB_OLEDATA 0x1840    /* nosso: OleTlsData (64 bytes; flags do apartamento em +0x14) */
 #define TEB_NOKILL 0x1900     /* nosso: travas globais seguras pela thread (o kernel le: KT_TEB_NOKILL) */
 #define TLS_SLOTS 64
+#define TLS_MODS 512         /* DLLs com .tls (ThreadLocalStoragePointer): o Inkscape traz ~150 */
 
 #define PEB_IMAGEBASE 0x10
 #define PEB_LDR 0x18
@@ -268,6 +270,7 @@ struct wproc {
   void* user;                   /* estado do user32/gdi32 (gui.c) */
   void* reg;                    /* registro em memoria (reg.c) */
   void* net;                    /* soquetes (net.c) */
+  void* ucrt;                   /* fds, rand, strtok do UCRT (ucrt.c) */
   /* console: as threads do Windows nao escrevem direto (no WIN a saida de
    * uma k_thread de outro programa vai para a serial); a tarefa principal
    * escreve por elas (util.c) */
@@ -457,6 +460,8 @@ void* uimisc_ordinal(const char* dll, unsigned ord); /* uimisc.c */
 int builtin_known(const char* lname);              /* nome sem .dll */
 void* builtin_lookup(const char* name);
 extern const struct wine_sym api32_syms[]; /* api32.c (WINE32) */
+extern const struct wine_sym api64_syms[]; /* api32.c, a parte do x64 */
+extern const struct wine_sym ucrt_syms[];  /* ucrt.c (x64): antes da crt_syms */
 void* builtin_ordinal(const char* dll, unsigned ord);   /* compat.c */
 
 /* ---------- vm.c ---------- */
