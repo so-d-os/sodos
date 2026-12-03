@@ -4,6 +4,7 @@
  */
 #include <so.h>
 #include <string.h>
+#include <stdio.h>
 #include "wine_int.h"
 
 const char* wine_dir(const char* rel); /* file.c */
@@ -23,6 +24,12 @@ static WINAPI long BCryptGenRandom(void* alg, uint8_t* buf, DWORD n, DWORD fl) {
   (void)alg;
   (void)fl;
   ProcessPrng(buf, n);
+  return 0;
+}
+/* ucrt rand_s (api-ms-win-crt-utility): 0..UINT_MAX do gerador do kernel */
+static WCDECL int rand_s(unsigned int* out) {
+  if (!out) return 22; /* EINVAL */
+  k_random(out, (int)sizeof(*out));
   return 0;
 }
 
@@ -283,15 +290,44 @@ static WINAPI BOOL GlobalUnlock(void* p) {
   return 1;
 }
 
-/* ---------- pastas conhecidas (shell32) ---------- */
+/* ---------- pastas conhecidas (shell32) ----------
+ * As pastas pessoais (Area de Trabalho, Downloads, Documentos, Imagens,
+ * Musicas, Videos) sao as do sistema: D:\USER\DEFAULT\<PASTA> (U: num
+ * pendrive sem D:), as mesmas do WIN, do Explorer e do Firefox. Antes eram
+ * D:\WINE\USERS\SODOS\..., e o Chrome baixava num lugar e o Firefox noutro.
+ * AppData, o perfil, o Menu Iniciar e Program Files continuam no WINE: sao
+ * configuracao dos programas do Windows. "@NOME" em folder_for = pasta do
+ * sistema. */
+static const char* user_dir(const char* sub) {
+  static char path[8][64];
+  static volatile int next;
+  char* p = path[__sync_fetch_and_add(&next, 1) & 7];
+  unsigned mask = k_drive_mask();
+  char L = (mask & (1u << 3)) ? 'D' : (mask & (1u << 20)) ? 'U' : (char)k_exe_drive();
+  if (!L) L = 'D';
+  snprintf(p, 64, "%c:\\USER", L);
+  k_mkdir(p);
+  strcat(p, "\\DEFAULT");
+  k_mkdir(p);
+  strcat(p, "\\");
+  strcat(p, sub);
+  k_mkdir(p);
+  return p;
+}
+/* rel de folder_for/SHGetFolderPathW -> caminho completo */
+static const char* folder_path(const char* rel) { return rel[0] == '@' ? user_dir(rel + 1) : wine_dir(rel); }
+
 static const char* folder_for(DWORD d1) {
   switch (d1) {
     case 0xF1B32785u: return "USERS\\SODOS\\APPDATA\\LOCAL";   /* FOLDERID_LocalAppData */
     case 0x3EB685DBu: return "USERS\\SODOS\\APPDATA\\ROAMING"; /* RoamingAppData */
     case 0x5E6C858Fu: return "USERS\\SODOS";                    /* Profile */
-    case 0xB4BFCC3Au: return "USERS\\SODOS\\DESKTOP";           /* Desktop */
-    case 0x374DE290u: return "USERS\\SODOS\\DOWNLOADS";         /* Downloads */
-    case 0xFDD39AD0u: return "USERS\\SODOS\\DOCUMENTS";         /* Documents */
+    case 0xB4BFCC3Au: return "@DESKTOP";                        /* Desktop */
+    case 0x374DE290u: return "@DOWNLOADS";                      /* Downloads */
+    case 0xFDD39AD0u: return "@DOCUMENTS";                      /* Documents */
+    case 0x33E28130u: return "@IMAGES";                         /* Pictures */
+    case 0x4BD8D571u: return "@MUSIC";                          /* Music */
+    case 0x18989B1Du: return "@VIDEOS";                         /* Videos */
     case 0x62AB5D82u: return "PROGRAMDATA";                     /* ProgramData */
     case 0x905E63B6u: return "PROGRAM FILES";                   /* ProgramFiles */
     case 0x6D809377u: return "PROGRAM FILES";                   /* ProgramFilesX64 */
@@ -311,7 +347,7 @@ static WINAPI long SHGetKnownFolderPath(const DWORD* id, DWORD fl, HANDLE tok, w
     *out = 0;
     return (long)0x80070002;
   }
-  *out = wdup8to16(wine_dir(rel));
+  *out = wdup8to16(folder_path(rel));
   return *out ? 0 : (long)0x8007000E;
 }
 static WINAPI long SHGetFolderPathW(HANDLE w, int csidl, HANDLE tok, DWORD fl, wchar16* out) {
@@ -322,8 +358,11 @@ static WINAPI long SHGetFolderPathW(HANDLE w, int csidl, HANDLE tok, DWORD fl, w
     case 0x1C: rel = "USERS\\SODOS\\APPDATA\\LOCAL"; break;
     case 0x1A: rel = "USERS\\SODOS\\APPDATA\\ROAMING"; break;
     case 0x28: rel = "USERS\\SODOS"; break;
-    case 0x00: case 0x10: rel = "USERS\\SODOS\\DESKTOP"; break;
-    case 0x05: rel = "USERS\\SODOS\\DOCUMENTS"; break;
+    case 0x00: case 0x10: rel = "@DESKTOP"; break;
+    case 0x05: rel = "@DOCUMENTS"; break;
+    case 0x27: rel = "@IMAGES"; break;
+    case 0x0D: rel = "@MUSIC"; break;
+    case 0x0E: rel = "@VIDEOS"; break;
     case 0x23: rel = "PROGRAMDATA"; break;
     case 0x26: rel = "PROGRAM FILES"; break;
     case 0x02: rel = "USERS\\SODOS\\START MENU\\PROGRAMS"; break;
@@ -331,7 +370,7 @@ static WINAPI long SHGetFolderPathW(HANDLE w, int csidl, HANDLE tok, DWORD fl, w
     case 0x25: rel = "SYSTEM32"; break;
     default: return (long)0x80070057;
   }
-  return put16(wine_dir(rel), out, &n) ? 0 : (long)0x8007007A;
+  return put16(folder_path(rel), out, &n) ? 0 : (long)0x8007007A;
 }
 /* SHGetSpecialFolderPath: o Chromium pega por delay-load; faltando, o gancho
  * de falha de delay-load dele aborta com int3 (o browser caiu enquanto se
@@ -464,7 +503,7 @@ static WINAPI void RoUninitialize(void) { wcom_uninit(); }
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym sys_syms[] = {
-    S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(RtlGetVersion),
+    S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(rand_s), S(RtlGetVersion),
     S(RtlGetNtVersionNumbers), S(GetVersionExW), S(GetVersionExA), S(RtlGetCurrentPeb),
     S(IsWow64Process), S(IsWow64Process2), S(GetProductInfo), S(RtlNtStatusToDosError),
     S(timeBeginPeriod), S(timeEndPeriod), S(timeGetTime), S(GetUserNameW), S(GetComputerNameW),
