@@ -221,6 +221,10 @@ int win_kill(uint32_t pid, int all);
 /* Do isr: pede o encerramento do processo pid sem esperar (o laco do WIN
  * atende). 1 se ficou na fila; 0 sem WIN. */
 int win_kill_async(uint32_t pid);
+/* KILL WIN: desmonta o WIN sem o laco dele (ver visual.c). Tarefas
+ * encerradas; -1 sem WIN; -3 o WIN esta na tela (pedido feito ao laco). */
+int win_kill_hard(void);
+int win_was_rescued(void);   /* 1: parado por um Ctrl+Alt+Del */
 int win_open(void);   /* 1 se o WIN esta aberto (na tela ou ao fundo) */
 int win_task_pids(const char* name, uint32_t* out, int max);
 int win_task_list(char (*names)[32], uint32_t* pids, int max);
