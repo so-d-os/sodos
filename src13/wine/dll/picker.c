@@ -219,6 +219,38 @@ static long item_handler(struct comobj* self, int slot, uintptr_t* a) {
           }
         n = wstrlen16(src);
       }
+      if (sigdn == 0x80068000u && path) { /* SIGDN_URL: file:///D:/pasta/arq%20x.svg */
+        /* O GTK (dialogo nativo) pede assim e faz g_file_new_for_uri: com o
+         * caminho puro o Glib::filename_from_uri jogava excecao e o Inkscape
+         * fechava ao abrir um arquivo. Fora de [A-Za-z0-9-._~/:] vai %XX do UTF-8. */
+        char* u8 = wdup16to8(path);
+        size_t k = 0, i, m;
+        static const char hx[] = "0123456789ABCDEF";
+        if (!u8) return E_OUTOFMEMORY;
+        m = strlen(u8);
+        d = (wchar16*)wheap_alloc((8 + m * 3 + 1) * 2);
+        if (!d) {
+          k_free(u8);
+          return E_OUTOFMEMORY;
+        }
+        for (i = 0; i < 8; i++) d[k++] = (wchar16) "file:///"[i];
+        for (i = 0; i < m; i++) {
+          unsigned char c = (unsigned char)u8[i];
+          if (c == '\\') c = '/';
+          if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+              c == '_' || c == '~' || c == '/' || c == ':') {
+            d[k++] = c;
+          } else {
+            d[k++] = '%';
+            d[k++] = (wchar16)hx[c >> 4];
+            d[k++] = (wchar16)hx[c & 15];
+          }
+        }
+        d[k] = 0;
+        k_free(u8);
+        *out = d;
+        return S_OK;
+      }
       d = (wchar16*)wheap_alloc((n + 1) * 2);
       if (!d) return E_OUTOFMEMORY;
       memcpy(d, src, n * 2);
