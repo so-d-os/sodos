@@ -76,3 +76,6 @@ int vt_state(int i);
 int vt_limpa_list(int* vt, uint32_t* pid, int max);
 void vt_limpa_finish(void (*entry)(void));
 void vt_limpa_after(void);
+/* KILL WIN: larga a tarefa do WIN parada (fora da tela); pid = programa que
+ * o laco dele rodava. -1 se o WIN esta na tela ou e quem chama. */
+int vt_win_discard(uint32_t* pid);
