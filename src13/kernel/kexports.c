@@ -761,6 +761,9 @@ static void k_free_shared(void* p) { ufree(p); }
 /* RAM acima de 4 GB (so programas de 64 bits enxergam). Teto: SET HIMEM. */
 static void* k_hmalloc(uint64_t n, uint64_t align) { return hm_user_alloc(n, align, exp_owner()); }
 static void k_hfree(void* p) { hm_user_free(p); }
+/* Bloco acima de 4 GB comecando em addr (EXE x64 sem relocacoes, base fixa
+ * 0x140000000): 0 se ali ja ha dono. Sai no k_hfree ou no fim do processo. */
+static void* k_hmalloc_at(uint64_t addr, uint64_t n) { return hm_user_alloc_at(addr, n, exp_owner()); }
 /* RAM acima de 4 GB sem dono (WINE_SHARED_OWNER), como o k_malloc_shared: o
  * cache de imagens e as secoes do WINE.DLL, que sobrevivem ao processo que
  * pediu. A arena baixa (3 GB) e de todos e acabava com o Claude e o Chrome
@@ -1926,6 +1929,7 @@ static const struct kexp table[] = {
   EXP(k_hmalloc),
   EXP(k_hfree),
   EXP(k_hmalloc_shared),
+  EXP(k_hmalloc_at),
   EXP(k_hfree_shared),
   EXP(k_hminfo),
   EXP(k_nvme_raw_read),
