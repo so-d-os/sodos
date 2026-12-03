@@ -837,6 +837,36 @@ void vt_out_tick(void) {
   vt_yield(0);
 }
 
+/* KILL WIN (video/visual.c, win_kill_hard): a tarefa do WIN, parada fora da
+ * tela (Ctrl+F1 ou Ctrl+Alt+Del), e largada como esta e nunca mais retomada:
+ * a pilha dela sai agora e o Ctrl+F7 cria um WIN novo. Devolve o pid do
+ * programa que o laco do WIN rodava sem tarefa (mod_exec direto), para o
+ * chamador encerrar; -1 se nao da (o WIN esta na tela ou e quem chama). */
+int vt_win_discard(uint32_t* pid) {
+  struct vt* v = &vts[VT_WIN];
+  if (pid) *pid = 0;
+  if (!vt_on || kt_in_thread()) return -1;
+  if (vt_cur == VT_WIN || vt_fg == VT_WIN) return -1;
+  if (v->state == VS_FREE || v->state == VS_DEAD) {
+    if (v->stack && v->state == VS_DEAD) {
+      kfree(v->stack);
+      v->stack = 0;
+    }
+    return 0;
+  }
+  vt_busy++;
+  if (pid) *pid = v->cpu.pid;
+  v->state = VS_DEAD;
+  v->back = -1;
+  v->kraw = 0;
+  v->poll_t = 0;
+  if (v->stack) kfree(v->stack);
+  v->stack = 0;
+  vt_busy--;
+  serial_puts("[vt] KILL WIN: tarefa do WIN largada, pilha liberada\n");
+  return 0;
+}
+
 int vt_win(void) {
   vt_init();
   vt_select(VT_WIN);
