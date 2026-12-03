@@ -211,7 +211,7 @@ int cmd_limpa(int argc, char** argv) {
     return 1;
   }
   if (L.state) {
-    puts_k("LIMPA ja pedido: esperando o WIN fechar.\n");
+    puts_k("LIMPA ja pedido: esperando o WIN fechar. WIN travado? KILL WIN numa tela de texto.\n");
     return 0;
   }
   mem_now(&f, &h);
@@ -221,6 +221,12 @@ int cmd_limpa(int argc, char** argv) {
   syslog_puts("LIMPA: fechando tudo e rodando o boot de novo\n");
   serial_puts("[limpa] pedido\n");
   L.state = 1;
+  /* WIN preso (parado por um Ctrl+Alt+Del): voltar a ele so o prende de novo
+   * (03/12/2026). Ele e desmontado daqui (KILL WIN) e o LIMPA segue sem ele. */
+  if (win_open() && win_was_rescued() && vt_cur_index() != VT_WIN && !kt_in_thread()) {
+    puts_k("LIMPA: o WIN esta preso; desmontando o WIN de fora (KILL WIN).\n");
+    (void)win_kill_hard();
+  }
   if (win_open()) {
     puts_k("LIMPA: fechando os programas e o WIN; o AUTOEXEC.BAT roda de novo na tela 1.\n");
     /* O laco do WIN atende (killq_service). Se ele esta ao fundo (parado),
