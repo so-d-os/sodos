@@ -1248,6 +1248,61 @@ static void k_gui_pixels(int x, int y, int w, int h, const void* rgba, int strid
   gui_thread_leave(g);
 }
 
+/* Varias janelas por programa (Firefox: Ctrl+N), ver gui_win_open em
+ * visual.c. id = numero da janela: k_gui_win_id e a principal (a do
+ * k_gui_open), k_gui_win_open abre outra (so a thread principal). Os k_gui_*
+ * de sempre seguem na principal. Kernels de 2026-12-03 em diante; os
+ * programas procuram com k_dl_sym(0, "k_gui_win_open", 0). */
+static int k_gui_win_id(void) { return gui_win_id(); }
+static int k_gui_win_open(const char* title) {
+  return kt_in_thread() ? -1 : gui_win_open(title);
+}
+static int k_gui_win_close(int id) { return gui_win_close(id); }
+static int k_gui_win_size(int id, int* w, int* h) {
+  int s = gui_win_enter(id);
+  if (s == -2) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    return -1;
+  }
+  gui_size(w, h);
+  gui_win_leave(s);
+  return 0;
+}
+static int k_gui_win_pixels(int id, int x, int y, int w, int h, const void* rgba, int stride) {
+  int s = gui_win_enter(id);
+  if (s == -2) return -1;
+  gui_pixels(x, y, w, h, rgba, stride);
+  gui_win_leave(s);
+  return 0;
+}
+static int k_gui_win_present(int id) {
+  int s = gui_win_enter(id);
+  if (s == -2) return -1;
+  gui_present();
+  gui_win_leave(s);
+  return 0;
+}
+static int k_gui_win_title(int id, const char* title) {
+  int s = gui_win_enter(id);
+  if (s == -2) return -1;
+  gui_title(title);
+  gui_win_leave(s);
+  return 0;
+}
+static int k_gui_win_clip(int id, int on) {
+  int s = gui_win_enter(id), r;
+  if (s == -2) return -1;
+  r = gui_clip_set(on);
+  gui_win_leave(s);
+  return r;
+}
+/* Sem esperar: 0 = nada na fila, -1 = a janela nao e do programa. */
+static int k_gui_win_event(int id, int* ev) {
+  if (!ev) return -1;
+  return gui_win_event(id, ev);
+}
+
 /* 0 = retro, 1 = avancado; devolve o modo anterior (mode < 0 so consulta). */
 static int k_gui_quality(int mode) {
   if (mode < 0) return gui_quality_get();
@@ -1981,6 +2036,15 @@ static const struct kexp table[] = {
   EXP(k_ui_theme),
   EXP(k_gui_dock),
   EXP(k_gui_open_pct),
+  EXP(k_gui_win_id),
+  EXP(k_gui_win_open),
+  EXP(k_gui_win_close),
+  EXP(k_gui_win_size),
+  EXP(k_gui_win_pixels),
+  EXP(k_gui_win_present),
+  EXP(k_gui_win_title),
+  EXP(k_gui_win_clip),
+  EXP(k_gui_win_event),
   EXP(k_win_primary),
   EXP(k_thread_create),
   EXP(k_thread_join),
@@ -2128,3 +2192,7 @@ void* kexport_find(const char* name) {
   }
   return 0;
 }
+
+/* Dona de cada janela a mais (k_gui_win_open), ver visual.c. No fim do
+ * arquivo para nao mudar o lugar das outras variaveis (TROCA KERNEL). */
+int* gui_owner;

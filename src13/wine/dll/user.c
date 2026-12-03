@@ -407,6 +407,34 @@ static void serve_sent(struct wgui* g) {
 }
 
 /* ---------- canvas (a janela do WIN) ---------- */
+/* Janelas a mais do WIN (k_gui_win_*): nulas num kernel antigo, e ai as
+ * outras janelas de topo continuam dentro da principal, com moldura. */
+static struct {
+  int tried;
+  int (*open)(const char*);
+  int (*close)(int);
+  int (*size)(int, int*, int*);
+  int (*pixels)(int, int, int, int, int, const void*, int);
+  int (*present)(int);
+  int (*title)(int, const char*);
+  int (*clip)(int, int);
+  int (*event)(int, int*);
+} xw;
+static int xw_ok(void) {
+  if (!xw.tried) {
+    xw.open = (int (*)(const char*))k_dl_sym(0, "k_gui_win_open", 0);
+    xw.close = (int (*)(int))k_dl_sym(0, "k_gui_win_close", 0);
+    xw.size = (int (*)(int, int*, int*))k_dl_sym(0, "k_gui_win_size", 0);
+    xw.pixels = (int (*)(int, int, int, int, int, const void*, int))k_dl_sym(0, "k_gui_win_pixels", 0);
+    xw.present = (int (*)(int))k_dl_sym(0, "k_gui_win_present", 0);
+    xw.title = (int (*)(int, const char*))k_dl_sym(0, "k_gui_win_title", 0);
+    xw.clip = (int (*)(int, int))k_dl_sym(0, "k_gui_win_clip", 0);
+    xw.event = (int (*)(int, int*))k_dl_sym(0, "k_gui_win_event", 0);
+    xw.tried = 1;
+  }
+  return xw.open && xw.close && xw.size && xw.pixels && xw.present && xw.event;
+}
+
 static int world_request(struct wgui* g, int req) {
   struct wproc* p = wp();
   g->req_done = 0;
@@ -467,6 +495,13 @@ void wgui_world_service(void) {
   } else if (g->req == 2) {
     k_gui_close();
     g->req_rc = 0;
+  } else if (g->req == 3) { /* janela a mais (so a tarefa principal abre) */
+    int rc = xw_ok() ? xw.open(g->req_title) : -1;
+    if (rc >= 0 && xw.clip) xw.clip(rc, 1);
+    if (rc < 0) wlogx("k_gui_win_open falhou: ", (uint64_t)(int64_t)rc);
+    g->req_rc = rc;
+  } else if (g->req == 4) {
+    g->req_rc = xw_ok() ? xw.close(g->req_id) : -1;
   }
   g->req = 0;
   g->req_done = 1;
@@ -489,6 +524,47 @@ static int visible_tops(struct wgui* g, struct wwin** out, int max) {
   return n;
 }
 
+/* ---------- telas: a janela principal do WIN e as janelas a mais ----------
+ * Uma tela e identificada pela janela de topo dona dela (root): 0 = a
+ * principal (canvas, canvas_main); senao uma janela com vaga em g->xtra. Em
+ * toda tela a dona fica em (0,0) das coordenadas de tela do programa, entao a
+ * posicao de um menu na tela do programa e a posicao dele na janela do WIN. */
+static struct wxtra* xtra_of(struct wgui* g, struct wwin* w) {
+  int i;
+  if (!w) return 0;
+  for (i = 0; i < 8; i++)
+    if (g->xtra[i].w == w) return &g->xtra[i];
+  return 0;
+}
+/* Tela onde w aparece (0 = a principal). */
+static struct wwin* scr_root(struct wgui* g, struct wwin* w) {
+  struct wwin* h;
+  if (!w) return 0;
+  if (xtra_of(g, w)) return w;
+  h = w->xhost;
+  return h && xtra_of(g, h) ? h : 0;
+}
+static struct surf* scr_canvas(struct wgui* g, struct wwin* root) {
+  struct wxtra* x = xtra_of(g, root);
+  return x ? &x->c : &g->canvas;
+}
+static struct wwin* scr_main(struct wgui* g, struct wwin* root) { return root ? root : g->canvas_main; }
+/* As visiveis de uma tela, de tras para frente. */
+static int visible_on(struct wgui* g, struct wwin* root, struct wwin** out, int max) {
+  struct wwin* v[32];
+  int n = visible_tops(g, v, 32), i, k = 0;
+  for (i = 0; i < n && k < max; i++)
+    if (scr_root(g, v[i]) == root) out[k++] = v[i];
+  return k;
+}
+static int scr_any(struct wgui* g) {
+  int i;
+  if (g->canvas_open) return 1;
+  for (i = 0; i < 8; i++)
+    if (g->xtra[i].w) return 1;
+  return 0;
+}
+
 #define WS_EX_LAYERED 0x00080000u
 #define WS_EX_NOACTIVATE 0x08000000u
 /* Pop-up do programa (menu, balao, lista do omnibox, dica do Chromium): fica
@@ -499,23 +575,29 @@ static int win_popup(struct wwin* w) {
   return (w->exstyle & WS_EX_LAYERED) || ((w->style & WS_POPUP) && (w->style & WS_CAPTION) != WS_CAPTION);
 }
 static int win_placed(struct wgui* g, struct wwin* w) {
-  return w && g && g->canvas_main && !w->parent && w != g->canvas_main && win_popup(w);
+  struct wwin* m;
+  if (!w || !g || w->parent || !win_popup(w)) return 0;
+  m = scr_main(g, scr_root(g, w));
+  return m && w != m;
 }
 static struct wwin* active_after(struct wgui* g, struct wwin* w);
 /* posicao pedida (w->x, w->y em coordenadas de tela = do canvas), dentro do canvas */
 static void placed_pos(struct wgui* g, struct wwin* w, int* x, int* y) {
   int px = w->x, py = w->y;
-  if (g->canvas.w > 0 && px + w->s.w > g->canvas.w) px = g->canvas.w - w->s.w;
-  if (g->canvas.h > 0 && py + w->s.h > g->canvas.h) py = g->canvas.h - w->s.h;
+  struct surf* c = scr_canvas(g, scr_root(g, w));
+  if (c->w > 0 && px + w->s.w > c->w) px = c->w - w->s.w;
+  if (c->h > 0 && py + w->s.h > c->h) py = c->h - w->s.h;
   if (px < 0) px = 0;
   if (py < 0) py = 0;
   *x = px;
   *y = py;
 }
 
-static void layout(struct wgui* g) {
+static void layout_on(struct wgui* g, struct wwin* root) {
   struct wwin* v[32];
-  int n = visible_tops(g, v, 32), i;
+  int n = visible_on(g, root, v, 32), i;
+  struct surf* c = scr_canvas(g, root);
+  struct wwin* m = scr_main(g, root);
   for (i = 0; i < n; i++) {
     struct wwin* w = v[i];
     int fw = w->s.w, fh = w->s.h;
@@ -524,13 +606,13 @@ static void layout(struct wgui* g) {
       placed_pos(g, w, &w->cx, &w->cy);
       continue;
     }
-    w->framed = w != g->canvas_main;
+    w->framed = w != m;
     if (w->framed) {
       fw += 2 * FRAME_BORDER;
       fh += FRAME_TITLE + 2 * FRAME_BORDER;
     }
-    w->cx = (g->canvas.w - fw) / 2;
-    w->cy = (g->canvas.h - fh) / 2;
+    w->cx = (c->w - fw) / 2;
+    w->cy = (c->h - fh) / 2;
     if (w->cx < 0) w->cx = 0;
     if (w->cy < 0) w->cy = 0;
     if (w->framed) {
@@ -539,6 +621,7 @@ static void layout(struct wgui* g) {
     }
   }
 }
+static void layout(struct wgui* g) { layout_on(g, 0); }
 
 /* Janela de topo com tamanho novo (a janela do WIN mudou de tamanho, ou
  * SetWindowPos/MoveWindow do programa): superficie nova com o que cabia da
@@ -621,10 +704,87 @@ static void tray_menu_pos(struct wgui* g, struct wwin* main) {
   g->tray_at = 0;
 }
 
+/* Titulo do WIN (CP850, sem os '&' dos atalhos) em g->req_title. */
+static void req_title_of(struct wgui* g, struct wwin* w) {
+  int i, n8 = 0;
+  if (w->text) n8 = title_850(w->text, g->req_title, (int)sizeof(g->req_title) - 1);
+  g->req_title[n8] = 0;
+  for (i = 0; i < n8; i++)
+    if (g->req_title[i] == '&') g->req_title[i] = ' ';
+}
+
+/* Janela que ganha janela do WIN propria: de topo, de aplicativo, sem dona
+ * (dialogos e MessageBox tem dona e ficam por cima da dela) e nao pop-up. */
+static int wants_xtra(struct wwin* w) {
+  return !w->parent && !w->owner && !win_popup(w) && w->cls && w->cls->kind == CK_APP;
+}
+
+static void xtra_close(struct wgui* g, struct wxtra* x) {
+  struct wwin* w = x->w;
+  uint8_t* px;
+  if (!w) return;
+  x->w = 0; /* pump_events e present_now param de olhar esta */
+  __sync_synchronize();
+  /* um present_now de outra thread pode estar compondo nesta vaga */
+  while (__sync_lock_test_and_set(&g->presenting, 1)) k_futex_wait((volatile int*)&g->presenting, 1, 2);
+  px = x->c.px;
+  memset(&x->c, 0, sizeof(x->c));
+  __sync_lock_release(&g->presenting);
+  if (px) k_free(px);
+  g->req_id = x->id;
+  world_request(g, 4);
+  if (g->cur_root == w) g->cur_root = 0;
+  if (wine_debug) wlogx("janela a mais do WIN fechada: ", (uint64_t)(uint32_t)x->id);
+}
+
+static void xtra_open(struct wgui* g, struct wwin* w) {
+  struct wxtra* x = 0;
+  struct surf c;
+  int i, id, cw = 0, ch = 0;
+  for (i = 0; i < 8 && !x; i++)
+    if (!g->xtra[i].w) x = &g->xtra[i];
+  if (!x) return;
+  req_title_of(g, w);
+  id = world_request(g, 3);
+  if (id < 0) return;
+  xw.size(id, &cw, &ch);
+  if (cw < 32 || ch < 32 || !surf_alloc(&c, cw, ch, 1)) {
+    g->req_id = id;
+    world_request(g, 4);
+    return;
+  }
+  surf_fill(&c, 0, 0, cw, ch, sys_color(15));
+  x->id = id;
+  x->c = c;
+  __sync_synchronize();
+  x->w = w; /* por ultimo: a vaga passa a valer */
+  w->xhost = 0;
+  g->cur_root = w; /* o WIN da o foco a janela nova */
+  top_resize(w, cw, ch, 0);
+  if (wine_debug) wlogx("janela a mais do WIN aberta: ", (uint64_t)(uint32_t)id);
+}
+
+/* Fecha as janelas a mais cujas donas sumiram e abre para as novas. */
+static void xtra_sync(struct wgui* g) {
+  struct wwin* v[32];
+  int i, n;
+  for (i = 0; i < 8; i++) {
+    struct wwin* w = g->xtra[i].w;
+    if (w && (w->destroyed || !w->visible)) xtra_close(g, &g->xtra[i]);
+  }
+  /* so ao lado de uma principal de verdade (nao do menu da bandeja) */
+  if (!xw_ok() || !g->canvas_open || g->canvas_panel || !g->canvas_main || win_popup(g->canvas_main)) return;
+  n = visible_tops(g, v, 32);
+  for (i = 0; i < n; i++)
+    if (v[i] != g->canvas_main && !xtra_of(g, v[i]) && wants_xtra(v[i])) xtra_open(g, v[i]);
+}
+
 /* Abre, troca ou fecha a janela do WIN conforme as janelas de topo visiveis. */
 static void canvas_update(struct wgui* g) {
   struct wwin* v[32];
-  int n = visible_tops(g, v, 32);
+  int n;
+  xtra_sync(g);
+  n = visible_on(g, 0, v, 32);
   struct wwin* main = 0;
   struct wwin* popup = 0;
   struct wwin* before = g->canvas_main;
@@ -724,18 +884,20 @@ static void surf_blend_pm(struct surf* dst, int dx, int dy, const struct surf* s
   }
 }
 
-static void compose(struct wgui* g) {
+static void compose_on(struct wgui* g, struct wwin* root) {
   struct wwin* v[32];
   int n, i;
-  if (!g->canvas_open || !g->canvas.px) return;
-  n = visible_tops(g, v, 32);
-  layout(g);
+  struct surf* cv = scr_canvas(g, root);
+  if (root ? !xtra_of(g, root) : !g->canvas_open) return;
+  if (!cv->px) return;
+  n = visible_on(g, root, v, 32);
+  layout_on(g, root);
   /* Fundo cinza so se a principal nao cobre o canvas todo (o Claude e
    * outros apps ocupam a tela toda: pintar de cinza e cobrir de novo
    * custava uma copia a mais por quadro). */
-  if (!n || v[0] != g->canvas_main || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < g->canvas.w ||
-      v[0]->cy + v[0]->s.h < g->canvas.h)
-    surf_fill(&g->canvas, 0, 0, g->canvas.w, g->canvas.h, sys_color(15));
+  if (!n || v[0] != scr_main(g, root) || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < cv->w ||
+      v[0]->cy + v[0]->s.h < cv->h)
+    surf_fill(cv, 0, 0, cv->w, cv->h, sys_color(15));
   for (i = 0; i < n; i++) {
     struct wwin* w = v[i];
     if (w->framed) {
@@ -744,19 +906,19 @@ static void compose(struct wgui* g) {
       struct rect tr = {l + 10, t + 1, r - 34, t + FRAME_TITLE};
       wchar16 x[2] = {'x', 0};
       struct rect xr = {r - 34, t + 1, r - 1, t + FRAME_TITLE};
-      surf_fill(&g->canvas, l + 4, t + 4, r + 4, b + 4, 0x909090); /* sombra */
-      surf_fill(&g->canvas, l, t, r, b, 0xFFFFFF);
-      surf_fill(&g->canvas, l, t, r, t + 1, 0x707070);
-      surf_fill(&g->canvas, l, b - 1, r, b, 0x707070);
-      surf_fill(&g->canvas, l, t, l + 1, b, 0x707070);
-      surf_fill(&g->canvas, r - 1, t, r, b, 0x707070);
-      if (w->text) text_box(&g->canvas, 0, &tr, w->text, -1, 0, 0, DT_SINGLELINE | DT_VCENTER);
-      text_box(&g->canvas, 0, &xr, x, 1, 0x404040, 0, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+      surf_fill(cv, l + 4, t + 4, r + 4, b + 4, 0x909090); /* sombra */
+      surf_fill(cv, l, t, r, b, 0xFFFFFF);
+      surf_fill(cv, l, t, r, t + 1, 0x707070);
+      surf_fill(cv, l, b - 1, r, b, 0x707070);
+      surf_fill(cv, l, t, l + 1, b, 0x707070);
+      surf_fill(cv, r - 1, t, r, b, 0x707070);
+      if (w->text) text_box(cv, 0, &tr, w->text, -1, 0, 0, DT_SINGLELINE | DT_VCENTER);
+      text_box(cv, 0, &xr, x, 1, 0x404040, 0, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
-    if (w->layered) surf_blend_pm(&g->canvas, w->cx, w->cy, &w->s);
-    else surf_blit(&g->canvas, w->cx, w->cy, w->s.w, w->s.h, &w->s, 0, 0, w->s.w, w->s.h, 0);
+    if (w->layered) surf_blend_pm(cv, w->cx, w->cy, &w->s);
+    else surf_blit(cv, w->cx, w->cy, w->s.w, w->s.h, &w->s, 0, 0, w->s.w, w->s.h, 0);
   }
-  g->canvas_dirty = 0;
+  if (!root) g->canvas_dirty = 0;
 }
 
 /* Mandar para a tela recompoe o desktop com a trava do kernel: limitado a
@@ -776,9 +938,21 @@ static void present_now(struct wgui* g) {
   }
   t0 = wnow_ms();
   g->present_pending = 0;
-  compose(g);
-  k_gui_pixels(0, 0, g->canvas.w, g->canvas.h, g->canvas.px, g->canvas.w * 4);
-  k_gui_present();
+  if (g->canvas_open && g->canvas.px) {
+    compose_on(g, 0);
+    k_gui_pixels(0, 0, g->canvas.w, g->canvas.h, g->canvas.px, g->canvas.w * 4);
+    k_gui_present();
+  }
+  {
+    int i;
+    for (i = 0; i < 8; i++) {
+      struct wxtra* x = &g->xtra[i];
+      if (!x->w || !x->c.px) continue;
+      compose_on(g, x->w);
+      xw.pixels(x->id, 0, 0, x->c.w, x->c.h, x->c.px, x->c.w * 4);
+      xw.present(x->id);
+    }
+  }
   g->present_cost = (uint32_t)(wnow_ms() - t0);
   g->present_at = wnow_ms();
   __sync_lock_release(&g->presenting);
@@ -790,7 +964,7 @@ static uint64_t present_next(struct wgui* g) {
   return g->present_at + gap;
 }
 static void present(struct wgui* g) {
-  if (!g->canvas_open) return;
+  if (!scr_any(g)) return;
   if (wnow_ms() < present_next(g)) {
     g->present_pending = 1;
     return;
@@ -1080,7 +1254,10 @@ static void win_show_ex(struct wwin* w, int show, int activate) {
   wsend(w, WM_SHOWWINDOW, (uintptr_t)w->visible, 0);
   if (!w->parent) {
     if (w->visible) {
+      struct wwin* o = w->owner ? win_top(w->owner) : 0;
       w->z = ++g->zseq;
+      /* pop-up ou dialogo: na tela da dona, senao na do ultimo clique */
+      w->xhost = o && o != w ? scr_root(g, o) : g->cur_root;
       if (activate && !(w->exstyle & WS_EX_NOACTIVATE)) g->active = w;
       wsend(w, WM_SIZE, 0, ((intptr_t)w->h << 16) | (w->w & 0xFFFF));
     } else if (g->active == w) {
@@ -1103,6 +1280,11 @@ void win_set_text(struct wwin* w, const wchar16* t) {
       int k = title_850(w->text, t8, 95);
       t8[k] = 0;
       k_gui_title(t8);
+    } else if (w->text && xtra_of(g, w) && xw.title) {
+      char t8[96];
+      int k = title_850(w->text, t8, 95);
+      t8[k] = 0;
+      xw.title(xtra_of(g, w)->id, t8);
     }
     g->canvas_dirty = 1;
   }
@@ -1332,6 +1514,9 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
     if (w == g->canvas_main && g->canvas_open) {
       cx = g->canvas.w;
       cy = g->canvas.h;
+    } else if (xtra_of(g, w) && xtra_of(g, w)->c.px) { /* idem numa janela a mais */
+      cx = xtra_of(g, w)->c.w;
+      cy = xtra_of(g, w)->c.h;
     }
     top_resize(w, cx, cy, 0);
     if (!w->parent) g->canvas_dirty = 1;
@@ -1626,9 +1811,9 @@ static struct wwin* hit_child(struct wwin* w, int x, int y, int* ox, int* oy) {
 }
 
 /* Janela de topo em (x, y) do canvas; *title = 1 na barra de titulo, 2 no X. */
-static struct wwin* hit_top(struct wgui* g, int x, int y, int* title) {
+static struct wwin* hit_top(struct wgui* g, struct wwin* root, int x, int y, int* title) {
   struct wwin* v[32];
-  int n = visible_tops(g, v, 32), i;
+  int n = visible_on(g, root, v, 32), i;
   *title = 0;
   for (i = n - 1; i >= 0; i--) {
     struct wwin* w = v[i];
@@ -1646,9 +1831,9 @@ static struct wwin* hit_top(struct wgui* g, int x, int y, int* title) {
 /* Quem recebe teclado, roda do rato e o fechar do WIN: a ativa, se visivel;
  * senao a de cima. Os pop-ups que nao ativam (menu, lista do omnibox) ficam
  * por cima sem tirar o teclado da janela onde se digita. */
-static struct wwin* top_active(struct wgui* g) {
+static struct wwin* top_active(struct wgui* g, struct wwin* root) {
   struct wwin* v[32];
-  int n = visible_tops(g, v, 32), i;
+  int n = visible_on(g, root, v, 32), i;
   for (i = 0; i < n; i++)
     if (v[i] == g->active) return v[i];
   return n ? v[n - 1] : 0;
@@ -1752,7 +1937,7 @@ static int vk_of(int key, int* ch) {
   return 0;
 }
 
-static void mouse_msg(struct wgui* g, DWORD m, int key, int cxp, int cyp) {
+static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int cxp, int cyp) {
   int title, x, y;
   struct wwin* t;
   struct wwin* target;
@@ -1764,7 +1949,7 @@ static void mouse_msg(struct wgui* g, DWORD m, int key, int cxp, int cyp) {
     x = cxp - ct->cx - ax;
     y = cyp - ct->cy - ay;
   } else {
-    t = hit_top(g, cxp, cyp, &title);
+    t = hit_top(g, root, cxp, cyp, &title);
     if (!t) return;
     if (title) {
       if (title == 2 && m == WM_LBUTTONUP) q_push(g, t, WM_SYSCOMMAND, 0xF060, 0, 0); /* SC_CLOSE */
@@ -1976,31 +2161,34 @@ static void tray_pump(struct wgui* g) {
   }
 }
 
-static void pump_events(struct wgui* g) {
+/* Eventos de uma tela: root = 0 a janela principal do WIN (k_gui_event, que
+ * cede a vez ao WIN quando nao ha nada), senao a janela a mais id. */
+static void pump_scr(struct wgui* g, struct wwin* root, int id) {
   int ev[4], n;
-  if (g->tray_n) tray_pump(g);
-  if (!g->canvas_open) return;
   for (n = 0; n < 32; n++) {
-    int t = k_gui_event(ev, 0);
+    int t;
+    if (root && (!xtra_of(g, root) || xtra_of(g, root)->id != id)) break; /* fechou */
+    t = root ? xw.event(id, ev) : k_gui_event(ev, 0);
     if (t <= 0) break;
+    if (t == 1 || t == 2 || t == 6) g->cur_root = root;
     switch (t) {
       case 1: /* DOWN */
         mouse_sx = ev[1];
         mouse_sy = ev[2];
         g->mouse_down = 1;
-        mouse_msg(g, ev[3] == 2 ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, ev[3] == 2 ? 2 : 1, ev[1], ev[2]);
+        mouse_msg(g, root, ev[3] == 2 ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, ev[3] == 2 ? 2 : 1, ev[1], ev[2]);
         break;
       case 4: /* UP */
         mouse_sx = ev[1];
         mouse_sy = ev[2];
         g->mouse_down = 0;
-        mouse_msg(g, ev[3] == 2 ? WM_RBUTTONUP : WM_LBUTTONUP, 0, ev[1], ev[2]);
+        mouse_msg(g, root, ev[3] == 2 ? WM_RBUTTONUP : WM_LBUTTONUP, 0, ev[1], ev[2]);
         break;
       case 5: /* DRAG */
       case 8: /* MOVE */
         mouse_sx = ev[1];
         mouse_sy = ev[2];
-        mouse_msg(g, WM_MOUSEMOVE, g->mouse_down ? 1 : 0, ev[1], ev[2]);
+        mouse_msg(g, root, WM_MOUSEMOVE, g->mouse_down ? 1 : 0, ev[1], ev[2]);
         break;
       case 6: { /* WHEEL */
         /* Vai para a janela debaixo do rato, com o ponto em coordenadas de
@@ -2008,14 +2196,14 @@ static void pump_events(struct wgui* g) {
          * com lParam 0: o Chromium (RerouteMouseWheel) pergunta o
          * WindowFromPoint do ponto, recebia 0 e descartava a roda; e o
          * evento caia no canto (0, 0) da pagina, nao na conversa. */
-        struct wwin* a = top_active(g);
+        struct wwin* a = top_active(g, root);
         struct wwin* f = a && a->focus ? a->focus : a;
         struct wwin* t;
         int title, x, y;
         uintptr_t mk = (key_down[0x10] ? 4 : 0) | (key_down[0x11] ? 8 : 0); /* MK_SHIFT, MK_CONTROL */
         mouse_sx = ev[1];
         mouse_sy = ev[2];
-        t = hit_top(g, ev[1], ev[2], &title);
+        t = hit_top(g, root, ev[1], ev[2], &title);
         if (t && !title && t->enabled) {
           struct wwin* c = hit_child(t, ev[1] - t->cx, ev[2] - t->cy, &x, &y);
           if (c && c->enabled) f = c;
@@ -2026,7 +2214,7 @@ static void pump_events(struct wgui* g) {
         break;
       }
       case 2: { /* KEY */
-        struct wwin* a = top_active(g);
+        struct wwin* a = top_active(g, root);
         struct wwin* f;
         int ch, vk = vk_of(cp850_uni(ev[3]), &ch);
         if (!a || !a->enabled) break;
@@ -2083,13 +2271,15 @@ static void pump_events(struct wgui* g) {
         break;
       }
       case 3: { /* CLOSE */
-        struct wwin* a = top_active(g);
+        struct wwin* a = top_active(g, root);
         if (a && a->enabled) q_push(g, a, WM_SYSCOMMAND, 0xF060, 0, 0);
-        else if (g->canvas_main) q_push(g, g->canvas_main, WM_SYSCOMMAND, 0xF060, 0, 0);
+        else if (scr_main(g, root)) q_push(g, scr_main(g, root), WM_SYSCOMMAND, 0xF060, 0, 0);
         break;
       }
       case 11: { /* FORA: clique fora do painel do menu (k_gui_menu) */
-        struct wwin* c = g->capture ? g->capture : g->canvas_main;
+        struct wwin* c;
+        if (root) break;
+        c = g->capture ? g->capture : g->canvas_main;
         g->capture = 0;
         if (c) q_push(g, c, 0x0215, 0, 0, 0);                      /* WM_CAPTURECHANGED */
         if (g->canvas_main) q_push(g, g->canvas_main, 0x001F, 0, 0, 0); /* WM_CANCELMODE */
@@ -2097,6 +2287,21 @@ static void pump_events(struct wgui* g) {
         break;
       }
       case 9: /* RESIZE */
+        if (root) {
+          struct wxtra* x = xtra_of(g, root);
+          struct surf ns;
+          uint8_t* old;
+          if (!x || ev[1] <= 0 || ev[2] <= 0 || (ev[1] == x->c.w && ev[2] == x->c.h)) break;
+          if (!surf_alloc(&ns, ev[1], ev[2], 1)) break;
+          while (__sync_lock_test_and_set(&g->presenting, 1)) k_futex_wait((volatile int*)&g->presenting, 1, 2);
+          old = x->c.px;
+          x->c = ns;
+          __sync_lock_release(&g->presenting);
+          if (old) k_free(old);
+          top_resize(root, ev[1], ev[2], 0);
+          g->present_pending = 1;
+          break;
+        }
         if (ev[1] > 0 && ev[2] > 0 && (ev[1] != g->canvas.w || ev[2] != g->canvas.h)) {
           struct surf ns;
           if (surf_alloc(&ns, ev[1], ev[2], 1)) {
@@ -2112,6 +2317,16 @@ static void pump_events(struct wgui* g) {
         }
         break;
     }
+  }
+}
+
+static void pump_events(struct wgui* g) {
+  int i;
+  if (g->tray_n) tray_pump(g);
+  if (g->canvas_open) pump_scr(g, 0, -1);
+  for (i = 0; i < 8; i++) {
+    struct wwin* w = g->xtra[i].w;
+    if (w) pump_scr(g, w, g->xtra[i].id);
   }
 }
 
@@ -2174,7 +2389,7 @@ static int next_message(struct wgui* g, struct msg* m, HANDLE filter, int remove
     }
     if (t->due < *wait_until) *wait_until = t->due;
   }
-  if (g->present_pending && g->canvas_open) {
+  if (g->present_pending && scr_any(g)) {
     uint64_t nx = present_next(g);
     if (now >= nx) present_now(g);
     else if (nx < *wait_until) *wait_until = nx;
@@ -2661,7 +2876,7 @@ static WINAPI HANDLE WindowFromPoint(struct point pt) {
   struct wwin* t;
   int title, x, y;
   if (!g) return 0;
-  t = hit_top(g, pt.x, pt.y, &title);
+  t = hit_top(g, g->cur_root, pt.x, pt.y, &title);
   if (!t) return 0;
   if (title) return t;
   return hit_child(t, pt.x - t->cx, pt.y - t->cy, &x, &y);

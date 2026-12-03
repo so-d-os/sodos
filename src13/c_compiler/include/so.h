@@ -501,6 +501,22 @@ int k_win_size(int* w, int* h);
 /* Tela principal (a primeira da tela estendida). */
 int k_win_primary(int* w, int* h);
 int k_gui_panel(const char* title, int x, int y, int w, int h);
+/* Varias janelas por programa (Firefox: Ctrl+N). id = numero da janela:
+ * k_gui_win_id e a principal (a do k_gui_open); k_gui_win_open abre outra
+ * (so a thread principal; -1 = sem vaga) com fila, botao na barra e fechar
+ * proprios. k_gui_win_event nao espera: 0 = fila vazia, -1 = id nao e do
+ * programa. As janelas a mais fecham com o programa. Os k_gui_* de sempre
+ * seguem na principal. Kernels de 2026-12-03 em diante: procure com
+ * k_dl_sym(0, "k_gui_win_open", 0). */
+int k_gui_win_id(void);
+int k_gui_win_open(const char* title);
+int k_gui_win_close(int id);
+int k_gui_win_size(int id, int* w, int* h);
+int k_gui_win_pixels(int id, int x, int y, int w, int h, const void* rgba, int stride);
+int k_gui_win_present(int id);
+int k_gui_win_title(int id, const char* title);
+int k_gui_win_clip(int id, int on);
+int k_gui_win_event(int id, int* ev);
 /* Tecla Win (WINMENU.EXE residente, como o WINTAB). op:
  *   K_WM_ESPERA (0): arg = seq; espera a proxima tecla Win (o contador sair
  *     de seq, ate 60 s) e devolve o contador; arg -1 so le. -1 = fora do WIN.

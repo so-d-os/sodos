@@ -1,10 +1,11 @@
 /* SodosWindow.h - a janela do Gecko no desktop (WIN) do SODOS.
  *
- * O SODOS da uma janela canvas por processo (k_gui_*). O primeiro
- * HeadlessWidget de topo que aparece vira essa janela: o compositor (WebRender
- * por software) desenha num buffer e o resultado vai para a tela com
- * k_gui_pixels; rato e teclado do WIN voltam como eventos do widget. Os demais
- * widgets (menus, dialogos) continuam so em memoria.
+ * O primeiro HeadlessWidget de topo que aparece vira a janela canvas do
+ * programa (k_gui_open); cada outra janela de topo (Ctrl+N) abre mais uma
+ * janela do WIN com k_gui_win_open, num kernel que tenha. O compositor
+ * (WebRender por software) desenha cada widget num buffer, a janela do WIN e a
+ * composicao deles (menus e dialogos por cima) mandada com k_gui_pixels; rato
+ * e teclado de cada janela do WIN voltam como eventos do widget dela.
  */
 #ifndef widget_sodos_SodosWindow_h
 #define widget_sodos_SodosWindow_h

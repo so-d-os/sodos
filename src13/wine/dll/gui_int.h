@@ -217,6 +217,9 @@ struct wwin {
   struct wgdi* image;           /* static SS_BITMAP */
   uintptr_t res_id;             /* titulo dado como ordinal (id de recurso) */
   int limit;
+  /* janela de topo que nao tem janela do WIN propria (pop-up, dialogo): a
+   * janela a mais do WIN (wgui.xtra) onde ela aparece; 0 = a principal */
+  struct wwin* xhost;
 };
 
 /* ---------- estado por processo ---------- */
@@ -290,6 +293,17 @@ struct wgui {
   int canvas_panel;
   int scr_dx, scr_dy;   /* canvas (0,0) em coordenadas de tela do programa */
   int req_panel, req_x, req_y;
+  /* Janelas a mais do WIN (k_gui_win_*, kernel de 2026-12-03 em diante): cada
+   * janela de topo de verdade alem da principal (sem dona, nao pop-up:
+   * segunda janela do Chrome, Ctrl+N) ganha a sua, com os pop-ups e dialogos
+   * dela por cima. w = 0: vaga livre. */
+  struct wxtra {
+    struct wwin* volatile w;
+    int id;            /* numero da janela no kernel */
+    struct surf c;     /* composicao (como o canvas da principal) */
+  } xtra[8];
+  struct wwin* cur_root; /* janela a mais do ultimo clique/tecla (0 = a principal) */
+  int req_id;
 };
 
 struct wgui* gui_get(void);

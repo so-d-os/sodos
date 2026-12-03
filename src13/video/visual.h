@@ -90,6 +90,14 @@ void bandeja_pid_gone(uint32_t pid);
 int gui_menu_set(int on);
 int gui_thread_enter(void);
 void gui_thread_leave(int save);
+/* Varias janelas por programa (k_gui_win_*): enter devolve -2 se a janela g
+ * nao e de quem chama. */
+int gui_win_id(void);
+int gui_win_open(const char* title);
+int gui_win_close(int g);
+int gui_win_enter(int g);
+void gui_win_leave(int save);
+int gui_win_event(int g, int* ev);
 /* chamado pelo WIN em volta de mod_exec: so ai a janela pode abrir */
 void gui_session(int allowed);
 /* API HTTP: move o cursor. click 1 gera o aperto e o soltar do botao esquerdo. */

@@ -6288,6 +6288,13 @@ struct gui_task {
 
 static struct gui_win* gwins;
 static struct gui_task* gtasks;
+/* Janelas a mais de um programa (k_gui_win_open): gui_owner[g] = tarefa + 1
+ * dona da janela g; 0 = livre ou a principal de uma tarefa (gtasks[].gid). O
+ * Firefox abre uma por janela de topo (Ctrl+N). No heap, como gwins: o nucleo
+ * tem de caber antes do slot 0x58000. Fica no fim do kexports.c: uma static
+ * nova aqui mudava o lugar das outras e o TROCA KERNEL recusava a troca. */
+extern int* gui_owner;
+#define GOWN(g) (gui_owner ? gui_owner[g] : 0)
 static int gui_ix;
 static int gui_allowed;
 static int gui_painting;
@@ -6605,6 +6612,10 @@ static int gui_ensure(void) {
     gwins = (struct gui_win*)kmalloc((uint32_t)sizeof(struct gui_win) * GUI_MAX);
     if (gwins) gui_zero(gwins, (uint32_t)sizeof(struct gui_win) * GUI_MAX);
   }
+  if (!gui_owner) {
+    gui_owner = (int*)kmalloc((uint32_t)sizeof(int) * GUI_MAX);
+    if (gui_owner) gui_zero(gui_owner, (uint32_t)sizeof(int) * GUI_MAX);
+  }
   if (!gtasks) {
     gtasks = (struct gui_task*)task_mem(sizeof(struct gui_task) * TASK_MAX);
     if (gtasks) gui_zero(gtasks, (uint32_t)sizeof(struct gui_task) * TASK_MAX);
@@ -6621,7 +6632,8 @@ static int gui_ok(void) {
   if (gui_ix < 0 || gui_ix >= GUI_MAX || !gui.open) return 0;
   /* thread de programa: task_cur e do mundo; vale a janela do programa dela */
   if (kt_in_thread()) return gui.pid && gui.pid == kt_cur_pid();
-  if (task_cur >= 0 && gtasks[task_cur].gid != gui_ix) return 0;
+  if (task_cur >= 0 && gtasks[task_cur].gid != gui_ix && GOWN(gui_ix) != task_cur + 1)
+    return 0;
   return 1;
 }
 
@@ -6640,6 +6652,13 @@ int gui_thread_enter(void) {
   if (!kt_in_thread() || !gwins) return -1;
   pid = kt_cur_pid();
   if (!pid) return -1;
+  /* a principal antes das janelas a mais (k_gui_win_open) */
+  for (i = 0; i < GUI_MAX; i++) {
+    if (!gwins[i].open || gwins[i].pid != pid || GOWN(i)) continue;
+    save = gui_ix;
+    gui_ix = i;
+    return save;
+  }
   for (i = 0; i < GUI_MAX; i++) {
     if (!gwins[i].open || gwins[i].pid != pid) continue;
     save = gui_ix;
@@ -6870,8 +6889,10 @@ int gui_open(const char* title) {
 void gui_close(void) {
   if (gui_ix < 0 || gui_ix >= GUI_MAX) return;
   /* Um programa so fecha a propria janela. */
-  if (task_cur >= 0 && gtasks[task_cur].gid != gui_ix) return;
+  if (task_cur >= 0 && gtasks[task_cur].gid != gui_ix && GOWN(gui_ix) != task_cur + 1)
+    return;
   if (kt_in_thread()) return;   /* task_cur e do mundo, nao da thread */
+  if (gui_owner) gui_owner[gui_ix] = 0;
   if (!host_on) sched_set_idle(0);
   if (gui.pix) ufree(gui.pix);
   gui.pix = 0;
@@ -8201,6 +8222,130 @@ static struct drives_state* gui_thread_drv(void) {
   return 0;
 }
 
+/* ---------- janelas a mais de um programa (k_gui_win_*) ----------
+ * O WIN da uma janela por tarefa (gtasks[].gid). Um programa com varias
+ * janelas de topo (Firefox: Ctrl+N) abre as outras com gui_win_open: cada
+ * uma tem o seu retangulo, a sua fila e o seu botao na barra; o programa le a
+ * fila de cada uma (gui_win_event, sem esperar) e desenha em cada uma pelo
+ * numero (o mesmo da principal em gui_win_id). Fecham com o programa. */
+
+/* A janela g e do programa que chama (o mundo ou uma thread dele)? */
+static int gui_win_mine(int g) {
+  if (!gwins || !gtasks || g < 0 || g >= GUI_MAX || !gwins[g].open) return 0;
+  if (kt_in_thread()) return gwins[g].pid && gwins[g].pid == kt_cur_pid();
+  if (task_cur < 0) return 0;
+  return gtasks[task_cur].gid == g || GOWN(g) == task_cur + 1;
+}
+
+/* A janela corrente passa a ser g. Devolve o que gui_win_leave repoe, ou -2
+ * se a janela nao e de quem chama. A thread segura o BKL, como no
+ * gui_thread_enter: ninguem ve o gui_ix trocado. */
+int gui_win_enter(int g) {
+  int save;
+  if (!gui_win_mine(g)) return -2;
+  save = gui_ix;
+  gui_ix = g;
+  return save;
+}
+
+void gui_win_leave(int save) {
+  if (save != -2) gui_ix = save;
+}
+
+/* Numero da janela principal de quem chama (-1: sem janela). */
+int gui_win_id(void) {
+  int g;
+  if (!gwins || !gtasks) return -1;
+  if (kt_in_thread()) {
+    g = gui_thread_enter();
+    if (g == -1) return -1;
+    {
+      int me = gui_ix;
+      gui_thread_leave(g);
+      return me;
+    }
+  }
+  if (task_cur < 0) return -1;
+  g = gtasks[task_cur].gid;
+  return g >= 0 && g < GUI_MAX && gwins[g].open ? g : -1;
+}
+
+/* Abre mais uma janela para a tarefa (so o mundo). Devolve o numero dela. */
+int gui_win_open(const char* title) {
+  int g0, save, rc, g;
+  if (!gui_ensure() || !gui_owner || kt_in_thread() || task_cur < 0) return -1;
+  g0 = gtasks[task_cur].gid;
+  if (g0 < 0 || g0 >= GUI_MAX || !gwins[g0].open) {
+    /* sem a principal: esta vira a principal */
+    rc = gui_open(title);
+    return rc == 0 ? gui_ix : -1;
+  }
+  save = gui_ix;
+  gtasks[task_cur].gid = -1;   /* o gui_open nao reaproveita a principal */
+  rc = gui_open(title);
+  g = gui_ix;
+  gtasks[task_cur].gid = g0;
+  gui_ix = save;
+  if (rc != 0 || g == g0 || g < 0 || g >= GUI_MAX) return -1;
+  gui_owner[g] = task_cur + 1;
+  serial_puts("[visual] janela a mais\n");
+  return g;
+}
+
+/* Fecha uma janela a mais (a principal fecha com k_gui_close). */
+int gui_win_close(int g) {
+  int save, g0;
+  if (kt_in_thread() || task_cur < 0 || !gwins || g < 0 || g >= GUI_MAX) return -1;
+  if (GOWN(g) != task_cur + 1 || !gwins[g].open) return -1;
+  save = gui_ix;
+  gui_ix = g;
+  gui_close();
+  gui_ix = save;
+  /* o foco volta para a principal, nao para o desktop */
+  g0 = gtasks[task_cur].gid;
+  if (gui_focus < 0 && g0 >= 0 && g0 < GUI_MAX && gwins[g0].open && !gwins[g0].min) {
+    gui_focus = g0;
+    gwins[g0].z = ++zseq;
+  }
+  win_api_dirty = 1;
+  return 0;
+}
+
+/* Proximo evento da janela g, sem esperar: 0 = nada, -1 = nao e dela. */
+int gui_win_event(int g, int* ev) {
+  int s, r;
+  ev[0] = ev[1] = ev[2] = ev[3] = 0;
+  s = gui_win_enter(g);
+  if (s == -2) return -1;
+  if (gui.ask_close) {
+    gui.ask_close = 0;
+    ev[0] = GUI_EV_CLOSE;
+    r = GUI_EV_CLOSE;
+  } else {
+    r = gui_q_pop(ev);
+  }
+  gui_win_leave(s);
+  return r;
+}
+
+/* Fecha as janelas a mais da tarefa ti (o programa saiu). */
+static void gui_close_extras(int ti) {
+  int g, save;
+  if (!gui_owner || !gwins) return;
+  for (g = 0; g < GUI_MAX; g++) {
+    if (gui_owner[g] != ti + 1) continue;
+    if (gwins[g].open) {
+      /* gui_close so fecha janela da tarefa corrente: passa a ser dela */
+      if (task_cur >= 0) gui_owner[g] = task_cur + 1;
+      save = gui_ix;
+      gui_ix = g;
+      gui_close();
+      gui_ix = save;
+    }
+    gui_owner[g] = 0;
+  }
+}
+
 static void task_reap(int ti) {
   struct gui_task* t = &gtasks[ti];
   task_redir_save(t);
@@ -8210,6 +8355,7 @@ static void task_reap(int ti) {
     gui_close();
     gui_ix = save;
   }
+  gui_close_extras(ti);
   if (t->con) cmd_refocus(t->con);
   if (t->stack) task_free(t->stack);
   t->stack = 0;
@@ -8462,6 +8608,7 @@ static void task_entry(void) {
     gui_ix = t->gid;
     gui_close();
   }
+  gui_close_extras(task_cur);
   if (t->con) {
     cons_cap = t->con;
     if (rc <= MOD_ERR_NOTFOUND && rc >= MOD_ERR_DEPTH) {
@@ -8662,7 +8809,13 @@ static int task_has_event(int ti) {
   struct gui_task* t = &gtasks[ti];
   if (!t->used || t->wake == WAKE_DEAD || t->wake == WAKE_NONE) return 0;
   if (t->gid < 0 || t->gid >= GUI_MAX || !gwins[t->gid].open) return 0;
-  return gwins[t->gid].qn > 0;
+  if (gwins[t->gid].qn > 0) return 1;
+  if (gui_owner) {
+    int g;
+    for (g = 0; g < GUI_MAX; g++)
+      if (gui_owner[g] == ti + 1 && gwins[g].open && gwins[g].qn > 0) return 1;
+  }
+  return 0;
 }
 
 static int task_pick(void) {
@@ -11819,7 +11972,7 @@ static void tb_key_wm(const struct wm_win* w, char* key) {
 static void tb_key_gui(int g, char* key) {
   int t;
   for (t = 0; gtasks && t < task_n; t++)
-    if (gtasks[t].used && gtasks[t].gid == g && gtasks[t].path[0]) {
+    if (gtasks[t].used && (gtasks[t].gid == g || GOWN(g) == t + 1) && gtasks[t].path[0]) {
       tb_cp(key, gtasks[t].path, TB_KEY);
       return;
     }

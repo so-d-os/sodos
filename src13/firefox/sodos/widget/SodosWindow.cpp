@@ -16,6 +16,12 @@
 #include "nsThreadUtils.h"
 #include "prenv.h"
 #include <stdio.h>
+#if __has_include("SodosBuild.h")
+#  include "SodosBuild.h"  // gerado por build-browser64.sh (build do kernel)
+#endif
+#ifndef SODOS_FIREFOX_TITLE
+#  define SODOS_FIREFOX_TITLE "Firefox"
+#endif
 
 extern "C" {
 int k_gui_open(const char* title);
@@ -24,6 +30,7 @@ void k_gui_pixels(int x, int y, int w, int h, const void* rgba, int stride);
 void k_gui_present(void);
 int k_gui_event(int* ev, int timeout_ms);
 int k_gui_clip(int on);
+void* k_dl_sym(int handle, const char* name, const void* caller);
 }
 
 /* gui.h do SODOS */
@@ -53,20 +60,50 @@ namespace sodos {
 /* Duas threads entram aqui: a principal (WindowShown, WindowDestroyed,
  * PumpEvents) e a do compositor (StartDrawing/EndDrawing, chamadas pelo
  * RenderCompositorSWGL na thread "Renderer"). sLock guarda a tabela de
- * camadas, a faixa do Compose, sDirty e o tamanho da janela. Com ele na mao
- * nao se chama nada do Gecko que possa voltar para ca (Resize, Move,
- * SetFocus, eventos): a trava nao e recursiva. Funcoes que recebem um
+ * camadas, as superficies, a faixa do Compose e o tamanho das janelas. Com
+ * ele na mao nao se chama nada do Gecko que possa voltar para ca (Resize,
+ * Move, SetFocus, eventos): a trava nao e recursiva. Funcoes que recebem um
  * "const Lock&" exigem a trava ja presa. */
 static StaticMutex sLock MOZ_UNANNOTATED;
 using Lock = StaticMutexAutoLock;
 
 static bool sOpen;
-static int sWidth, sHeight;  // escritos so pela principal, com sLock
-static nsIWidget* sMain;  // a primeira janela de topo; nao segura referencia
+static nsIWidget* sMain;  // a janela de topo da superficie 0; sem referencia
 static UniquePtr<uint8_t[]> sRow;  // faixa RGBA mandada ao WIN (sLock)
 static int sRowW;
-static LayoutDeviceIntPoint sMouse;
-static bool sDirty;  // ha pixels novos esperando o k_gui_present (sLock)
+static LayoutDeviceIntPoint sMouse;  // coordenadas da superficie do evento
+
+/* Superficies: janelas do WIN. A 0 e a do k_gui_open (a API de sempre); cada
+ * outra janela de topo do Gecko (Ctrl+N, window.open) abre mais uma com
+ * k_gui_win_open (kernels de 2026-12-03 em diante). Sem essa API todas as
+ * janelas de topo ficam empilhadas na 0, como camadas. Em cada superficie a
+ * janela de topo fica em 0,0 nas coordenadas de tela do Gecko, entao a
+ * posicao de um menu na tela do Gecko e a posicao dele na superficie. */
+struct Surf {
+  bool used;
+  int id;  // numero da janela no kernel (-1 na 0: API de sempre)
+  int w, h;  // escritos so pela principal, com sLock
+  bool dirty;  // ha pixels novos esperando o present (sLock)
+};
+static const int kMaxSurfs = 8;
+static Surf sSurfs[kMaxSurfs];  // sLock
+static int sActive;  // superficie em uso (o ultimo evento veio dela)
+
+/* k_gui_win_* (kernel novo): nulos num kernel antigo. */
+static struct {
+  int (*open)(const char*);
+  int (*close)(int);
+  int (*size)(int, int*, int*);
+  int (*pixels)(int, int, int, int, int, const void*, int);
+  int (*present)(int);
+  int (*clip)(int, int);
+  int (*event)(int, int*);
+} sWin;
+
+static bool Multi() {
+  return sWin.open && sWin.close && sWin.size && sWin.pixels &&
+         sWin.present && sWin.event;
+}
 
 /* Pixels de uma camada. Contados porque o compositor desenha neles fora da
  * trava: o DrawTarget do StartDrawing segura uma referencia, e a janela pode
@@ -81,12 +118,10 @@ struct Pixels {
 };
 static UserDataKey sPixelsKey;
 
-/* Camadas: o WIN da uma so janela por processo, entao cada widget do Gecko
- * que aparece (janela principal, outra janela de topo, dialogo, menu, lista
- * do <select>, dica) desenha no proprio buffer e a tela e a composicao delas,
- * de baixo para cima: janelas de topo pela ordem de ativacao, popups por
- * cima. As coordenadas de tela do Gecko sao as do canvas do WIN (a janela
- * principal fica em 0,0). */
+/* Camadas: cada widget do Gecko que aparece (janela de topo, dialogo, menu,
+ * lista do <select>, dica) desenha no proprio buffer, e cada superficie e a
+ * composicao das camadas dela, de baixo para cima: janelas pela ordem de
+ * ativacao, popups por cima. */
 struct Layer {
   nsIWidget* w;  // sem referencia: WindowDestroyed tira daqui
   RefPtr<Pixels> buf;  // BGRA (popups e dialogos) ou BGRX (topo)
@@ -94,6 +129,7 @@ struct Layer {
   bool shown;
   bool painted;
   bool popup;
+  int surf;  // superficie (-1: janela de topo ainda sem janela do WIN)
   uint32_t seq;  // ordem de empilhamento
 };
 static const int kMaxLayers = 24;
@@ -106,28 +142,99 @@ static void Mark(const char* aText, long aA = 0, long aB = 0) {
   fprintf(stderr, "[sodos-win] %s %ld %ld\n", aText, aA, aB);
 }
 
+static void SurfSize(int aSurf, int* aW, int* aH) {
+  *aW = *aH = 0;
+  if (aSurf == 0) {
+    k_gui_size(aW, aH);
+  } else if (sSurfs[aSurf].used) {
+    sWin.size(sSurfs[aSurf].id, aW, aH);
+  }
+}
+
 bool Open() {
   if (sOpen) {
     return true;
   }
-  if (PR_GetEnv("MOZ_HEADLESS") || k_gui_open("Firefox") != 0) {
+  if (PR_GetEnv("MOZ_HEADLESS") || k_gui_open(SODOS_FIREFOX_TITLE) != 0) {
     return false;
   }
-  k_gui_size(&sWidth, &sHeight);
-  if (sWidth < 64 || sHeight < 64) {
+  int w = 0, h = 0;
+  k_gui_size(&w, &h);
+  if (w < 64 || h < 64) {
     return false;
   }
+  sSurfs[0].used = true;
+  sSurfs[0].id = -1;
+  sSurfs[0].w = w;
+  sSurfs[0].h = h;
   sOpen = true;
   // Ctrl+V chega como tecla (22) e o Gecko cola do SodosClipboard, que ja e a
   // area do kernel: o WIN nao digita o texto por nos (perderia as linhas).
   k_gui_clip(1);
-  Mark("janela aberta", sWidth, sHeight);
+  sWin.open = (int (*)(const char*))k_dl_sym(0, "k_gui_win_open", 0);
+  sWin.close = (int (*)(int))k_dl_sym(0, "k_gui_win_close", 0);
+  sWin.size = (int (*)(int, int*, int*))k_dl_sym(0, "k_gui_win_size", 0);
+  sWin.pixels = (int (*)(int, int, int, int, int, const void*, int))k_dl_sym(
+      0, "k_gui_win_pixels", 0);
+  sWin.present = (int (*)(int))k_dl_sym(0, "k_gui_win_present", 0);
+  sWin.clip = (int (*)(int, int))k_dl_sym(0, "k_gui_win_clip", 0);
+  sWin.event = (int (*)(int, int*))k_dl_sym(0, "k_gui_win_event", 0);
+  Mark("janela aberta", w, Multi() ? h : -h);
   return true;
 }
 
 bool IsOpen() { return sOpen; }
 
-LayoutDeviceIntSize Size() { return LayoutDeviceIntSize(sWidth, sHeight); }
+LayoutDeviceIntSize Size() {
+  return LayoutDeviceIntSize(sSurfs[0].w, sSurfs[0].h);
+}
+
+/* Abre mais uma janela do WIN. -1: sem a API ou sem vaga. */
+static int OpenSurf(const Lock&) {
+  if (!Multi()) {
+    return -1;
+  }
+  for (int s = 1; s < kMaxSurfs; s++) {
+    if (sSurfs[s].used) {
+      continue;
+    }
+    int id = sWin.open(SODOS_FIREFOX_TITLE);
+    if (id < 0) {
+      Mark("janela nova recusada", id);
+      return -1;
+    }
+    int w = 0, h = 0;
+    sWin.size(id, &w, &h);
+    if (w < 64 || h < 64) {
+      sWin.close(id);
+      return -1;
+    }
+    if (sWin.clip) {
+      sWin.clip(id, 1);
+    }
+    sSurfs[s].used = true;
+    sSurfs[s].id = id;
+    sSurfs[s].w = w;
+    sSurfs[s].h = h;
+    sSurfs[s].dirty = false;
+    Mark("janela nova", s, id);
+    return s;
+  }
+  return -1;
+}
+
+static void CloseSurf(int aSurf, const Lock&) {
+  if (aSurf <= 0 || !sSurfs[aSurf].used) {
+    return;
+  }
+  sWin.close(sSurfs[aSurf].id);
+  sSurfs[aSurf].used = false;
+  sSurfs[aSurf].dirty = false;
+  if (sActive == aSurf) {
+    sActive = 0;
+  }
+  Mark("janela fechada", aSurf);
+}
 
 static Layer* Find(nsIWidget* aWidget, const Lock&) {
   for (Layer& l : sLayers) {
@@ -148,6 +255,13 @@ static Layer* Add(nsIWidget* aWidget, const Lock& aLock) {
       l.shown = false;
       l.painted = false;
       l.popup = aWidget->GetWindowType() == WindowType::Popup;
+      // Janela de topo: a superficie sai no WindowShown (so a principal abre
+      // janelas do WIN). Menus e dialogos: na janela em uso.
+      if (aWidget->GetWindowType() == WindowType::TopLevel) {
+        l.surf = (!sMain || !Multi()) ? 0 : -1;
+      } else {
+        l.surf = sActive;
+      }
       l.seq = ++sSeq;
       return &l;
     }
@@ -155,25 +269,31 @@ static Layer* Add(nsIWidget* aWidget, const Lock& aLock) {
   return nullptr;
 }
 
-/* Janelas de topo (nao dialogos) ocupam o canvas todo. */
+/* Janelas de topo (nao dialogos) ocupam a superficie toda. */
 static bool FullWindow(nsIWidget* aWidget) {
   return aWidget->GetWindowType() == WindowType::TopLevel;
 }
 
-/* Retangulo da camada na tela. */
+static IntSize LayerSurfSize(const Layer& l) {
+  int s = l.surf >= 0 && sSurfs[l.surf].used ? l.surf : 0;
+  return IntSize(sSurfs[s].w, sSurfs[s].h);
+}
+
+/* Retangulo da camada na superficie dela. */
 static IntRect LayerRect(const Layer& l, const Lock&) {
   if (FullWindow(l.w)) {
-    return IntRect(0, 0, sWidth, sHeight);
+    IntSize s = LayerSurfSize(l);
+    return IntRect(0, 0, s.width, s.height);
   }
   LayoutDeviceIntRect b = l.w->GetBounds();
   return IntRect(b.x, b.y, l.size.width, l.size.height);
 }
 
-/* Camadas visiveis de baixo para cima. */
-static int Stack(Layer** aOut, const Lock&) {
+/* Camadas visiveis da superficie, de baixo para cima. */
+static int Stack(int aSurf, Layer** aOut, const Lock&) {
   int n = 0;
   for (Layer& l : sLayers) {
-    if (l.w && l.shown && l.painted && l.buf) {
+    if (l.w && l.shown && l.painted && l.buf && l.surf == aSurf) {
       aOut[n++] = &l;
     }
   }
@@ -191,20 +311,22 @@ static int Stack(Layer** aOut, const Lock&) {
   return n;
 }
 
-/* Janela de topo (ou dialogo) mais alta: recebe teclado e o fechar do WIN. */
-static nsIWidget* Top(const Lock&) {
+/* Janela de topo (ou dialogo) mais alta da superficie: recebe o teclado e o
+ * fechar do WIN. */
+static nsIWidget* Top(int aSurf, const Lock&) {
   Layer* best = nullptr;
   for (Layer& l : sLayers) {
-    if (l.w && l.shown && !l.popup && (!best || l.seq > best->seq)) {
+    if (l.w && l.shown && !l.popup && l.surf == aSurf &&
+        (!best || l.seq > best->seq)) {
       best = &l;
     }
   }
-  return best ? best->w : sMain;
+  return best ? best->w : (aSurf == 0 ? sMain : nullptr);
 }
 
-static nsIWidget* Top() {
+static nsIWidget* Top(int aSurf) {
   Lock lock(sLock);
-  return Top(lock);
+  return Top(aSurf, lock);
 }
 
 /* O widget ainda tem camada (nao foi destruido). */
@@ -213,20 +335,34 @@ static bool Known(nsIWidget* aWidget) {
   return !!Find(aWidget, lock);
 }
 
-/* Recompoe um retangulo da tela e manda ao WIN. A trava fica presa ate o
- * k_gui_pixels: a faixa e uma so e duas composicoes do mesmo lugar tem de
+static void SendPixels(int aSurf, int aX, int aY, int aW, int aH,
+                       const void* aRgba, int aStride) {
+  if (aSurf == 0) {
+    k_gui_pixels(aX, aY, aW, aH, aRgba, aStride);
+  } else {
+    sWin.pixels(sSurfs[aSurf].id, aX, aY, aW, aH, aRgba, aStride);
+  }
+}
+
+/* Recompoe um retangulo da superficie e manda ao WIN. A trava fica presa ate
+ * o k_gui_pixels: a faixa e uma so e duas composicoes do mesmo lugar tem de
  * chegar ao WIN na ordem. Uma camada que o compositor esta desenhando pode
  * sair pela metade; o EndDrawing dela recompoe a regiao que mudou. */
-static void Compose(IntRect aRect, const Lock& aLock) {
-  aRect = aRect.Intersect(IntRect(0, 0, sWidth, sHeight));
+static void Compose(int aSurf, IntRect aRect, const Lock& aLock) {
+  if (aSurf < 0 || aSurf >= kMaxSurfs || !sSurfs[aSurf].used) {
+    return;
+  }
+  const int sw = sSurfs[aSurf].w, sh = sSurfs[aSurf].h;
+  aRect = aRect.Intersect(IntRect(0, 0, sw, sh));
   if (aRect.IsEmpty()) {
     return;
   }
   Layer* st[kMaxLayers];
-  int n = Stack(st, aLock);
-  if (!sRow || sRowW < sWidth) {
-    sRow = MakeUnique<uint8_t[]>(size_t(sWidth) * 64 * 4);
-    sRowW = sWidth;
+  int n = Stack(aSurf, st, aLock);
+  if (!sRow || sRowW < aRect.width) {
+    int w = std::max(aRect.width, sSurfs[0].w);
+    sRow = MakeUnique<uint8_t[]>(size_t(w) * 64 * 4);
+    sRowW = w;
   }
   for (int y = aRect.y; y < aRect.YMost(); y += 64) {
     int rows = std::min(64, aRect.YMost() - y);
@@ -269,35 +405,48 @@ static void Compose(IntRect aRect, const Lock& aLock) {
         }
       }
     }
-    k_gui_pixels(aRect.x, y, aRect.width, rows, sRow.get(), aRect.width * 4);
+    SendPixels(aSurf, aRect.x, y, aRect.width, rows, sRow.get(),
+               aRect.width * 4);
   }
-  sDirty = true;
+  sSurfs[aSurf].dirty = true;
 }
 
 static void FitMain() {
   // O Resize avisa o layout: fora da trava.
-  AutoTArray<RefPtr<nsIWidget>, 4> fit;
+  AutoTArray<std::pair<RefPtr<nsIWidget>, IntSize>, 4> fit;
   {
     Lock lock(sLock);
     for (Layer& l : sLayers) {
-      if (l.w && l.shown && FullWindow(l.w) &&
-          !l.w->GetBounds().IsEqualEdges(
-              LayoutDeviceIntRect(0, 0, sWidth, sHeight))) {
-        fit.AppendElement(l.w);
+      if (!l.w || !l.shown || l.surf < 0 || !FullWindow(l.w)) {
+        continue;
+      }
+      IntSize s = LayerSurfSize(l);
+      if (!l.w->GetBounds().IsEqualEdges(
+              LayoutDeviceIntRect(0, 0, s.width, s.height))) {
+        fit.AppendElement(std::make_pair(RefPtr<nsIWidget>(l.w), s));
       }
     }
   }
-  for (auto& w : fit) {
-    w->Resize(DesktopRect(0, 0, sWidth, sHeight), true);
+  for (auto& f : fit) {
+    f.first->Resize(DesktopRect(0, 0, f.second.width, f.second.height), true);
   }
 }
 
 /* Dialogo fora da tela (o Gecko centraliza pela tela que acha que tem): traz
- * para dentro do canvas. */
+ * para dentro da superficie. */
 static void KeepInside(nsIWidget* aWidget) {
+  IntSize s;
+  {
+    Lock lock(sLock);
+    Layer* l = Find(aWidget, lock);
+    if (!l) {
+      return;
+    }
+    s = LayerSurfSize(*l);
+  }
   LayoutDeviceIntRect b = aWidget->GetBounds();
-  int x = std::max(0, std::min(b.x, sWidth - b.width));
-  int y = std::max(0, std::min(b.y, sHeight - b.height));
+  int x = std::max(0, std::min(b.x, s.width - b.width));
+  int y = std::max(0, std::min(b.y, s.height - b.height));
   if (x != b.x || y != b.y) {
     aWidget->Move(DesktopPoint(x, y));
   }
@@ -317,15 +466,28 @@ void WindowShown(nsIWidget* aWidget, bool aVisible, bool aTopLevel) {
     return;
   }
   IntRect before = l->shown && l->painted ? LayerRect(*l, lock) : IntRect();
+  int beforeSurf = l->surf;
   l->shown = aVisible;
   if (aVisible) {
     l->seq = ++sSeq;  // aparece por cima
-    if (!sMain && aWidget->GetWindowType() == WindowType::TopLevel) {
-      sMain = aWidget;
-      Mark("widget principal");
+    if (aWidget->GetWindowType() == WindowType::TopLevel) {
+      if (!sMain) {
+        sMain = aWidget;
+        l->surf = 0;
+        Mark("widget principal");
+      } else if (l->surf < 0 || (l->surf == 0 && aWidget != sMain)) {
+        // Outra janela de topo (Ctrl+N): janela propria no WIN.
+        int s = OpenSurf(lock);
+        l->surf = s >= 0 ? s : 0;
+        Mark("outra janela", l->surf, aWidget->GetBounds().width);
+      }
+      sActive = l->surf;  // o WIN da o foco a janela nova
     } else {
-      Mark(l->popup ? "popup" : "outra janela", int(aWidget->GetWindowType()),
-           aWidget->GetBounds().width);
+      // Menu ou dialogo: na janela em uso.
+      l->surf = sActive;
+      if (!l->popup) {
+        Mark("dialogo", l->surf, aWidget->GetBounds().width);
+      }
     }
     if (FullWindow(aWidget)) {
       // Fora do Show(): o redimensionamento avisa o layout.
@@ -340,15 +502,25 @@ void WindowShown(nsIWidget* aWidget, bool aVisible, bool aTopLevel) {
           }));
     }
     if (l->painted) {
-      Compose(LayerRect(*l, lock), lock);
+      Compose(l->surf, LayerRect(*l, lock), lock);
     }
   } else {
     if (sCapture == aWidget) {
       sCapture = nullptr;
     }
     // o que estava embaixo ja esta nos buffers das outras camadas
-    Compose(before, lock);
+    Compose(beforeSurf, before, lock);
   }
+}
+
+/* A superficie aSurf ainda tem janela de topo? */
+static bool SurfHasTop(int aSurf, const Lock&) {
+  for (Layer& l : sLayers) {
+    if (l.w && l.surf == aSurf && FullWindow(l.w)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void WindowDestroyed(nsIWidget* aWidget) {
@@ -357,22 +529,58 @@ void WindowDestroyed(nsIWidget* aWidget) {
   if (sCapture == aWidget) {
     sCapture = nullptr;
   }
+  int surf = -1;
   if (l) {
     IntRect before = l->shown && l->painted ? LayerRect(*l, lock) : IntRect();
+    surf = l->surf;
     l->w = nullptr;
     // Se o compositor esta no meio de um quadro desta janela, os pixels
     // vivem ate o DrawTarget dele ser solto.
     l->buf = nullptr;
     l->shown = false;
     l->painted = false;
-    Compose(before, lock);
+    l->surf = -1;
+    Compose(surf, before, lock);
+  }
+  // A ultima janela de topo de uma janela a mais do WIN: fecha a do WIN (o
+  // que sobrou nela, dialogo ou menu, vai para a principal).
+  if (surf > 0 && FullWindow(aWidget) && !SurfHasTop(surf, lock)) {
+    for (Layer& o : sLayers) {
+      if (o.w && o.surf == surf) {
+        o.surf = 0;
+      }
+    }
+    CloseSurf(surf, lock);
   }
   if (sMain == aWidget) {
     sMain = nullptr;
-    // outra janela de topo continua aberta: ela vira a principal
+    // outra janela de topo na janela principal do WIN vira a principal
     for (Layer& o : sLayers) {
-      if (o.w && o.shown && o.w->GetWindowType() == WindowType::TopLevel) {
+      if (o.w && o.shown && o.surf == 0 &&
+          o.w->GetWindowType() == WindowType::TopLevel) {
         sMain = o.w;
+        break;
+      }
+    }
+    // Senao, uma que esta numa janela a mais muda para a principal (o X da
+    // principal fecha so aquela janela do Firefox, nao o programa): o
+    // FitMain da proxima volta ajusta o tamanho.
+    if (!sMain) {
+      for (Layer& o : sLayers) {
+        if (!o.w || !o.shown || o.surf <= 0 || !FullWindow(o.w)) {
+          continue;
+        }
+        int from = o.surf;
+        for (Layer& m : sLayers) {
+          if (m.w && m.surf == from) {
+            m.surf = 0;
+          }
+        }
+        CloseSurf(from, lock);
+        sMain = o.w;
+        sActive = 0;
+        Mark("janela principal trocada", from);
+        Compose(0, IntRect(0, 0, sSurfs[0].w, sSurfs[0].h), lock);
         break;
       }
     }
@@ -392,12 +600,13 @@ already_AddRefed<DrawTarget> StartDrawing(nsIWidget* aWidget) {
     if (!l) {
       return nullptr;
     }
+    IntSize ss = LayerSurfSize(*l);
     if (full) {
-      size = IntSize(sWidth, sHeight);
+      size = ss;
     } else {
       LayoutDeviceIntSize b = aWidget->GetBounds().Size();
-      size = IntSize(std::max(1, std::min(b.width, sWidth)),
-                     std::max(1, std::min(b.height, sHeight)));
+      size = IntSize(std::max(1, std::min(b.width, ss.width)),
+                     std::max(1, std::min(b.height, ss.height)));
     }
     if (!l->buf || l->size != size) {
       l->buf = new Pixels(size_t(size.width) * size.height * 4);
@@ -436,25 +645,25 @@ void EndDrawing(nsIWidget* aWidget, const LayoutDeviceIntRegion& aRegion) {
   }
   bool first = !l->painted;
   l->painted = true;
-  if (!l->shown) {
+  if (!l->shown || l->surf < 0) {
     return;
   }
   IntRect lr = LayerRect(*l, lock);
   if (first) {
-    Compose(lr, lock);
+    Compose(l->surf, lr, lock);
     return;
   }
   for (auto iter = aRegion.RectIter(); !iter.Done(); iter.Next()) {
     IntRect r = iter.Get().ToUnknownRect();
-    Compose(IntRect(r.x + lr.x, r.y + lr.y, r.width, r.height), lock);
+    Compose(l->surf, IntRect(r.x + lr.x, r.y + lr.y, r.width, r.height), lock);
   }
 }
 
-/* Popup visivel mais alto sob o ponto (coordenadas de tela). */
-static nsIWidget* PopupAt(LayoutDeviceIntPoint aPt) {
+/* Popup visivel mais alto sob o ponto da superficie. */
+static nsIWidget* PopupAt(int aSurf, LayoutDeviceIntPoint aPt) {
   Lock lock(sLock);
   Layer* st[kMaxLayers];
-  int n = Stack(st, lock);
+  int n = Stack(aSurf, st, lock);
   for (int k = n - 1; k >= 0; k--) {
     if (st[k]->popup && LayerRect(*st[k], lock).Contains(aPt.x, aPt.y)) {
       return st[k]->w;
@@ -463,31 +672,33 @@ static nsIWidget* PopupAt(LayoutDeviceIntPoint aPt) {
   return nullptr;
 }
 
-/* Janela (de topo ou dialogo) mais alta sob o ponto. */
-static nsIWidget* WindowAt(LayoutDeviceIntPoint aPt) {
+/* Janela (de topo ou dialogo) mais alta sob o ponto da superficie. */
+static nsIWidget* WindowAt(int aSurf, LayoutDeviceIntPoint aPt) {
   Lock lock(sLock);
   Layer* st[kMaxLayers];
-  int n = Stack(st, lock);
+  int n = Stack(aSurf, st, lock);
   for (int k = n - 1; k >= 0; k--) {
     if (!st[k]->popup && LayerRect(*st[k], lock).Contains(aPt.x, aPt.y)) {
       return st[k]->w;
     }
   }
-  return Top(lock);
+  return Top(aSurf, lock);
 }
 
-static bool InWidget(nsIWidget* aWidget, LayoutDeviceIntPoint aPt) {
+static bool InWidget(nsIWidget* aWidget, int aSurf, LayoutDeviceIntPoint aPt) {
   Lock lock(sLock);
   Layer* l = Find(aWidget, lock);
-  return l && l->shown && LayerRect(*l, lock).Contains(aPt.x, aPt.y);
+  return l && l->shown && l->surf == aSurf &&
+         LayerRect(*l, lock).Contains(aPt.x, aPt.y);
 }
 
 /* Clique (ou roda) fora do menu aberto fecha o menu, como o GTK faz em
- * CheckForRollup. true: o evento foi consumido pelo fechamento. */
-static bool CheckRollup(LayoutDeviceIntPoint aPt, bool aWheel) {
+ * CheckForRollup. true: o evento foi consumido pelo fechamento. Um clique em
+ * outra janela do WIN fica fora do menu. */
+static bool CheckRollup(int aSurf, LayoutDeviceIntPoint aPt, bool aWheel) {
   nsIRollupListener* rl = nsIWidget::GetActiveRollupListener();
   nsCOMPtr<nsIWidget> rw = rl ? rl->GetRollupWidget() : nullptr;
-  if (!rw || InWidget(rw, aPt)) {
+  if (!rw || InWidget(rw, aSurf, aPt)) {
     return false;
   }
   bool consume = false;
@@ -501,7 +712,7 @@ static bool CheckRollup(LayoutDeviceIntPoint aPt, bool aWheel) {
   AutoTArray<nsIWidget*, 5> chain;
   uint32_t same = rl->GetSubmenuWidgetChain(&chain);
   for (uint32_t i = 0; i < chain.Length(); i++) {
-    if (InWidget(chain[i], aPt)) {
+    if (InWidget(chain[i], aSurf, aPt)) {
       if (i < same) {
         return consume;
       }
@@ -519,11 +730,11 @@ static bool CheckRollup(LayoutDeviceIntPoint aPt, bool aWheel) {
 }
 
 /* Widget que recebe o evento de rato neste ponto. */
-static nsIWidget* MouseTarget(LayoutDeviceIntPoint aPt) {
-  if (nsIWidget* p = PopupAt(aPt)) {
+static nsIWidget* MouseTarget(int aSurf, LayoutDeviceIntPoint aPt) {
+  if (nsIWidget* p = PopupAt(aSurf, aPt)) {
     return p;
   }
-  return WindowAt(aPt);
+  return WindowAt(aSurf, aPt);
 }
 
 static void Mouse(nsIWidget* aWidget, nsIWidget::NativeMouseMessage aMsg,
@@ -554,7 +765,7 @@ static void Raise(nsIWidget* aWidget) {
       if (l->seq != sSeq) {
         l->seq = ++sSeq;
         if (l->painted && l->shown) {
-          Compose(LayerRect(*l, lock), lock);
+          Compose(l->surf, LayerRect(*l, lock), lock);
         }
       }
     }
@@ -584,11 +795,20 @@ static const char16_t kCp850[128] = {
   0x00B0, 0x00A8, 0x00B7, 0x00B9, 0x00B3, 0x00B2, 0x25A0, 0x00A0,
 };
 
-static void Key(int aKey) {
+// aWinMods: ev[1] do GUI_EV_KEY (bit 0 Shift, 1 Ctrl, 2 Alt). O WIN manda nas
+// teclas especiais (Delete, setas, Home...) e no Ctrl+letra; nas outras vem 0
+// (o Shift ja esta no caractere). Sem isto Ctrl+Shift+Del (limpar dados) e
+// Ctrl+Shift+letra chegavam sem os modificadores.
+static void Key(int aSurf, int aKey, int aWinMods) {
   uint32_t keyCode = 0;
   char16_t ch = 0;
   KeyNameIndex name = KEY_NAME_INDEX_USE_STRING;
   Modifiers mods = MODIFIER_NONE;
+  // Ctrl+H, I, J e M chegam como 0x140 + letra (senao seriam Backspace, Tab
+  // e Enter): voltam a ser Ctrl+letra.
+  if (aKey > 0x140 && aKey <= 0x140 + 26) {
+    aKey -= 0x140;
+  }
   switch (aKey) {
     case '\r':
     case '\n':
@@ -663,9 +883,17 @@ static void Key(int aKey) {
       }
       break;
   }
+  if (aWinMods & 1) mods |= MODIFIER_SHIFT;
+  // Ctrl+Shift+letra (Ctrl+Shift+P: janela privada): o caractere maiusculo,
+  // como no GTK.
+  if ((aWinMods & 1) && (mods & MODIFIER_CONTROL) && ch >= 'a' && ch <= 'z') {
+    ch = char16_t(ch - 'a' + 'A');
+  }
+  if (aWinMods & 2) mods |= MODIFIER_CONTROL;
+  if (aWinMods & 4) mods |= MODIFIER_ALT;
   static const EventMessage kMsgs[] = {eKeyDown, eKeyPress, eKeyUp};
   for (EventMessage msg : kMsgs) {
-    nsCOMPtr<nsIWidget> top = Top();
+    nsCOMPtr<nsIWidget> top = Top(aSurf);
     if (!top) {
       return;
     }
@@ -687,125 +915,165 @@ static void Key(int aKey) {
   }
 }
 
+/* Um evento do WIN vindo da superficie aSurf. */
+static void HandleEvent(int aSurf, int aType, const int* ev) {
+  switch (aType) {
+    case GUI_EV_DOWN: {
+      sActive = aSurf;
+      sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
+      // clique fora do menu aberto: fecha o menu (e pode consumir o clique)
+      if (CheckRollup(aSurf, sMouse, false)) {
+        sCapture = nullptr;
+        break;
+      }
+      nsCOMPtr<nsIWidget> target = MouseTarget(aSurf, sMouse);
+      // O WIN so entrega eventos a janela que o usuario esta usando: ela tem
+      // de ser a ativa do Gecko, ou o foco (e o teclado) fica com a ultima
+      // janela de topo mostrada. Popups nao mudam a janela ativa.
+      if (target && target->GetWindowType() != WindowType::Popup) {
+        Raise(target);
+        target = MouseTarget(aSurf, sMouse);
+      }
+      sCapture = target;
+      Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
+      if (sCapture == target) {
+        Mouse(target, nsIWidget::NativeMouseMessage::ButtonDown, ev[3]);
+      }
+      // Botao direito: menu de contexto ao apertar, como no GTK.
+      if (ev[3] == 2 && target && sCapture == target && Known(target)) {
+        WidgetPointerEvent cm(true, eContextMenu, target);
+        cm.mRefPoint = sMouse - target->WidgetToScreenOffset();
+        cm.AssignEventTime(WidgetEventTime());
+        target->DispatchInputEvent(&cm);
+      }
+      break;
+    }
+    case GUI_EV_UP: {
+      sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
+      nsCOMPtr<nsIWidget> target =
+          sCapture ? sCapture : MouseTarget(aSurf, sMouse);
+      sCapture = nullptr;
+      Mouse(target, nsIWidget::NativeMouseMessage::ButtonUp, ev[3]);
+      break;
+    }
+    case GUI_EV_DRAG: {
+      sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
+      nsCOMPtr<nsIWidget> target =
+          sCapture ? sCapture : MouseTarget(aSurf, sMouse);
+      Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
+      break;
+    }
+    case GUI_EV_WHEEL: {
+      // O WIN manda a posicao do ponteiro: rola o que esta embaixo dele, e
+      // nao o ultimo lugar clicado (o WIN nao manda movimento sem botao).
+      sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
+      if (CheckRollup(aSurf, sMouse, true)) {
+        break;
+      }
+      nsCOMPtr<nsIWidget> target = MouseTarget(aSurf, sMouse);
+      Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
+      if (!target || !Known(target)) {
+        break;
+      }
+      // ev[3] > 0 desce; o HeadlessWidget inverte o sinal do delta
+      // (patch 0012: linhas, 3 por passo, como no GTK).
+      target->SynthesizeNativeMouseScrollEvent(
+          sMouse, 0, 0, -double(ev[3]), 0,
+          nsIWidget::NativeModifiers::NO_MODIFIERS, 0, nullptr);
+      break;
+    }
+    case GUI_EV_KEY: {
+      sActive = aSurf;
+      nsCOMPtr<nsIWidget> top = Top(aSurf);
+      if (top) {
+        top->SetFocus(nsIWidget::Raise::Yes, mozilla::dom::CallerType::System);
+      }
+      Key(aSurf, ev[3], ev[1]);
+      break;
+    }
+    case GUI_EV_CLOSE: {
+      // O X do WIN fecha a janela de cima daquela janela do WIN; a ultima
+      // janela do Firefox fechando fecha o programa.
+      nsCOMPtr<nsIWidget> top = Top(aSurf);
+      if (top) {
+        if (nsIWidgetListener* l = top->GetWidgetListener()) {
+          l->RequestWindowClose(top);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 void PumpEvents() {
   if (!sOpen) {
     return;
   }
   // Antes do present: ele repinta a tela toda e os eventos ficariam para tras.
   int ev[4];
-  for (int n = 0; n < 32; n++) {
-    int type = k_gui_event(ev, 0);
-    if (type <= 0) {
-      break;
+  for (int s = 0; s < kMaxSurfs; s++) {
+    int id;
+    {
+      Lock lock(sLock);
+      if (!sSurfs[s].used) {
+        continue;
+      }
+      id = sSurfs[s].id;
     }
-    static int sEvents;
-    if (sEvents++ < 12) {
-      Mark(sMain ? "evento" : "evento sem janela", type, ev[3]);
-    }
-    if (!sMain) {
-      continue;
-    }
-    switch (type) {
-      case GUI_EV_DOWN: {
-        sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
-        // clique fora do menu aberto: fecha o menu (e pode consumir o clique)
-        if (CheckRollup(sMouse, false)) {
-          sCapture = nullptr;
-          break;
-        }
-        nsCOMPtr<nsIWidget> target = MouseTarget(sMouse);
-        // O WIN so entrega eventos a janela que o usuario esta usando: ela tem
-        // de ser a ativa do Gecko, ou o foco (e o teclado) fica com a ultima
-        // janela de topo mostrada. Popups nao mudam a janela ativa.
-        if (target && target->GetWindowType() != WindowType::Popup) {
-          Raise(target);
-          target = MouseTarget(sMouse);
-        }
-        sCapture = target;
-        Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
-        if (sCapture == target) {
-          Mouse(target, nsIWidget::NativeMouseMessage::ButtonDown, ev[3]);
-        }
-        // Botao direito: menu de contexto ao apertar, como no GTK.
-        if (ev[3] == 2 && target && sCapture == target && Known(target)) {
-          WidgetPointerEvent cm(true, eContextMenu, target);
-          cm.mRefPoint = sMouse - target->WidgetToScreenOffset();
-          cm.AssignEventTime(WidgetEventTime());
-          target->DispatchInputEvent(&cm);
-        }
+    for (int n = 0; n < 32; n++) {
+      // A 0 pelo k_gui_event: ele cede a vez ao WIN quando nao ha nada.
+      int type = s == 0 ? k_gui_event(ev, 0) : sWin.event(id, ev);
+      if (type <= 0) {
         break;
       }
-      case GUI_EV_UP: {
-        sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
-        nsCOMPtr<nsIWidget> target = sCapture ? sCapture : MouseTarget(sMouse);
-        sCapture = nullptr;
-        Mouse(target, nsIWidget::NativeMouseMessage::ButtonUp, ev[3]);
+      static int sEvents;
+      if (sEvents++ < 12) {
+        Mark(sMain ? "evento" : "evento sem janela", type, ev[3]);
+      }
+      if (!Top(s)) {
+        continue;
+      }
+      HandleEvent(s, type, ev);
+      // o evento pode ter fechado esta janela do WIN
+      Lock lock(sLock);
+      if (!sSurfs[s].used || sSurfs[s].id != id) {
         break;
       }
-      case GUI_EV_DRAG: {
-        sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
-        nsCOMPtr<nsIWidget> target = sCapture ? sCapture : MouseTarget(sMouse);
-        Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
-        break;
-      }
-      case GUI_EV_WHEEL: {
-        // O WIN manda a posicao do ponteiro: rola o que esta embaixo dele, e
-        // nao o ultimo lugar clicado (o WIN nao manda movimento sem botao).
-        sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
-        if (CheckRollup(sMouse, true)) {
-          break;
-        }
-        nsCOMPtr<nsIWidget> target = MouseTarget(sMouse);
-        Mouse(target, nsIWidget::NativeMouseMessage::Move, 0);
-        if (!target || !Known(target)) {
-          break;
-        }
-        // ev[3] > 0 desce; o HeadlessWidget inverte o sinal do delta
-        // (patch 0012: linhas, 3 por passo, como no GTK).
-        target->SynthesizeNativeMouseScrollEvent(
-            sMouse, 0, 0, -double(ev[3]), 0,
-            nsIWidget::NativeModifiers::NO_MODIFIERS, 0, nullptr);
-        break;
-      }
-      case GUI_EV_KEY: {
-        nsCOMPtr<nsIWidget> top = Top();
-        if (top) {
-          top->SetFocus(nsIWidget::Raise::Yes, mozilla::dom::CallerType::System);
-        }
-        Key(ev[3]);
-        break;
-      }
-      case GUI_EV_CLOSE: {
-        // O X do WIN fecha a janela de cima; na principal, fecha o Firefox.
-        nsCOMPtr<nsIWidget> top = Top();
-        if (top) {
-          if (nsIWidgetListener* l = top->GetWidgetListener()) {
-            l->RequestWindowClose(top);
-          }
-        }
-        break;
-      }
-      default:
-        break;
     }
   }
-  int w = 0, h = 0;
-  k_gui_size(&w, &h);
-  if (w >= 64 && h >= 64 && (w != sWidth || h != sHeight)) {
+  {
     Lock lock(sLock);
-    sWidth = w;
-    sHeight = h;
+    for (int s = 0; s < kMaxSurfs; s++) {
+      if (!sSurfs[s].used) {
+        continue;
+      }
+      int w = 0, h = 0;
+      SurfSize(s, &w, &h);
+      if (w >= 64 && h >= 64 && (w != sSurfs[s].w || h != sSurfs[s].h)) {
+        sSurfs[s].w = w;
+        sSurfs[s].h = h;
+      }
+    }
   }
   // O tamanho e o do WIN: o XUL restaura o tamanho que ele mesmo guardou.
   FitMain();
-  bool present;
-  {
-    Lock lock(sLock);
-    present = sDirty;
-    sDirty = false;
-  }
-  if (present) {
-    k_gui_present();
+  for (int s = 0; s < kMaxSurfs; s++) {
+    int id;
+    {
+      Lock lock(sLock);
+      if (!sSurfs[s].used || !sSurfs[s].dirty) {
+        continue;
+      }
+      sSurfs[s].dirty = false;
+      id = sSurfs[s].id;
+    }
+    if (s == 0) {
+      k_gui_present();
+    } else {
+      sWin.present(id);
+    }
   }
 }
 
