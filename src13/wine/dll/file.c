@@ -519,6 +519,25 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
     return f ? wh_new(f) : INVALID_HANDLE_VALUE;
   }
   wpath(name, path, (int)sizeof(path));
+  {
+    /* Fluxo alternativo do NTFS ("arq.zip:Zone.Identifier"): o FAT nao tem.
+     * O Chrome grava a zona da internet no fim de cada download e, quando o
+     * CreateFile falhava, dava "Failed - Download error" e apagava o
+     * arquivo. Gravar vai para um NUL (aceito e descartado); ler responde
+     * que o fluxo nao existe. */
+    const char* b = strrchr(path, '\\');
+    const char* c = strchr(b ? b : path + 2, ':');
+    if (c && c > path + 2) {
+      if (!want_write || disp == 3 /* OPEN_EXISTING */) {
+        wset_lasterr(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+      }
+      if (wine_debug) wlog("CreateFile de fluxo alternativo (descartado): ", path);
+      f = wobj_new(OBJ_MISC);
+      if (f) f->u1 = 0x4C554E;
+      return f ? wh_new(f) : INVALID_HANDLE_VALUE;
+    }
+  }
   st = wstat(path, &size);
   if (wine_debug) wlog(st ? "CreateFile " : "CreateFile (nao existe) ", path);
   if (wine_debug && (flags & 0xF0000000u)) wlogx("  flags ", flags);
@@ -713,7 +732,9 @@ static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct ov
     uint64_t pos = ov ? ((uint64_t)ov->off_high << 32 | ov->off) : f->pos;
     DWORD got = 0;
     if (fdirect(f)) fdirect_size(f);
-    if (pos < f->size) {
+    /* n = 0: o GLib (giowin32) testa assim se o handle e legivel; o k_fread
+     * de 0 bytes falhava e o GIOChannel ficava "nao legivel" */
+    if (pos < f->size && n) {
       got = (uint64_t)n > f->size - pos ? (DWORD)(f->size - pos) : n;
       if ((f->data || f->writable || f->ram) && !fdirect(f)) {
         memcpy(buf, f->data + pos, got);
