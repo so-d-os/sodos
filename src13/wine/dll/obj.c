@@ -527,8 +527,15 @@ static WINAPI BOOL DuplicateHandle(HANDLE sp, HANDLE h, HANDLE dp, HANDLE* out, 
       if (out) *out = wh_self_process();
       return !out || *out != 0;
     }
-    if (h == (HANDLE)(intptr_t)-2 && wthread()) { /* GetCurrentThread() -> handle real */
-      if (out) *out = wh_new(wthread());
+    if (h == (HANDLE)(intptr_t)-2) { /* GetCurrentThread() -> handle real */
+      /* no DllMain da carga a thread principal pode ainda nao ter o objeto no
+       * TEB (o libwinpthread do MinGW duplica ali e aborta se falhar) */
+      struct wobj* t = wthread() ? wthread() : wp()->main_thread;
+      if (!t) {
+        if (out) *out = h; /* o pseudo-handle continua valendo nesta thread */
+        return 1;
+      }
+      if (out) *out = wh_new(t);
       return !out || *out != 0;
     }
     if (v == 0x10 || v == 0x14 || v == 0x18) {
@@ -1320,7 +1327,7 @@ static void thread_release_teb(struct wobj* t) {
   t->teb = 0;
   k_win_teb(0);
   if (arr) {
-    for (i = 0; i < TLS_SLOTS; i++)
+    for (i = 0; i < TLS_MODS; i++)
       if (arr[i]) k_free(arr[i]);
     k_free(arr);
   }
@@ -1352,7 +1359,7 @@ static struct wobj* thread_new(void* start, void* param, size_t stack, int suspe
   struct wproc* p = wp();
   struct wobj* t = wobj_new(OBJ_THREAD);
   uint8_t* teb = wteb_alloc();
-  void** tlsarr = (void**)wzalloc(sizeof(void*) * TLS_SLOTS);
+  void** tlsarr = (void**)wzalloc(sizeof(void*) * TLS_MODS);
   if (!t || !teb || !tlsarr) {
     /* arena baixa (k_malloc) sem memoria: diz qual faltou e quanto ha */
     unsigned lt = 0, lf = 0;
