@@ -48,6 +48,8 @@ uint32_t km_alta_bytes(void); /* bytes do kmalloc na arena alta agora */
 
 /* Cada bloco alto guarda um dono (id do programa). 0 = kernel/DLL compartilhada. */
 int um_ready(void);
+/* KILL WIN: confere as listas de livres da arena alta (refaz se estragadas). 1 = boas. */
+int um_check_lists(void);
 uint32_t um_start(void);
 uint32_t um_end(void);
 void um_set_owner(uint32_t owner);
@@ -83,6 +85,8 @@ uint64_t hm_region_end(uint32_t i);
 /* RAM acima de 4 GB para programas de 64 bits (k_hmalloc): teto em % da RAM
  * total (padrao 40, SET HIMEM=pct), blocos com dono soltos no fim do programa. */
 void* hm_user_alloc(uint64_t nbytes, uint64_t align, uint32_t owner);
+/* idem, comecando exatamente em addr (EXE x64 de base fixa); 0 se ocupado */
+void* hm_user_alloc_at(uint64_t addr, uint64_t nbytes, uint32_t owner);
 void hm_user_free(void* ptr);
 void hm_free_owner(uint32_t owner);
 void hm_set_user_pct(uint32_t pct);
