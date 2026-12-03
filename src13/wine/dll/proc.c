@@ -1051,6 +1051,15 @@ void wspawn_world_service(void) {
   } else {
     char path[300];
     wpath(argv[0], path, (int)sizeof(path));
+    { /* "...\bin\inkscape" sem extensao: o Windows tenta o .exe (o NSIS roda
+       * assim o programa no fim da instalacao) */
+      const char* b = strrchr(path, '\\');
+      size_t n = strlen(path);
+      if (!strchr(b ? b : path, '.') && n + 4 < sizeof(path) && k_fsize(path) < 0) {
+        strcpy(path + n, ".exe");
+        if (k_fsize(path) < 0) path[n] = 0;
+      }
+    }
     if (is_explorer(argv[0]) && !wstreq(path, "D:\\EXPLORER.EXE")) {
       /* explorer.exe do Windows: abre o app pedido, se ele estiver instalado */
       char target[300];
