@@ -74,7 +74,7 @@ $(B)/wowk64.o: $(B)/wowk64.c | $(B)
 $(B)/wow32bin.o: dll/wow32bin.S $(B32)/WINE32.BIN | $(B)
 	gcc -m64 -c -DWINE32_BIN='"$(B32)/WINE32.BIN"' $< -o $@
 
-TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST
+TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
 
 all: $(B)/WINE.DLL tests
@@ -170,3 +170,7 @@ $(B)/tests/SODOSPAR.EXE: tests/sodospar.c | $(B)/tests
 $(B)/tests/FSTEST.EXE: tests/fstest.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/FSTEST.pdb
+
+$(B)/tests/BIGWRITE.EXE: tests/bigwrite.c | $(B)/tests
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
+	rm -f $(B)/tests/BIGWRITE.pdb

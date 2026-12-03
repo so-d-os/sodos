@@ -28,6 +28,9 @@ void mm_stats(uint32_t* total, uint32_t* used, uint32_t* free_bytes, uint32_t* l
 #define KM_OUTROS 1u            /* linha que junta os chamadores que nao couberam */
 #define KM_MAXROWS 128
 #define KM_BIG (16u * 1024u)   /* kmalloc deste tamanho em diante vai direto para a alta */
+/* Trecho com cabecalho estragado que o arena_rebuild pulou: ocupado, ninguem
+ * solta; no TOP conta em BUFFERS. */
+#define MM_OWNER_PERDIDO 0xFFFFFE00u
 /* Iguais a struct k_kheap / k_kheap_row do so.h (aba Kernel do TOP). */
 struct km_info {
   uint32_t low_total, low_used, low_free, low_largest; /* heap do kernel (2 MB) */

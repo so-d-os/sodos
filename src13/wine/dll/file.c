@@ -385,7 +385,8 @@ void wfile_close(struct wobj* f) {
     ram_unlock();
     f->ram = 0;
     f->data = 0;
-  } else if (f->type == OBJ_FILE && f->writable && f->path && f->size >= RAM_MIN && is_temp_path(f->path)) {
+  } else if (f->type == OBJ_FILE && f->writable && f->path && !(f->u2 & 2u) && f->size >= RAM_MIN &&
+             is_temp_path(f->path)) {
     /* temporario grande: fica em RAM em vez de ir para o disco */
     struct ramfile* r = (struct ramfile*)wzalloc(sizeof(*r));
     if (r) {
@@ -457,6 +458,31 @@ static int fdirect_extend(struct wobj* f, uint64_t want) {
   if (k_fwrite_at(f->path, f->size, 0, 0, (unsigned)want) != 0) return -1;
   f->size = (uint32_t)want;
   return 0;
+}
+
+/* Arquivo grande demais para a copia em memoria: acima de DIRECT_AT o handle
+ * passa ao modo direto (grava no lugar com k_fwrite_at). Antes o buffer
+ * crescia com k_realloc e parava em 128 MB: de 128 para 192 MB faltava um
+ * bloco contiguo na arena abaixo de 4 GB, e o WriteFile dava ERROR_DISK_FULL.
+ * Os temporarios de /d//WINE//TEMP continuam em RAM (ver RAM_MIN). */
+#define DIRECT_AT (32u << 20)
+#define F_NODIRECT 4u /* a unidade nao grava no lugar (FAT16, RAM): fica na memoria */
+static int fgo_direct(struct wobj* f) {
+  if (!f->path || (f->u2 & (F_DIRECT | F_NODIRECT)) || f->ram || is_temp_path(f->path)) return 0;
+  /* o que ja esta na memoria vai para o disco; depois, so trechos */
+  if (wsave(f->path, (const char*)(f->data ? f->data : (const uint8_t*)""), (int)f->size) < 0 ||
+      k_fwrite_at(f->path, f->size, 0, 0, ~0u) != 0) {
+    f->u2 |= F_NODIRECT;
+    f->dirty = 1;
+    return 0;
+  }
+  if (f->data) k_free(f->data);
+  f->data = 0;
+  f->cap = 0;
+  f->dirty = 0;
+  f->u2 |= F_DIRECT;
+  if (wine_debug) wlogx("  arquivo grande passou ao modo direto, bytes ", f->size);
+  return 1;
 }
 
 static int grow(struct wobj* f, uint64_t need) {
@@ -573,7 +599,10 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
   f->acc = wfile_access(access); /* GrantedAccess do NtQueryObject */
   f->writable = want_write || disp == 2 || disp == 5 || (!st && (disp == 4 || disp == 1));
   f->append = (access & 4u) && !(access & 0x40000000u) && !(access & 2u);
-  if (f->writable && (flags & 0xB0000000u) && !is_temp_path(path)) {
+  if (f->writable && !is_temp_path(path) &&
+      ((flags & 0xB0000000u) ||
+       /* arquivo grande aberto para escrita: nao carrega tudo (ver DIRECT_AT) */
+       (st == 1 && disp != 2 && disp != 5 && size > DIRECT_AT && k_fwrite_at(path, size, 0, 0, ~0u) == 0))) {
     /* banco de dados: modo direto (ver fdirect) */
     f->u2 |= F_DIRECT;
     if (!st || disp == 2 || disp == 5) {
@@ -721,6 +750,7 @@ BOOL wfile_write(struct wobj* f, const void* buf, DWORD n, DWORD* done, struct o
   }
   {
     uint64_t pos = ov ? ((uint64_t)ov->off_high << 32 | ov->off) : f->pos;
+    if (!fdirect(f) && (pos > f->size ? pos : f->size) + n > DIRECT_AT) fgo_direct(f);
     if (fdirect(f)) {
       int rc;
       fdirect_size(f);
@@ -875,6 +905,7 @@ static WINAPI DWORD GetFileSize(HANDLE h, DWORD* high) {
 static WINAPI BOOL SetEndOfFile(HANDLE h) {
   struct wobj* f = wh_get(h, OBJ_FILE);
   if (!f || !f->writable) return 0;
+  if (!fdirect(f) && f->pos > DIRECT_AT) fgo_direct(f);
   if (fdirect(f)) {
     int rc;
     fdirect_size(f);

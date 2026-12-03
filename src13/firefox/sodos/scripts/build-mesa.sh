@@ -54,6 +54,8 @@ if [ ! -d "$F/mesa-src/libdrm-$DRM_V" ]; then
   tar xf "$F/dl/libdrm-$DRM_V.tar.xz" -C "$F/mesa-src"
 fi
 
+# llvm-config pelo python3: o /d da VM pode vir sem o bit de execucao, e ai o
+# meson nao acha o LLVM ("Neither a subproject directory nor a llvm.wrap").
 cat > "$B/sodos-cross.ini" <<EOF
 [binaries]
 c = '$TC/x86_64-sodos-gcc64'
@@ -61,7 +63,7 @@ cpp = '$TC/x86_64-sodos-g++64'
 ar = 'ar'
 strip = 'strip'
 pkg-config = 'pkg-config'
-llvm-config = '$S/sodos/mesa/llvm-config-sodos.py'
+llvm-config = ['python3', '$S/sodos/mesa/llvm-config-sodos.py']
 
 [host_machine]
 system = 'sodos'
@@ -146,7 +148,7 @@ G=libgallium-$MESA_V.so
 EGLO=$(ninja -t commands src/egl/libEGL.so.1.0.0 | tail -1 | tr ' ' '\n' | grep -E '\.o$')
 GA=$(ninja -t commands src/gallium/targets/dri/$G | tail -1 | tr ' ' '\n' | grep -E '\.a$' | grep -v libdri.a)
 LLVMLIBS=
-[ "$DRIVER" = llvmpipe ] && LLVMLIBS=$("$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
+[ "$DRIVER" = llvmpipe ] && LLVMLIBS=$(python3 "$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
 # Um objeto so, como se fossem libEGL + libGLESv2 + libgallium; o pipe-loader
 # dinamico do libEGL fica de fora (o estatico do libgallium serve aos dois).
 ld -r -o "$OUT.tmp" $EGLO "src/mapi/es2api/libGLESv2.so.2.0.0.p/.._entry.c.o" \

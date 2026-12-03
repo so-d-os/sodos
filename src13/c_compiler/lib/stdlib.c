@@ -45,6 +45,7 @@ void* __so_stdio_swap(void* st);
 #define NCLASS 8
 #define CHUNK 65536
 #define BIG_CLASS 0xFF
+#define BIG_HIGH 0xFE /* bloco grande do k_hmalloc (acima de 4 GB): k_hfree */
 #define HDR_MAGIC 0x4D41u
 
 struct hdr {
@@ -138,6 +139,63 @@ int* __so_errno(void) { return &err_value; }
 
 #define class_size(c) (16u << (c))
 
+/* ---------- memoria acima de 4 GB (LP64, opcional) ----------
+ * O k_malloc tira da arena abaixo de 4 GB (~1,5 GB, dividida com o sistema
+ * todo). Um programa LP64 que defina
+ *     const unsigned long __so_malloc_high_min = 1;
+ * passa a pegar do k_hmalloc (RAM acima de 4 GB, cota do SET HIMEM) os
+ * pedacos de 64 KB dos blocos pequenos e os blocos grandes. O kernel aceita
+ * buffers altos (copia com memcpy; a memoria alta esta na identidade), como
+ * o WINE ja faz. Sem o simbolo, ou se o alto acabar, segue no k_malloc.
+ * O FIREFOX.EXE liga (sodos/port): dois videos do YouTube esgotavam a arena
+ * baixa e o malloc de 144 bytes falhava. */
+#if defined(__GNUC__) && defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+extern const unsigned long __so_malloc_high_min __attribute__((weak));
+static void* (*hm_alloc_fn)(unsigned long, unsigned long);
+static void (*hm_free_fn)(void*);
+static int hm_state; /* 0 = nao resolvido, 1 = ligado, -1 = desligado */
+
+static int high_on(void) {
+  if (hm_state == 0) {
+    if (&__so_malloc_high_min && __so_malloc_high_min) {
+      hm_alloc_fn = (void* (*)(unsigned long, unsigned long))k_dl_sym(0, "k_hmalloc", 0);
+      hm_free_fn = (void (*)(void*))k_dl_sym(0, "k_hfree", 0);
+    }
+    hm_state = hm_alloc_fn && hm_free_fn ? 1 : -1;
+  }
+  return hm_state > 0;
+}
+
+/* Bloco cru de n bytes (alinhado a 16). *high = 1 se veio do k_hmalloc. */
+static void* raw_alloc(size_t n, int* high) {
+  *high = 0;
+  if (&__so_malloc_high_min && n >= __so_malloc_high_min && high_on()) {
+    void* p = hm_alloc_fn((unsigned long)n, 16ul);
+    if (p) {
+      *high = 1;
+      return p;
+    }
+  }
+  if (n > 0xF0000000u) return NULL; /* k_malloc usa uint32_t */
+  return k_malloc((unsigned)n);
+}
+
+static void raw_free(void* p, int high) {
+  if (high) hm_free_fn(p);
+  else k_free(p);
+}
+#else
+static void* raw_alloc(size_t n, int* high) {
+  *high = 0;
+  if (n > 0xF0000000u) return NULL;
+  return k_malloc((unsigned)n);
+}
+static void raw_free(void* p, int high) {
+  (void)high;
+  k_free(p);
+}
+#endif
+
 /* Cooperacao: os programas do SODOS abertos no WIN rodam no "mundo" (a
  * CPU0 que tambem le o teclado, move o mouse e desenha o WIN), e o WIN so
  * anda quando o programa chama k_yield. Um programa que so calcula (o NASM
@@ -163,7 +221,8 @@ void* malloc(size_t n) {
   if (n == 0) n = 1;
   while (c < NCLASS && class_size(c) < n) c++;
   if (c == NCLASS) {
-    char* raw = (char*)k_malloc(n + 2 * sizeof(struct hdr) + 16u);
+    int high;
+    char* raw = (char*)raw_alloc(n + 2 * sizeof(struct hdr) + 16u, &high);
     if (!raw) {
       dbg_txt("!MBIG n=");
       dbg_u32((unsigned)n);
@@ -188,7 +247,7 @@ void* malloc(size_t n) {
       dbg_txt("\n");
     }
 #endif
-    h->cls = BIG_CLASS;
+    h->cls = high ? BIG_HIGH : BIG_CLASS;
     h->magic = HDR_MAGIC;
     h->size = n;
     h->pad = (unsigned)((char*)h - raw);
@@ -206,7 +265,8 @@ void* malloc(size_t n) {
   {
     unsigned need = class_size(c) + sizeof(struct hdr);
     if (hs.left < need) {
-      char* p = (char*)k_malloc(CHUNK + 16u);
+      int high; /* pedaco nunca e solto: nao precisa lembrar de onde veio */
+      char* p = (char*)raw_alloc(CHUNK + 16u, &high);
       if (!p) {
         dbg_txt("!MCHK ch=");
         dbg_u32(nchunks);
@@ -250,14 +310,17 @@ void* aligned_alloc(size_t align, size_t n) {
     err_value = ENOMEM;
     return NULL;
   }
-  raw = (char*)k_malloc((unsigned)(n + sizeof(struct hdr) + align));
-  if (!raw) {
-    err_value = ENOMEM;
-    return NULL;
+  {
+    int high;
+    raw = (char*)raw_alloc(n + sizeof(struct hdr) + align, &high);
+    if (!raw) {
+      err_value = ENOMEM;
+      return NULL;
+    }
+    u = ((uintptr_t)raw + sizeof(struct hdr) + align - 1) & ~(uintptr_t)(align - 1);
+    h = (struct hdr*)u - 1;
+    h->cls = high ? BIG_HIGH : BIG_CLASS;
   }
-  u = ((uintptr_t)raw + sizeof(struct hdr) + align - 1) & ~(uintptr_t)(align - 1);
-  h = (struct hdr*)u - 1;
-  h->cls = BIG_CLASS;
   h->magic = HDR_MAGIC;
   h->size = (unsigned)n;
   h->pad = (unsigned)((char*)h - raw);
@@ -286,7 +349,7 @@ void free(void* p) {
   h = (struct hdr*)p - 1;
   if (h->magic != HDR_MAGIC) return; /* ponteiro invalido ou free duplo */
   h->magic = 0;
-  if (h->cls == BIG_CLASS) {
+  if (h->cls == BIG_CLASS || h->cls == BIG_HIGH) {
 #ifdef SODOS_ALLOC_TRACE
     if (h->size >= 0x2000u) {
       dbg_txt("!FB p=");
@@ -296,7 +359,7 @@ void free(void* p) {
       dbg_txt("\n");
     }
 #endif
-    k_free((char*)h - h->pad);
+    raw_free((char*)h - h->pad, h->cls == BIG_HIGH);
     return;
   }
   M_LOCK();

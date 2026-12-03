@@ -73,6 +73,12 @@ static void* mmap_impl(void* addr, size_t len, int prot, int flags, int fd, off_
 static struct sodos_map* maps;
 static struct sodos_base* bases;
 
+/* Liga o malloc da libc acima de 4 GB (c_compiler/lib/stdlib.c): com o
+ * --disable-jemalloc todo malloc do Gecko caia na arena baixa (~1,5 GB para
+ * o sistema todo) e dois videos do YouTube a esgotavam (OOM de 144 bytes,
+ * FIREFOX.LOG de 03/12/2026). Valor = menor bloco cru que vai para o alto. */
+const unsigned long __so_malloc_high_min = 1;
+
 /* MAP_SHARED gravavel de arquivo. O SODOS tem um processo so: o que precisa
  * ser "compartilhado" e cada mapa da mesma faixa do mesmo arquivo dentro do
  * processo, entao a faixa vira memoria anonima (lida do arquivo na primeira

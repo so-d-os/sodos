@@ -88,6 +88,21 @@ fi
 rm -rf "$SRC/widget/sodos"
 mkdir -p "$SRC/widget/sodos"
 cp -rp "$S/sodos/widget/." "$SRC/widget/sodos/"
+# Titulo da janela: "Firefox [SODOS build N]" com o build do kernel/version.h
+# do src13 (o mesmo do "ver"). So reescreve se mudou: senao recompila a toa.
+KV="$S/../kernel/version.h"
+KB=$(sed -n 's/^#define SODOS_VER_BUILD \([0-9]*\).*/\1/p' "$KV" 2>/dev/null)
+KL=$(sed -n 's/^#define SODOS_VER_LOCAL \([0-9]*\).*/\1/p' "$KV" 2>/dev/null)
+[ -n "$KB" ] || KB="?"
+[ -n "$KL" ] && [ "$KL" != 0 ] && KB="$KB+$KL"
+BH="$SRC/widget/sodos/SodosBuild.h"
+mkdir -p "$OBJ"
+echo "#define SODOS_FIREFOX_TITLE \"Firefox [SODOS build $KB]\"" > "$OBJ/SodosBuild.h.new"
+cmp -s "$OBJ/SodosBuild.h.new" "$OBJ/SodosBuild.h.last" ||
+  mv "$OBJ/SodosBuild.h.new" "$OBJ/SodosBuild.h.last"
+rm -f "$OBJ/SodosBuild.h.new"
+cp -p "$OBJ/SodosBuild.h.last" "$BH"
+echo "titulo: Firefox [SODOS build $KB]"
 # Saida de audio nula (patch 0013 liga USE_SODOS no cubeb).
 cp -p "$S/sodos/cubeb/cubeb_sodos.c" "$SRC/media/libcubeb/src/cubeb_sodos.c"
 

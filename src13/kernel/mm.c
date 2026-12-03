@@ -1010,6 +1010,42 @@ static void fix_next_prev(const struct arena* a, struct mm_hdr* h) {
   if (n) n->prev = h->size;
 }
 
+/* Cabecalho que parece de verdade: cabe na arena, free 0 ou 1, e o seguinte
+ * (se houver) tambem cabe e guarda o tamanho deste no prev. */
+static int hdr_encadeia(const struct arena* a, uint32_t q) {
+  struct mm_hdr* h = blk_at(q);
+  struct mm_hdr* n;
+  if (!range_ok(a, h) || h->free > 1u || (h->size & (MM_ALIGN - 1u))) return 0;
+  if (q + h->size == a->end) return 1;
+  n = blk_at(q + h->size);
+  return range_ok(a, n) && n->free <= 1u && n->prev == h->size;
+}
+
+/* Cabecalho estragado em p (dentro da arena): procura adiante o proximo que
+ * encadeia e marca [p, q) como um bloco ocupado sem dono que ninguem solta.
+ * Antes o arena_rebuild parava em p e tudo dali ao fim sumia das listas: em
+ * 03/12/2026 (build 331), depois de o Firefox cair, a arena baixa perdeu
+ * ~800 MB ate o reboot e o app do Claude nao abria mais. 0 = nada adiante. */
+static struct mm_hdr* rebuild_pula(struct arena* a, uint32_t p) {
+  uint32_t q;
+  struct mm_hdr* h = blk_at(p);
+  for (q = p + MM_ALIGN; q < a->end; q += MM_ALIGN)
+    if (hdr_encadeia(a, q)) break;
+  if (q >= a->end) q = a->end;
+  if (q - p < (uint32_t)sizeof(struct mm_hdr)) return 0;
+  h->size = q - p;
+  h->free = 0;
+  h->owner = MM_OWNER_PERDIDO;
+  serial_puts("[mm] rebuild: cabecalho estragado em ");
+  serial_hex32(p);
+  serial_puts(", pulou ");
+  serial_hex32(q - p);
+  serial_puts(" bytes ate ");
+  serial_hex32(q);
+  serial_puts("\n");
+  return h;
+}
+
 /* Refaz prev e as listas a partir da sequencia fisica, juntando livres
  * vizinhos. Para ufree_owner e para quando um elo de lista sai da arena (um
  * programa escreveu alem do bloco dele, dentro de um bloco livre). */
@@ -1019,11 +1055,15 @@ static void arena_rebuild(struct arena* a) {
   int i;
   for (i = 0; i < MM_NBIN; i++) a->bin[i] = 0;
   h = blk_at(a->start);
-  while (range_ok(a, h)) {
+  while ((uint32_t)h < a->end) {
+    if (!range_ok(a, h) || h->free > 1u) {
+      h = rebuild_pula(a, (uint32_t)h);
+      if (!h) break;
+    }
     h->prev = prev;
     if (h->free) {
       struct mm_hdr* n;
-      while ((n = next_blk(a, h)) && range_ok(a, n) && n->free) h->size += n->size;
+      while ((n = next_blk(a, h)) && hdr_encadeia(a, (uint32_t)n) && n->free == 1u) h->size += n->size;
       h->free = 1;
       h->owner = 0;
       fl_insert(a, h);

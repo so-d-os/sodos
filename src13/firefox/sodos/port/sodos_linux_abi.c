@@ -771,6 +771,30 @@ const char* inet_ntop(int af, const void* src, char* dst, unsigned n) {
   }
   return ipv4_text(*(const uint32_t*)src, dst, n);
 }
+/* So IPv4 ("a.b.c.d", quatro partes decimais, como pede o POSIX). IPv6 da
+ * EAFNOSUPPORT, como o inet_ntop: o kernel nao tem pilha IPv6. */
+int inet_pton(int af, const char* src, void* dst) {
+  uint32_t v = 0;
+  int part;
+  if (af != 2 /* AF_INET */) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  for (part = 0; part < 4; part++) {
+    unsigned n = 0;
+    int digits = 0;
+    while (*src >= '0' && *src <= '9') {
+      n = n * 10 + (unsigned)(*src++ - '0');
+      if (++digits > 3 || n > 255) return 0;
+    }
+    if (!digits) return 0;
+    v |= (uint32_t)n << (8 * part);  /* ordem de rede na memoria */
+    if (part < 3 && *src++ != '.') return 0;
+  }
+  if (*src) return 0;
+  memcpy(dst, &v, 4);
+  return 1;
+}
 
 int h_errno;
 /* gethostbyname e gethostbyname*_r: sodos_sock.c */
@@ -807,6 +831,13 @@ int getnameinfo(const void* a, unsigned b, char* c, unsigned d, char* e, unsigne
 unsigned if_nametoindex(const char* a) {
   (void)a;
   return 0;
+}
+/* Sem interfaces numeradas (o if_nametoindex sempre da 0). */
+char* if_indextoname(unsigned a, char* name) {
+  (void)a;
+  (void)name;
+  errno = ENXIO;
+  return NULL;
 }
 void* getpwuid(unsigned a) {
   (void)a;
