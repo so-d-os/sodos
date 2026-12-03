@@ -141,7 +141,7 @@ static int start(int argc, char** argv) {
 #endif
   p = (struct wproc*)wzalloc(sizeof(*p));
   teb = wteb_alloc();
-  tlsarr = (void**)wzalloc(sizeof(void*) * TLS_SLOTS);
+  tlsarr = (void**)wzalloc(sizeof(void*) * TLS_MODS);
   if (!p || !teb || !tlsarr) {
     k_puts("wine: sem memoria\n");
     return 1;
