@@ -17,6 +17,8 @@ static const char* const known[] = {
     "netapi32", "winhttp", "wintrust", "wtsapi32", "setupapi", "cfgmgr32", "dwmapi", "comctl32",
     "shlwapi", "uxtheme", "imm32", "powrprof", "shcore", "rpcrt4", "msimg32", "gdiplus",
     "vcruntime140", "vcruntime140_1", "msvcp140", "dwrite", "dxgi", "d3d11", "dcomp", "oleacc", "uiautomationcore", "propsys", "mpr", "ncrypt", "wevtapi",
+    /* fontconfig do Inkscape: LoadLibrary("shfolder.dll") + SHGetFolderPathA */
+    "shfolder", "mscms", "comdlg32",
     /* carga atrasada do Claude Code (claude.exe/Bun): sem estas o LoadLibrary
      * falhava e o delay-load lancava 0xC06D007E logo na partida */
     "wsock32", "dbghelp", "tdh", "fwpuclnt",
@@ -24,10 +26,16 @@ static const char* const known[] = {
     "mf", "mfplat", "mfreadwrite", "mfcaptureengine", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
-static const struct wine_sym* const tables[] = {picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms,
+static const struct wine_sym* const tables[] = {
+#ifndef __i386__
+                                                ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
+#endif
+                                                picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms,
                                                 crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms,
 #ifdef __i386__
                                                 api32_syms, /* api32.c: so o WINE32 */
+#else
+                                                api64_syms, /* api32.c: o pedaco que o x64 tambem usa */
 #endif
                                                 0};
 
