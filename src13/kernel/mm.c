@@ -82,6 +82,7 @@ static int range_ok(const struct arena* a, struct mm_hdr* h) {
 }
 
 static void fl_insert(struct arena* a, struct mm_hdr* h);
+static int fl_check_from(struct arena* a, uint32_t need);
 
 static void arena_init(struct arena* a, uint32_t start, uint32_t end) {
   struct mm_hdr* h = blk_at(start);
@@ -627,24 +628,40 @@ static void hm_merge(uint32_t ai, struct hm_hdr* h) {
 
 int hm_ready(void) { return hm_count != 0; }
 
-/* Tenta o bloco livre h: payload alinhado a align. A sobra da frente (se
- * houver) vira um bloco livre proprio; a de tras tambem. */
+/* Janela das imagens x64 de base fixa: EXE sem relocacoes com a base padrao
+ * do link x64 (0x140000000, 5 GB) so roda ali (k_hmalloc_at, WINE.DLL). Os
+ * pedidos comuns pulam a janela enquanto houver RAM fora dela; com a RAM
+ * apertada ela tambem e usada. */
+#define HM_WIN_START 0x140000000ULL
+#define HM_WIN_END   0x150000000ULL
+
+/* Tenta o bloco livre h: payload alinhado a align e >= lo. A sobra da frente
+ * (se houver) vira um bloco livre proprio; a de tras tambem. avoid: o bloco
+ * entregue nao toca a janela das imagens de base fixa. */
 static void* hm_take(uint32_t ai, struct hm_hdr* h, uint64_t nbytes, uint64_t align,
-                     uint32_t owner) {
+                     uint32_t owner, uint64_t lo, int avoid) {
   uint64_t base = (uint64_t)(uintptr_t)h;
   uint64_t pay = base + sizeof(struct hm_hdr);
   uint64_t need;
   uint64_t lead;
-  pay = (pay + align - 1u) & ~(align - 1u);
-  lead = pay - sizeof(struct hm_hdr) - base;
-  /* Folga pequena demais para um bloco livre: empurra para o proximo
-   * alinhamento. */
-  while (lead != 0 && lead < sizeof(struct hm_hdr) + MM_ALIGN) {
-    pay += align;
-    lead += align;
-  }
+  int pass;
   need = (nbytes + sizeof(struct hm_hdr) + (MM_ALIGN - 1u)) & ~(uint64_t)(MM_ALIGN - 1u);
-  if (need < nbytes || lead + need < lead || h->size < lead + need) return 0;
+  if (need < nbytes) return 0;
+  if (pay < lo) pay = lo;
+  for (pass = 0; pass < 2; pass++) {
+    pay = (pay + align - 1u) & ~(align - 1u);
+    lead = pay - sizeof(struct hm_hdr) - base;
+    /* Folga pequena demais para um bloco livre: empurra para o proximo
+     * alinhamento. */
+    while (lead != 0 && lead < sizeof(struct hm_hdr) + MM_ALIGN) {
+      pay += align;
+      lead += align;
+    }
+    if (!avoid || base + lead >= HM_WIN_END || base + lead + need <= HM_WIN_START) break;
+    if (pass) return 0;
+    pay = HM_WIN_END + sizeof(struct hm_hdr); /* depois da janela */
+  }
+  if (lead + need < lead || h->size < lead + need) return 0;
   if (lead) {
     struct hm_hdr* nh = (struct hm_hdr*)(uintptr_t)(base + lead);
     nh->size = h->size - lead;
@@ -672,11 +689,8 @@ static void* hm_take(uint32_t ai, struct hm_hdr* h, uint64_t nbytes, uint64_t al
   return (uint8_t*)h + sizeof(struct hm_hdr);
 }
 
-static void* hm_alloc(uint64_t nbytes, uint64_t align, uint32_t owner) {
+static void* hm_alloc_pass(uint64_t nbytes, uint64_t align, uint32_t owner, int avoid) {
   uint32_t i;
-  if (nbytes == 0) return 0;
-  if (align < MM_ALIGN) align = MM_ALIGN;
-  if (align & (align - 1u)) return 0;
   for (i = 0; i < hm_count; ++i) {
     const struct harena* a = &hm_arenas[i];
     struct hm_hdr* first = (struct hm_hdr*)(uintptr_t)a->start;
@@ -689,7 +703,7 @@ static void* hm_alloc(uint64_t nbytes, uint64_t align, uint32_t owner) {
     for (h = r; hm_ok(a, h); prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
       if (!h->free) continue;
       hm_merge(i, h);
-      if ((p = hm_take(i, h, nbytes, align, owner)) != 0) return p;
+      if ((p = hm_take(i, h, nbytes, align, owner, 0, avoid)) != 0) return p;
     }
     if (prev) hm_broken(a, prev, h, "busca"); /* parou antes do fim (no fim nao relata) */
     if (r == first) continue;
@@ -697,9 +711,46 @@ static void* hm_alloc(uint64_t nbytes, uint64_t align, uint32_t owner) {
     for (h = first; hm_ok(a, h) && h != r; prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
       if (!h->free) continue;
       hm_merge(i, h);
-      if ((p = hm_take(i, h, nbytes, align, owner)) != 0) return p;
+      if ((p = hm_take(i, h, nbytes, align, owner, 0, avoid)) != 0) return p;
     }
     if (h != r) hm_broken(a, prev, h, "busca");
+  }
+  return 0;
+}
+
+static void* hm_alloc(uint64_t nbytes, uint64_t align, uint32_t owner) {
+  void* p;
+  if (nbytes == 0) return 0;
+  if (align < MM_ALIGN) align = MM_ALIGN;
+  if (align & (align - 1u)) return 0;
+  p = hm_alloc_pass(nbytes, align, owner, 1);
+  return p ? p : hm_alloc_pass(nbytes, align, owner, 0);
+}
+
+/* Bloco que comeca exatamente em addr (imagem de base fixa), ou 0 se ali ja
+ * ha dono ou nao ha RAM. */
+static void* hm_alloc_at(uint64_t addr, uint64_t nbytes, uint32_t owner) {
+  uint64_t hdr = addr - sizeof(struct hm_hdr);
+  uint32_t i;
+  if (nbytes == 0 || (addr & (MM_ALIGN - 1u)) || addr < sizeof(struct hm_hdr)) return 0;
+  for (i = 0; i < hm_count; ++i) {
+    const struct harena* a = &hm_arenas[i];
+    struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
+    if (hdr < a->start || hdr >= a->end) continue;
+    while (hm_ok(a, h)) {
+      uint64_t b = (uint64_t)(uintptr_t)h;
+      if (b + h->size > hdr) {
+        uint64_t lead = hdr - b;
+        void* p;
+        if (!h->free) return 0;
+        hm_merge(i, h);
+        if (lead != 0 && lead < sizeof(struct hm_hdr) + MM_ALIGN) return 0;
+        p = hm_take(i, h, nbytes, MM_ALIGN, owner, addr, 0);
+        return (uint64_t)(uintptr_t)p == addr ? p : 0;
+      }
+      h = (struct hm_hdr*)((uint8_t*)h + h->size);
+    }
+    return 0;
   }
   return 0;
 }
@@ -787,6 +838,17 @@ void* hm_user_alloc(uint64_t nbytes, uint64_t align, uint32_t owner) {
   if (!hm_count || need < nbytes) return 0;
   if (hm_user_used + need > hm_user_quota) return 0;
   p = hm_alloc(nbytes, align, owner ? owner : 1u);
+  if (p) hm_user_used += ((struct hm_hdr*)((uint8_t*)p - sizeof(struct hm_hdr)))->size;
+  return p;
+}
+
+void* hm_user_alloc_at(uint64_t addr, uint64_t nbytes, uint32_t owner) {
+  void* p;
+  uint64_t need = (nbytes + sizeof(struct hm_hdr) + (MM_ALIGN - 1u)) & ~(uint64_t)(MM_ALIGN - 1u);
+  HM_QUEM();
+  if (!hm_count || need < nbytes) return 0;
+  if (hm_user_used + need > hm_user_quota) return 0;
+  p = hm_alloc_at(addr, nbytes, owner ? owner : 1u);
   if (p) hm_user_used += ((struct hm_hdr*)((uint8_t*)p - sizeof(struct hm_hdr)))->size;
   return p;
 }
@@ -1443,7 +1505,7 @@ void* umalloc_above_owned(uint32_t nbytes, uint32_t min, uint32_t owner) {
   if (!a->ready || nbytes == 0) return 0;
   need = blk_need(nbytes);
   if (!need) return 0;
-  if (!find_fit(a, need)) return 0;  /* valida as listas */
+  if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
   for (b = bin_of(need); b < MM_NBIN; b++) {
     uint32_t x;
     for (x = a->bin[b]; x; x = fb(x)->next) {
@@ -1461,6 +1523,64 @@ void* umalloc_above_owned(uint32_t nbytes, uint32_t min, uint32_t owner) {
   return (uint8_t*)best + sizeof(struct mm_hdr);
 }
 
+/* Os pedidos que escolhem entre todos os livres (umalloc_top, _above,
+ * _aligned) andam as listas inteiras, nao so ate o primeiro que cabe como o
+ * find_fit. Em 03/12/2026 (build 334) um elo estragado alem do primeiro que
+ * cabia (0x903CEB00, fora da arena) levou o umalloc_top para fora da arena e
+ * a um laco sem fim: o WIN parou no icn_scale ao voltar a tela, e o LIMPA (que
+ * depende do laco do WIN) tambem. Aqui cada elo e conferido antes: dentro da
+ * arena, livre, e o prv do seguinte volta para ele (um ciclo quebra isso);
+ * no maximo um passo por bloco possivel. Ruim: log e listas refeitas pela
+ * sequencia fisica. 1 = listas boas (refeitas ou nao). */
+static int fl_check_from(struct arena* a, uint32_t need) {
+  int tries, b;
+  uint32_t cap = (a->end - a->start) / MM_MIN_BLK + 1u;
+  for (tries = 0; tries < 2; tries++) {
+    uint32_t steps = 0, bad = 0, badpx = 0;
+    for (b = bin_of(need); b < MM_NBIN && !bad; b++) {
+      uint32_t x, px = 0;
+      for (x = a->bin[b]; x; px = x, x = fb(x)->next) {
+        if (!link_ok(a, x) || fb(x)->prv != px || ++steps > cap) {
+          bad = x;
+          badpx = px;
+          break;
+        }
+      }
+    }
+    if (!bad) return 1;
+    serial_puts("[mm] lista de livres com elo ruim ");
+    serial_hex32(bad);
+    serial_puts(" depois de ");
+    serial_hex32(badpx);
+    serial_puts(steps > cap ? " (ciclo)" : "");
+    serial_puts(": refazendo\n");
+    arena_rebuild(a);
+  }
+  return 0;
+}
+
+/* KILL WIN (video/visual.c): as listas da arena alta inteiras conferidas e,
+ * se preciso, refeitas. 1 = estavam boas. */
+int um_check_lists(void) {
+  struct arena* a = &high;
+  int b, ok = 1;
+  uint32_t cap, steps = 0;
+  if (!a->ready) return 1;
+  cap = (a->end - a->start) / MM_MIN_BLK + 1u;
+  for (b = 0; b < MM_NBIN && ok; b++) {
+    uint32_t x, px = 0;
+    for (x = a->bin[b]; x; px = x, x = fb(x)->next)
+      if (!link_ok(a, x) || fb(x)->prv != px || bin_of(blk_at(x)->size) != b || ++steps > cap) {
+        ok = 0;
+        break;
+      }
+  }
+  if (ok) return 1;
+  serial_puts("[mm] KILL WIN: listas da arena alta estragadas, refazendo\n");
+  arena_rebuild(a);
+  return 0;
+}
+
 void* umalloc_top_owned(uint32_t nbytes, uint32_t owner) {
   void* p = umalloc_top(nbytes);
   struct mm_hdr* h = arena_hdr(&high, p);
@@ -1476,7 +1596,7 @@ void* umalloc_top(uint32_t nbytes) {
   if (!a->ready || nbytes == 0) return 0;
   need = blk_need(nbytes);
   if (!need) return 0;
-  if (!find_fit(a, need)) return 0;  /* valida as listas */
+  if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
   for (b = bin_of(need); b < MM_NBIN; b++) {
     uint32_t x;
     for (x = a->bin[b]; x; x = fb(x)->next)
@@ -1517,7 +1637,7 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
   if (!a->ready || nbytes == 0 || (align & (align - 1u))) return 0;
   need = blk_need(nbytes);
   if (!need) return 0;
-  if (!find_fit(a, need)) return 0;  /* valida as listas */
+  if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
   for (b = bin_of(need); b < MM_NBIN; b++) {
     uint32_t x;
     for (x = a->bin[b]; x; x = fb(x)->next) {
