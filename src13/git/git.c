@@ -2619,7 +2619,16 @@ static int cmd_mv(int argc, char** argv) {
     return 128;
   }
   same = ci_cmp(rs, rd) == 0;
-  long_for(0, &idx, rd, 0, lng); /* como foi digitado: e o nome que se quer */
+  {
+    /* A propria entrada nao conta na busca das pastas do long_for: o caminho
+     * dela no disco (dos) e o da pasta de destino, entao o nome antigo dela
+     * voltava sempre (git mv --cached x/a y/a; depois y/a -> X/a dava "nada
+     * a mudar", com a pasta presa em y). '*' na frente = ignorada. */
+    char c0 = e->dos[0];
+    e->dos[0] = '*';
+    long_for(0, &idx, rd, 0, lng); /* como foi digitado: e o nome que se quer */
+    e->dos[0] = c0;
+  }
   if (strcmp(lng, e->lng) == 0) {
     printf("nada a mudar: no git ja e %s\n", lng);
     return 0;
