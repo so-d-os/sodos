@@ -1,9 +1,11 @@
 /*
  * reg.c - Registro do Windows (advapi32 Reg*), em memoria.
  *
- * Cada processo comeca com um registro quase vazio: so as chaves que
- * programas costumam consultar para saber a versao do Windows. O que o
- * programa grava vale ate ele terminar (nada vai para o disco).
+ * Cada processo comeca com as chaves que programas costumam consultar para
+ * saber a versao do Windows e com o que esta em D:\WINE\REGISTRO.DAT. O que
+ * o programa grava vai para esse arquivo ao fechar a chave (RegCloseKey),
+ * no RegFlushKey e no ExitProcess. Antes nada ia para o disco: o WinRAR
+ * mostrava a tela de primeira execucao toda vez e esquecia as opcoes.
  */
 #include <so.h>
 #include <string.h>
@@ -28,11 +30,15 @@ struct rkey {
   struct rkey* next;
   char* path;       /* "HKLM\SOFTWARE\..." em minusculas */
   struct rval* vals;
+  int dirty;        /* mudou neste processo: vai para o disco */
 };
 const char* wine_dir(const char* rel); /* file.c */
 
 struct wreg {
   struct rkey* keys;
+  char** deleted;   /* chaves apagadas neste processo (e as de baixo) */
+  int ndel, capdel;
+  int any_dirty;
 };
 
 static char* sdup(const char* s) {
@@ -86,6 +92,174 @@ static void set_sz(struct rkey* k, const char* name, const char* s) {
   k_free(w);
 }
 static void set_dw(struct rkey* k, const char* name, DWORD v) { val_set(k, name, REG_DWORD, &v, 4); }
+
+/* ---------- no disco: D:\WINE\REGISTRO.DAT ----------
+ * "SODOSREG1", depois registros: 'K' u16 tamanho caminho; 'V' u16 tamanho
+ * nome, u32 tipo, u32 tamanho, dados. Gravar rele o arquivo e troca so as
+ * chaves que este processo mudou (outro programa pode ter gravado as dele). */
+#define REGF_MAGIC "SODOSREG1"
+static void reg_file(char* out) {
+  strcpy(out, wine_dir(0));
+  strcat(out, "\\REGISTRO.DAT");
+}
+static void key_clear(struct rkey* k) {
+  while (k->vals) {
+    struct rval* v = k->vals;
+    k->vals = v->next;
+    k_free(v->name);
+    k_free(v->data);
+    k_free(v);
+  }
+}
+/* tira a chave e as de baixo */
+static void key_remove_tree(struct wreg* r, const char* path) {
+  struct rkey** pp = &r->keys;
+  size_t n = strlen(path);
+  while (*pp) {
+    struct rkey* k = *pp;
+    if (strncmp(k->path, path, n) == 0 && (k->path[n] == 0 || k->path[n] == '\\')) {
+      *pp = k->next;
+      key_clear(k);
+      k_free(k->path);
+      k_free(k);
+    } else {
+      pp = &k->next;
+    }
+  }
+}
+static void reg_parse(struct wreg* r, const uint8_t* b, int n) {
+  int i = (int)sizeof(REGF_MAGIC) - 1;
+  struct rkey* k = 0;
+  char tmp[600];
+  while (i < n) {
+    uint8_t t = b[i++];
+    uint16_t l;
+    if (i + 2 > n) break;
+    memcpy(&l, b + i, 2);
+    i += 2;
+    if (i + l > n || l >= sizeof(tmp)) break;
+    memcpy(tmp, b + i, l);
+    tmp[l] = 0;
+    i += l;
+    if (t == 'K') {
+      k = key_make(r, tmp);
+    } else if (t == 'V') {
+      DWORD type, size;
+      if (i + 8 > n) break;
+      memcpy(&type, b + i, 4);
+      memcpy(&size, b + i + 4, 4);
+      i += 8;
+      if (size > (DWORD)(n - i)) break;
+      if (k) val_set(k, tmp, type, b + i, size);
+      i += (int)size;
+    } else {
+      break;
+    }
+  }
+}
+static void reg_load(struct wreg* r) {
+  char f[200];
+  int n;
+  uint8_t* b;
+  struct rkey* k;
+  reg_file(f);
+  n = k_fsize(f);
+  if (n <= (int)sizeof(REGF_MAGIC) - 1) return;
+  b = (uint8_t*)k_malloc((unsigned)n);
+  if (!b) return;
+  if (k_fread(f, 0, (char*)b, n) == n && !memcmp(b, REGF_MAGIC, sizeof(REGF_MAGIC) - 1)) reg_parse(r, b, n);
+  k_free(b);
+  for (k = r->keys; k; k = k->next) k->dirty = 0;
+}
+static void reg_mark(struct wreg* r, struct rkey* k) {
+  if (k) k->dirty = 1;
+  if (r) r->any_dirty = 1;
+}
+static void reg_mark_deleted(struct wreg* r, const char* path) {
+  if (r->ndel >= r->capdel) {
+    int nc = r->capdel ? r->capdel * 2 : 8;
+    char** nd = (char**)wzalloc(sizeof(char*) * (size_t)nc);
+    if (!nd) return;
+    if (r->deleted) {
+      memcpy(nd, r->deleted, sizeof(char*) * (size_t)r->ndel);
+      k_free(r->deleted);
+    }
+    r->deleted = nd;
+    r->capdel = nc;
+  }
+  r->deleted[r->ndel++] = sdup(path);
+  r->any_dirty = 1;
+}
+static void reg_save(struct wreg* r) {
+  struct wreg* t;
+  struct rkey* k;
+  char f[200];
+  uint8_t* b;
+  size_t total = sizeof(REGF_MAGIC) - 1, o;
+  int i;
+  if (!r || !r->any_dirty) return;
+  t = (struct wreg*)wzalloc(sizeof(*t));
+  if (!t) return;
+  reg_load(t);
+  for (i = 0; i < r->ndel; i++) {
+    key_remove_tree(t, r->deleted[i]);
+    k_free(r->deleted[i]);
+  }
+  r->ndel = 0;
+  for (k = r->keys; k; k = k->next) {
+    struct rkey* d;
+    struct rval* v;
+    if (!k->dirty) continue;
+    d = key_make(t, k->path);
+    if (!d) continue;
+    key_clear(d);
+    for (v = k->vals; v; v = v->next) val_set(d, v->name, v->type, v->data, v->size);
+    k->dirty = 0;
+  }
+  r->any_dirty = 0;
+  for (k = t->keys; k; k = k->next) {
+    struct rval* v;
+    total += 3 + strlen(k->path);
+    for (v = k->vals; v; v = v->next) total += 11 + strlen(v->name) + v->size;
+  }
+  b = (uint8_t*)k_malloc((unsigned)total);
+  if (b) {
+    memcpy(b, REGF_MAGIC, sizeof(REGF_MAGIC) - 1);
+    o = sizeof(REGF_MAGIC) - 1;
+    for (k = t->keys; k; k = k->next) {
+      struct rval* v;
+      uint16_t l = (uint16_t)strlen(k->path);
+      b[o++] = 'K';
+      memcpy(b + o, &l, 2);
+      memcpy(b + o + 2, k->path, l);
+      o += 2 + l;
+      for (v = k->vals; v; v = v->next) {
+        l = (uint16_t)strlen(v->name);
+        b[o++] = 'V';
+        memcpy(b + o, &l, 2);
+        memcpy(b + o + 2, v->name, l);
+        o += 2 + l;
+        memcpy(b + o, &v->type, 4);
+        memcpy(b + o + 4, &v->size, 4);
+        if (v->size) memcpy(b + o + 8, v->data, v->size);
+        o += 8 + v->size;
+      }
+    }
+    reg_file(f);
+    k_fsave(f, (const char*)b, (int)o);
+    k_free(b);
+  }
+  key_remove_tree(t, "hklm");
+  key_remove_tree(t, "hkcu");
+  key_remove_tree(t, "hkcr");
+  key_remove_tree(t, "hku");
+  k_free(t);
+}
+/* ExitProcess (k32.c) */
+void reg_flush_process(void) {
+  struct wproc* p = wp();
+  if (p && p->reg) reg_save((struct wreg*)p->reg);
+}
 
 static struct wreg* reg_get(void) {
   struct wproc* p = wp();
@@ -161,6 +335,7 @@ static struct wreg* reg_get(void) {
       if (k) set_sz(k, "", "rundll32.exe url.dll,FileProtocolHandler %1");
     }
   }
+  reg_load(r); /* o que os programas gravaram (por cima do padrao) */
   return r;
 }
 
@@ -230,13 +405,16 @@ static WINAPI long RegCreateKeyExW(HANDLE h, const wchar16* sub, DWORD res, wcha
   s8[n] = 0;
   if (!r || !key_path(h, s8, path, (int)sizeof(path))) return ERROR_INVALID_HANDLE;
   if (disp) *disp = key_find(r, path) ? 2 : 1;
-  if (!key_make(r, path)) return ERROR_NOT_ENOUGH_MEMORY;
+  if (disp && *disp == 1) reg_mark(r, key_make(r, path));
+  else if (!key_make(r, path)) return ERROR_NOT_ENOUGH_MEMORY;
   if (wine_debug) wlog("RegCreateKey ", path);
   *out = key_handle(path);
   return 0;
 }
 static WINAPI long RegCloseKey(HANDLE h) {
+  struct wproc* p = wp();
   if (wh_get(h, OBJ_KEY)) wh_close(h);
+  if (p && p->reg && ((struct wreg*)p->reg)->any_dirty) reg_save((struct wreg*)p->reg);
   return 0;
 }
 static struct rkey* key_of(HANDLE h, const char* sub) {
@@ -289,31 +467,99 @@ static WINAPI long RegSetValueExW(HANDLE h, const wchar16* name, DWORD res, DWOR
   n8[n] = 0;
   if (!k) return ERROR_INVALID_HANDLE;
   val_set(k, n8, type, data, size);
+  reg_mark(reg_get(), k);
   return 0;
 }
 static WINAPI long RegDeleteValueW(HANDLE h, const wchar16* name) {
-  (void)h;
-  (void)name;
+  struct rkey* k = key_of(h, 0);
+  struct rval** pp;
+  char n8[200];
+  int n = name ? wutf16_to_8(name, -1, n8, (int)sizeof(n8) - 1) : 0;
+  n8[n] = 0;
+  if (!k) return ERROR_INVALID_HANDLE;
+  for (pp = &k->vals; *pp; pp = &(*pp)->next)
+    if (wstreq((*pp)->name, n8)) {
+      struct rval* v = *pp;
+      *pp = v->next;
+      k_free(v->name);
+      k_free(v->data);
+      k_free(v);
+      reg_mark(reg_get(), k);
+      return 0;
+    }
+  return ERROR_FILE_NOT_FOUND;
+}
+/* apaga a chave e as de baixo (no Windows o DeleteKey recusa chave com
+ * filhas; aqui apaga igual) */
+static long reg_delete(HANDLE h, const wchar16* sub) {
+  struct wreg* r = reg_get();
+  char s8[300], path[400];
+  int n = sub ? wutf16_to_8(sub, -1, s8, (int)sizeof(s8) - 1) : 0;
+  s8[n] = 0;
+  if (!r || !key_path(h, s8, path, (int)sizeof(path))) return ERROR_INVALID_HANDLE;
+  if (!strchr(path, '\\')) return 5; /* ERROR_ACCESS_DENIED: a raiz (hkcu...) fica */
+  key_remove_tree(r, path);
+  reg_mark_deleted(r, path);
   return 0;
 }
-static WINAPI long RegDeleteKeyW(HANDLE h, const wchar16* sub) {
-  (void)h;
-  (void)sub;
-  return 0;
-}
+static WINAPI long RegDeleteKeyW(HANDLE h, const wchar16* sub) { return reg_delete(h, sub); }
 static WINAPI long RegDeleteKeyExW(HANDLE h, const wchar16* sub, DWORD sam, DWORD res) {
-  (void)h; (void)sub; (void)sam; (void)res;
-  return 0;
+  (void)sam;
+  (void)res;
+  return reg_delete(h, sub);
 }
-static WINAPI long RegDeleteTreeW(HANDLE h, const wchar16* sub) {
-  (void)h;
-  (void)sub;
-  return 0;
+static WINAPI long RegDeleteTreeW(HANDLE h, const wchar16* sub) { return reg_delete(h, sub); }
+/* subchave numero idx de path (nomes logo abaixo, sem repetir); -1 = nao ha.
+ * Com idx < 0 devolve quantas sao. */
+static int subkey_at(struct wreg* r, const char* path, int idx, char* out, int max) {
+  struct rkey* k;
+  size_t n = strlen(path);
+  int count = 0;
+  for (k = r->keys; k; k = k->next) {
+    const char* c;
+    size_t cl;
+    struct rkey* j;
+    int seen = 0;
+    if (strncmp(k->path, path, n) != 0 || k->path[n] != '\\') continue;
+    c = k->path + n + 1;
+    cl = strcspn(c, "\\");
+    for (j = r->keys; j != k; j = j->next)
+      if (strncmp(j->path, path, n) == 0 && j->path[n] == '\\' && strncmp(j->path + n + 1, c, cl) == 0 &&
+          (j->path[n + 1 + cl] == 0 || j->path[n + 1 + cl] == '\\')) {
+        seen = 1;
+        break;
+      }
+    if (seen) continue;
+    if (count == idx && out) {
+      if ((int)cl >= max) cl = (size_t)max - 1;
+      memcpy(out, c, cl);
+      out[cl] = 0;
+      return count;
+    }
+    count++;
+  }
+  return idx < 0 ? count : -1;
 }
 static WINAPI long RegEnumKeyExW(HANDLE h, DWORD idx, wchar16* name, DWORD* nlen, DWORD* res, wchar16* cls,
                                  DWORD* clen, void* time) {
-  (void)h; (void)idx; (void)name; (void)nlen; (void)res; (void)cls; (void)clen; (void)time;
-  return ERROR_NO_MORE_ITEMS;
+  struct wreg* r = reg_get();
+  char path[400], c8[260];
+  int w;
+  (void)res;
+  (void)time;
+  if (!r || !key_path(h, 0, path, (int)sizeof(path))) return ERROR_INVALID_HANDLE;
+  if (subkey_at(r, path, (int)idx, c8, (int)sizeof(c8)) < 0) return ERROR_NO_MORE_ITEMS;
+  w = wutf8_to_16(c8, -1, 0, 0);
+  if (!nlen || !name || (DWORD)w + 1 > *nlen) {
+    if (nlen) *nlen = (DWORD)w;
+    return ERROR_MORE_DATA;
+  }
+  wutf8_to_16(c8, -1, name, w);
+  name[w] = 0;
+  *nlen = (DWORD)w;
+  if (cls && clen && *clen) cls[0] = 0;
+  if (clen) *clen = 0;
+  return 0;
 }
 static WINAPI long RegEnumValueW(HANDLE h, DWORD idx, wchar16* name, DWORD* nlen, DWORD* res, DWORD* type,
                                  uint8_t* data, DWORD* size) {
@@ -355,8 +601,19 @@ static WINAPI long RegQueryInfoKeyW(HANDLE h, wchar16* cls, DWORD* clen, DWORD* 
     if (v->size > mv) mv = v->size;
   }
   if (clen) *clen = 0;
-  if (nsub) *nsub = 0;
-  if (maxsub) *maxsub = 0;
+  if (nsub || maxsub) {
+    struct wreg* r = reg_get();
+    char path[400], c8[260];
+    int i, cnt = 0;
+    DWORD mx = 0;
+    if (r && key_path(h, 0, path, (int)sizeof(path))) {
+      cnt = subkey_at(r, path, -1, 0, 0);
+      for (i = 0; i < cnt; i++)
+        if (subkey_at(r, path, i, c8, (int)sizeof(c8)) >= 0 && strlen(c8) > mx) mx = (DWORD)strlen(c8);
+    }
+    if (nsub) *nsub = (DWORD)cnt;
+    if (maxsub) *maxsub = mx;
+  }
   if (maxcls) *maxcls = 0;
   if (nvals) *nvals = n;
   if (maxname) *maxname = mn;
@@ -365,6 +622,7 @@ static WINAPI long RegQueryInfoKeyW(HANDLE h, wchar16* cls, DWORD* clen, DWORD* 
 }
 static WINAPI long RegFlushKey(HANDLE h) {
   (void)h;
+  reg_save(reg_get());
   return 0;
 }
 static WINAPI long RegNotifyChangeKeyValue(HANDLE h, BOOL sub, DWORD flt, HANDLE ev, BOOL async) {
@@ -576,6 +834,7 @@ static WINAPI long NtSetValueKey(HANDLE h, const struct nt_ustr* name, DWORD tit
   if (!k) return ST_NO_MEMORY;
   ustr8(name, n8, (int)sizeof(n8));
   val_set(k, n8, type, data, size);
+  reg_mark(r, k);
   return ST_OK;
 }
 

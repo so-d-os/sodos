@@ -8,7 +8,8 @@
  * servicos (DISKSYNC, WSL). Fecha o WIN, solta o WINE.DLL, volta as
  * variaveis de ambiente ao que eram antes do AUTOEXEC.BAT e recomeca a tela
  * 1 como no boot: AUTOEXEC.BAT (que abre o WIN de novo), HTTPD.EXE e o
- * prompt. A memoria dos programas fechados volta ao sistema.
+ * prompt. A memoria dos programas fechados volta ao sistema. Excecao: o SET
+ * WSL de antes e mantido e o servico do WSL sobe de novo no fim.
  *
  * Fica o que e do kernel: drivers, discos montados, rede, threads do kernel.
  *
@@ -194,7 +195,16 @@ static int limpa_show(void) {
     if (vt[i] == vt_cur_index()) puts_k("  <- esta tela");
     puts_k("\n");
   }
-  puts_k("  depois: variaveis do boot, ");
+  puts_k("  depois: variaveis do boot");
+  {
+    const char* w = env_get("WSL");
+    if (w && w[0]) {
+      puts_k(" (mantendo WSL=");
+      puts_k(w);
+      puts_k(", o servico sobe de novo)");
+    }
+  }
+  puts_k(", ");
   puts_k(ae ? ae : "sem AUTOEXEC.BAT");
   puts_k(", HTTPD.EXE e o prompt na tela 1\n");
   mem_line("  memoria agora: ");
@@ -251,10 +261,24 @@ int cmd_limpa(int argc, char** argv) {
 void limpa_boot_entry(void) {
   uint32_t f;
   uint64_t h;
+  char wsl[ENV_VAL_MAX];
+  /* O WSL sobrevive ao LIMPA: o servico (Ctrl+F10) fecha com as telas, mas o
+   * SET WSL de antes volta depois das variaveis do boot e o vt_wsl_check, no
+   * fim, sobe a VM de novo. Sem isso o Bash do Claude Code ficava sem VM
+   * ("a VM nao ficou pronta") ate um SET WSL=1 a mao (04/12/2026). Uma linha
+   * SET WSL no AUTOEXEC.BAT ainda vale: ela roda depois. */
+  cp(wsl, env_get("WSL"), ENV_VAL_MAX);
   vt_limpa_after();          /* programas das telas antigas e as pilhas delas */
   (void)wine_reset_if_idle();
   mod_mark_boot_reset();     /* o WIN novo marca os programas de inicio de novo */
   env_restore();
+  if (wsl[0]) {
+    const char* now = env_get("WSL");
+    if (!now || !ieq(now, wsl)) env_set("WSL", wsl);
+    serial_puts("[limpa] WSL mantido: SET WSL=");
+    serial_puts(wsl);
+    serial_puts("\n");
+  }
   L.state = 0;
   mem_now(&f, &h);
   puts_k("SO DOS - reinicio leve (LIMPA)\n");

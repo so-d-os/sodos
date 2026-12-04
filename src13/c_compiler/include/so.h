@@ -517,6 +517,21 @@ int k_gui_win_present(int id);
 int k_gui_win_title(int id, const char* title);
 int k_gui_win_clip(int id, int on);
 int k_gui_win_event(int id, int* ev);
+/* Janela-modelo, como um dialogo do Windows: k_gui_win_open_ex abre uma
+ * janela a mais com a area do programa em cw x ch (<= 0: tamanho padrao), no
+ * meio da janela principal, e com o estilo pedido; k_gui_win_estilo troca o
+ * estilo de qualquer janela do programa (a principal tambem). O estilo diz o
+ * que a janela NAO tem (0 = janela comum):
+ *   GUI_EST_SEM_MAX    sem maximizar (botao, duplo clique no titulo, k_gui_max)
+ *   GUI_EST_SEM_MIN    sem minimizar
+ *   GUI_EST_SEM_RESIZE sem mudar o tamanho pelos cantos
+ * Kernels de 2026-12-04 em diante: procure com
+ * k_dl_sym(0, "k_gui_win_open_ex", 0). */
+#define GUI_EST_SEM_MAX 1
+#define GUI_EST_SEM_MIN 2
+#define GUI_EST_SEM_RESIZE 4
+int k_gui_win_open_ex(const char* title, int cw, int ch, int estilo);
+int k_gui_win_estilo(int id, int estilo);
 /* Tecla Win (WINMENU.EXE residente, como o WINTAB). op:
  *   K_WM_ESPERA (0): arg = seq; espera a proxima tecla Win (o contador sair
  *     de seq, ate 60 s) e devolve o contador; arg -1 so le. -1 = fora do WIN.

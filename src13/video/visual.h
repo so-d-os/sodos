@@ -94,6 +94,8 @@ void gui_thread_leave(int save);
  * nao e de quem chama. */
 int gui_win_id(void);
 int gui_win_open(const char* title);
+int gui_win_open_ex(const char* title, int cw, int ch, int estilo);
+int gui_win_estilo(int g, int estilo);
 int gui_win_close(int g);
 int gui_win_enter(int g);
 void gui_win_leave(int save);

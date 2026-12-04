@@ -575,6 +575,25 @@ static WINAPI size_t VirtualQuery(const void* addr, struct mbi* m, size_t len) {
       m->type = 0x40000; /* MEM_MAPPED */
       return sizeof(*m);
     }
+#ifdef __i386__
+    { /* o proprio WINE32: e onde estao as APIs (kernel32, user32...). O
+       * EurekaLog (IBOConsole) percorre a tabela de imports do EXE enquanto
+       * cada entrada aponta para memoria MEM_COMMIT; com MEM_FREE aqui ele
+       * parava no inicio e dava "Cannot hook ... ResumeThread" (erro 217). */
+      extern char __executable_start[], etext[], _end[];
+      uintptr_t lo = (uintptr_t)__executable_start, tx = (uintptr_t)etext, hi = (uintptr_t)_end;
+      if (pg >= lo && pg < hi) {
+        uintptr_t txe = (tx + PG - 1) & ~(uintptr_t)(PG - 1);
+        m->alloc_base = (void*)lo;
+        m->alloc_protect = 0x80; /* PAGE_EXECUTE_WRITECOPY, como uma DLL */
+        m->state = MEM_COMMIT;
+        m->protect = pg < txe ? 0x20 : 4; /* PAGE_EXECUTE_READ / PAGE_READWRITE */
+        m->region = (pg < txe ? txe : ((hi + PG - 1) & ~(uintptr_t)(PG - 1))) - pg;
+        m->type = 0x1000000; /* MEM_IMAGE */
+        return sizeof(*m);
+      }
+    }
+#endif
     m->region = 0x10000;
     m->state = 0x10000; /* MEM_FREE */
     m->protect = 1;     /* PAGE_NOACCESS */

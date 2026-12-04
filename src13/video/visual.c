@@ -6268,7 +6268,14 @@ struct gui_win {
   /* k_gui_menu: painel de menu (o da bandeja do WINE); um clique fora dele
    * manda GUI_EV_FORA uma vez, e o programa fecha o menu */
   int menu;
+  /* k_gui_win_open_ex / k_gui_win_estilo: o que a janela NAO tem, como os
+   * WS_MAXIMIZEBOX/WS_MINIMIZEBOX/WS_THICKFRAME do Windows (dialogos do
+   * WINE). GUI_EST_* no so.h; 0 = janela comum. Muda o sizeof: so com reboot. */
+  int estilo;
 };
+#define GUI_EST_SEM_MAX 1    /* sem maximizar (botao, duplo clique, k_gui_max) */
+#define GUI_EST_SEM_MIN 2    /* sem minimizar */
+#define GUI_EST_SEM_RESIZE 4 /* sem mudar o tamanho pelos cantos */
 
 static void menu_fora(int x, int y);   /* clique fora do painel de menu */
 static int (*task_pending_cmd)(int, char**); /* proximo task_spawn roda isto */
@@ -6893,6 +6900,7 @@ int gui_open(const char* title) {
   gui.transp = 0;
   gui.cinza = 0;
   gui.menu = 0;
+  gui.estilo = 0;
   gui.pid = mod_current_pid();
   gui.z = ++zseq;
   gui_focus = gui_ix;
@@ -11050,6 +11058,7 @@ static void gui_max_pump(void) {
     gui_max_req[i] = 0;
     op--;
     if (!gwins[i].open || gwins[i].panel || gwins[i].min) continue;
+    if ((gwins[i].estilo & GUI_EST_SEM_MAX) && !gw_is_max(&gwins[i])) continue; /* sem maximizar */
     if (op == 2 || op != gw_is_max(&gwins[i])) gw_toggle_max(&gwins[i]);
   }
 }
@@ -11075,6 +11084,21 @@ static void wm_toggle_max(struct wm_win* w, int scale) {
   win_api_dirty = 1;
 }
 
+/* x do botao da barra de titulo: 0 fechar, 1 maximizar, 2 minimizar; -1 = a
+ * janela nao tem. Os que existem ficam encostados a direita, como no Windows. */
+static int gw_btn_x(const struct gui_win* g, int which) {
+  int s = g->title_h - 4, x = g->ox + g->cw - s - TB_PAD;
+  if (which == 0) return x;
+  if (!(g->estilo & GUI_EST_SEM_MAX)) {
+    x -= s + 4;
+    if (which == 1) return x;
+  } else if (which == 1) {
+    return -1;
+  }
+  if (g->estilo & GUI_EST_SEM_MIN) return -1;
+  return x - s - 4;
+}
+
 static void gui_draw_frame(struct gui_win* w, int active, uint32_t col_title, uint32_t col_white,
                            uint32_t col_black, uint32_t col_btn, uint32_t col_inactive) {
   int scale = w->scale > 0 ? w->scale : 1;
@@ -11090,18 +11114,20 @@ static void gui_draw_frame(struct gui_win* w, int active, uint32_t col_title, ui
     gui_blit_win(w);
     return;
   }
+  int max_x = gw_btn_x(w, 1), min_x = gw_btn_x(w, 2);
+  int left_x = min_x >= 0 ? min_x : max_x >= 0 ? max_x : close_x; /* o botao mais a esquerda */
   round_top(w->ox, w->oy, w->cw, w->title_h, UI_RADIUS,
             gui_col(active ? UI_TITLE_A : UI_TITLE_I));
   if (wf_on())
     wf_text(w->ox + 12, w->oy + (w->title_h - wfont_height()) / 2, w->title, gui_col(UI_TTEXT),
-            close_x - 2 * close_s - 14);
+            left_x - 6);
   else
     draw_text_t(w->ox + 12, ty, w->title, gui_col(UI_TTEXT), scale);
   fill_round(close_x, w->oy + 3, close_s, close_s, ui_th.modern ? close_s / 2 : 5,
              gui_col(ui_th.close));
   draw_text_t(close_x + xoff, ty, "x", gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
-  title_max_btn(close_x - close_s - 4, w->oy + 3, close_s, gw_is_max(w));
-  title_min_btn(close_x - 2 * close_s - 8, w->oy + 3, close_s);
+  if (max_x >= 0) title_max_btn(max_x, w->oy + 3, close_s, gw_is_max(w));
+  if (min_x >= 0) title_min_btn(min_x, w->oy + 3, close_s);
   gui_blit_win(w);
   (void)col_black;
   round_top_frame(w->ox, w->oy, w->cw, hh, UI_RADIUS, gui_col(UI_BORDER));
@@ -14952,13 +14978,14 @@ static int win_wm_run_u(void) {
               } else if (wm_pt((int)mx, (int)my, gw->ox + gw->cw - close_s - TB_PAD, gw->oy + 2,
                         close_s, close_s)) {
                 gq_push(gw, GUI_EV_CLOSE, 0, 0, 0);
-              } else if (wm_pt((int)mx, (int)my, gw->ox + gw->cw - 2 * close_s - TB_PAD - 4,
-                               gw->oy + 2, close_s, close_s)) {
+              } else if (gw_btn_x(gw, 1) >= 0 &&
+                         wm_pt((int)mx, (int)my, gw_btn_x(gw, 1), gw->oy + 2, close_s, close_s)) {
                 gw_toggle_max(gw);
-              } else if (wm_pt((int)mx, (int)my, gw->ox + gw->cw - 3 * close_s - TB_PAD - 8,
-                               gw->oy + 2, close_s, close_s)) {
+              } else if (gw_btn_x(gw, 2) >= 0 &&
+                         wm_pt((int)mx, (int)my, gw_btn_x(gw, 2), gw->oy + 2, close_s, close_s)) {
                 mn_minimiza(-1, id, 1);   /* o foco vai para a de tras (c_focus = &focus) */
-              } else if ((rc = win_corner((int)mx, (int)my, gw->ox, gw->oy, gw->cw,
+              } else if (!(gw->estilo & GUI_EST_SEM_RESIZE) &&
+                         (rc = win_corner((int)mx, (int)my, gw->ox, gw->oy, gw->cw,
                                           gw->title_h + gw->ch, big ? 12 : 8)) != 0) {
                 /* canto: o contorno segue o rato; o buffer muda ao soltar */
                 rs_begin(rc, (int)mx, (int)my, gw->ox, gw->oy, gw->cw, gw->title_h + gw->ch);
@@ -14967,7 +14994,8 @@ static int win_wm_run_u(void) {
                 g_rs_y = gw->oy;
                 g_rs_w = gw->cw;
                 g_rs_h = gw->title_h + gw->ch;
-              } else if (rely < 0 && dbl_click(1000 + id, (int)mx, (int)my)) {
+              } else if (rely < 0 && !(gw->estilo & GUI_EST_SEM_MAX) &&
+                         dbl_click(1000 + id, (int)mx, (int)my)) {
                 gw_toggle_max(gw);
               } else if (rely < 0) {
                 g_drag = id;
@@ -16392,5 +16420,67 @@ int win_vram_info(struct k_vram* v) {
   }
   v->win_n = n;
   v->win_kb = kb;
+  return 0;
+}
+
+/* ---- janela-modelo com tamanho e estilo (dialogos do WINE) ----
+ * k_gui_win_open_ex: abre uma janela a mais com a area do programa em cw x ch
+ * (<= 0: o tamanho padrao), no meio da janela principal do programa (ou da
+ * tela), e com o estilo pedido (GUI_EST_*: sem maximizar, sem minimizar, sem
+ * mudar o tamanho), como os WS_* de um dialogo do Windows. Devolve o numero
+ * da janela ou -1. */
+int gui_win_open_ex(const char* title, int cw, int ch, int estilo) {
+  int g = gui_win_open(title), g0, save, x0, tw, avail, scale, bar;
+  if (g < 0 || !gwins) return g;
+  save = gui_ix;
+  gui_ix = g;
+  gui.estilo = estilo & (GUI_EST_SEM_MAX | GUI_EST_SEM_MIN | GUI_EST_SEM_RESIZE);
+  if (cw > 0 && ch > 0) {
+    uint32_t* pix;
+    scale = gui.scale > 0 ? gui.scale : 1;
+    bar = glyph_rows() * scale + (gfx_h >= 400u ? 8 : 2);
+    avail = (int)gfx_h - bar;
+    g0 = task_cur >= 0 ? gtasks[task_cur].gid : -1;
+    if (g0 >= 0 && g0 < GUI_MAX && gwins[g0].open && !gwins[g0].min)
+      gfx_tela_de(gwins[g0].ox + gwins[g0].cw / 2, &x0, &tw);
+    else
+      gfx_tela_de(gui.ox, &x0, &tw);
+    if (cw < 64) cw = 64;
+    if (ch < 32) ch = 32;
+    if (cw > tw) cw = tw;
+    if (ch > avail - gui.title_h) ch = avail - gui.title_h;
+    pix = (uint32_t*)umalloc_owned((uint32_t)cw * (uint32_t)ch * 4u, 0);
+    if (pix) {
+      fill32(pix, 0xFFFFFFu, (uint32_t)cw * (uint32_t)ch);
+      if (gui.pix) ufree(gui.pix);
+      gui.pix = pix;
+      gui.cw = cw;
+      gui.ch = ch;
+      if (g0 >= 0 && g0 < GUI_MAX && gwins[g0].open && !gwins[g0].min) {
+        gui.ox = gwins[g0].ox + (gwins[g0].cw - cw) / 2;
+        gui.oy = gwins[g0].oy + (gwins[g0].title_h + gwins[g0].ch - gui.title_h - ch) / 2;
+      } else {
+        gui.ox = x0 + (tw - cw) / 2;
+        gui.oy = (avail - gui.title_h - ch) / 2;
+      }
+      if (gui.ox + cw > x0 + tw) gui.ox = x0 + tw - cw;
+      if (gui.ox < x0) gui.ox = x0;
+      if (gui.oy + gui.title_h + ch > avail) gui.oy = avail - gui.title_h - ch;
+      if (gui.oy < 0) gui.oy = 0;
+    }
+  }
+  gui_ix = save;
+  win_api_dirty = 1;
+  return g;
+}
+
+/* k_gui_win_estilo: troca o estilo de uma janela do programa (a principal
+ * tambem). Devolve 0, ou -1 se a janela nao e de quem chama. */
+int gui_win_estilo(int g, int estilo) {
+  int s = gui_win_enter(g);
+  if (s == -2) return -1;
+  gui.estilo = estilo & (GUI_EST_SEM_MAX | GUI_EST_SEM_MIN | GUI_EST_SEM_RESIZE);
+  gui_win_leave(s);
+  win_api_dirty = 1;
   return 0;
 }

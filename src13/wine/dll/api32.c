@@ -654,9 +654,21 @@ static WINAPI BOOL EndDeferWindowPos(HANDLE d) {
   (void)d;
   return 1;
 }
+/* ACCEL (fVirt, tecla, comando; 6 bytes) -> o formato do recurso, que o
+ * TranslateAcceleratorW (uimisc.c) le: 8 bytes, a ultima com 0x80 */
 static WINAPI HANDLE CreateAcceleratorTableW(const void* a, int n) {
-  (void)a; (void)n;
-  return (HANDLE)(uintptr_t)0xACC0;
+  const uint8_t* s = (const uint8_t*)a;
+  uint16_t* t;
+  int i;
+  if (!a || n <= 0) return 0;
+  t = (uint16_t*)wzalloc((size_t)n * 8);
+  if (!t) return 0;
+  for (i = 0; i < n; i++) {
+    t[i * 4] = (uint16_t)(s[i * 6] & 0x7F) | (i == n - 1 ? 0x80 : 0);
+    memcpy(&t[i * 4 + 1], s + i * 6 + 2, 2);
+    memcpy(&t[i * 4 + 2], s + i * 6 + 4, 2);
+  }
+  return (HANDLE)t;
 }
 static WINAPI LRESULT DefFrameProcW(HANDLE h, HANDLE client, DWORD m, uintptr_t wp, intptr_t lp) {
   (void)client;
@@ -1544,28 +1556,96 @@ static WINAPI BOOL InsertMenuA(HANDLE m, DWORD pos, DWORD fl, uintptr_t id, cons
   if (t) afree(item, w);
   return r;
 }
-/* MENUITEMINFO (32 bits): dwTypeData em +36 */
-static WINAPI BOOL InsertMenuItemA(HANDLE m, DWORD item, BOOL bypos, const uint8_t* mii) {
-  AW("InsertMenuItemW", BOOL(WINAPI*)(HANDLE, DWORD, BOOL, const uint8_t*));
-  uint8_t c[64];
-  DWORD mask, type, sz;
+/* Item owner-draw cujo dwTypeData e uma legenda: o VCL do Delphi poe
+ * MFT_OWNERDRAW nos itens dos submenus (por causa das imagens) e o
+ * PChar(Caption) em dwTypeData. O menu do WINE nao manda WM_DRAWITEM, entao
+ * o item vira texto comum e o WINE o desenha. */
+int wmem_readable(const void* p, size_t n); /* vm.c */
+static int menu_od_caption(const char* s) {
+  int i;
+  if ((uintptr_t)s < 0x10000 || !wmem_readable(s, 1)) return 0;
+  for (i = 0; i < 256; i++) {
+    uint8_t ch = (uint8_t)s[i];
+    if (!ch) return i > 0;
+    if (ch < 0x20 && ch != '\t') return 0;
+    if (((uintptr_t)(s + i + 1) & 0xFFFu) == 0 && !wmem_readable(s + i + 1, 1)) return 0;
+  }
+  return 0;
+}
+/* MENUITEMINFO (32 bits): fMask +4, fType +8, dwTypeData +36. A copia em c
+ * leva o texto convertido; devolve o UTF-16 a liberar (ou 0). */
+static wchar16* menu_info_a2w(uint8_t* c, const uint8_t* mii) {
+  DWORD mask, type, sz = *(const DWORD*)mii;
   char* txt;
-  wchar16* w = 0;
-  BOOL r;
-  if (!f_ || !mii) return 0;
-  sz = *(const DWORD*)mii;
-  if (sz > sizeof(c)) sz = sizeof(c);
-  memset(c, 0, sizeof(c));
+  if (sz > 64) sz = 64;
+  memset(c, 0, 64);
   memcpy(c, mii, sz);
   mask = *(DWORD*)(c + 4);
   type = *(DWORD*)(c + 8);
   txt = *(char**)(c + 36);
-  if (txt && ((mask & 0x40u) || ((mask & 0x10u) && menu_text(type)))) { /* MIIM_STRING / MIIM_TYPE texto */
-    w = adup(txt);
+  if (!txt) return 0;
+  if ((mask & 0x10u) && (type & 0x100u) && !(type & 0x804u) && menu_od_caption(txt)) {
+    type &= ~0x100u; /* MFT_OWNERDRAW: vira MFT_STRING */
+    *(DWORD*)(c + 8) = type;
+  }
+  if ((mask & 0x40u) || ((mask & 0x10u) && menu_text(type))) { /* MIIM_STRING / MIIM_TYPE texto */
+    wchar16* w = adup(txt);
     *(wchar16**)(c + 36) = w;
+    return (uintptr_t)txt >= 0x10000 ? w : 0;
+  }
+  return 0;
+}
+static WINAPI BOOL InsertMenuItemA(HANDLE m, DWORD item, BOOL bypos, const uint8_t* mii) {
+  AW("InsertMenuItemW", BOOL(WINAPI*)(HANDLE, DWORD, BOOL, const uint8_t*));
+  uint8_t c[64];
+  wchar16* w;
+  BOOL r;
+  if (!f_ || !mii) return 0;
+  w = menu_info_a2w(c, mii);
+  r = f_(m, item, bypos, c);
+  if (w) k_free(w);
+  return r;
+}
+static WINAPI BOOL SetMenuItemInfoA(HANDLE m, DWORD item, BOOL bypos, const uint8_t* mii) {
+  AW("SetMenuItemInfoW", BOOL(WINAPI*)(HANDLE, DWORD, BOOL, const uint8_t*));
+  uint8_t c[64];
+  wchar16* w;
+  BOOL r;
+  if (!f_ || !mii) return 0;
+  w = menu_info_a2w(c, mii);
+  r = f_(m, item, bypos, c);
+  if (w) k_free(w);
+  return r;
+}
+static WINAPI BOOL GetMenuItemInfoA(HANDLE m, DWORD item, BOOL bypos, uint8_t* mii) {
+  AW("GetMenuItemInfoW", BOOL(WINAPI*)(HANDLE, DWORD, BOOL, uint8_t*));
+  uint8_t c[64];
+  wchar16 w[512];
+  DWORD sz, mask, cch;
+  char* txt;
+  BOOL r;
+  if (!f_ || !mii) return 0;
+  sz = *(DWORD*)mii;
+  if (sz > sizeof(c)) sz = sizeof(c);
+  memset(c, 0, sizeof(c));
+  memcpy(c, mii, sz);
+  mask = *(DWORD*)(c + 4);
+  txt = *(char**)(c + 36);
+  cch = *(DWORD*)(c + 40);
+  if (mask & 0x50u) { /* MIIM_STRING / MIIM_TYPE: texto num buffer nosso */
+    w[0] = 0;
+    *(wchar16**)(c + 36) = txt && cch ? w : 0;
+    *(DWORD*)(c + 40) = cch < 512 ? cch : 512;
   }
   r = f_(m, item, bypos, c);
-  if (w) afree(txt, w);
+  if (r && (mask & 0x50u) && txt && cch) {
+    w2a(txt, w, (int)cch);
+    *(char**)(c + 36) = txt;
+    *(DWORD*)(c + 40) = (DWORD)strlen(txt);
+  } else if (mask & 0x50u) {
+    *(char**)(c + 36) = txt;
+  }
+  memcpy(mii, c, sz);
   return r;
 }
 static WINAPI int GetMenuStringA(HANDLE m, DWORD id, char* buf, int n, DWORD fl) {
@@ -1639,6 +1719,42 @@ static WINAPI DWORD WNetGetConnectionA(const char* local, char* remote, DWORD* n
 static WINAPI BOOL IsBadWritePtr(void* p, uintptr_t n) {
   (void)n;
   return p == 0;
+}
+/* IBOConsole (Delphi 6): as quatro abaixo devolviam 0 (stub) e a
+ * inicializacao parava em "Runtime error 217" */
+static WINAPI BOOL IsBadReadPtr(const void* p, uintptr_t n) {
+  (void)n;
+  return p == 0;
+}
+static WINAPI int GetKeyboardType(int what) {
+  return what == 0 ? 4 : what == 2 ? 12 : 0; /* teclado de 101/102 teclas, 12 F */
+}
+static WINAPI int GetClassNameA(HANDLE h, char* buf, int n) {
+  AW("GetClassNameW", int(WINAPI*)(HANDLE, wchar16*, int));
+  wchar16 w[256];
+  int r;
+  if (!f_ || !buf || n <= 0) return 0;
+  r = f_(h, w, n < 256 ? n : 256);
+  if (r <= 0) {
+    buf[0] = 0;
+    return 0;
+  }
+  w2a(buf, w, n);
+  return (int)strlen(buf);
+}
+static WINAPI BOOL GetDiskFreeSpaceExA(const char* dir, uint64_t* avail, uint64_t* total, uint64_t* freeb) {
+  AW("GetDiskFreeSpaceExW", BOOL(WINAPI*)(const wchar16*, uint64_t*, uint64_t*, uint64_t*));
+  wchar16* x = dir ? adup(dir) : 0;
+  BOOL r = f_ ? f_(x, avail, total, freeb) : 0;
+  if (x) afree(dir, x);
+  return r;
+}
+static WINAPI intptr_t DialogBoxParamA(HANDLE inst, const char* name, HANDLE owner, void* proc, intptr_t lp) {
+  AW("DialogBoxParamW", intptr_t(WINAPI*)(HANDLE, const wchar16*, HANDLE, void*, intptr_t));
+  wchar16* n = adup(name);
+  intptr_t r = f_ ? f_(inst, n, owner, proc, lp) : -1;
+  afree(name, n);
+  return r;
 }
 static WINAPI HANDLE GlobalHandle(const void* p) { return (HANDLE)p; }
 static WINAPI HANDLE GlobalReAlloc(HANDLE h, size_t n, DWORD fl) {
@@ -2237,9 +2353,11 @@ const struct wine_sym api32_syms[] = {
     S(ReplyMessage), S(GetShortPathNameA), S(MoveFileExA), S(ShellExecuteA), S(RegCreateKeyExA), S(RegSetValueExA),
     S(RegDeleteKeyA), S(RegDeleteValueA), S(RegEnumKeyExA), S(RegEnumValueA), S(RegQueryInfoKeyA), S(GetPrivateProfileStringA),
     S(WritePrivateProfileStringA), S(GetProfileStringA), S(WriteProfileStringA), S(GetFileVersionInfoSizeA), S(GetFileVersionInfoA), S(VerQueryValueA),
-    S(AppendMenuA), S(InsertMenuA), S(InsertMenuItemA), S(GetMenuStringA), S(GetKeyNameTextA), S(ExtractIconA),
+    S(AppendMenuA), S(InsertMenuA), S(InsertMenuItemA), S(SetMenuItemInfoA), S(GetMenuItemInfoA),
+    S(GetMenuStringA), S(GetKeyNameTextA), S(ExtractIconA),
     S(SHGetFileInfoA), S(IsEqualGUID), S(WinHelpA), S(TranslateMDISysAccel), S(DefFrameProcA), S(DefMDIChildProcA),
-    S(AddFontResourceA), S(RemoveFontResourceA), S(WNetGetConnectionA), S(IsBadWritePtr), S(GlobalHandle), S(GlobalReAlloc),
+    S(AddFontResourceA), S(RemoveFontResourceA), S(WNetGetConnectionA), S(IsBadWritePtr), S(IsBadReadPtr), S(GetKeyboardType), S(GetClassNameA),
+    S(GetDiskFreeSpaceExA), S(DialogBoxParamA), S(GlobalHandle), S(GlobalReAlloc),
     {"SHBrowseForFolder", (void*)SHBrowseForFolderA}, {"SHGetPathFromIDList", (void*)SHGetPathFromIDListA},
     {"SHBrowseForFolderA", (void*)SHBrowseForFolderA}, {"SHGetPathFromIDListA", (void*)SHGetPathFromIDListA},
     /* imm32 tambem no 32 bits: o Delphi 2009+ (setup.tmp do Inno Setup 5)

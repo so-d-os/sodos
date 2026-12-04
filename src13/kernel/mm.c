@@ -219,7 +219,7 @@ static void hm_hex64(uint64_t v) {
 }
 
 static void hm_owner_name(uint32_t owner) {
-  serial_puts(owner == 0 ? "kernel" : (owner >= 0xFFFFFF00u && owner <= 0xFFFFFF08u) ? "WINE-compartilhado" : mod_pid_name(owner));
+  serial_puts(owner == 0 ? "kernel" : owner == 0xFFFFFFEEu ? "estragado" : (owner >= 0xFFFFFF00u && owner <= 0xFFFFFF08u) ? "WINE-compartilhado" : mod_pid_name(owner));
 }
 
 static void hm_note(uint32_t op, const struct hm_hdr* h, uint64_t size, uint32_t owner) {
@@ -604,12 +604,90 @@ static void hm_init(const struct BootInfo* bi) {
   serial_puts(" regioes\n");
 }
 
+/* Cabecalho valido: dentro da arena, alinhado a 16, tamanho multiplo de 16 que
+ * cabe ate o fim, free so 0 ou 1 (o alocador nunca grava outro valor; lixo
+ * quase nunca passa nesse teste). */
 static int hm_ok(const struct harena* a, const struct hm_hdr* h) {
   uint64_t p = (uint64_t)(uintptr_t)h;
-  if (p < a->start || p >= a->end) return 0;
-  if (h->size < sizeof(struct hm_hdr)) return 0;
+  if (p < a->start || p >= a->end || (p & (MM_ALIGN - 1u))) return 0;
+  if (h->size < sizeof(struct hm_hdr) || (h->size & (MM_ALIGN - 1u))) return 0;
   if (h->size > a->end - p) return 0;
+  if (h->free > 1u) return 0;
   return 1;
+}
+
+/* ---- Conserto da cadeia ----
+ * Em 04/12/2026 o cabecalho de um bloco de 4 MB do Claude Desktop virou lixo
+ * e os 30 GB dali ate o fim sumiram: o fim do programa (hm_free_owner), o
+ * LIMPA, a busca e o TOP param no primeiro cabecalho ruim. Agora, ao achar um,
+ * o kernel anda para a frente de 16 em 16 bytes ate um cabecalho cuja cadeia
+ * chegue ao fim da arena e grava no lugar do ruim um bloco que vai ate ali.
+ * O dono desse bloco vem do historico (se a ultima operacao naquele endereco
+ * foi 'A'); senao ele fica em quarentena (HM_OWNER_BAD), usado para sempre.
+ * Perde-se so o bloco atingido. Para nao confundir a busca, a juncao apaga o
+ * cabecalho do bloco engolido (sem cabecalhos velhos validos no meio). */
+#define HM_OWNER_BAD 0xFFFFFFEEu
+#define HM_CHAIN_MIN 64u  /* cabecalhos bons seguidos que bastam sem chegar ao fim */
+static uint32_t hm_fixes;
+
+static int hm_chain_ok(const struct harena* a, const struct hm_hdr* h) {
+  uint32_t n = 0;
+  while (hm_ok(a, h)) {
+    h = (const struct hm_hdr*)((const uint8_t*)h + h->size);
+    if ((uint64_t)(uintptr_t)h == a->end) return 1;
+    if (++n >= HM_CHAIN_MIN) return 1;
+  }
+  return 0;
+}
+
+/* Dono pela ultima operacao no endereco; HM_OWNER_BAD se ela nao e 'A' ou
+ * se saiu do historico. */
+static uint32_t hm_hist_owner(uint64_t addr, uint64_t size) {
+  uint32_t k, n = hm_hist_n < HM_HIST ? hm_hist_n : HM_HIST;
+  for (k = 0; k < n; k++) {
+    const struct hm_ev* e = &hm_hist[(hm_hist_n - 1u - k) % HM_HIST];
+    if (e->addr != addr) continue;
+    return e->op == 'A' && e->size == size ? e->owner : HM_OWNER_BAD;
+  }
+  return HM_OWNER_BAD;
+}
+
+/* bad: onde devia haver um cabecalho (prev + prev->size). Devolve 1 se a cadeia
+ * foi refeita ali. */
+static int hm_fix(const struct harena* a, const struct hm_hdr* prev, struct hm_hdr* bad,
+                  const char* onde) {
+  uint64_t b = (uint64_t)(uintptr_t)bad, c;
+  uint32_t owner;
+  if (b < a->start || b >= a->end || (b & (MM_ALIGN - 1u))) return 0;
+  if (a->end - b < 2u * sizeof(struct hm_hdr)) return 0;
+  hm_broken(a, prev, bad, onde);
+  for (c = b + MM_ALIGN; c + sizeof(struct hm_hdr) <= a->end; c += MM_ALIGN)
+    if (hm_chain_ok(a, (const struct hm_hdr*)(uintptr_t)c)) break;
+  if (c + sizeof(struct hm_hdr) > a->end) c = a->end; /* lixo ate o fim: um bloco so */
+  owner = hm_hist_owner(b, c - b);
+  bad->size = c - b;
+  bad->free = 0;
+  bad->owner = owner;
+  hm_fixes++;
+  serial_puts("[mm] cadeia consertada em ");
+  hm_hex64(b);
+  serial_puts(": bloco de ");
+  serial_hex32((uint32_t)((c - b) >> 10));
+  serial_puts(" KB, dono ");
+  serial_hex32(owner);
+  serial_puts(" ");
+  hm_owner_name(owner);
+  serial_puts(owner == HM_OWNER_BAD ? " (quarentena)\n" : " (pelo historico)\n");
+  return 1;
+}
+
+/* hm_ok para quem percorre a cadeia: no fim da arena devolve 0; num cabecalho
+ * ruim conserta e segue. */
+static int hm_okr(const struct harena* a, const struct hm_hdr* prev, struct hm_hdr* h,
+                  const char* onde) {
+  if (hm_ok(a, h)) return 1;
+  if ((uint64_t)(uintptr_t)h >= a->end) return 0;
+  return hm_fix(a, prev, h, onde) && hm_ok(a, h);
 }
 
 static void hm_merge(uint32_t ai, struct hm_hdr* h) {
@@ -617,13 +695,14 @@ static void hm_merge(uint32_t ai, struct hm_hdr* h) {
   for (;;) {
     struct hm_hdr* nxt = (struct hm_hdr*)((uint8_t*)h + h->size);
     if ((uint64_t)(uintptr_t)nxt >= a->end) return;
-    if (!hm_ok(a, nxt)) {
-      hm_broken(a, h, nxt, "juntar");
-      return;
-    }
+    if (!hm_okr(a, h, nxt, "juntar")) return;
     if (!nxt->free) return;
     if (hm_rover[ai] == nxt) hm_rover[ai] = h;
     h->size += nxt->size;
+    /* cabecalho engolido: apagado, para o conserto nao toma-lo por bom */
+    nxt->size = 0;
+    nxt->free = 0x5EADu;
+    nxt->owner = 0;
   }
 }
 
@@ -701,7 +780,7 @@ static void* hm_alloc_pass(uint64_t nbytes, uint64_t align, uint32_t owner, int 
     void* p;
     if (!r || !hm_ok(a, r)) r = first;
     /* Do rover ate o fim, depois do inicio ate o rover. */
-    for (h = r; hm_ok(a, h); prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
+    for (h = r; hm_okr(a, prev, h, "busca"); prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
       if (!h->free) continue;
       hm_merge(i, h);
       if ((p = hm_take(i, h, nbytes, align, owner, 0, avoid)) != 0) return p;
@@ -709,7 +788,7 @@ static void* hm_alloc_pass(uint64_t nbytes, uint64_t align, uint32_t owner, int 
     if (prev) hm_broken(a, prev, h, "busca"); /* parou antes do fim (no fim nao relata) */
     if (r == first) continue;
     prev = 0;
-    for (h = first; hm_ok(a, h) && h != r; prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
+    for (h = first; h != r && hm_okr(a, prev, h, "busca"); prev = h, h = (struct hm_hdr*)((uint8_t*)h + h->size)) {
       if (!h->free) continue;
       hm_merge(i, h);
       if ((p = hm_take(i, h, nbytes, align, owner, 0, avoid)) != 0) return p;
@@ -737,8 +816,9 @@ static void* hm_alloc_at(uint64_t addr, uint64_t nbytes, uint32_t owner) {
   for (i = 0; i < hm_count; ++i) {
     const struct harena* a = &hm_arenas[i];
     struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
+    struct hm_hdr* prev = 0;
     if (hdr < a->start || hdr >= a->end) continue;
-    while (hm_ok(a, h)) {
+    while (hm_okr(a, prev, h, "busca fixa")) {
       uint64_t b = (uint64_t)(uintptr_t)h;
       if (b + h->size > hdr) {
         uint64_t lead = hdr - b;
@@ -749,6 +829,7 @@ static void* hm_alloc_at(uint64_t addr, uint64_t nbytes, uint32_t owner) {
         p = hm_take(i, h, nbytes, MM_ALIGN, owner, addr, 0);
         return (uint64_t)(uintptr_t)p == addr ? p : 0;
       }
+      prev = h;
       h = (struct hm_hdr*)((uint8_t*)h + h->size);
     }
     return 0;
@@ -788,7 +869,7 @@ static uint64_t hm_release(void* ptr) {
     /* o vizinho de depois ainda e um cabecalho? Aqui o bloco ainda tem dono:
      * se ele escreveu alem do fim, o relatorio diz quem. */
     nxt = (struct hm_hdr*)((uint8_t*)h + h->size);
-    if ((uint64_t)(uintptr_t)nxt < a->end && !hm_ok(a, nxt)) hm_broken(a, h, nxt, "hfree, vizinho");
+    if ((uint64_t)(uintptr_t)nxt < a->end) (void)hm_okr(a, h, nxt, "hfree, vizinho");
     sz = h->size;
     hm_note('L', h, sz, h->owner);
     h->free = 1;
@@ -871,7 +952,7 @@ void hm_free_owner(uint32_t owner) {
     const struct harena* a = &hm_arenas[i];
     struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
     struct hm_hdr* prev = 0;
-    while (hm_ok(a, h)) {
+    while (hm_okr(a, prev, h, "fim do dono")) {
       if (!h->free && h->owner == owner) {
         if (h->size <= hm_user_used) hm_user_used -= h->size;
         else hm_user_used = 0;
@@ -901,7 +982,7 @@ void hm_stats(uint64_t* total, uint64_t* used, uint64_t* free_bytes, uint64_t* l
     struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
     struct hm_hdr* prev = 0;
     t += a->end - a->start;
-    while (hm_ok(a, h)) {
+    while (hm_okr(a, prev, h, "conta")) {
       if (h->free) {
         f += h->size;
         if (h->size > big) big = h->size;
@@ -1788,10 +1869,12 @@ void mm_walk(mm_walk_fn fn, void* arg) {
   for (i = 0; i < hm_count; ++i) {
     const struct harena* a = &hm_arenas[i];
     struct hm_hdr* h = (struct hm_hdr*)(uintptr_t)a->start;
-    while (hm_ok(a, h)) {
+    struct hm_hdr* prev = 0;
+    while (hm_okr(a, prev, h, "mapa")) {
       /* com o dono (antes 0): o k_ps soma a memoria alta de cada EXE do
        * Windows ao programa (TOP, GUARDIAN), e nao so ao MEM>4GB */
       fn(arg, 2, (uint64_t)(uintptr_t)h, h->size, !h->free, h->free ? 0 : h->owner);
+      prev = h;
       h = (struct hm_hdr*)((uint8_t*)h + h->size);
     }
   }

@@ -1031,10 +1031,45 @@ static WINAPI HANDLE LoadAcceleratorsW(HANDLE inst, const wchar16* name) {
   const uint8_t* e = mod ? pe_find_resource(mod, 9, (uintptr_t)name, &sz) : 0;
   return e ? (HANDLE)(mod->base + *(const uint32_t*)e) : 0; /* ACCEL[]: base + rva do DATA_ENTRY */
 }
-static WINAPI int TranslateAcceleratorW(HANDLE h, HANDLE acc, const void* msg) {
-  (void)h;
-  (void)acc;
-  (void)msg;
+/* Tabela de atalhos (Ctrl+A, F5...): ACCELTABLEENTRY do recurso, 8 bytes cada
+ * (fFlags, tecla, comando, enchimento), a ultima com 0x80. O
+ * CreateAcceleratorTableW (api32.c) monta no mesmo formato. Tecla do atalho
+ * -> WM_COMMAND (HIWORD 1) na janela, se o item do menu nao esta desabilitado. */
+static WINAPI int TranslateAcceleratorW(HANDLE h, HANDLE acc, const struct msg* m) {
+  typedef short(WINAPI * gks_fn)(int);
+  static gks_fn gks;
+  const uint16_t* e = (const uint16_t*)acc;
+  int shift, ctrl, alt, i, virt;
+  DWORD key;
+  if (!h || !m || (uintptr_t)acc < 0x10000) return 0;
+  if (m->message == WM_KEYDOWN || m->message == 0x0104) virt = 1;       /* WM_SYSKEYDOWN: com Alt */
+  else if (m->message == WM_CHAR || m->message == 0x0106) virt = 0;     /* WM_SYSCHAR */
+  else return 0;
+  if (!gks) gks = (gks_fn)builtin_lookup("GetKeyState");
+  shift = gks && gks(0x10) < 0;
+  ctrl = gks && gks(0x11) < 0;
+  alt = m->message == 0x0104 || m->message == 0x0106 || (gks && gks(0x12) < 0);
+  key = (DWORD)m->wparam;
+  for (i = 0; i < 512; i++, e += 4) {
+    uint16_t fl = e[0], k = e[1], cmd = e[2];
+    int match;
+    if ((fl & 1) != virt) {
+      if (fl & 0x80) break;
+      continue;
+    }
+    if (virt) {
+      match = k == key && !!(fl & 4) == shift && !!(fl & 8) == ctrl && !!(fl & 0x10) == alt;
+    } else {
+      match = k == key && !!(fl & 0x10) == alt;
+    }
+    if (match) {
+      struct mitem* it = menu_item(menu_of(GetMenu(h)), cmd, 0, 0);
+      if (it && (it->state & 3)) return 1; /* item desabilitado: a tecla e consumida, sem comando */
+      if (win_of(h)) wsend(win_of(h), WM_COMMAND, ((uintptr_t)1 << 16) | cmd, 0);
+      return 1;
+    }
+    if (fl & 0x80) break;
+  }
   return 0;
 }
 static WINAPI BOOL DestroyAcceleratorTable(HANDLE h) {
@@ -1830,11 +1865,6 @@ static WINAPI DWORD ImageList_GetBkColor(HANDLE h) {
 }
 static WINAPI BOOL il_true(void) { return 1; }
 
-static WINAPI intptr_t PropertySheetW(const void* h) {
-  (void)h;
-  wsay("PropertySheet ainda nao suportado", "");
-  return -1;
-}
 static WINAPI HANDLE CreateStatusWindowW(long style, const wchar16* text, HANDLE parent, DWORD id) {
   typedef HANDLE(WINAPI * cw)(DWORD, const wchar16*, const wchar16*, DWORD, int, int, int, int, HANDLE, HANDLE,
                               HANDLE, void*);
@@ -1980,10 +2010,6 @@ static WINAPI BOOL Shell_NotifyIconW(DWORD msg, void* data) { return wtray_notif
 static WINAPI void SHAddToRecentDocs(DWORD fl, const void* pv) {
   (void)fl;
   (void)pv;
-}
-static WINAPI long SHGetDesktopFolder(void** out) {
-  if (out) *out = 0;
-  return E_NOTIMPL_;
 }
 static WINAPI long SHGetFolderLocation(HANDLE w, int csidl, HANDLE tok, DWORD r, void** out) {
   typedef long(WINAPI * sfl)(HANDLE, int, void**);
@@ -2393,7 +2419,7 @@ const struct wine_sym uimisc_syms[] = {
     S(ImageList_Draw), S(ImageList_DrawEx), S(ImageList_Read), S(ImageList_ReadEx), S(ImageList_Write),
     S(ImageList_GetImageInfo), {"ImageList_Copy", (void*)ImageList_Copy_ok}, S(ImageList_Replace),
     S(ImageList_SetOverlayImage), S(ImageList_GetBkColor), S(ImageList_SetBkColor), S(ImageList_GetIcon), S(ImageList_Duplicate),
-    S(PropertySheetW), S(CreateStatusWindowW), S(GetOpenFileNameW), S(GetSaveFileNameW), S(ChooseFontW),
+    S(CreateStatusWindowW), S(GetOpenFileNameW), S(GetSaveFileNameW), S(ChooseFontW),
     S(ChooseColorW), S(CommDlgExtendedError), S(OpenThemeData), S(CloseThemeData), S(IsThemeActive),
     S(IsAppThemed), S(SetWindowTheme), S(GetThemePartSize), S(DrawThemeBackground), S(EnableThemeDialogTexture),
     S(GetThemeColor), S(GetThemeFont), S(GetThemeInt), S(GetThemeMargins), S(GetThemeBackgroundContentRect),
@@ -2401,7 +2427,7 @@ const struct wine_sym uimisc_syms[] = {
     S(GetThemeAppProperties), S(GetThemeSysColor),
     S(BufferedPaintInit), S(BufferedPaintUnInit), S(BeginBufferedPaint), S(EndBufferedPaint), S(BufferedPaintSetAlpha),
     S(BufferedPaintClear), S(GetBufferedPaintBits), S(GetBufferedPaintDC), S(GetBufferedPaintTargetDC),
-    S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetDesktopFolder), S(SHGetFolderLocation),
+    S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetFolderLocation),
     S(SHGetStockIconInfo), S(SHRestricted), S(AssocQueryStringW), S(StrCmpLogicalW), S(QISearch), S(GetMapMode),
     S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GetPixel), S(GradientFill),
     S(GdipAddPathArc), S(GdipAddPathLine), S(GdipBitmapGetPixel), S(GdipBitmapSetPixel), S(GdipCloneBrush),

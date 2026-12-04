@@ -539,6 +539,9 @@ size_t wstrlen16(const wchar16* s);
 int wutf16_to_8(const wchar16* s, int n, char* d, int max);
 int wutf8_to_16(const char* s, int n, wchar16* d, int max);
 char* wdup16to8(const wchar16* s);
+/* PIDL no formato do Windows com o caminho (shell.c) */
+void* pidl_from_path(const wchar16* path);
+int pidl_path(const void* pidl, wchar16* out, int max);
 wchar16* wdup8to16(const char* s);
 void* wzalloc(size_t n);
 int wlow_tight(void); /* util.c: arena baixa abaixo de SET WINELOWMIN (400 MB): nao pedir a ela */

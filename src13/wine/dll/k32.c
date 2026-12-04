@@ -24,6 +24,10 @@ static WINAPI __attribute__((noreturn)) void ExitProcess(DWORD code) {
     wwait_note("ExitProcess", __builtin_return_address(0), code);
     wstack_note("ExitProcess", &here);
   }
+  {
+    void reg_flush_process(void); /* reg.c: o registro vai para o disco */
+    reg_flush_process();
+  }
   wexit((int)code);
 }
 static WINAPI BOOL TerminateProcess(HANDLE h, DWORD code) {

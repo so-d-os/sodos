@@ -540,22 +540,6 @@ static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
 
 static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct lv* l = lv_of(w);
-  { /* RASTRO TEMPORARIO (diagnostico do WinRAR) */
-    static int nlog;
-    if ((m == 0x104D || m == 0x1074 || m == 0x104C || m == 0x102F || m == 0x1009) && nlog < 60 && w->style != 0x44200249u) {
-      nlog++;
-      wlogx("LVDBG msg ", ((uint64_t)m << 32) | (uint32_t)wp_);
-      wlogx("LVDBG hwnd/estilo ", ((uint64_t)(uintptr_t)w << 32) | (uint32_t)w->style);
-      if (m != 0x102F && lp) {
-        const struct lvitemw* it = (const struct lvitemw*)lp;
-        char t8[200];
-        int k = it->text && (uintptr_t)it->text >= 0x10000 && (intptr_t)it->text != -1 ? wutf16_to_8(it->text, -1, t8, 199) : 0;
-        t8[k] = 0;
-        wlogx("LVDBG mask/item/sub ", ((uint64_t)it->mask << 32) | ((uint64_t)(uint16_t)it->item << 16) | (uint16_t)it->sub);
-        wlog("LVDBG texto ", t8);
-      }
-    }
-  }
   if (!l) return wDefWindowProcW(w, m, wp_, lp);
   switch (m) {
     case 0x1007: case 0x1006: case 0x1005: case 0x102E: case 0x102D:
@@ -678,7 +662,19 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     case 0x104D: {                                                 /* LVM_INSERTITEMW */
       const struct lvitemw* it = (const struct lvitemw*)lp;
       int i;
-      if (!it || lv_owner(w) || !lv_grow(l, w, l->n + 1)) return -1;
+      if (!it) return -1;
+      if (lv_owner(w)) {
+        /* lista virtual: como no Windows, so mais um item no fim; o texto vem
+         * do LVN_GETDISPINFO. O WinRAR monta assim as "Mensagens de
+         * diagnostico" (antes -1: a lista ficava vazia) */
+        int n = l->n;
+        if (!lv_grow(l, w, n + 1)) return -1;
+        l->ost[n] = 0;
+        l->n = n + 1;
+        win_invalidate(w);
+        return n;
+      }
+      if (!lv_grow(l, w, l->n + 1)) return -1;
       i = it->item < 0 || it->item > l->n ? l->n : it->item;
       memmove(&l->rows[i + 1], &l->rows[i], sizeof(struct lvrow) * (size_t)(l->n - i));
       memset(&l->rows[i], 0, sizeof(struct lvrow));
@@ -2104,8 +2100,15 @@ static int tv_expand(struct wwin* w, struct tv* t, struct tvnode* n, DWORD code,
   if (op == TVE_TOGGLE) op = (n->state & TVIS_EXPANDED) ? TVE_COLLAPSE : TVE_EXPAND;
   if (op != TVE_EXPAND && op != TVE_COLLAPSE) return 0;
   nst = op == TVE_EXPAND ? (n->state | TVIS_EXPANDED) : (n->state & ~(DWORD)TVIS_EXPANDED);
-  if (nst == n->state && !(code & TVE_COLLAPSERESET)) return op == TVE_EXPAND;
-  if (with_notify && tv_notify_tv(w, t, TVN_ITEMEXPANDINGW, op, 0, n)) return 0;
+  if (nst == n->state && !(code & TVE_COLLAPSERESET)) {
+    wlogx("SHDBG tv_expand: ja estava, estado ", n->state);
+    return op == TVE_EXPAND;
+  }
+  if (with_notify) { /* RASTRO TEMPORARIO */
+    intptr_t rr = tv_notify_tv(w, t, TVN_ITEMEXPANDINGW, op, 0, n);
+    wlogx("SHDBG TVN_ITEMEXPANDING op/resposta ", ((uint64_t)op << 32) | (uint32_t)rr);
+    if (rr) return 0;
+  }
   if (op == TVE_EXPAND) n->state |= TVIS_EXPANDED | TVIS_EXPANDEDONCE;
   else {
     n->state &= ~(DWORD)TVIS_EXPANDED;

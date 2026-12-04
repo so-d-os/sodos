@@ -1262,6 +1262,11 @@ static int k_gui_win_open(const char* title) {
   return kt_in_thread() ? -1 : gui_win_open(title);
 }
 static int k_gui_win_close(int id) { return gui_win_close(id); }
+/* Janela-modelo (dialogo): area cw x ch, no meio da principal, estilo GUI_EST_* */
+static int k_gui_win_open_ex(const char* title, int cw, int ch, int estilo) {
+  return kt_in_thread() ? -1 : gui_win_open_ex(title, cw, ch, estilo);
+}
+static int k_gui_win_estilo(int id, int estilo) { return gui_win_estilo(id, estilo); }
 static int k_gui_win_size(int id, int* w, int* h) {
   int s = gui_win_enter(id);
   if (s == -2) {
@@ -2069,6 +2074,8 @@ static const struct kexp table[] = {
   EXP(k_gui_win_id),
   EXP(k_gui_win_open),
   EXP(k_gui_win_close),
+  EXP(k_gui_win_open_ex),
+  EXP(k_gui_win_estilo),
   EXP(k_gui_win_size),
   EXP(k_gui_win_pixels),
   EXP(k_gui_win_present),

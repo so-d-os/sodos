@@ -274,6 +274,7 @@ struct wgui {
   volatile int presenting;    /* present_now em andamento (uma thread por vez) */
   volatile int req, req_done;
   int req_rc, req_w, req_h;
+  int req_estilo;             /* GUI_EST_* da janela pedida (k_gui_win_open_ex) */
   char req_title[96];
   /* entrada */
   struct wwin* capture;

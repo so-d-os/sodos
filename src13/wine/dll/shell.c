@@ -390,41 +390,174 @@ static WINAPI DWORD SetNamedSecurityInfoW(wchar16* name, int type, DWORD info, v
 }
 
 /* ---------- shell32 ---------- */
-static WINAPI uintptr_t SHGetFileInfoW(const wchar16* path, DWORD attr, void* info, DWORD n, DWORD fl) {
-  (void)path; (void)attr; (void)fl;
-  if (info) memset(info, 0, n);
-  return 0;
-}
 static WINAPI void* SHBrowseForFolderW(void* bi) {
   (void)bi;
   wlog("SHBrowseForFolder: sem dialogo de pastas (cancelado)", 0);
   return 0;
 }
-/* PIDL de pasta especial: um bloco nosso com o caminho (o programa so passa
- * adiante para SHGetPathFromIDList e libera com CoTaskMemFree/ILFree). */
-#define PIDL_MAGIC 0x4C444950u /* "PIDL" */
-static WINAPI BOOL SHGetPathFromIDListW(const void* pidl, wchar16* path) {
-  const uint32_t* p = (const uint32_t*)pidl;
-  if (path) path[0] = 0;
-  if (!p || p[0] != PIDL_MAGIC || !path) return 0;
-  memcpy(path, p + 1, (wstrlen16((const wchar16*)(p + 1)) + 1) * 2);
+/* ---------- PIDLs e o IShellFolder (arvore de pastas) ----------
+ * PIDL no formato do Windows (ITEMIDLIST: itens com cb de 2 bytes, cb 0 no
+ * fim), para o programa poder percorrer, copiar e juntar. Cada item nosso
+ * leva o caminho completo, entao o ultimo item diz a pasta:
+ *   cb | 'S','D' | tipo | 0 | caminho UTF-16 com 0
+ * tipo 1 = Este computador, 2 = arquivo ou pasta. Area de trabalho = PIDL
+ * vazio. Absoluto: [computador][caminho]. O formato antigo (PIDL_MAGIC +
+ * caminho) ainda e lido. O WinRAR monta com isto a arvore de "Caminho e
+ * opcoes da extracao" (antes vazia). */
+#define PIDL_MAGIC 0x4C444950u /* formato antigo: "PIDL" + caminho */
+#define PI_COMPUTER 1
+#define PI_PATH 2
+
+/* RASTRO TEMPORARIO (arvore do WinRAR) */
+static int shdbg_n;
+static void shdbg(const char* what, uint64_t v, const wchar16* w) {
+  char t8[200];
+  int k = w ? wutf16_to_8(w, -1, t8, 199) : 0;
+  if (shdbg_n++ > 400) return;
+  t8[k] = 0;
+  wlogx(what, v);
+  if (w) wlog("SHDBG   ", t8);
+}
+static size_t pidl_size(const uint8_t* p) {
+  size_t n = 0;
+  if (!p) return 0;
+  while (*(const uint16_t*)(p + n)) n += *(const uint16_t*)(p + n);
+  return n + 2;
+}
+static const uint8_t* pidl_last_item(const uint8_t* p) {
+  const uint8_t* last = 0;
+  if (!p || *(const uint32_t*)p == PIDL_MAGIC) return 0;
+  while (*(const uint16_t*)p) {
+    last = p;
+    p += *(const uint16_t*)p;
+  }
+  return last;
+}
+/* item (sem o fim). Os primeiros bytes seguem o Windows, porque ha programa
+ * que olha o tipo do item no PIDL:
+ *   Este computador: cb=20, 0x1F, 0x50, CLSID_MyComputer
+ *   unidade: 0x2F "C:\"; pasta: 0x31; arquivo: 0x32; depois 'S','D', tipo,
+ *   0 e o caminho UTF-16 com 0 (caminho em it + 11) */
+static const uint8_t clsid_mycomputer[16] = {0xE0, 0x4F, 0xD0, 0x20, 0xEA, 0x3A, 0x69, 0x10,
+                                             0xA2, 0xD8, 0x08, 0x00, 0x2B, 0x30, 0x30, 0x9D};
+#define PI_HDR 11
+static uint8_t* pidl_put_item(uint8_t* d, int kind, const wchar16* path) {
+  size_t n = path ? wstrlen16(path) : 0;
+  uint16_t cb;
+  if (kind == PI_COMPUTER) {
+    cb = 20;
+    memcpy(d, &cb, 2);
+    d[2] = 0x1F;
+    d[3] = 0x50;
+    memcpy(d + 4, clsid_mycomputer, 16);
+    return d + cb;
+  }
+  cb = (uint16_t)(PI_HDR + (n + 1) * 2);
+  memcpy(d, &cb, 2);
+  memset(d + 2, 0, 5);
+  if (n >= 2 && n <= 3 && path[1] == ':') { /* raiz de unidade */
+    d[2] = 0x2F;
+    d[3] = (uint8_t)path[0];
+    d[4] = ':';
+    d[5] = '\\';
+  } else {
+    typedef DWORD(WINAPI * gfa)(const wchar16*);
+    static gfa f;
+    DWORD a;
+    if (!f) f = (gfa)builtin_lookup("GetFileAttributesW");
+    a = f && path ? f(path) : 0x10;
+    d[2] = (a != 0xFFFFFFFFu && (a & 0x10)) ? 0x31 : 0x32;
+  }
+  d[7] = 'S';
+  d[8] = 'D';
+  d[9] = (uint8_t)kind;
+  d[10] = 0;
+  if (n) memcpy(d + PI_HDR, path, n * 2);
+  memset(d + PI_HDR + n * 2, 0, 2);
+  return d + cb;
+}
+/* tipo do item (PI_COMPUTER, PI_PATH; -1 desconhecido) e o caminho */
+static int item_kind(const uint8_t* it, const wchar16** path) {
+  uint16_t cb;
+  if (path) *path = 0;
+  if (!it) return -1;
+  memcpy(&cb, it, 2);
+  if (cb == 20 && it[2] == 0x1F && !memcmp(it + 4, clsid_mycomputer, 16)) return PI_COMPUTER;
+  if (cb > PI_HDR && it[7] == 'S' && it[8] == 'D' && it[9] == PI_PATH) {
+    if (path) *path = (const wchar16*)(it + PI_HDR);
+    return PI_PATH;
+  }
+  return -1;
+}
+static void* pidl_new(int kind1, int kind2, const wchar16* path) {
+  size_t n = path ? wstrlen16(path) : 0;
+  uint8_t* p = (uint8_t*)wheap_alloc(2 * (PI_HDR + 20 + (n + 1) * 2) + 2);
+  uint8_t* d = p;
+  if (!p) return 0;
+  if (kind1) d = pidl_put_item(d, kind1, kind1 == PI_PATH ? path : 0);
+  if (kind2) d = pidl_put_item(d, kind2, path);
+  memset(d, 0, 2);
+  return p;
+}
+/* PIDL absoluto de um caminho: [Este computador][caminho] */
+void* pidl_from_path(const wchar16* path) { return pidl_new(PI_COMPUTER, PI_PATH, path); }
+/* caminho do PIDL (o do ultimo item; vazio = a area de trabalho). 0 = nao e pasta do disco */
+int pidl_path(const void* pidl, wchar16* out, int max) {
+  const uint8_t* p = (const uint8_t*)pidl;
+  const uint8_t* it;
+  const wchar16* s = 0;
+  wchar16 desk[260];
+  int n;
+  if (out && max > 0) out[0] = 0;
+  if (!p || !out || max <= 0) return 0;
+  if (*(const uint32_t*)p == PIDL_MAGIC) {
+    s = (const wchar16*)(p + 4);
+  } else if (!*(const uint16_t*)p) { /* area de trabalho */
+    typedef long(WINAPI * gfp)(HANDLE, int, HANDLE, DWORD, wchar16*);
+    gfp f = (gfp)builtin_lookup("SHGetFolderPathW");
+    if (!f || f(0, 0x10 /* CSIDL_DESKTOPDIRECTORY */, 0, 0, desk) != 0) return 0;
+    s = desk;
+  } else {
+    it = pidl_last_item(p);
+    if (item_kind(it, &s) != PI_PATH || !s) return 0;
+  }
+  n = (int)wstrlen16(s);
+  if (n >= max) return 0;
+  memcpy(out, s, (size_t)(n + 1) * 2);
   return 1;
 }
+/* tipo do ultimo item: 0 area de trabalho, PI_COMPUTER, PI_PATH; -1 estranho */
+static int pidl_kind(const void* pidl, const wchar16** path) {
+  const uint8_t* p = (const uint8_t*)pidl;
+  const uint8_t* it;
+  if (path) *path = 0;
+  if (!p) return -1;
+  if (*(const uint32_t*)p == PIDL_MAGIC) {
+    if (path) *path = (const wchar16*)(p + 4);
+    return PI_PATH;
+  }
+  if (!*(const uint16_t*)p) return 0;
+  it = pidl_last_item(p);
+  return item_kind(it, path);
+}
+
+static WINAPI BOOL SHGetPathFromIDListW(const void* pidl, wchar16* path) {
+  BOOL r = pidl_path(pidl, path, 260);
+  shdbg("SHDBG SHGetPathFromIDList ok/kind ", ((uint64_t)r << 32) | (uint32_t)pidl_kind(pidl, 0), r ? path : 0);
+  return r;
+}
 static WINAPI long SHGetSpecialFolderLocation(HANDLE w, int csidl, void** out) {
-  typedef long (WINAPI * gfp)(HANDLE, int, HANDLE, DWORD, wchar16*);
+  shdbg("SHDBG SHGetSpecialFolderLocation ", (uint64_t)csidl, 0);
+  typedef long(WINAPI * gfp)(HANDLE, int, HANDLE, DWORD, wchar16*);
   gfp f = (gfp)builtin_lookup("SHGetFolderPathW");
   wchar16 path[260];
-  uint32_t* p;
-  size_t n;
   *out = 0;
-  if (!f || f(w, csidl, 0, 0, path) != 0) return (long)0x80070057;
-  n = wstrlen16(path);
-  p = (uint32_t*)k_malloc((unsigned)(4 + (n + 1) * 2));
-  if (!p) return (long)0x8007000E;
-  p[0] = PIDL_MAGIC;
-  memcpy(p + 1, path, (n + 1) * 2);
-  *out = p;
-  return 0;
+  csidl &= 0xFF;
+  if (csidl == 0) *out = pidl_new(0, 0, 0);                 /* CSIDL_DESKTOP */
+  else if (csidl == 0x11) *out = pidl_new(PI_COMPUTER, 0, 0); /* CSIDL_DRIVES */
+  else if (!f || f(w, csidl, 0, 0, path) != 0) return (long)0x80070057;
+  else *out = pidl_from_path(path);
+  return *out ? 0 : (long)0x8007000E;
 }
 /* shell32 ordinal 89 (o NSIS chama por numero) */
 static WINAPI void* SHCloneSpecialIDList(HANDLE w, int csidl, BOOL create) {
@@ -432,8 +565,493 @@ static WINAPI void* SHCloneSpecialIDList(HANDLE w, int csidl, BOOL create) {
   (void)create;
   return SHGetSpecialFolderLocation(w, csidl & 0xFF, &p) == 0 ? p : 0;
 }
-static WINAPI void ILFree(void* p) {
-  if (p) k_free(p);
+static WINAPI void ILFree(void* p) { wheap_free(p); }
+static WINAPI DWORD ILGetSize(const void* p) { return (DWORD)pidl_size((const uint8_t*)p); }
+static WINAPI void* ILClone(const void* p) {
+  size_t n = pidl_size((const uint8_t*)p);
+  void* d = n ? wheap_alloc(n) : 0;
+  if (d) memcpy(d, p, n);
+  return d;
+}
+static WINAPI void* ILFindLastID(const void* p) {
+  const uint8_t* l = pidl_last_item((const uint8_t*)p);
+  return (void*)(l ? l : (const uint8_t*)p);
+}
+static WINAPI void* ILCombine(const void* a, const void* b) {
+  size_t na = a ? pidl_size((const uint8_t*)a) - 2 : 0, nb = b ? pidl_size((const uint8_t*)b) : 2;
+  uint8_t* d = (uint8_t*)wheap_alloc(na + nb);
+  if (!d) return 0;
+  if (na) memcpy(d, a, na);
+  if (b) memcpy(d + na, b, nb);
+  else memset(d + na, 0, 2);
+  return d;
+}
+static WINAPI BOOL ILRemoveLastID(void* p) {
+  uint8_t* l = (uint8_t*)pidl_last_item((const uint8_t*)p);
+  if (!l) return 0;
+  memset(l, 0, 2);
+  return 1;
+}
+static WINAPI BOOL ILIsEqual(const void* a, const void* b) {
+  size_t na = pidl_size((const uint8_t*)a), nb = pidl_size((const uint8_t*)b);
+  return na == nb && (!na || !memcmp(a, b, na));
+}
+
+/* nomes que aparecem na arvore */
+static const wchar16 nm_desktop[] = {0xC1, 'r', 'e', 'a', ' ', 'd', 'e', ' ', 'T', 'r', 'a', 'b', 'a', 'l', 'h', 'o', 0};
+static const wchar16 nm_computer[] = {'E', 's', 't', 'e', ' ', 'c', 'o', 'm', 'p', 'u', 't', 'a', 'd', 'o', 'r', 0};
+static const wchar16 nm_computer_parse[] = {':', ':', '{', '2', '0', 'D', '0', '4', 'F', 'E', '0', '-', '3', 'A',
+                                            'E', 'A', '-', '1', '0', '6', '9', '-', 'A', '2', 'D', '8', '-', '0',
+                                            '8', '0', '0', '2', 'B', '3', '0', '3', '0', '9', 'D', '}', 0};
+/* nome para mostrar: "Disco local (D:)" na raiz, senao o ultimo pedaco */
+static void path_display(const wchar16* path, wchar16* out, int max, int parsing) {
+  int n = (int)wstrlen16(path), i, k = 0;
+  if (parsing || max < 32) {
+    if (n >= max) n = max - 1;
+    memcpy(out, path, (size_t)n * 2);
+    out[n] = 0;
+    return;
+  }
+  if (n <= 3 && n >= 2 && path[1] == ':') {
+    static const char* const dl = "Disco local (";
+    static const wchar16 mem[] = {'M', 'e', 'm', 0xF3, 'r', 'i', 'a', ' ', '(', 0};
+    if ((path[0] | 0x20) == 'z') {
+      for (i = 0; mem[i]; i++) out[k++] = mem[i];
+    } else {
+      for (i = 0; dl[i]; i++) out[k++] = (wchar16)dl[i];
+    }
+    out[k++] = (wchar16)(path[0] & ~0x20);
+    out[k++] = ':';
+    out[k++] = ')';
+    out[k] = 0;
+    return;
+  }
+  while (n > 0 && path[n - 1] == '\\') n--;
+  for (i = n; i > 0 && path[i - 1] != '\\'; i--) {
+  }
+  if (n - i >= max) n = i + max - 1;
+  memcpy(out, path + i, (size_t)(n - i) * 2);
+  out[n - i] = 0;
+}
+
+/* COM (x64: quem chama limpa a pilha). IShellFolder2 e IEnumIDList. */
+#define S_OK_ 0
+#define S_FALSE_ 1
+#define E_NOTIMPL_ ((long)0x80004001)
+#define E_NOINTERFACE_ ((long)0x80004002)
+#define E_FAIL_ ((long)0x80004005)
+#define E_INVALIDARG_ ((long)0x80070057)
+#define SFGAO_FILESYSTEM 0x40000000u
+#define SFGAO_FOLDER 0x20000000u
+#define SFGAO_HASSUBFOLDER 0x80000000u
+#define SFGAO_FILESYSANCESTOR 0x10000000u
+#define SFGAO_STREAM 0x00400000u
+#define SFGAO_BROWSABLE 0x08000000u
+
+static DWORD attrs_of(int kind, const wchar16* path) {
+  if (kind == PI_COMPUTER || kind == 0) return SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_FILESYSANCESTOR | SFGAO_BROWSABLE;
+  if (kind == PI_PATH && path) {
+    typedef DWORD(WINAPI * gfa)(const wchar16*);
+    static gfa f;
+    DWORD a;
+    if (!f) f = (gfa)builtin_lookup("GetFileAttributesW");
+    a = f ? f(path) : 0x10;
+    if (a != 0xFFFFFFFFu && (a & 0x10))
+      return SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_FILESYSTEM | SFGAO_FILESYSANCESTOR | SFGAO_BROWSABLE;
+    return SFGAO_FILESYSTEM | SFGAO_STREAM;
+  }
+  return 0;
+}
+
+static void item_name(const void* pidl, wchar16* out, int max, DWORD flags) {
+  const wchar16* path;
+  int kind = pidl_kind(pidl, &path), n;
+  const wchar16* s = 0;
+  wchar16 desk[260];
+  if (kind == 0) {
+    if ((flags & 0x8000) && pidl_path("\0\0", desk, 260)) s = desk;
+    else s = nm_desktop;
+  } else if (kind == PI_COMPUTER) {
+    s = (flags & 0x8000) ? nm_computer_parse : nm_computer;
+  } else if (kind == PI_PATH && path) {
+    /* SHGDN_FORPARSING sem INFOLDER: caminho completo */
+    path_display(path, out, max, (flags & 0x8000) && !(flags & 1));
+    if ((flags & 0x8001) == 0x8001 && path[0] && path[1] == ':' && (!path[2] || (path[2] == '\\' && !path[3]))) {
+      out[0] = path[0];
+      out[1] = ':';
+      out[2] = '\\';
+      out[3] = 0;
+    }
+    return;
+  }
+  if (!s) s = nm_desktop;
+  n = (int)wstrlen16(s);
+  if (n >= max) n = max - 1;
+  memcpy(out, s, (size_t)n * 2);
+  out[n] = 0;
+}
+
+#ifndef __i386__
+
+struct sfold {
+  void* const* vt;
+  long ref;
+  int kind; /* 0 area de trabalho, PI_COMPUTER, PI_PATH */
+  wchar16 path[262];
+};
+struct senum {
+  void* const* vt;
+  long ref;
+  int n, pos;
+  void** items;
+};
+static void* const sfold_vtbl[22];
+static void* const senum_vtbl[7];
+
+static struct sfold* sfold_new(int kind, const wchar16* path) {
+  struct sfold* f = (struct sfold*)wzalloc(sizeof(*f));
+  int n;
+  if (!f) return 0;
+  f->vt = sfold_vtbl;
+  f->ref = 1;
+  f->kind = kind;
+  if (path) {
+    n = (int)wstrlen16(path);
+    if (n > 260) n = 260;
+    memcpy(f->path, path, (size_t)n * 2);
+    f->path[n] = 0;
+  }
+  return f;
+}
+static int iid_is(const void* iid, uint32_t d1) { return iid && *(const uint32_t*)iid == d1; }
+
+static WINAPI long sf_QueryInterface(struct sfold* s, const void* iid, void** out) {
+  shdbg("SHDBG QI ", iid ? *(const uint32_t*)iid : 0, 0);
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  /* IUnknown 00000000, IShellFolder 000214E6, IShellFolder2 93F2F68C */
+  if (iid_is(iid, 0) || iid_is(iid, 0x000214E6u) || iid_is(iid, 0x93F2F68Cu)) {
+    s->ref++;
+    *out = s;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+static WINAPI DWORD sf_AddRef(struct sfold* s) { return (DWORD)++s->ref; }
+static WINAPI DWORD sf_Release(struct sfold* s) {
+  long r = --s->ref;
+  if (r <= 0) k_free(s);
+  return (DWORD)(r < 0 ? 0 : r);
+}
+static WINAPI long sf_ParseDisplayName(struct sfold* s, HANDLE w, void* bc, const wchar16* name, DWORD* eaten,
+                                       void** pidl, DWORD* attr) {
+  (void)s;
+  (void)w;
+  (void)bc;
+  if (!pidl) return E_INVALIDARG_;
+  *pidl = 0;
+  if (!name) return E_INVALIDARG_;
+  if (eaten) *eaten = (DWORD)wstrlen16(name);
+  if (name[0] == ':' && name[1] == ':') *pidl = pidl_new(PI_COMPUTER, 0, 0);
+  else *pidl = pidl_from_path(name);
+  if (attr) *attr &= attrs_of(name[0] == ':' ? PI_COMPUTER : PI_PATH, name);
+  return *pidl ? S_OK_ : E_FAIL_;
+}
+
+/* lista os filhos da pasta s (PIDLs relativos de um item) */
+static void en_add(struct senum* e, int* cap, void* item) {
+  if (!item) return;
+  if (e->n >= *cap) {
+    int nc = *cap ? *cap * 2 : 32;
+    void** ni = (void**)wzalloc(sizeof(void*) * (size_t)nc);
+    if (!ni) {
+      wheap_free(item);
+      return;
+    }
+    if (e->items) {
+      memcpy(ni, e->items, sizeof(void*) * (size_t)e->n);
+      k_free(e->items);
+    }
+    e->items = ni;
+    *cap = nc;
+  }
+  e->items[e->n++] = item;
+}
+static void en_dir(struct senum* e, int* cap, const wchar16* dir, DWORD flags) {
+  typedef HANDLE(WINAPI * ff_fn)(const wchar16*, void*);
+  typedef BOOL(WINAPI * fn_fn)(HANDLE, void*);
+  typedef BOOL(WINAPI * fc_fn)(HANDLE);
+  ff_fn ff = (ff_fn)builtin_lookup("FindFirstFileW");
+  fn_fn fn = (fn_fn)builtin_lookup("FindNextFileW");
+  fc_fn fc = (fc_fn)builtin_lookup("FindClose");
+  uint8_t fd[600]; /* WIN32_FIND_DATAW: atributos em 0, nome em 44 */
+  wchar16 pat[270], full[270];
+  int n = (int)wstrlen16(dir), k;
+  HANDLE h;
+  if (!ff || !fn || !fc || n > 255) return;
+  memcpy(pat, dir, (size_t)n * 2);
+  if (n && pat[n - 1] != '\\') pat[n++] = '\\';
+  pat[n] = '*';
+  pat[n + 1] = 0;
+  h = ff(pat, fd);
+  if (h == (HANDLE)(intptr_t)-1 || !h) return;
+  do {
+    DWORD a = *(const DWORD*)fd;
+    const wchar16* nm = (const wchar16*)(fd + 44);
+    int isdir = (a & 0x10) != 0, ln = (int)wstrlen16(nm);
+    if (nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2]))) continue;
+    if ((a & 2) && !(flags & 0x80)) continue; /* oculto sem SHCONTF_INCLUDEHIDDEN */
+    if (isdir ? !(flags & 0x20) : !(flags & 0x40)) continue;
+    if (n + ln > 260) continue;
+    memcpy(full, pat, (size_t)n * 2);
+    for (k = 0; k <= ln; k++) full[n + k] = nm[k];
+    en_add(e, cap, pidl_new(PI_PATH, 0, full));
+  } while (fn(h, fd));
+  fc(h);
+}
+static WINAPI long sf_EnumObjects(struct sfold* s, HANDLE w, DWORD flags, void** out) {
+  shdbg("SHDBG EnumObjects kind/flags ", ((uint64_t)s->kind << 32) | flags, s->path);
+  struct senum* e;
+  int cap = 0;
+  (void)w;
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  e = (struct senum*)wzalloc(sizeof(*e));
+  if (!e) return (long)0x8007000E;
+  e->vt = senum_vtbl;
+  e->ref = 1;
+  if (s->kind == 0) {
+    wchar16 desk[260];
+    if (flags & 0x20) en_add(e, &cap, pidl_new(PI_COMPUTER, 0, 0));
+    if (pidl_path("\0\0", desk, 260)) en_dir(e, &cap, desk, flags);
+  } else if (s->kind == PI_COMPUTER) {
+    typedef DWORD(WINAPI * gld)(void);
+    gld f = (gld)builtin_lookup("GetLogicalDrives");
+    DWORD m = f ? f() : (1u << 3);
+    int i;
+    if (flags & 0x20)
+      for (i = 0; i < 26; i++)
+        if (m & (1u << i)) {
+          wchar16 r[4] = {(wchar16)('A' + i), ':', '\\', 0};
+          en_add(e, &cap, pidl_new(PI_PATH, 0, r));
+        }
+  } else {
+    en_dir(e, &cap, s->path, flags);
+  }
+  *out = e;
+  return S_OK_;
+}
+static WINAPI long sf_BindToObject(struct sfold* s, const void* pidl, void* bc, const void* iid, void** out) {
+  shdbg("SHDBG BindToObject iid ", iid ? *(const uint32_t*)iid : 0, 0);
+  const wchar16* path;
+  int kind = pidl_kind(pidl, &path);
+  struct sfold* f;
+  (void)s;
+  (void)bc;
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  if (kind < 0) return E_INVALIDARG_;
+  if (!(iid_is(iid, 0x000214E6u) || iid_is(iid, 0x93F2F68Cu) || iid_is(iid, 0))) return E_NOINTERFACE_;
+  f = sfold_new(kind, path);
+  if (!f) return (long)0x8007000E;
+  *out = f;
+  return S_OK_;
+}
+static WINAPI long sf_NotImpl(void) {
+  shdbg("SHDBG metodo nao implementado", 0, 0); return E_NOTIMPL_; }
+static WINAPI long sf_GetDisplayNameOf(struct sfold* s, const void* pidl, DWORD flags, uint8_t* strret) {
+  shdbg("SHDBG GetDisplayNameOf flags ", flags, 0);
+  wchar16 nm[262];
+  wchar16* d;
+  size_t n;
+  (void)s;
+  if (!strret) return E_INVALIDARG_;
+  item_name(pidl, nm, 262, flags);
+  n = wstrlen16(nm);
+  d = (wchar16*)wheap_alloc((n + 1) * 2);
+  if (!d) return (long)0x8007000E;
+  memcpy(d, nm, (n + 1) * 2);
+  *(uint32_t*)strret = 0; /* STRRET_WSTR */
+  memcpy(strret + 8, &d, sizeof(d));
+  return S_OK_;
+}
+static WINAPI long sf_GetAttributesOf(struct sfold* s, DWORD n, const void** pidls, DWORD* attr) {
+  shdbg("SHDBG GetAttributesOf n/attr ", ((uint64_t)n << 32) | (attr ? *attr : 0), 0);
+  DWORD a = 0xFFFFFFFFu, i;
+  (void)s;
+  if (!attr) return E_INVALIDARG_;
+  for (i = 0; i < n && pidls; i++) {
+    const wchar16* path;
+    int kind = pidl_kind(pidls[i], &path);
+    a &= attrs_of(kind, path);
+  }
+  if (!n) a = attrs_of(s->kind, s->path);
+  *attr &= a;
+  return S_OK_;
+}
+static WINAPI long sf_CompareIDs(struct sfold* s, intptr_t lp, const void* a, const void* b) {
+  wchar16 na[262], nb[262];
+  int ka = pidl_kind(a, 0), kb = pidl_kind(b, 0), r = 0, i;
+  (void)s;
+  (void)lp;
+  if (ka != kb) r = ka < kb ? -1 : 1;
+  else {
+    item_name(a, na, 262, 0x8000);
+    item_name(b, nb, 262, 0x8000);
+    for (i = 0; !r; i++) {
+      wchar16 x = na[i] >= 'a' && na[i] <= 'z' ? (wchar16)(na[i] - 32) : na[i];
+      wchar16 y = nb[i] >= 'a' && nb[i] <= 'z' ? (wchar16)(nb[i] - 32) : nb[i];
+      if (x != y) r = x < y ? -1 : 1;
+      if (!na[i] || !nb[i]) break;
+    }
+  }
+  return (long)(uint16_t)(int16_t)r;
+}
+static void* const sfold_vtbl[22] = {
+    (void*)sf_QueryInterface, (void*)sf_AddRef,        (void*)sf_Release,        (void*)sf_ParseDisplayName,
+    (void*)sf_EnumObjects,    (void*)sf_BindToObject,  (void*)sf_NotImpl,        (void*)sf_CompareIDs,
+    (void*)sf_NotImpl,        (void*)sf_GetAttributesOf, (void*)sf_NotImpl,      (void*)sf_GetDisplayNameOf,
+    (void*)sf_NotImpl,        (void*)sf_NotImpl,       (void*)sf_NotImpl,        (void*)sf_NotImpl,
+    (void*)sf_NotImpl,        (void*)sf_NotImpl,       (void*)sf_NotImpl,        (void*)sf_NotImpl,
+    (void*)sf_NotImpl,        (void*)sf_NotImpl};
+
+static WINAPI long en_QueryInterface(struct senum* e, const void* iid, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  if (iid_is(iid, 0) || iid_is(iid, 0x000214F2u)) { /* IEnumIDList */
+    e->ref++;
+    *out = e;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+static WINAPI DWORD en_AddRef(struct senum* e) { return (DWORD)++e->ref; }
+static WINAPI DWORD en_Release(struct senum* e) {
+  long r = --e->ref;
+  if (r <= 0) {
+    int i;
+    for (i = e->pos; i < e->n; i++) wheap_free(e->items[i]); /* os entregues sao de quem pediu */
+    k_free(e->items);
+    k_free(e);
+  }
+  return (DWORD)(r < 0 ? 0 : r);
+}
+static WINAPI long en_Next(struct senum* e, DWORD want, void** out, DWORD* got) {
+  DWORD k = 0;
+  if (!out) return E_INVALIDARG_;
+  while (k < want && e->pos < e->n) out[k++] = e->items[e->pos++];
+  if (got) *got = k;
+  return k == want ? S_OK_ : S_FALSE_;
+}
+static WINAPI long en_Skip(struct senum* e, DWORD n) {
+  while (n-- && e->pos < e->n) wheap_free(e->items[e->pos++]);
+  return e->pos < e->n ? S_OK_ : S_FALSE_;
+}
+static WINAPI long en_Reset(struct senum* e) {
+  (void)e;
+  return S_OK_; /* os ja entregues nao voltam */
+}
+static void* const senum_vtbl[7] = {(void*)en_QueryInterface, (void*)en_AddRef, (void*)en_Release, (void*)en_Next,
+                                    (void*)en_Skip,           (void*)en_Reset,  (void*)sf_NotImpl};
+
+static WINAPI long SHGetDesktopFolder(void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = sfold_new(0, 0);
+  return *out ? S_OK_ : (long)0x8007000E;
+}
+#endif
+
+/* "Pasta de arquivos", "Aplicativo", "Documento de texto", "Imagem PNG",
+ * "Arquivo XYZ" (os nomes do Explorer do SODOS) */
+static void type_name(int isdir, const wchar16* path, wchar16* out, int max) {
+  static const struct {
+    const char* ext;
+    const char* name;
+  } known[] = {{"EXE", "Aplicativo"},          {"COM", "Aplicativo"},       {"BAT", "Arquivo em lotes"},
+               {"DLL", "Extens\xE3o de aplicativo"}, {"TXT", "Documento de texto"}, {"LOG", "Documento de texto"},
+               {"ZIP", "Pasta compactada"},    {"HTM", "Documento HTML"}, {"HTML", "Documento HTML"},
+               {"JPG", "Imagem JPEG"},         {"JPEG", "Imagem JPEG"},   {"PNG", "Imagem PNG"},
+               {"BMP", "Imagem BMP"},          {"GIF", "Imagem GIF"},     {"ICO", "\xCD" "cone"},
+               {"PDF", "Documento PDF"},       {"INI", "Configura\xE7\xF5" "es"}, {0, 0}};
+  char ext[12], buf[80];
+  const char* nm = 0;
+  int n = 0, i, k;
+  const wchar16* dot = 0;
+  const wchar16* s;
+  if (isdir) {
+    nm = "Pasta de arquivos";
+  } else {
+    for (s = path; s && *s; s++) {
+      if (*s == '\\') dot = 0;
+      else if (*s == '.') dot = s + 1;
+    }
+    if (dot)
+      for (; dot[n] && n < 10; n++) ext[n] = (char)(dot[n] >= 'a' && dot[n] <= 'z' ? dot[n] - 32 : (dot[n] < 128 ? dot[n] : '_'));
+    ext[n] = 0;
+    for (i = 0; known[i].ext && !nm; i++)
+      if (!strcmp(known[i].ext, ext)) nm = known[i].name;
+    if (!nm) {
+      strcpy(buf, n ? "Arquivo " : "Arquivo");
+      strcat(buf, ext);
+      nm = buf;
+    }
+  }
+  for (k = 0; nm[k] && k < max - 1; k++) out[k] = (wchar16)(unsigned char)nm[k]; /* Latin-1 */
+  out[k] = 0;
+}
+
+/* SHFILEINFOW: hIcon, iIcon, atributos, nome (260), tipo (80) */
+struct shfi {
+  HANDLE icon;
+  int iicon;
+  DWORD attr;
+  wchar16 name[260];
+  wchar16 type[80];
+};
+static WINAPI uintptr_t SHGetFileInfoW(const wchar16* path, DWORD fattr, struct shfi* info, DWORD n, DWORD fl) {
+  if (fl != 0x4411) shdbg("SHDBG SHGetFileInfo fl ", fl, (fl & 8) ? 0 : path);
+  const wchar16* p = 0;
+  int kind = PI_PATH;
+  (void)fattr;
+  if (info && n >= sizeof(*info)) memset(info, 0, sizeof(*info));
+  if (fl & 0x8) { /* SHGFI_PIDL */
+    kind = pidl_kind(path, &p);
+    if (kind < 0) return 0;
+  } else {
+    p = path;
+    if (!p) return 0;
+  }
+  if (info && n >= sizeof(*info)) {
+    if (fl & 0x200) { /* SHGFI_DISPLAYNAME */
+      if (kind == PI_PATH && p) path_display(p, info->name, 260, 0);
+      else if (fl & 0x8) item_name(path, info->name, 260, 0);
+    }
+    if (fl & 0x400) { /* SHGFI_TYPENAME: pasta, ou o tipo pela extensao (como o Explorer do SODOS) */
+      int isdir;
+      if (kind != PI_PATH) isdir = 1;
+      else if (fl & 0x10) isdir = (fattr & 0x10) != 0; /* SHGFI_USEFILEATTRIBUTES: o atributo dado */
+      else isdir = (attrs_of(PI_PATH, p) & SFGAO_FOLDER) != 0;
+      type_name(isdir, p, info->type, 80);
+    }
+    if (fl & 0x800) info->attr = kind == PI_PATH ? 0 : SFGAO_FOLDER | SFGAO_HASSUBFOLDER; /* SHGFI_ATTRIBUTES */
+    if ((fl & 0x800) && kind == PI_PATH && p) info->attr = attrs_of(PI_PATH, p);
+  }
+  if (fl & 0x4000) { /* SHGFI_SYSICONINDEX: a lista de icones do sistema (vazia, uma por processo) */
+    typedef HANDLE(WINAPI * ilc)(int, int, DWORD, int, int);
+    static HANDLE il[2];
+    static uint32_t il_kpid;
+    int small = (fl & 1) != 0;
+    if (il_kpid != wp()->kpid) {
+      il[0] = il[1] = 0;
+      il_kpid = wp()->kpid;
+    }
+    if (!il[small]) {
+      ilc f = (ilc)builtin_lookup("ImageList_Create");
+      il[small] = f ? f(small ? 16 : 32, small ? 16 : 32, 0x21, 1, 1) : 0;
+    }
+    return (uintptr_t)il[small];
+  }
+  return 1;
 }
 /* Nomes longos inteiros (k_dir_long) no heap: 128 k_direntl na pilha seriam
  * 34 KB por nivel. Lista de novo ate esvaziar (antes parava em 128). */
@@ -606,9 +1224,13 @@ const struct wine_sym shell_syms[] = {
     S(WakeAllConditionVariable), S(SleepConditionVariableSRW), S(SleepConditionVariableCS), S(AcquireSRWLockShared),
     S(ReleaseSRWLockShared), S(TryAcquireSRWLockExclusive), S(InitOnceExecuteOnce), S(RtlPcToFileHeader),
     S(SetThreadExecutionState), S(InitializeSecurityDescriptor), S(SetSecurityDescriptorDacl), S(SetEntriesInAclW),
-    S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
+    S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(ILGetSize), S(ILClone), S(ILFindLastID), S(ILCombine), S(ILRemoveLastID), S(ILIsEqual), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
     S(SHChangeNotify), S(SHAutoComplete), S(SHGetMalloc), S(CoGetMalloc), S(OleInitialize), S(OleUninitialize),
     S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls), S(DllGetVersion),
     {"ShellExecuteExA", (void*)ShellExecuteExA_stub},
     {"SHCreateItemFromParsingName", (void*)SHCreateItemFromParsingName_stub},
+    
+#ifndef __i386__
+    S(SHGetDesktopFolder),
+#endif
     {0, 0}};

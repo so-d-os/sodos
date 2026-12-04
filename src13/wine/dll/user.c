@@ -424,6 +424,9 @@ static struct {
   int (*title)(int, const char*);
   int (*clip)(int, int);
   int (*event)(int, int*);
+  /* janela-modelo com tamanho e estilo (kernels de 2026-12-04 em diante) */
+  int (*open_ex)(const char*, int, int, int);
+  int (*estilo)(int, int);
 } xw;
 static int xw_ok(void) {
   if (!xw.tried) {
@@ -435,6 +438,8 @@ static int xw_ok(void) {
     xw.title = (int (*)(int, const char*))k_dl_sym(0, "k_gui_win_title", 0);
     xw.clip = (int (*)(int, int))k_dl_sym(0, "k_gui_win_clip", 0);
     xw.event = (int (*)(int, int*))k_dl_sym(0, "k_gui_win_event", 0);
+    xw.open_ex = (int (*)(const char*, int, int, int))k_dl_sym(0, "k_gui_win_open_ex", 0);
+    xw.estilo = (int (*)(int, int))k_dl_sym(0, "k_gui_win_estilo", 0);
     xw.tried = 1;
   }
   return xw.open && xw.close && xw.size && xw.pixels && xw.present && xw.event;
@@ -501,7 +506,9 @@ void wgui_world_service(void) {
     k_gui_close();
     g->req_rc = 0;
   } else if (g->req == 3) { /* janela a mais (so a tarefa principal abre) */
-    int rc = xw_ok() ? xw.open(g->req_title) : -1;
+    int rc = !xw_ok() ? -1
+             : xw.open_ex && g->req_w > 0 ? xw.open_ex(g->req_title, g->req_w, g->req_h, g->req_estilo)
+                                          : xw.open(g->req_title);
     if (rc >= 0 && xw.clip) xw.clip(rc, 1);
     if (rc < 0) wlogx("k_gui_win_open falhou: ", (uint64_t)(int64_t)rc);
     g->req_rc = rc;
@@ -758,8 +765,33 @@ static void req_title_of(struct wgui* g, struct wwin* w) {
 
 /* Janela que ganha janela do WIN propria: de topo, de aplicativo, sem dona
  * (dialogos e MessageBox tem dona e ficam por cima da dela) e nao pop-up. */
+/* Dialogo de topo: barra de titulo e classe #32770 (DialogBox, MessageBox),
+ * ou formulario de aplicativo com dona sem borda de redimensionar ou com
+ * WS_EX_DLGMODALFRAME (bsDialog/bsSingle do Delphi; o principal do Delphi tem
+ * a mesma dona, o TApplication, mas tem WS_THICKFRAME). */
+#define WS_THICKFRAME_ 0x00040000u
+static int win_is_dialog(const struct wwin* w) {
+  if (w->parent || win_popup((struct wwin*)w) || (w->style & WS_CAPTION) != WS_CAPTION || !w->cls) return 0;
+  if (w->cls->kind == CK_DIALOG) return 1;
+  return w->cls->kind == CK_APP && w->owner && (!(w->style & WS_THICKFRAME_) || (w->exstyle & 1u));
+}
+/* O que a janela do WIN nao tem (GUI_EST_* do so.h), pelos WS_* do Windows:
+ * sem WS_MAXIMIZEBOX nao maximiza, sem WS_MINIMIZEBOX nao minimiza, sem
+ * WS_THICKFRAME nao muda de tamanho. */
+static int win_estilo(const struct wwin* w) {
+  int e = 0;
+  if (!(w->style & 0x00010000u)) e |= 1; /* WS_MAXIMIZEBOX -> GUI_EST_SEM_MAX */
+  if (!(w->style & 0x00020000u)) e |= 2; /* WS_MINIMIZEBOX -> GUI_EST_SEM_MIN */
+  if (!(w->style & WS_THICKFRAME_)) e |= 4; /* -> GUI_EST_SEM_RESIZE */
+  return e;
+}
+/* Janela que ganha janela do WIN propria: de topo, de aplicativo, sem dona
+ * e nao pop-up; e, num kernel com k_gui_win_open_ex, os dialogos (com a
+ * moldura e os botoes do SODOS, no tamanho deles, em vez de desenhados
+ * dentro da principal com a moldura do WINE). */
 static int wants_xtra(struct wwin* w) {
-  return !w->parent && !w->owner && !win_popup(w) && w->cls && w->cls->kind == CK_APP;
+  if (!w->parent && !w->owner && !win_popup(w) && w->cls && w->cls->kind == CK_APP) return 1;
+  return xw.open_ex && win_is_dialog(w);
 }
 
 static void xtra_close(struct wgui* g, struct wxtra* x) {
@@ -788,6 +820,12 @@ static void xtra_open(struct wgui* g, struct wwin* w) {
     if (!g->xtra[i].w) x = &g->xtra[i];
   if (!x) return;
   req_title_of(g, w);
+  g->req_w = g->req_h = g->req_estilo = 0; /* 0: o tamanho padrao do WIN */
+  if (xw.open_ex && win_is_dialog(w)) {
+    g->req_w = w->s.w;
+    g->req_h = w->s.h + w->mb;
+    g->req_estilo = win_estilo(w);
+  }
   id = world_request(g, 3);
   if (id < 0) return;
   xw.size(id, &cw, &ch);
@@ -1498,6 +1536,17 @@ static void to_screen(struct wwin* w, int* x, int* y) {
   *x += ax + (t ? t->cx : 0);
   *y += ay + (t ? t->cy : 0);
 }
+/* De topo de aplicativo com barra de titulo e dona (formularios e dialogos do
+ * Delphi): o CreateWindow e o SetWindowPos tiram 16x39 do tamanho pedido (a
+ * moldura do Windows 10); o GetWindowRect tem de devolver o tamanho com ela.
+ * Antes devolvia so o cliente, e o Delphi, que le Width pelo GetWindowRect e
+ * grava pelo SetWindowPos, encolhia o formulario 16x39 a cada SetBounds (o
+ * "Register Server" do IBOConsole abria cortado, 240x247 em vez de 318x376).
+ * Sem dona (a principal do Chromium) fica como estava. */
+static int win_nc_std(const struct wwin* w) {
+  return !w->parent && w->owner && w->cls && w->cls->kind == CK_APP && (w->style & WS_CAPTION) == WS_CAPTION &&
+         !(w->exstyle & WS_EX_LAYERED) && w->w + 16 > 80 + 16 && w->h + 39 > 60 + 39;
+}
 static WINAPI BOOL GetWindowRect(HANDLE h, struct rect* r) {
   struct wwin* w = win_of(h);
   int x = 0, y = 0;
@@ -1507,6 +1556,12 @@ static WINAPI BOOL GetWindowRect(HANDLE h, struct rect* r) {
   r->top = y;
   r->right = x + w->w;
   r->bottom = y + w->h;
+  if (win_nc_std(w)) { /* o mesmo que o AdjustWindowRectEx, mais a barra de menus */
+    r->left -= 8;
+    r->right += 8;
+    r->top -= 31 + w->mb;
+    r->bottom += 8;
+  }
   return 1;
 }
 static WINAPI BOOL ClientToScreen(HANDLE h, struct point* p) {
