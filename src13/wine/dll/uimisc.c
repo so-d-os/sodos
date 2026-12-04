@@ -627,10 +627,8 @@ static const uint8_t* parse_menuex(struct wmenu* m, const uint8_t* p, const uint
   }
   return p;
 }
-static WINAPI HANDLE LoadMenuW(HANDLE inst, const wchar16* name) {
-  struct wmod* mod = pe_from_handle(inst);
-  uint32_t sz = 0;
-  const uint8_t* r = mod ? pe_find_resource(mod, 4, (uintptr_t)name, &sz) : 0;
+/* MENUHEADER (versao 0) ou MENUEX (1); sz = tamanho, se conhecido */
+static HANDLE menu_from_template(const uint8_t* r, uint32_t sz) {
   struct wmenu* m;
   uint16_t ver, off;
   if (!r || sz < 4) return 0;
@@ -642,9 +640,19 @@ static WINAPI HANDLE LoadMenuW(HANDLE inst, const wchar16* name) {
   else parse_menu(m, (const uint16_t*)(r + 4 + off), (const uint16_t*)(r + sz));
   return (HANDLE)m;
 }
+static WINAPI HANDLE LoadMenuW(HANDLE inst, const wchar16* name) {
+  struct wmod* mod = pe_from_handle(inst);
+  uint32_t sz = 0;
+  /* pe_find_resource devolve o IMAGE_RESOURCE_DATA_ENTRY (rva, tamanho): o
+   * menu esta em base + rva. Antes o cabecalho era lido como menu e saia um
+   * menu de lixo (separador e um item marcado sem texto) */
+  const uint8_t* e = mod ? pe_find_resource(mod, 4, (uintptr_t)name, &sz) : 0;
+  if (!e) return 0;
+  return menu_from_template(mod->base + *(const uint32_t*)e, sz);
+}
 static WINAPI HANDLE LoadMenuIndirectW(const void* tmpl) {
-  (void)tmpl;
-  return (HANDLE)menu_new();
+  /* sem tamanho: o MF_END do ultimo item de cima encerra */
+  return menu_from_template((const uint8_t*)tmpl, 0x100000);
 }
 
 /* menu de cada janela de topo */
@@ -826,22 +834,6 @@ void menubar_paint(struct wgui* gu, struct surf* cv, struct wwin* w) {
   struct mn_src s;
   struct mn_pal p;
   if (!menu_of(m)) return;
-  { /* RASTRO TEMPORARIO */
-    static int once;
-    struct wmenu* mm = menu_of(m);
-    int i;
-    if (once++ < 2) {
-      wlogx("MENUDBG barra itens ", (uint64_t)mm->n);
-      for (i = 0; i < mm->n && i < 12; i++) {
-        char t8[64];
-        int k = mm->it[i].text ? wutf16_to_8(mm->it[i].text, -1, t8, 63) : 0;
-        t8[k] = 0;
-        wlogx("MENUDBG flags ", ((uint64_t)mm->it[i].flags << 32) | mm->it[i].state);
-        wlogx("MENUDBG data ", (uint64_t)mm->it[i].data);
-        wlog("MENUDBG texto ", t8);
-      }
-    }
-  }
   mn_gfx_of(&g, cv);
   mn_src_of(&s, u);
   mn_pal_now(&p);
@@ -1036,8 +1028,8 @@ static WINAPI BOOL TrackPopupMenu(HANDLE m, DWORD fl, int x, int y, int r, HANDL
 static WINAPI HANDLE LoadAcceleratorsW(HANDLE inst, const wchar16* name) {
   struct wmod* mod = pe_from_handle(inst);
   uint32_t sz = 0;
-  const uint8_t* r = mod ? pe_find_resource(mod, 9, (uintptr_t)name, &sz) : 0;
-  return (HANDLE)(uintptr_t)r;
+  const uint8_t* e = mod ? pe_find_resource(mod, 9, (uintptr_t)name, &sz) : 0;
+  return e ? (HANDLE)(mod->base + *(const uint32_t*)e) : 0; /* ACCEL[]: base + rva do DATA_ENTRY */
 }
 static WINAPI int TranslateAcceleratorW(HANDLE h, HANDLE acc, const void* msg) {
   (void)h;

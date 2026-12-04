@@ -540,6 +540,22 @@ static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
 
 static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct lv* l = lv_of(w);
+  { /* RASTRO TEMPORARIO (diagnostico do WinRAR) */
+    static int nlog;
+    if ((m == 0x104D || m == 0x1074 || m == 0x104C || m == 0x102F || m == 0x1009) && nlog < 60 && w->style != 0x44200249u) {
+      nlog++;
+      wlogx("LVDBG msg ", ((uint64_t)m << 32) | (uint32_t)wp_);
+      wlogx("LVDBG hwnd/estilo ", ((uint64_t)(uintptr_t)w << 32) | (uint32_t)w->style);
+      if (m != 0x102F && lp) {
+        const struct lvitemw* it = (const struct lvitemw*)lp;
+        char t8[200];
+        int k = it->text && (uintptr_t)it->text >= 0x10000 && (intptr_t)it->text != -1 ? wutf16_to_8(it->text, -1, t8, 199) : 0;
+        t8[k] = 0;
+        wlogx("LVDBG mask/item/sub ", ((uint64_t)it->mask << 32) | ((uint64_t)(uint16_t)it->item << 16) | (uint16_t)it->sub);
+        wlog("LVDBG texto ", t8);
+      }
+    }
+  }
   if (!l) return wDefWindowProcW(w, m, wp_, lp);
   switch (m) {
     case 0x1007: case 0x1006: case 0x1005: case 0x102E: case 0x102D:
