@@ -1632,27 +1632,117 @@ static WINAPI long LoadIconWithScaleDown(HANDLE inst, const wchar16* name, int c
 
 /* ---------- comctl32: ImageList e PropertySheet ---------- */
 #define IL_MAGIC 0x4C4D4957u
+/* Cada imagem e um bloco cx*cy em B,G,R,A (A = opacidade: 0 onde a mascara
+ * ou a cor transparente apagou). O TSpeedButton/TBitBtn da VCL guarda o
+ * glifo num TImageList (AddMasked) e desenha com ImageList_DrawEx: sem os
+ * pixels os botoes do Lucrativo ficavam sem icone. Icones (HICON) ainda nao
+ * tem pixels no WINE: ReplaceIcon so reserva a vaga (transparente). */
 struct imagelist {
   DWORD magic;
-  int cx, cy, n;
+  int cx, cy, n, cap;
+  DWORD flags;
+  DWORD bk; /* CLR_NONE = 0xFFFFFFFF */
+  uint8_t* px;
 };
+#define IL_CLR_NONE 0xFFFFFFFFu
+#define IL_CLR_DEFAULT 0xFF000000u
 static struct imagelist* il_of(HANDLE h) {
   struct imagelist* l = (struct imagelist*)h;
   return (wptr_ok(l) && l->magic == IL_MAGIC) ? l : 0;
 }
+static size_t il_img(const struct imagelist* l) { return (size_t)l->cx * (size_t)l->cy * 4u; }
+static uint8_t* il_at(struct imagelist* l, int i) { return l->px + (size_t)i * il_img(l); }
+/* vagas para pelo menos need imagens (as novas zeradas = transparentes) */
+static int il_reserve(struct imagelist* l, int need) {
+  uint8_t* np;
+  int cap;
+  if (need <= l->cap) return 1;
+  if (l->cx < 1 || l->cy < 1 || need > 65536) return 0;
+  cap = l->cap ? l->cap : 4;
+  while (cap < need) cap *= 2;
+  np = (uint8_t*)wheap_realloc(l->px, (size_t)cap * il_img(l));
+  if (!np) return 0;
+  memset(np + (size_t)l->cap * il_img(l), 0, (size_t)(cap - l->cap) * il_img(l));
+  l->px = np;
+  l->cap = cap;
+  return 1;
+}
+/* A imagem i recebe o trecho (ox,oy) de src (sw x sh, B,G,R,A). Opacidade:
+ * o alfa do bitmap quando ele traz alfa de verdade (32 bits com meio-tom),
+ * e por cima a mascara (branco = transparente) ou a cor key (COLORREF). */
+static void il_put(struct imagelist* l, int i, const uint8_t* src, int sw, int sh, int ox, int oy,
+                   const uint8_t* mask, int mw, int mh, int use_key, DWORD key, int src_alpha) {
+  uint8_t* d = il_at(l, i);
+  int x, y;
+  uint8_t kr = (uint8_t)key, kg = (uint8_t)(key >> 8), kb = (uint8_t)(key >> 16);
+  for (y = 0; y < l->cy; y++)
+    for (x = 0; x < l->cx; x++) {
+      int sx = ox + x, sy = oy + y;
+      uint8_t* p = d + ((size_t)y * (size_t)l->cx + (size_t)x) * 4u;
+      const uint8_t* s;
+      if (sx >= sw || sy >= sh) {
+        memset(p, 0, 4);
+        continue;
+      }
+      s = src + ((size_t)sy * (size_t)sw + (size_t)sx) * 4u;
+      p[0] = s[0];
+      p[1] = s[1];
+      p[2] = s[2];
+      p[3] = src_alpha ? s[3] : 255;
+      if (mask && sx < mw && sy < mh) {
+        const uint8_t* m = mask + ((size_t)sy * (size_t)mw + (size_t)sx) * 4u;
+        if (m[0] + m[1] + m[2] > 3 * 127) p[3] = 0;
+      }
+      if (use_key && s[2] == kr && s[1] == kg && s[0] == kb) p[3] = 0;
+    }
+}
+/* o bitmap traz alfa de verdade? (algum pixel entre 1 e 254) */
+static int il_has_alpha(const uint8_t* px, int w, int h) {
+  size_t i, n = (size_t)w * (size_t)h;
+  for (i = 0; i < n; i++)
+    if (px[i * 4 + 3] && px[i * 4 + 3] != 255) return 1;
+  return 0;
+}
+/* bmp cortado em fatias de cx (como o comctl32): imagens a partir de at
+ * (at < 0 = no fim); devolve o indice da primeira ou -1 */
+static int il_add_bmp(struct imagelist* l, int at, HANDLE bmp, HANDLE mask, int use_key, DWORD key) {
+  uint8_t *src = 0, *msk = 0;
+  int sw, sh, mw = 0, mh = 0, k, cnt, first;
+  if (!gdi_bitmap_bgra(bmp, &src, &sw, &sh)) return -1;
+  if (mask && !gdi_bitmap_bgra(mask, &msk, &mw, &mh)) msk = 0;
+  if (use_key && key == IL_CLR_DEFAULT) /* CLR_DEFAULT: a cor do canto de cima, a esquerda */
+    key = (DWORD)src[2] | (DWORD)src[1] << 8 | (DWORD)src[0] << 16;
+  cnt = at >= 0 ? 1 : (sw / l->cx > 0 ? sw / l->cx : 1);
+  first = at >= 0 ? at : l->n;
+  if (!il_reserve(l, first + cnt)) {
+    k_free(src);
+    if (msk) k_free(msk);
+    return -1;
+  }
+  for (k = 0; k < cnt; k++)
+    il_put(l, first + k, src, sw, sh, k * l->cx, 0, msk, mw, mh, use_key, key, !use_key && il_has_alpha(src, sw, sh));
+  if (at < 0) l->n += cnt;
+  k_free(src);
+  if (msk) k_free(msk);
+  return first;
+}
 static WINAPI HANDLE ImageList_Create(int cx, int cy, DWORD fl, int init, int grow) {
   struct imagelist* l = (struct imagelist*)wzalloc(sizeof(*l));
-  (void)fl; (void)init; (void)grow;
+  (void)grow;
   if (!l) return 0;
   l->magic = IL_MAGIC;
   l->cx = cx;
   l->cy = cy;
+  l->flags = fl;
+  l->bk = IL_CLR_NONE;
+  if (init > 0 && init < 4096) il_reserve(l, init);
   return (HANDLE)l;
 }
 static WINAPI BOOL ImageList_Destroy(HANDLE h) {
   struct imagelist* l = il_of(h);
   if (!l) return 0;
   l->magic = 0;
+  if (l->px) wheap_free(l->px);
   k_free(l);
   return 1;
 }
@@ -1660,24 +1750,40 @@ static WINAPI int ImageList_ReplaceIcon(HANDLE h, int i, HANDLE ic) {
   struct imagelist* l = il_of(h);
   (void)ic;
   if (!l) return -1;
-  if (i < 0 || i >= l->n) return l->n++;
+  if (i < 0 || i >= l->n) {
+    if (!il_reserve(l, l->n + 1)) return -1;
+    memset(il_at(l, l->n), 0, il_img(l));
+    return l->n++;
+  }
   return i;
 }
 static WINAPI int ImageList_Add(HANDLE h, HANDLE bmp, HANDLE mask) {
   struct imagelist* l = il_of(h);
-  (void)bmp;
-  (void)mask;
-  return l ? l->n++ : -1;
+  int r;
+  if (!l) return -1;
+  r = il_add_bmp(l, -1, bmp, mask, 0, 0);
+  if (r < 0) { /* bitmap que o WINE nao conhece: guarda a vaga, como antes */
+    if (!il_reserve(l, l->n + 1)) return -1;
+    memset(il_at(l, l->n), 0, il_img(l));
+    r = l->n++;
+  }
+  return r;
 }
 static WINAPI int ImageList_AddMasked(HANDLE h, HANDLE bmp, DWORD key) {
-  (void)key;
-  return ImageList_Add(h, bmp, 0);
+  struct imagelist* l = il_of(h);
+  int r;
+  if (!l) return -1;
+  r = il_add_bmp(l, -1, bmp, 0, key != IL_CLR_NONE, key);
+  return r >= 0 ? r : ImageList_Add(h, 0, 0);
 }
 static WINAPI BOOL ImageList_Remove(HANDLE h, int i) {
   struct imagelist* l = il_of(h);
   if (!l) return 0;
   if (i < 0) l->n = 0;
-  else if (i < l->n) l->n--;
+  else if (i < l->n) {
+    if (i + 1 < l->n) memmove(il_at(l, i), il_at(l, i + 1), (size_t)(l->n - i - 1) * il_img(l));
+    l->n--;
+  }
   return 1;
 }
 static WINAPI int ImageList_GetImageCount(HANDLE h) {
@@ -1686,7 +1792,8 @@ static WINAPI int ImageList_GetImageCount(HANDLE h) {
 }
 static WINAPI BOOL ImageList_SetImageCount(HANDLE h, DWORD n) {
   struct imagelist* l = il_of(h);
-  if (!l) return 0;
+  if (!l || !il_reserve(l, (int)n)) return 0;
+  if ((int)n > l->n) memset(il_at(l, l->n), 0, (size_t)((int)n - l->n) * il_img(l));
   l->n = (int)n;
   return 1;
 }
@@ -1700,24 +1807,85 @@ static WINAPI BOOL ImageList_GetIconSize(HANDLE h, int* cx, int* cy) {
 static WINAPI BOOL ImageList_SetIconSize(HANDLE h, int cx, int cy) {
   struct imagelist* l = il_of(h);
   if (!l) return 0;
+  if (l->px) wheap_free(l->px);
+  l->px = 0;
+  l->cap = 0;
   l->cx = cx;
   l->cy = cy;
   l->n = 0;
   return 1;
 }
-static WINAPI BOOL ImageList_Draw(HANDLE h, int i, HANDLE dc, int x, int y, DWORD st) {
-  (void)i; (void)dc; (void)x; (void)y; (void)st;
-  return il_of(h) != 0;
-}
+/* ILD_*: 0x10 ILD_MASK (desenha a mascara em preto), 0x4/0x2 BLEND (meio tom) */
 static WINAPI BOOL ImageList_DrawEx(HANDLE h, int i, HANDLE dc, int x, int y, int dx, int dy, DWORD bg, DWORD fg,
                                     DWORD st) {
-  (void)dx; (void)dy; (void)bg; (void)fg;
-  return ImageList_Draw(h, i, dc, x, y, st);
+  struct imagelist* l = il_of(h);
+  int w, hh;
+  (void)fg;
+  if (!l || i < 0 || i >= l->n || !l->px) return 0;
+  w = dx > 0 && dx < l->cx ? dx : l->cx;
+  hh = dy > 0 && dy < l->cy ? dy : l->cy;
+  if (st & 0x10) { /* ILD_MASK: onde ha imagem fica preto */
+    uint8_t* tmp = (uint8_t*)k_malloc(il_img(l));
+    size_t k;
+    if (!tmp) return 0;
+    memcpy(tmp, il_at(l, i), il_img(l));
+    for (k = 0; k < il_img(l); k += 4) {
+      uint8_t a = tmp[k + 3];
+      tmp[k] = tmp[k + 1] = tmp[k + 2] = a ? 0 : 255;
+      tmp[k + 3] = 255;
+    }
+    gdi_draw_bgra(dc, x, y, tmp, w, hh, l->cx);
+    k_free(tmp);
+    return 1;
+  }
+  if (bg == IL_CLR_DEFAULT) bg = l->bk;
+  if (bg != IL_CLR_NONE) { /* fundo opaco onde a imagem e transparente */
+    typedef BOOL(WINAPI * pb)(HANDLE, int, int, int, int, DWORD);
+    struct {
+      long l, t, r, b;
+    } rc;
+    typedef HANDLE(WINAPI * cb)(DWORD);
+    typedef int(WINAPI * fr)(HANDLE, const void*, HANDLE);
+    typedef BOOL(WINAPI * dobj)(HANDLE);
+    cb mk = (cb)builtin_lookup("CreateSolidBrush");
+    fr fill = (fr)builtin_lookup("FillRect");
+    dobj del = (dobj)builtin_lookup("DeleteObject");
+    (void)sizeof(pb);
+    if (mk && fill) {
+      HANDLE br = mk(bg);
+      rc.l = x;
+      rc.t = y;
+      rc.r = x + w;
+      rc.b = y + hh;
+      if (br) {
+        fill(dc, &rc, br);
+        if (del) del(br);
+      }
+    }
+  }
+  if (st & 0x6) { /* ILD_BLEND25/50: meio transparente */
+    uint8_t* tmp = (uint8_t*)k_malloc(il_img(l));
+    size_t k;
+    if (!tmp) return 0;
+    memcpy(tmp, il_at(l, i), il_img(l));
+    for (k = 0; k < il_img(l); k += 4) tmp[k + 3] = (uint8_t)(tmp[k + 3] / 2);
+    gdi_draw_bgra(dc, x, y, tmp, w, hh, l->cx);
+    k_free(tmp);
+    return 1;
+  }
+  gdi_draw_bgra(dc, x, y, il_at(l, i), w, hh, l->cx);
+  return 1;
+}
+static WINAPI BOOL ImageList_Draw(HANDLE h, int i, HANDLE dc, int x, int y, DWORD st) {
+  return ImageList_DrawEx(h, i, dc, x, y, 0, 0, IL_CLR_DEFAULT, IL_CLR_DEFAULT, st);
 }
 static WINAPI DWORD ImageList_SetBkColor(HANDLE h, DWORD c) {
-  (void)h;
-  (void)c;
-  return 0xFFFFFFFFu;
+  struct imagelist* l = il_of(h);
+  DWORD old;
+  if (!l) return IL_CLR_NONE;
+  old = l->bk;
+  l->bk = c;
+  return old;
 }
 static WINAPI HANDLE ImageList_GetIcon(HANDLE h, int i, DWORD fl) {
   (void)i;
@@ -1728,37 +1896,37 @@ static WINAPI HANDLE ImageList_Duplicate(HANDLE h) {
   struct imagelist* l = il_of(h);
   struct imagelist* d;
   if (!l) return 0;
-  d = (struct imagelist*)ImageList_Create(l->cx, l->cy, 0, 0, 0);
-  if (d) d->n = l->n;
+  d = (struct imagelist*)ImageList_Create(l->cx, l->cy, l->flags, 0, 0);
+  if (!d) return 0;
+  d->bk = l->bk;
+  if (l->n && il_reserve(d, l->n)) {
+    memcpy(d->px, l->px, (size_t)l->n * il_img(l));
+    d->n = l->n;
+  }
   return (HANDLE)d;
 }
 /* ImageList_Read(IStream*): o formato do comctl32 (o TImageList da VCL
  * guarda assim no .dfm). ILHEAD de 28 bytes ("IL", versao, quantas, max,
- * grow, cx, cy, cor de fundo, flags, 4 overlays) e um BMP inteiro das
- * imagens; com ILC_MASK, outro da mascara. Os pixels ainda nao sao usados
- * (o ImageList daqui so conta): le tudo para deixar o stream no lugar. */
+ * grow, cx, cy, cor de fundo, flags, 4 overlays) e um BMP com as imagens em
+ * grade de 4 colunas; com ILC_MASK, outro BMP (1 bit) da mascara. */
 typedef long(WINAPI* istream_read_fn)(void* self, void* pv, DWORD cb, DWORD* got);
 static int is_read(void* stm, void* buf, DWORD n) {
   istream_read_fn rd = (istream_read_fn)(*(void***)stm)[3];
   DWORD got = 0;
   return rd(stm, buf, n, &got) >= 0 && got == n;
 }
-/* um BMP do stream: o bfSize que o comctl32 grava so cobre os cabecalhos;
- * o tamanho dos pixels sai do BITMAPINFOHEADER */
-static int is_skip(void* stm, DWORD left) {
-  uint8_t tmp[4096];
-  while (left) {
-    DWORD k = left > sizeof(tmp) ? (DWORD)sizeof(tmp) : left;
-    if (!is_read(stm, tmp, k)) return 0;
-    left -= k;
-  }
-  return 1;
-}
-static int is_skip_bmp(void* stm) {
-  uint8_t fh[14], ih[124];
-  uint32_t hs, comp, used, colors, stride, img;
+/* um BMP do stream como bitmap do GDI (0 se nao deu). O bfSize que o
+ * comctl32 grava so cobre os cabecalhos: o tamanho dos pixels sai do
+ * BITMAPINFOHEADER. */
+static HANDLE is_read_bmp(void* stm, int* ok) {
+  uint8_t fh[14];
+  uint8_t* buf;
+  uint32_t hs, comp, used, colors, stride, img, total;
   int32_t w, h;
   uint16_t bpp;
+  uint8_t ih[124];
+  HANDLE r;
+  *ok = 0;
   if (!is_read(stm, fh, 14) || fh[0] != 'B' || fh[1] != 'M') {
     wlogx("ImageList_Read: BMP comeca com ", *(const uint64_t*)fh);
     return 0;
@@ -1772,34 +1940,80 @@ static int is_skip_bmp(void* stm) {
   comp = *(const uint32_t*)(ih + 16);
   img = *(const uint32_t*)(ih + 20);
   used = *(const uint32_t*)(ih + 32);
-  if (h < 0) h = -h;
   colors = used ? used : bpp <= 8 ? 1u << bpp : 0;
   stride = (((uint32_t)w * bpp + 31) / 32) * 4;
-  if (comp == 0 || comp == 3) img = stride * (uint32_t)h;
-  return is_skip(stm, colors * 4 + (comp == 3 && hs == 40 ? 12 : 0) + img);
+  if (comp == 0 || comp == 3) img = stride * (uint32_t)(h < 0 ? -h : h);
+  total = hs + colors * 4 + (comp == 3 && hs == 40 ? 12 : 0) + img;
+  if (w <= 0 || total > (64u << 20)) return 0;
+  buf = (uint8_t*)k_malloc(total);
+  if (!buf) return 0;
+  memcpy(buf, ih, hs);
+  if (!is_read(stm, buf + hs, total - hs)) {
+    k_free(buf);
+    return 0;
+  }
+  *ok = 1;
+  /* so 0 (BI_RGB) vira imagem; o resto o stream fica no lugar e as imagens sem pixels */
+  r = (comp == 0 && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32)) ? (HANDLE)bitmap_from_dib(buf, 0) : 0;
+  if (r && bpp == 32) { /* 32 bits: o alfa do arquivo (o bitmap_from_dib poe 255) */
+    struct wgdi* g = (struct wgdi*)r;
+    int ah = h < 0 ? -h : h, x, y;
+    const uint8_t* bits = buf + hs + colors * 4;
+    for (y = 0; y < ah && y < g->s.h; y++) {
+      const uint8_t* s = bits + (size_t)stride * (size_t)(h > 0 ? ah - 1 - y : y);
+      for (x = 0; x < w && x < g->s.w; x++) g->s.px[((size_t)y * (size_t)g->s.w + (size_t)x) * 4u + 3] = s[x * 4 + 3];
+    }
+  }
+  k_free(buf);
+  return r;
 }
 static WINAPI HANDLE ImageList_Read(void* stm) {
+  typedef BOOL(WINAPI * dobj)(HANDLE);
+  dobj del = (dobj)builtin_lookup("DeleteObject");
   uint8_t hd[28];
   struct imagelist* l;
-  uint16_t flags;
+  uint16_t flags, cnt;
+  HANDLE bmp, msk = 0;
+  int ok;
   if (!stm || !is_read(stm, hd, 28) || hd[0] != 'I' || hd[1] != 'L') {
     wlog("ImageList_Read: stream sem cabecalho IL", "");
     return 0;
   }
   flags = *(const uint16_t*)(hd + 18);
-  wlogx("ImageList_Read: versao ", *(const uint16_t*)(hd + 2));
-  wlogx("  imagens ", *(const uint16_t*)(hd + 4));
-  wlogx("  flags ", flags);
-  wlogx("  cabecalho ", *(const uint64_t*)hd);
-  wlogx("  cabecalho+8 ", *(const uint64_t*)(hd + 8));
-  wlogx("  cabecalho+16 ", *(const uint64_t*)(hd + 16));
-  wlogx("  cabecalho+24 ", *(const uint32_t*)(hd + 24));
-  if (!is_skip_bmp(stm) || ((flags & 1) && !is_skip_bmp(stm))) {
+  cnt = *(const uint16_t*)(hd + 4);
+  bmp = is_read_bmp(stm, &ok);
+  if (ok && (flags & 1)) msk = is_read_bmp(stm, &ok);
+  if (!ok) {
     wlog("ImageList_Read: BMP do stream invalido", "");
+    if (bmp && del) del(bmp);
     return 0;
   }
   l = (struct imagelist*)ImageList_Create(*(const uint16_t*)(hd + 10), *(const uint16_t*)(hd + 12), flags, 0, 0);
-  if (l) l->n = *(const uint16_t*)(hd + 4);
+  if (l) {
+    l->bk = *(const uint32_t*)(hd + 14);
+    if (il_reserve(l, cnt)) {
+      uint8_t *src = 0, *m = 0;
+      int sw = 0, sh = 0, mw = 0, mh = 0, i;
+      int alpha;
+      if (bmp) gdi_bitmap_bgra(bmp, &src, &sw, &sh);
+      if (msk) gdi_bitmap_bgra(msk, &m, &mw, &mh);
+      /* 32 bits com alfa (ILC_COLOR32 do comctl32 6): a transparencia esta no
+       * alfa e a mascara pode vir toda opaca (os icones dos modulos do
+       * Lucrativo saiam com os cantos pretos) */
+      alpha = src && il_has_alpha(src, sw, sh);
+      for (i = 0; i < cnt; i++) {
+        if (src)
+          il_put(l, i, src, sw, sh, (i % 4) * l->cx, (i / 4) * l->cy, m, mw, mh, 0, 0, alpha);
+        else
+          memset(il_at(l, i), 0, il_img(l));
+      }
+      l->n = cnt;
+      if (src) k_free(src);
+      if (m) k_free(m);
+    }
+  }
+  if (bmp && del) del(bmp);
+  if (msk && del) del(msk);
   return (HANDLE)l;
 }
 static WINAPI long ImageList_ReadEx(DWORD fl, void* stm, const void* iid, void** out) {
@@ -1808,34 +2022,60 @@ static WINAPI long ImageList_ReadEx(DWORD fl, void* stm, const void* iid, void**
   return out && *out ? 0 : (long)0x80004005;
 }
 typedef long(WINAPI* istream_write_fn)(void* self, const void* pv, DWORD cb, DWORD* put);
-/* ImageList_Write: cabecalho e um BMP 1x1 por imagem nao guardada (o
- * ImageList daqui nao tem pixels) */
+/* ImageList_Write: cabecalho e um BMP de 32 bits com as imagens em grade de
+ * 4 colunas (o alfa leva a transparencia) */
 static WINAPI BOOL ImageList_Write(HANDLE h, void* stm) {
   struct imagelist* l = il_of(h);
   istream_write_fn wr;
-  uint8_t hd[28], bmp[14 + 40 + 4];
+  uint8_t hd[28], bh[14 + 40];
   DWORD put = 0;
+  int cols, rows, bw, bhh, i, y;
+  uint8_t* row;
   if (!l || !stm) return 0;
   wr = (istream_write_fn)(*(void***)stm)[4];
+  cols = 4;
+  rows = l->n ? (l->n + 3) / 4 : 1;
+  bw = l->cx * cols;
+  bhh = l->cy * rows;
   memset(hd, 0, sizeof(hd));
   hd[0] = 'I';
   hd[1] = 'L';
   *(uint16_t*)(hd + 2) = 0x101;
-  *(uint16_t*)(hd + 12) = 0; /* sem imagens guardadas */
+  *(uint16_t*)(hd + 4) = (uint16_t)l->n;
+  *(uint16_t*)(hd + 6) = (uint16_t)(l->n > 4 ? l->n : 4);
+  *(uint16_t*)(hd + 8) = 4;
   *(uint16_t*)(hd + 10) = (uint16_t)l->cx;
   *(uint16_t*)(hd + 12) = (uint16_t)l->cy;
-  *(uint32_t*)(hd + 14) = 0xFFFFFFFFu;
-  memset(bmp, 0, sizeof(bmp));
-  bmp[0] = 'B';
-  bmp[1] = 'M';
-  *(uint32_t*)(bmp + 2) = sizeof(bmp);
-  *(uint32_t*)(bmp + 10) = 54;
-  *(uint32_t*)(bmp + 14) = 40;
-  *(int32_t*)(bmp + 18) = 1;
-  *(int32_t*)(bmp + 22) = 1;
-  *(uint16_t*)(bmp + 26) = 1;
-  *(uint16_t*)(bmp + 28) = 32;
-  return wr(stm, hd, 28, &put) >= 0 && wr(stm, bmp, sizeof(bmp), &put) >= 0;
+  *(uint32_t*)(hd + 14) = l->bk;
+  *(uint16_t*)(hd + 18) = (uint16_t)((l->flags & ~1u) | 0x20); /* ILC_COLOR32, sem mascara */
+  for (i = 0; i < 4; i++) *(int16_t*)(hd + 20 + 2 * i) = -1;
+  memset(bh, 0, sizeof(bh));
+  bh[0] = 'B';
+  bh[1] = 'M';
+  *(uint32_t*)(bh + 2) = sizeof(bh);
+  *(uint32_t*)(bh + 10) = sizeof(bh);
+  *(uint32_t*)(bh + 14) = 40;
+  *(int32_t*)(bh + 18) = bw;
+  *(int32_t*)(bh + 22) = bhh; /* de baixo para cima */
+  *(uint16_t*)(bh + 26) = 1;
+  *(uint16_t*)(bh + 28) = 32;
+  if (wr(stm, hd, 28, &put) < 0 || wr(stm, bh, sizeof(bh), &put) < 0) return 0;
+  row = (uint8_t*)k_malloc((unsigned)bw * 4u);
+  if (!row) return 0;
+  for (y = bhh - 1; y >= 0; y--) {
+    int c;
+    memset(row, 0, (size_t)bw * 4u);
+    for (c = 0; c < cols; c++) {
+      int idx = (y / l->cy) * 4 + c;
+      if (idx < l->n) memcpy(row + (size_t)c * (size_t)l->cx * 4u, il_at(l, idx) + (size_t)(y % l->cy) * (size_t)l->cx * 4u, (size_t)l->cx * 4u);
+    }
+    if (wr(stm, row, (DWORD)bw * 4u, &put) < 0) {
+      k_free(row);
+      return 0;
+    }
+  }
+  k_free(row);
+  return 1;
 }
 static WINAPI BOOL ImageList_GetImageInfo(HANDLE h, int i, int32_t* info) {
   struct imagelist* l = il_of(h);
@@ -1846,22 +2086,36 @@ static WINAPI BOOL ImageList_GetImageInfo(HANDLE h, int i, int32_t* info) {
   ((int32_t*)((uint8_t*)info + 2 * sizeof(HANDLE) + 8))[3] = l->cy;
   return 1;
 }
+/* ImageList_Copy: ILCF_SWAP (1) troca, senao copia a imagem s/is para d/id */
 static WINAPI HANDLE ImageList_Copy_ok(HANDLE d, int id, HANDLE s, int is, DWORD fl) {
-  (void)id; (void)s; (void)is; (void)fl;
+  struct imagelist* ld = il_of(d);
+  struct imagelist* ls = il_of(s);
+  if (!ld || !ls || id < 0 || id >= ld->n || is < 0 || is >= ls->n || ld->cx != ls->cx || ld->cy != ls->cy) return d;
+  if (fl & 1) {
+    uint8_t* tmp = (uint8_t*)k_malloc(il_img(ld));
+    if (!tmp) return d;
+    memcpy(tmp, il_at(ld, id), il_img(ld));
+    memcpy(il_at(ld, id), il_at(ls, is), il_img(ld));
+    memcpy(il_at(ls, is), tmp, il_img(ld));
+    k_free(tmp);
+  } else if (ld != ls || id != is) {
+    memmove(il_at(ld, id), il_at(ls, is), il_img(ld));
+  }
   return d;
 }
 static WINAPI BOOL ImageList_Replace(HANDLE h, int i, HANDLE bmp, HANDLE mask) {
   struct imagelist* l = il_of(h);
-  (void)bmp; (void)mask;
-  return l && i >= 0 && i < l->n;
+  if (!l || i < 0 || i >= l->n) return 0;
+  il_add_bmp(l, i, bmp, mask, 0, 0);
+  return 1;
 }
 static WINAPI BOOL ImageList_SetOverlayImage(HANDLE h, int i, int ov) {
   (void)i; (void)ov;
   return il_of(h) != 0;
 }
 static WINAPI DWORD ImageList_GetBkColor(HANDLE h) {
-  (void)h;
-  return 0xFFFFFFFFu; /* CLR_NONE */
+  struct imagelist* l = il_of(h);
+  return l ? l->bk : IL_CLR_NONE;
 }
 static WINAPI BOOL il_true(void) { return 1; }
 

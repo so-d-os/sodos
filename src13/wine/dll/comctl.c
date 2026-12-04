@@ -298,6 +298,104 @@ static const wchar16* lv_text(struct wwin* w, struct lv* l, int i, int sub, wcha
   }
   return t;
 }
+/* ---- modo icone (LVS_ICON 0, LVS_SMALLICON 2) ----
+ * Grade de celulas: icone da ImageList (LVSIL_NORMAL ou LVSIL_SMALL) e o
+ * nome embaixo (grande) ou ao lado (pequeno). l->top conta linhas da grade.
+ * Antes o modo icone desenhava como lista de texto e sem imagens: o menu de
+ * modulos do Lucrativo (TListView com icones grandes) ficava em branco. */
+static int lv_iconmode(struct wwin* w) {
+  int v = (int)(w->style & 3);
+  return v == 0 || v == 2;
+}
+static void lv_il_size(struct wwin* w, struct lv* l, int* cx, int* cy) {
+  typedef BOOL(WINAPI * gis)(HANDLE, int*, int*);
+  static gis f;
+  int big = (w->style & 3) == 0;
+  HANDLE il = l->il[big ? 0 : 1];
+  *cx = *cy = big ? 32 : 16;
+  if (!f) f = (gis)builtin_lookup("ImageList_GetIconSize");
+  if (il && f) f(il, cx, cy);
+}
+static void lv_grid(struct wwin* w, struct lv* l, int* cw, int* ch, int* cols) {
+  int icx, icy, th = text_height();
+  lv_il_size(w, l, &icx, &icy);
+  if ((w->style & 3) == 0) {
+    *cw = icx + 44 < 96 ? 96 : icx + 44;
+    *ch = icy + 2 * th + 16;
+  } else {
+    *cw = icx + 160;
+    *ch = (icy > th ? icy : th) + 6;
+  }
+  *cols = (w->w - 4) / *cw;
+  if (*cols < 1) *cols = 1;
+}
+static int lv_image(struct wwin* w, struct lv* l, int i) {
+  int img = lv_owner(w) ? -1 : l->rows[i].image;
+  if (img == -1) { /* I_IMAGECALLBACK / LVS_OWNERDATA: pergunta a mae */
+    struct nmlvdispinfo di;
+    memset(&di, 0, sizeof(di));
+    di.item.mask = LVIF_IMAGE;
+    di.item.item = i;
+    di.item.param = lv_owner(w) ? 0 : l->rows[i].param;
+    notify(w, &di.h, LVN_GETDISPINFOW);
+    img = di.item.image;
+  }
+  return img;
+}
+/* retangulo da celula do item i (coordenadas do cliente) */
+static void lv_icon_rect(struct wwin* w, struct lv* l, int i, struct rect* r) {
+  int cw, ch, cols;
+  lv_grid(w, l, &cw, &ch, &cols);
+  r->left = 2 + (i % cols) * cw;
+  r->top = 2 + (i / cols - l->top) * ch;
+  r->right = r->left + cw;
+  r->bottom = r->top + ch;
+}
+static void lv_paint_icons(struct wwin* w, struct lv* l, int focused) {
+  typedef BOOL(WINAPI * ild)(HANDLE, int, HANDLE, int, int, DWORD);
+  static ild draw;
+  struct wdc* d = &w->dc;
+  int big = (w->style & 3) == 0, icx, icy, i, th = text_height();
+  HANDLE il = l->il[big ? 0 : 1];
+  wchar16 buf[262];
+  if (!draw) draw = (ild)builtin_lookup("ImageList_Draw");
+  lv_il_size(w, l, &icx, &icy);
+  for (i = 0; i < l->n; i++) {
+    struct rect r;
+    DWORD st = lv_state(l, w, i), fg = l->fg;
+    const wchar16* t;
+    int img, ix, iy, tl, tt, tr, tb;
+    lv_icon_rect(w, l, i, &r);
+    if (r.bottom <= 0) continue;
+    if (r.top >= w->h) break;
+    img = lv_image(w, l, i);
+    if (big) {
+      ix = r.left + (r.right - r.left - icx) / 2;
+      iy = r.top + 4;
+      tl = r.left + 2;
+      tr = r.right - 2;
+      tt = iy + icy + 2;
+      tb = tt + 2 * th + 4;
+    } else {
+      ix = r.left + 2;
+      iy = r.top + (r.bottom - r.top - icy) / 2;
+      tl = ix + icx + 4;
+      tr = r.right - 2;
+      tt = r.top;
+      tb = r.bottom;
+    }
+    if (il && draw && img >= 0) draw(il, img, (HANDLE)d, ix, iy, 0);
+    t = lv_text(w, l, i, 0, buf, 260);
+    if (st & LVIS_SELECTED) {
+      int tw = t ? text_width(t, -1) + 8 : 0;
+      int sl = big ? (tw < tr - tl ? tl + (tr - tl - tw) / 2 : tl) : tl - 2;
+      int sr = big ? (tw < tr - tl ? sl + tw : tr) : (tl + tw < tr ? tl + tw : tr);
+      dc_fill(d, sl, tt, sr, big ? tt + th + 6 : tb, focused ? C_SELF : C_SEL);
+      if (focused) fg = 0xFFFFFF;
+    }
+    cell(w, tl, tt, tr, big ? tt + th + 6 : tb, t, fg, (big ? DT_CENTER : 0) | DT_END_ELLIPSIS);
+  }
+}
 static void lv_paint(struct wwin* w) {
   struct lv* l = lv_of(w);
   struct wdc* d = &w->dc;
@@ -309,6 +407,11 @@ static void lv_paint(struct wwin* w) {
   if (!l) return;
   focused = win_top(w) && win_top(w)->focus == w;
   dc_fill(d, 0, 0, w->w, w->h, l->bk);
+  if (lv_iconmode(w)) {
+    lv_paint_icons(w, l, focused);
+    dc_frame(d, 0, 0, w->w, w->h, focused ? C_SELF : 0xA0A0A0);
+    return;
+  }
   ncol = l->ncol ? l->ncol : 1;
   if (hh) {
     dc_fill(d, 1, 1, w->w - 1, hh, 0xFFFFFF);
@@ -344,6 +447,16 @@ static void lv_paint(struct wwin* w) {
 static int lv_hit(struct wwin* w, struct lv* l, int x, int y, int* sub) {
   int hh = head_h(w), i, c, cx = 1;
   if (sub) *sub = 0;
+  if (lv_iconmode(w)) {
+    int cw, ch, cols, col, row;
+    lv_grid(w, l, &cw, &ch, &cols);
+    if (x < 2 || y < 2) return -1;
+    col = (x - 2) / cw;
+    row = (y - 2) / ch + l->top;
+    if (col >= cols) return -1;
+    i = row * cols + col;
+    return i < l->n ? i : -1;
+  }
   if (y < hh + 1) return -2; /* cabecalho */
   i = l->top + (y - hh - 1) / row_h();
   if (i < 0 || i >= l->n) return -1;
@@ -843,6 +956,10 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       struct rect* r = (struct rect*)lp;
       int i = (int)wp_, y;
       if (!r || i < 0 || i >= l->n) return 0;
+      if (lv_iconmode(w)) {
+        lv_icon_rect(w, l, i, r);
+        return 1;
+      }
       y = head_h(w) + 1 + (i - l->top) * row_h();
       r->left = 1;
       r->right = w->w - 1;
@@ -859,6 +976,13 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     case 0x1010: {                                                 /* LVM_GETITEMPOSITION */
       struct point* p = (struct point*)lp;
       if (!p) return 0;
+      if (lv_iconmode(w) && (int)wp_ >= 0 && (int)wp_ < l->n) {
+        struct rect r;
+        lv_icon_rect(w, l, (int)wp_, &r);
+        p->x = r.left;
+        p->y = r.top;
+        return 1;
+      }
       p->x = 1;
       p->y = head_h(w) + 1 + ((int)wp_ - l->top) * row_h();
       return 1;

@@ -112,6 +112,14 @@ static HANDLE load_lib(const char* name, void* caller, int ansi) {
       m = pe_load_phantom(name);
       if (m) wlog("carga atrasada: DLL que o WINE nao tem, modulo vazio: ", name);
     }
+#ifdef __i386__
+    /* EXE compactado (UPX): a DLL esta nos imports e o WINE ja a trocou por
+     * stubs na carga; o LoadLibraryA do descompactador recebe um modulo vazio */
+    else if (who && !who->builtin && pe_import_name_has(who, name)) {
+      m = pe_load_phantom(name);
+      if (m) wlog("LoadLibrary: DLL dos imports que o WINE nao tem, modulo vazio: ", name);
+    }
+#endif
   }
   if (!m) {
     wlog("LoadLibrary: DLL nao encontrada: ", name ? name : "(nulo)");
@@ -306,11 +314,6 @@ static void* gen_stub(const char* name, void* target) {
 static int keep_absent(const char* n) {
   static const char* const absent[] = {"VirtualAlloc2", "VirtualAlloc2FromApp", "MapViewOfFile3",
                                        "MapViewOfFile3FromApp", "UnmapViewOfFile2", "MapViewOfFileNuma2",
-#ifdef __i386__
-                                       /* o msvcr80/90 da pasta do programa so confere o manifesto
-                                        * (R6034) se a funcao existe */
-                                       "FindActCtxSectionStringW", /* a A existe (exc32.c) */
-#endif
                                        0};
   int i;
   for (i = 0; absent[i]; i++)
@@ -392,6 +395,16 @@ static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
     f = gen_stub(name, (void*)api_notimpl);
     if (f && wine_debug) wlog("GetProcAddress: sem implementacao (devolve 0): ", name);
   }
+#ifdef __i386__
+  /* 32 bits: outra DLL embutida (comctl32, shell32...), se o tamanho dos
+   * argumentos e conhecido (o mesmo do import estatico, wine_api_stub). O
+   * carregador do UPX (IBOConsole) resolve os imports por GetProcAddress e
+   * chama ExitProcess no primeiro NULL: ImageList_GetDragImage. */
+  if (!f && m && m->builtin && (uintptr_t)name > 0xFFFF && !keep_absent(name)) {
+    f = wine_api_stub(m->name, name);
+    if (f) wlog("GetProcAddress: sem implementacao (stub devolve 0): ", name);
+  }
+#endif
   /* Carga atrasada: o __delayLoadHelper2 do programa pede a uma DLL embutida
    * uma funcao que nao temos. Com NULL o auxiliar lanca excecao, e o Chrome
    * derruba o processo de proposito ("Failed to delay load": int3 no
@@ -1234,7 +1247,13 @@ static WINAPI void GetSystemInfo(struct sysinfo* s) {
   s->gran = 0x10000;
   s->level = 6;
 }
-static WINAPI void GetNativeSystemInfo(struct sysinfo* s) { GetSystemInfo(s); }
+/* A maquina e sempre x64: no WOW64 o nativo diz AMD64 (o Inno Setup e o
+ * msiexec olham aqui para aceitar pacotes x64). */
+static WINAPI void GetNativeSystemInfo(struct sysinfo* s) {
+  GetSystemInfo(s);
+  s->arch = 9; /* AMD64 */
+  s->type = 8664;
+}
 static WINAPI BOOL IsProcessorFeaturePresent(DWORD f) {
   /* 10 SSE2, 6 SSE, 17 NX, 23 FASTFAIL... diz sim so para SSE/SSE2/SSE3 */
   return f == 6 || f == 10 || f == 13;

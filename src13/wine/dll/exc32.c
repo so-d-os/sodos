@@ -94,6 +94,25 @@ static void exc_report(const char* what, const struct exc_record* rec, const uin
   wlogx("  ebp ", C32(ctx, CTX_EBP));
   wlogx("  eax ", C32(ctx, CTX_EAX));
   if (rec->nparams >= 2) wlogx("  endereco ", rec->info[1]);
+  /* resto dos registradores e o codigo em volta do eip (EXE compactado: sem
+   * copia em disco para desmontar; objdump -b binary -m i386 nos bytes) */
+  wlogx("  ebx ", C32(ctx, CTX_EBX));
+  wlogx("  ecx ", C32(ctx, CTX_ECX));
+  wlogx("  edx ", C32(ctx, CTX_EDX));
+  wlogx("  esi ", C32(ctx, CTX_ESI));
+  wlogx("  edi ", C32(ctx, CTX_EDI));
+  if (m && eip >= (uint32_t)(uintptr_t)m->base + 64 && eip + 32 <= (uint32_t)(uintptr_t)m->base + m->size) {
+    static const char hx[] = "0123456789abcdef";
+    char line[200];
+    const uint8_t* c = (const uint8_t*)(uintptr_t)(eip - 64);
+    int i, k = 0;
+    for (i = 0; i < 96; i++) {
+      line[k++] = hx[c[i] >> 4];
+      line[k++] = hx[c[i] & 15];
+    }
+    line[k] = 0;
+    wlog("  codigo eip-64..+32 ", line);
+  }
 }
 
 /* ---------- retomar ---------- */
@@ -305,6 +324,20 @@ __attribute__((noreturn)) void wow_fault32(struct wow_fault* f) {
           if (mm) {
             wlog("  quadro: modulo ", mm->name);
             wlogx("    rva ", ret - (uint32_t)(uintptr_t)mm->base);
+            if (i < 3 && ret >= (uint32_t)(uintptr_t)mm->base + 48 && ret + 16 <= (uint32_t)(uintptr_t)mm->base + mm->size) {
+              /* codigo antes do retorno: a chamada e o que preparou os
+               * argumentos (EXE compactado nao tem copia em disco) */
+              static const char hx[] = "0123456789abcdef";
+              char line[140];
+              const uint8_t* c = (const uint8_t*)(uintptr_t)(ret - 48);
+              int j, k = 0;
+              for (j = 0; j < 64; j++) {
+                line[k++] = hx[c[j] >> 4];
+                line[k++] = hx[c[j] & 15];
+              }
+              line[k] = 0;
+              wlog("    codigo ret-48..+16 ", line);
+            }
           } else wlogx("  quadro: retorno fora de modulo ", ret);
           lo = bp;
           bp = ((const uint32_t*)(uintptr_t)bp)[0];

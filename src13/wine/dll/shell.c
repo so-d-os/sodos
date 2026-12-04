@@ -1126,10 +1126,6 @@ static WINAPI long SHAutoComplete(HANDLE h, DWORD fl) {
   (void)fl;
   return 0;
 }
-static WINAPI BOOL ShellExecuteExA_stub(void* p) {
-  (void)p;
-  return 0;
-}
 static WINAPI void* SHCreateItemFromParsingName_stub(void) { return 0; }
 
 /* IMalloc: o "alocador da shell" */
@@ -1227,7 +1223,6 @@ const struct wine_sym shell_syms[] = {
     S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(ILGetSize), S(ILClone), S(ILFindLastID), S(ILCombine), S(ILRemoveLastID), S(ILIsEqual), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
     S(SHChangeNotify), S(SHAutoComplete), S(SHGetMalloc), S(CoGetMalloc), S(OleInitialize), S(OleUninitialize),
     S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls), S(DllGetVersion),
-    {"ShellExecuteExA", (void*)ShellExecuteExA_stub},
     {"SHCreateItemFromParsingName", (void*)SHCreateItemFromParsingName_stub},
     
 #ifndef __i386__

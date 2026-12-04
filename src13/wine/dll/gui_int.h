@@ -148,7 +148,10 @@ struct wdc {
   int rop2;               /* SetROP2 (guardado, desenho sempre R2_COPYPEN) */
   DWORD align;
   struct wgui* xgui;      /* GetDC de janela de outro processo: gui do dono */
+  struct wdc* saved;      /* SaveDC: pilha de copias (a do topo primeiro) */
+  int nsaved;
 };
+void dc_saved_free(struct wdc* d); /* gdi.c: solta a pilha do SaveDC */
 
 /* ---------- janelas ---------- */
 #define WIN_MAGIC 0x4E495757u /* "WWIN" */
@@ -349,6 +352,8 @@ DWORD sys_color(int i);
 struct wgdi* gdi_of(HANDLE h);
 struct wdc* dc_of(HANDLE h);
 struct surf* dc_surf(struct wdc* d);
+int gdi_bitmap_bgra(HANDLE bmp, uint8_t** out, int* w, int* h);                   /* ImageList: pixels do bitmap */
+void gdi_draw_bgra(HANDLE dc, int x, int y, const uint8_t* px, int w, int h, int stride); /* ImageList_Draw */
 void dc_prepare(struct wdc* d, struct wwin* w);     /* origem e recorte da janela */
 DWORD brush_color(HANDLE brush, int* null);
 void dc_fill(struct wdc* d, int l, int t, int r, int b, DWORD c);

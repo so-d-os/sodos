@@ -497,6 +497,7 @@ static WINAPI int ReleaseDC(HANDLE h, HANDLE dc) {
   struct wwin* w = win_of(h);
   struct wdc* d = dc_of(dc);
   if (w && d == &w->dc) {
+    dc_saved_free(d);
     if (!d->painting) win_invalidate(0); /* mostra o que foi desenhado */
     return 1;
   }
@@ -507,12 +508,14 @@ static WINAPI int ReleaseDC(HANDLE h, HANDLE dc) {
     int k = __sync_add_and_fetch(&nx, 1);
     if (wine_debug >= 2 && (k <= 5 || k % 50 == 0)) wlogx("ReleaseDC de janela alheia, quadros ", (uint64_t)k);
     d->xgui->present_pending = 1;
+    dc_saved_free(d);
     d->magic = 0;
     k_free(d);
     wsignal_global();
     return 1;
   }
   if (d && !d->win && !d->bitmap) {
+    dc_saved_free(d);
     d->magic = 0;
     k_free(d);
   }
@@ -526,17 +529,61 @@ static WINAPI BOOL DeleteDC(HANDLE dc) {
   struct wdc* d = dc_of(dc);
   if (!d || d->win) return 0;
   dib_sync_down(d->bitmap);
+  dc_saved_free(d);
   d->magic = 0;
   k_free(d);
   return 1;
 }
+/* SaveDC/RestoreDC: copia do estado (origem, recorte, objetos, cores). A
+ * VCL pinta cada TLabel com SaveDC + MoveWindowOrg + RestoreDC; sem
+ * restaurar, cada rotulo herdava a origem do anterior (IBOConsole: rotulos
+ * do "Register Server" deslocados e cortados). */
+void dc_saved_free(struct wdc* d) {
+  while (d && d->saved) {
+    struct wdc* s = d->saved;
+    d->saved = s->saved;
+    k_free(s);
+  }
+  if (d) d->nsaved = 0;
+}
 static WINAPI int SaveDC(HANDLE dc) {
-  (void)dc;
-  return 1;
+  struct wdc* d = dc_of(dc);
+  struct wdc* s;
+  if (!d) return 0;
+  s = (struct wdc*)k_malloc(sizeof(*s));
+  if (!s) return 0;
+  *s = *d;
+  s->saved = d->saved;
+  d->saved = s;
+  return ++d->nsaved;
 }
 static WINAPI BOOL RestoreDC(HANDLE dc, int n) {
-  (void)dc;
-  (void)n;
+  struct wdc* d = dc_of(dc);
+  struct wdc* s;
+  DWORD magic;
+  struct wwin* win;
+  struct wgui* xgui;
+  int painting;
+  if (!d) return 0;
+  if (n < 0) n = d->nsaved + 1 + n;
+  if (n < 1 || n > d->nsaved) return 0;
+  while (d->nsaved > n) {
+    s = d->saved;
+    d->saved = s->saved;
+    k_free(s);
+    d->nsaved--;
+  }
+  s = d->saved;
+  magic = d->magic;
+  win = d->win;
+  xgui = d->xgui;
+  painting = d->painting;
+  *d = *s; /* s->saved e o resto da pilha; s->nsaved = n - 1 */
+  d->magic = magic;
+  d->win = win;
+  d->xgui = xgui;
+  d->painting = painting;
+  k_free(s);
   return 1;
 }
 
@@ -1252,6 +1299,75 @@ static WINAPI BOOL TransparentBlt(HANDLE ddc, int dx, int dy, int dw, int dh, HA
                                   DWORD key) {
   (void)key;
   return StretchBlt(ddc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, 0xCC0020);
+}
+
+/* ImageList (uimisc.c): copia os pixels de um bitmap em B,G,R,A, de cima
+ * para baixo, num bloco novo (k_malloc; quem chama solta). 0 se nao e bitmap. */
+int gdi_bitmap_bgra(HANDLE bmp, uint8_t** out, int* w, int* h) {
+  struct wgdi* b = gdi_of(bmp);
+  int x, y;
+  uint8_t* p;
+  if (!b || b->kind != G_BITMAP || !b->s.px || b->s.w < 1 || b->s.h < 1) return 0;
+  dib_sync_up(b);
+  p = (uint8_t*)k_malloc((unsigned)b->s.w * (unsigned)b->s.h * 4u);
+  if (!p) return 0;
+  for (y = 0; y < b->s.h; y++) {
+    const uint8_t* sp = surf_row(&b->s, y);
+    uint8_t* dp = p + (size_t)y * (size_t)b->s.w * 4u;
+    for (x = 0; x < b->s.w; x++, sp += 4, dp += 4) {
+      dp[0] = b->s.rgba ? sp[2] : sp[0];
+      dp[1] = sp[1];
+      dp[2] = b->s.rgba ? sp[0] : sp[2];
+      dp[3] = sp[3];
+    }
+  }
+  *out = p;
+  *w = b->s.w;
+  *h = b->s.h;
+  return 1;
+}
+/* ImageList_Draw: pixels B,G,R,A (A = opacidade; 0 nao desenha) em (x,y) do
+ * DC, com a origem e o recorte dele. stride em pixels. */
+void gdi_draw_bgra(HANDLE dc, int x, int y, const uint8_t* px, int w, int h, int stride) {
+  struct wdc* d = dc_of(dc);
+  struct surf* s = d ? dc_surf(d) : 0;
+  struct rect c;
+  int i, j, cl = 0, ct = 0, cr, cb;
+  if (!s || !s->px || !px) return;
+  c = dc_clip_abs(d);
+  cr = s->w;
+  cb = s->h;
+  if (c.left > cl) cl = c.left;
+  if (c.top > ct) ct = c.top;
+  if (c.right < cr) cr = c.right;
+  if (c.bottom < cb) cb = c.bottom;
+  x += d->ox;
+  y += d->oy;
+  for (j = 0; j < h; j++) {
+    int ty = y + j;
+    uint8_t* row;
+    const uint8_t* sp = px + (size_t)j * (size_t)stride * 4u;
+    if (ty < ct || ty >= cb) continue;
+    row = surf_row(s, ty);
+    for (i = 0; i < w; i++, sp += 4) {
+      int tx = x + i;
+      unsigned a = sp[3];
+      uint8_t* dp;
+      uint8_t r = sp[2], g = sp[1], b = sp[0];
+      if (!a || tx < cl || tx >= cr) continue;
+      dp = row + tx * 4;
+      if (a < 255) {
+        uint8_t dr = s->rgba ? dp[0] : dp[2], db = s->rgba ? dp[2] : dp[0];
+        r = (uint8_t)((r * a + dr * (255u - a)) / 255u);
+        g = (uint8_t)((g * a + dp[1] * (255u - a)) / 255u);
+        b = (uint8_t)((b * a + db * (255u - a)) / 255u);
+      }
+      dp[0] = s->rgba ? r : b;
+      dp[1] = g;
+      dp[2] = s->rgba ? b : r;
+      dp[3] = 255;
+    }
+  }
 }
 
 /* ---------- bitmaps ---------- */

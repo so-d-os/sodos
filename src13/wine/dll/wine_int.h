@@ -412,6 +412,7 @@ struct wmod* pe_find(const char* name);
 struct wmod* pe_from_addr(uint64_t addr);
 int pe_delay_has(struct wmod* m, const char* dll, const char* name); /* m importa dll!name com carga atrasada */
 int pe_delay_dll(struct wmod* m, const char* dll);                   /* m importa algo de dll com carga atrasada */
+int pe_import_name_has(struct wmod* m, const char* p); /* m importa a DLL p (tabela de imports) */
 int pe_delay_name_is(struct wmod* m, const char* p);                 /* p e o nome de DLL de um descritor atrasado de m */
 struct wmod* pe_load_phantom(const char* name);                     /* DLL ausente: modulo embutido vazio */
 void pe_tls_attach(struct wmod* m, uint8_t* teb);

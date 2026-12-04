@@ -462,6 +462,8 @@ static WINAPI DWORD GetPrivateProfileSectionNamesW(wchar16* out, DWORD size, con
 typedef LRESULT(WINAPI* sendmsg_fn)(HANDLE, DWORD, uintptr_t, intptr_t);
 static int proc_is_wine(const void* proc);
 static LRESULT ansi_text_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
+static int ansi_list_kind(HANDLE h, DWORD m);
+static LRESULT ansi_list_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp, int kind);
 static WINAPI LRESULT SendMessageA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   sendmsg_fn f = W("SendMessageW", sendmsg_fn);
   if (m == 0x000C || m == 0x000D) { /* texto para um controle do WINE nao subclassificado: converte */
@@ -469,6 +471,15 @@ static WINAPI LRESULT SendMessageA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp)
     gwl_fn g = W("GetWindowLongPtrW", gwl_fn);
     void* proc = g ? (void*)g(h, -4) : 0; /* GWLP_WNDPROC */
     if (proc_is_wine(proc)) return ansi_text_msg(proc, h, m, wp, lp);
+  }
+  {
+    int k = ansi_list_kind(h, m);
+    if (k) {
+      typedef intptr_t(WINAPI * gwl_fn)(HANDLE, int);
+      gwl_fn g = W("GetWindowLongPtrW", gwl_fn);
+      void* proc = g ? (void*)g(h, -4) : 0;
+      if (proc_is_wine(proc)) return ansi_list_msg(proc, h, m, wp, lp, k);
+    }
   }
   return f ? f(h, m, wp, lp) : 0;
 }
@@ -520,6 +531,64 @@ static LRESULT ansi_text_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr
   }
   return wcall_text(proc, h, m, wp, lp);
 }
+/* Texto de listbox/combobox num programa ANSI: a lista do WINE guarda
+ * UTF-16, e o LB_ADDSTRING/CB_ADDSTRING do Inno Setup 5 (ANSI) chegava com
+ * texto ANSI: dois bytes viravam um ideograma sem glifo ("????" nos
+ * componentes do instalador do Firebird). 1 = manda texto, 2 = recebe texto.
+ * Owner-draw sem HASSTRINGS: lp e o dado do item, passa como esta. */
+static int ansi_list_kind(HANDLE h, DWORD m) {
+  int k = 0, combo = m >= 0x140 && m < 0x160;
+  typedef int32_t(WINAPI * gwl_fn)(HANDLE, int);
+  gwl_fn g;
+  DWORD st;
+  switch (m) {
+    case 0x143: case 0x14A: case 0x14C: case 0x14D: case 0x158:   /* CB_ADD/INSERT/FIND/SELECT/FINDEXACT */
+    case 0x180: case 0x181: case 0x18C: case 0x18F: case 0x1A2:   /* LB_ADD/INSERT/SELECT/FIND/FINDEXACT */
+      k = 1;
+      break;
+    case 0x148: case 0x189: /* CB_GETLBTEXT, LB_GETTEXT */
+      k = 2;
+      break;
+    default:
+      return 0;
+  }
+  g = W("GetWindowLongW", gwl_fn);
+  st = g ? (DWORD)g(h, -16) : 0; /* GWL_STYLE */
+  if ((st & 0x30) && !(st & (combo ? 0x200u : 0x40u))) return 0;
+  return k;
+}
+static LRESULT ansi_list_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp, int kind) {
+  LRESULT r;
+  if (!lp) return wcall_text(proc, h, m, wp, lp);
+  if (kind == 1) {
+    const uint8_t* a = (const uint8_t*)lp;
+    size_t n = strlen((const char*)a), i;
+    wchar16* w = (wchar16*)k_malloc((unsigned)(n + 1) * 2u);
+    if (!w) return -1;
+    for (i = 0; i <= n; i++) w[i] = a[i];
+    r = wcall_text(proc, h, m, wp, (intptr_t)w);
+    k_free(w);
+    return r;
+  } else {
+    /* tamanho pelo GETTEXTLEN (0x149 / 0x18A), depois o texto em UTF-16 */
+    LRESULT len = wcall_text(proc, h, m == 0x148 ? 0x149 : 0x18A, wp, 0);
+    wchar16* w;
+    if (len < 0) return len;
+    w = (wchar16*)k_malloc((unsigned)(len + 1) * 2u);
+    if (!w) return -1;
+    w[0] = 0;
+    r = wcall_text(proc, h, m, wp, (intptr_t)w);
+    if (r < 0) {
+      k_free(w);
+      return r;
+    }
+    if (r > len) r = len;
+    w[r] = 0;
+    w2a((char*)lp, w, (int)len + 1);
+    k_free(w);
+    return (LRESULT)strlen((const char*)lp);
+  }
+}
 static int proc_is_wine(const void* proc) { return proc && !pe_from_addr((uint64_t)(uintptr_t)proc); }
 static WINAPI LRESULT DefWindowProcA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   return ansi_text_msg(0, h, m, wp, lp);
@@ -527,6 +596,10 @@ static WINAPI LRESULT DefWindowProcA(HANDLE h, DWORD m, uintptr_t wp, intptr_t l
 static WINAPI LRESULT CallWindowProcA(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   if (proc == (void*)DefWindowProcA) return DefWindowProcA(h, m, wp, lp);
   if ((m == 0x000C || m == 0x000D) && proc_is_wine(proc)) return ansi_text_msg(proc, h, m, wp, lp);
+  if (proc_is_wine(proc)) {
+    int k = ansi_list_kind(h, m);
+    if (k) return ansi_list_msg(proc, h, m, wp, lp, k);
+  }
   return wcall_text(proc, h, m, wp, lp);
 }
 static WINAPI BOOL PeekMessageA(void* msg, HANDLE h, DWORD a, DWORD b, DWORD rm) {
@@ -1268,7 +1341,10 @@ static WINAPI int GetWindowTextA(HANDLE h, char* buf, int n) {
   AW("GetWindowTextW", int(WINAPI*)(HANDLE, wchar16*, int));
   wchar16 w[1024];
   int r;
+  int wget_text_a_app(HANDLE h, char* buf, int n);
   if (!f_ || !buf || n <= 0) return 0;
+  r = wget_text_a_app(h, buf, n);
+  if (r >= 0) return r;
   r = f_(h, w, n < 1024 ? n : 1024);
   w2a(buf, w, n);
   return r > 0 ? (int)strlen(buf) : 0;
@@ -1358,6 +1434,107 @@ static WINAPI HANDLE ShellExecuteA(HANDLE h, const char* op, const char* file, c
   if (par) afree(par, p);
   if (dir) afree(dir, d);
   return r;
+}
+/* SHELLEXECUTEINFOA: o mesmo arranjo do W com char*. Era um stub que
+ * devolvia falha: o Inno Setup ANSI do Firebird dizia "Unable to execute
+ * file: http://www.firebirdsql.org//afterinstall ... code 2" no fim. */
+struct shexinfo_a {
+  DWORD size, mask;
+  HANDLE hwnd;
+  const void* verb;
+  const void* file;
+  const void* params;
+  const void* dir;
+  int show;
+  HANDLE inst;
+  void* idlist;
+  const void* cls;
+  HANDLE keyclass;
+  DWORD hotkey;
+  HANDLE icon;
+  HANDLE process;
+};
+static WINAPI BOOL ShellExecuteExA(struct shexinfo_a* i) {
+  AW("ShellExecuteExW", BOOL(WINAPI*)(struct shexinfo_a*));
+  struct shexinfo_a w;
+  BOOL r;
+  if (!i || !f_) return 0;
+  w = *i;
+  w.verb = i->verb ? adup((const char*)i->verb) : 0;
+  w.file = i->file ? adup((const char*)i->file) : 0;
+  w.params = i->params ? adup((const char*)i->params) : 0;
+  w.dir = i->dir ? adup((const char*)i->dir) : 0;
+  w.cls = 0; /* SEE_MASK_CLASSNAME: o W nao usa */
+  r = f_(&w);
+  if (i->verb) afree((const char*)i->verb, (wchar16*)w.verb);
+  if (i->file) afree((const char*)i->file, (wchar16*)w.file);
+  if (i->params) afree((const char*)i->params, (wchar16*)w.params);
+  if (i->dir) afree((const char*)i->dir, (wchar16*)w.dir);
+  i->inst = w.inst;
+  i->process = w.process;
+  return r;
+}
+/* NOTIFYICONDATAA -> W (o fbserver.exe x64 do Firebird poe o icone na
+ * bandeja e saia com 0xC0000139 sem a funcao). Mesmos campos, textos em
+ * CHAR; a versao antiga (cbSize ate a dica de 64) so tem ate szTip. */
+struct nida_a {
+  DWORD cb;
+  HANDLE hwnd;
+  DWORD id, flags, cbmsg;
+  HANDLE icon;
+  char tip[128];
+  DWORD state, statemask;
+  char info[256];
+  DWORD timeout;
+  char title[64];
+  DWORD infoflags;
+  uint8_t guid[16];
+  HANDLE balloon;
+};
+struct nida_w {
+  DWORD cb;
+  HANDLE hwnd;
+  DWORD id, flags, cbmsg;
+  HANDLE icon;
+  wchar16 tip[128];
+  DWORD state, statemask;
+  wchar16 info[256];
+  DWORD timeout;
+  wchar16 title[64];
+  DWORD infoflags;
+  uint8_t guid[16];
+  HANDLE balloon;
+};
+static void nida_cp(wchar16* d, const char* s, int max) {
+  int i;
+  for (i = 0; i < max - 1 && s[i]; i++) d[i] = (uint8_t)s[i];
+  d[i] = 0;
+}
+static WINAPI BOOL Shell_NotifyIconA(DWORD msg, const struct nida_a* a) {
+  AW("Shell_NotifyIconW", BOOL(WINAPI*)(DWORD, const struct nida_w*));
+  struct nida_w w;
+  size_t v1 = __builtin_offsetof(struct nida_a, tip) + 64;
+  if (!a || !f_) return 0;
+  memset(&w, 0, sizeof(w));
+  w.cb = sizeof(w);
+  w.hwnd = a->hwnd;
+  w.id = a->id;
+  w.flags = a->flags;
+  w.cbmsg = a->cbmsg;
+  w.icon = a->icon;
+  if (a->cb <= v1) {
+    nida_cp(w.tip, a->tip, 64);
+  } else {
+    nida_cp(w.tip, a->tip, 128);
+    w.state = a->state;
+    w.statemask = a->statemask;
+    nida_cp(w.info, a->info, 256);
+    w.timeout = a->timeout;
+    nida_cp(w.title, a->title, 64);
+    w.infoflags = a->infoflags;
+    if (a->cb >= __builtin_offsetof(struct nida_a, balloon)) memcpy(w.guid, a->guid, 16);
+  }
+  return f_(msg, &w);
 }
 /* ---- registro ---- */
 static WINAPI long RegCreateKeyExA(HANDLE k, const char* sub, DWORD res, char* cls, DWORD opt, DWORD sam, void* sa,
@@ -2350,7 +2527,7 @@ const struct wine_sym api32_syms[] = {
     S(GetClassInfoA), S(DrawTextA), S(GetTextExtentPoint32A), S(GetTextExtentPointA), S(GetTextMetricsA), S(CreateFontIndirectA),
     S(GetObjectA), S(LoadIconA), S(LoadBitmapA), S(GetWindowTextA), S(SetPropA), S(GetPropA),
     S(RemovePropA), S(FindWindowA), S(SendMessageTimeoutA), S(SendNotifyMessageA), S(SetWindowsHookExA), S(MapVirtualKeyA),
-    S(ReplyMessage), S(GetShortPathNameA), S(MoveFileExA), S(ShellExecuteA), S(RegCreateKeyExA), S(RegSetValueExA),
+    S(ReplyMessage), S(GetShortPathNameA), S(MoveFileExA), S(ShellExecuteA), S(ShellExecuteExA), S(Shell_NotifyIconA), S(RegCreateKeyExA), S(RegSetValueExA),
     S(RegDeleteKeyA), S(RegDeleteValueA), S(RegEnumKeyExA), S(RegEnumValueA), S(RegQueryInfoKeyA), S(GetPrivateProfileStringA),
     S(WritePrivateProfileStringA), S(GetProfileStringA), S(WriteProfileStringA), S(GetFileVersionInfoSizeA), S(GetFileVersionInfoA), S(VerQueryValueA),
     S(AppendMenuA), S(InsertMenuA), S(InsertMenuItemA), S(SetMenuItemInfoA), S(GetMenuItemInfoA),

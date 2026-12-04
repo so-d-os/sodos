@@ -47,6 +47,11 @@ static const struct wine_sym* const tables[] = {
 #else
                                                 api64_syms, /* api32.c: o pedaco que o x64 tambem usa */
                                                 kbd_syms,   /* kbd.c: KBDBR.DLL */
+                                                /* por ultimo (so o que nenhuma outra tem): as versoes A do
+                                                 * api32.c tambem servem ao x64. O fbserver.exe x64 do
+                                                 * Firebird 2.5 (VS2005, ANSI) caia em FindFirstFileA,
+                                                 * lstrcpyA, LoadIconA... como "devolve 0". */
+                                                api32_syms,
 #endif
                                                 0};
 

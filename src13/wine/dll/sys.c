@@ -70,16 +70,57 @@ static WINAPI BOOL GetVersionExA(DWORD* v) {
   return 1;
 }
 static WINAPI void* RtlGetCurrentPeb(void) { return wp()->peb; }
+/* O SODOS e x64: um EXE de 32 bits roda "em WOW64", como no Windows de
+ * 64 bits. Com FALSE o Inno Setup (.tmp de 32 bits) recusava instaladores
+ * x64 ("so instala em Windows x64"), ex. Firebird-2.5.9_x64. */
 static WINAPI BOOL IsWow64Process(HANDLE h, BOOL* w) {
   (void)h;
-  *w = 0;
+  *w = sizeof(void*) == 4;
   return 1;
 }
 static WINAPI BOOL IsWow64Process2(HANDLE h, uint16_t* proc, uint16_t* native) {
   (void)h;
-  if (proc) *proc = 0;
+  if (proc) *proc = sizeof(void*) == 4 ? 0x14c : 0; /* I386 sob WOW64 */
   if (native) *native = 0x8664;
   return 1;
+}
+/* W: o msvcr80/msvcr90 da pasta do programa (fbserver.exe x64 do Firebird 2.5;
+ * 32 e 64 bits)
+ * importa direto e, sem achar a propria DLL num contexto, da "R6034: An
+ * application has made an attempt to load the C runtime library
+ * incorrectly". Para msvcr/msvcp/msvcm (o manifesto Microsoft.VC80.CRT vem
+ * junto) responde que achou; o resto segue "nao achou". */
+struct actctx_keyed {
+  DWORD size, fmtver;
+  void* data;
+  DWORD len;
+  void* gdata;
+  DWORD glen;
+  void* base;
+  DWORD total;
+  HANDLE ctx;
+  DWORD roster, flags;
+};
+static WINAPI BOOL FindActCtxSectionStringW(DWORD fl, const void* guid, DWORD id, const wchar16* name, void* data) {
+  struct actctx_keyed* k = (struct actctx_keyed*)data;
+  static uint8_t fake[64];
+  (void)fl;
+  (void)guid;
+  if (id == 2 && name && k && k->size >= sizeof(*k) &&                        /* DLL_REDIRECTION */
+      (name[0] | 0x20) == 'm' && (name[1] | 0x20) == 's' && (name[2] | 0x20) == 'v' &&
+      (name[3] | 0x20) == 'c') {
+    DWORD sz = k->size;
+    memset(k, 0, sz < 64 ? sz : 64);
+    k->size = sz;
+    k->fmtver = 1;
+    k->data = fake;
+    k->len = sizeof(fake);
+    k->ctx = (HANDLE)(intptr_t)-1;
+    k->roster = 1;
+    return 1;
+  }
+  wset_lasterr(14007); /* ERROR_SXS_KEY_NOT_FOUND */
+  return 0;
 }
 /* Sem redirecionamento de System32 no SODOS: desligar e voltar sempre dao
  * certo. Com o "devolve 0" o Inno Setup 5 nao lia a versao da _shfoldr.dll
@@ -855,7 +896,7 @@ static WINAPI void RoUninitialize(void) { wcom_uninit(); }
 const struct wine_sym sys_syms[] = {
     S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(rand_s), S(RtlGetVersion),
     S(RtlGetNtVersionNumbers), S(GetVersionExW), S(GetVersionExA), S(RtlGetCurrentPeb),
-    S(IsWow64Process), S(IsWow64Process2), S(Wow64DisableWow64FsRedirection), S(Wow64RevertWow64FsRedirection),
+    S(IsWow64Process), S(IsWow64Process2), S(FindActCtxSectionStringW), S(Wow64DisableWow64FsRedirection), S(Wow64RevertWow64FsRedirection),
     S(Wow64EnableWow64FsRedirection), S(GetProductInfo), S(RtlNtStatusToDosError),
     S(timeBeginPeriod), S(timeEndPeriod), S(timeGetTime), S(GetUserNameW), S(GetComputerNameW),
     S(GetComputerNameExW), S(GetUserProfileDirectoryW), S(OpenProcessToken), S(OpenThreadToken),

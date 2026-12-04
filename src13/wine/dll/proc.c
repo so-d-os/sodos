@@ -914,6 +914,24 @@ static int is_sodos_exe(const char* path) {
   if (k_fread(path, 0, (char*)&m, 4) != 4) return 0;
   return m == 0x31584F53u || m == 0x32584F53u; /* SOX1 / SOX2 */
 }
+/* EXE do Windows de outra arquitetura (PE32 num WINE de 64 bits ou PE32+ no
+ * WINE32): o registro do spawn em paralelo (spawns[]) e de cada WINE, e o
+ * filho o procuraria na tabela do outro. O instalador do Firebird x64 (Inno,
+ * 32 bits) esperava 20 s por instreg/instsvc/instclient de 64 bits e seguia
+ * sem registrar o servidor. Esses rodam aninhados (k_exec), como antes. */
+static int is_other_arch_exe(const char* path) {
+  uint8_t h[64];
+  uint32_t lf;
+  uint16_t m = 0;
+  if (k_fread(path, 0, (char*)h, 64) != 64 || h[0] != 'M' || h[1] != 'Z') return 0;
+  memcpy(&lf, h + 0x3C, 4);
+  if (lf > 0x10000 || k_fread(path, lf + 4, (char*)&m, 2) != 2) return 0;
+#ifdef __i386__
+  return m == 0x8664;
+#else
+  return m == 0x14C;
+#endif
+}
 static struct wobj* spawn_std_obj(struct wproc* p, int i) {
   uintptr_t v = (uintptr_t)p->spawn_std[i];
   if (!v) return 0;
@@ -1179,7 +1197,8 @@ void wspawn_world_service(void) {
         }
       }
       rc = run_sodos_child(p, path, argc, argv);
-    } else if (whole && wine_wants_async() && (rc = spawn_async(p, o, path, whole, 0)) != 0) {
+    } else if (whole && wine_wants_async() && !is_other_arch_exe(path) &&
+               (rc = spawn_async(p, o, path, whole, 0)) != 0) {
       /* roda em paralelo: o filho grava o codigo e acorda o pai ao sair */
       if (rc == 1) wlog("processo filho iniciado em paralelo: ", path);
       else {

@@ -1447,6 +1447,35 @@ static WINAPI BOOL ShowWindow(HANDLE h, int cmd) {
   int was;
   if (!w) return 0;
   was = w->visible;
+  if (wine_debug && !w->parent) wlogx("ShowWindow de topo, cmd ", (uint64_t)(uint32_t)cmd);
+  if (cmd == 3 && !w->parent && !(w->style & WS_CHILD)) {
+    /* SW_SHOWMAXIMIZED: ocupa a area de trabalho. O form principal do
+     * Lucrativo (Delphi, WindowState = wsMaximized) nao tem tamanho proprio e
+     * ficava 0x0, visivel e ativo mas sem nada na tela. */
+    typedef BOOL(WINAPI * swp_fn)(HANDLE, HANDLE, int, int, int, int, DWORD);
+    typedef int(WINAPI * gsm_fn)(int);
+    swp_fn swp = (swp_fn)builtin_lookup("SetWindowPos");
+    gsm_fn gsm = (gsm_fn)builtin_lookup("GetSystemMetrics");
+    if (swp && gsm) {
+      w->style |= 0x01000000u; /* WS_MAXIMIZE */
+      swp(h, 0, 0, 0, gsm(0), gsm(1) - 40, 0x14); /* SWP_NOZORDER|SWP_NOACTIVATE; 40 = barra do WIN, como o SPI_GETWORKAREA */
+    }
+    /* A janela do WIN do programa tambem amplia: o SetWindowPos nao muda o
+     * tamanho da principal (quem muda e o usuario, pela janela do WIN). O
+     * form principal do Lucrativo herdava a janela do WIN da tela de abertura
+     * (614x312) quando ela ainda estava aberta e ficava preso nesse tamanho.
+     * k_gui_max e do build 76: em kernel antigo nao faz nada. */
+    if (w->cls && w->cls->kind == CK_APP && !win_is_dialog(w)) {
+      typedef int (*gui_max_fn)(int);
+      static gui_max_fn gmax;
+      static int gmax_tried;
+      if (!gmax_tried) {
+        gmax_tried = 1;
+        gmax = (gui_max_fn)k_dl_sym(0, "k_gui_max", 0);
+      }
+      if (gmax) gmax(1);
+    }
+  }
   /* SW_HIDE = 0; SW_SHOWMINNOACTIVE 7, SW_SHOWNA 8, SW_SHOWNOACTIVATE 4 nao ativam */
   win_show_ex(w, cmd != 0, cmd != 4 && cmd != 7 && cmd != 8);
   return was;
@@ -1606,6 +1635,10 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
   struct wwin* w = win_of(h);
   (void)after;
   if (!w) return 0;
+  if (wine_debug && !w->parent && !(fl & 1)) { /* de topo com tamanho: quem dimensiona a janela principal */
+    wlogx("SetWindowPos de topo (cx<<32|cy) ", (uint64_t)(uint32_t)cx << 32 | (uint32_t)cy);
+    wlogx("  de ", (uint64_t)(uintptr_t)__builtin_return_address(0));
+  }
   if (!w->parent && !(fl & 2)) { /* de topo: a posicao vale para os pop-ups (win_placed) */
     struct wgui* g0 = gui_get();
     w->x = x;
@@ -1622,10 +1655,17 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
       w->h = cy = combo_closed_h(w, cy);
       wsend(w, WM_SIZE, 0, ((intptr_t)cy << 16) | (cx & 0xFFFF));
     }
-  } else if (!(fl & 1) && cx > 0 && cy > 0) {
+  } else if (!(fl & 1) && (cx > 0 || cy > 0)) {
     /* de topo: o tamanho vale (a principal fica no maximo do tamanho da
      * janela do WIN; as outras, como pedido) */
     struct wgui* g = gui_get();
+    /* Medida zerada: o Windows poe o minimo (SM_CXMINTRACK/SM_CYMINTRACK)
+     * em vez de recusar. A VCL muda Width e Height em dois SetWindowPos,
+     * cada um com a outra medida relida da janela: o form principal do
+     * Lucrativo (sem tamanho proprio) pedia 1920x0 e depois 0x1160, e com
+     * os dois recusados ficava 0x0 para sempre, sem nada na tela. */
+    if (cx < 1) cx = (w->style & WS_CAPTION) == WS_CAPTION ? 136 : 1;
+    if (cy < 1) cy = (w->style & WS_CAPTION) == WS_CAPTION ? 39 : 1;
     /* cx/cy do Windows incluem a moldura; aqui a de topo e so o cliente
      * (como no CreateWindow) */
     if (w->cls && w->cls->kind == CK_APP && (w->style & WS_CAPTION) == WS_CAPTION) {
@@ -1728,7 +1768,19 @@ static WINAPI BOOL SetWindowTextW(HANDLE h, const wchar16* t) {
   wsend(w, WM_SETTEXT, 0, (intptr_t)t);
   return 1;
 }
+/* Janela com procedimento do programa (Delphi ANSI: a TApplication do Inno
+ * Setup 5.3): ele espera texto ANSI no WM_SETTEXT/WM_GETTEXT e passa ao
+ * DefWindowProcA, que converte. Com UTF-16 o titulo "Setup" ficava "S" e o
+ * GetWindowTextA lia lixo: a caixa do fim da instalacao saia com "S??". */
+static int win_proc_is_app(struct wwin* w) {
+  return w && w->proc && pe_from_addr((uint64_t)(uintptr_t)w->proc) != 0;
+}
 static WINAPI BOOL SetWindowTextA(HANDLE h, const char* t) {
+  struct wwin* ww = win_of(h);
+  if (win_proc_is_app(ww)) {
+    wsend(ww, WM_SETTEXT, 0, (intptr_t)(t ? t : ""));
+    return 1;
+  }
   wchar16* w = wdup8to16(t ? t : "");
   BOOL r = SetWindowTextW(h, w);
   k_free(w);
@@ -1738,6 +1790,16 @@ static WINAPI int GetWindowTextW(HANDLE h, wchar16* buf, int n) {
   struct wwin* w = win_of(h);
   if (!w || !buf || n <= 0) return 0;
   return (int)wsend(w, WM_GETTEXT, (uintptr_t)n, (intptr_t)buf);
+}
+/* GetWindowTextA de janela do programa: o buffer ANSI vai direto (o
+ * DefWindowProcA do programa grava ANSI). Outras: 0, e o api32.c converte. */
+int wget_text_a_app(HANDLE h, char* buf, int n) {
+  struct wwin* w = win_of(h);
+  if (!win_proc_is_app(w) || !buf || n <= 0) return -1;
+  buf[0] = 0;
+  wsend(w, WM_GETTEXT, (uintptr_t)n, (intptr_t)buf);
+  buf[n - 1] = 0;
+  return (int)strlen(buf);
 }
 static WINAPI int GetWindowTextLengthW(HANDLE h) {
   struct wwin* w = win_of(h);
@@ -2718,6 +2780,8 @@ static WINAPI HANDLE BeginPaint(HANDLE h, struct paintstruct* ps) {
   if (!w->dc.brush) w->dc.brush = &g->stock[0];
   if (!w->dc.pen) w->dc.pen = &g->stock[7];
   if (!w->dc.font) w->dc.font = &g->stock[17];
+  dc_saved_free(&w->dc); /* pintura nova: sem SaveDC pendente nem origem velha */
+  w->dc.worg_x = w->dc.worg_y = w->dc.vorg_x = w->dc.vorg_y = 0;
   dc_prepare(&w->dc, w);
   w->dc.painting = 1;
   wsend(w, WM_ERASEBKGND, (uintptr_t)&w->dc, 0);

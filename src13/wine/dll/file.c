@@ -1620,6 +1620,18 @@ static WINAPI DWORD GetTempFileNameW(const wchar16* dir, const wchar16* pre, DWO
 }
 static WINAPI DWORD GetSystemDirectoryW(wchar16* buf, DWORD n) { return put16(wine_dir("SYSTEM32"), buf, n); }
 static WINAPI DWORD GetSystemDirectoryA(char* buf, DWORD n) { return put8(wine_dir("SYSTEM32"), buf, n); }
+/* SysWOW64: com o IsWow64Process verdadeiro nos EXEs de 32 bits, o Inno
+ * Setup quer a pasta ({syswow64}: "Cannot expand syswow64 constant" no
+ * Firebird x64). As DLLs de 32 bits vao para ela; o pe.c procura ali
+ * primeiro no WINE32. */
+static WINAPI DWORD GetSystemWow64DirectoryW(wchar16* buf, DWORD n) {
+  wensure_dir(wine_dir("SYSWOW64"));
+  return put16(wine_dir("SYSWOW64"), buf, n);
+}
+static WINAPI DWORD GetSystemWow64DirectoryA(char* buf, DWORD n) {
+  wensure_dir(wine_dir("SYSWOW64"));
+  return put8(wine_dir("SYSWOW64"), buf, n);
+}
 static WINAPI DWORD GetWindowsDirectoryW(wchar16* buf, DWORD n) { return put16(WINE_ROOT, buf, n); }
 static WINAPI DWORD GetSystemWindowsDirectoryW(wchar16* buf, DWORD n) { return put16(WINE_ROOT, buf, n); }
 static WINAPI DWORD GetDriveTypeW(const wchar16* root) {
@@ -1759,7 +1771,7 @@ const struct wine_sym file_syms[] = {
     S(FindNextFileW), S(FindClose), S(GetCurrentDirectoryW), S(GetCurrentDirectoryA),
     S(SetCurrentDirectoryW), S(GetFullPathNameW), S(GetFullPathNameA), S(GetLongPathNameW),
     S(GetTempPathW), S(GetTempPathA), S(GetTempFileNameW), S(GetSystemDirectoryW),
-    S(GetSystemDirectoryA), S(GetWindowsDirectoryW), S(GetSystemWindowsDirectoryW), S(GetDriveTypeW),
+    S(GetSystemDirectoryA), S(GetSystemWow64DirectoryW), S(GetSystemWow64DirectoryA), S(GetWindowsDirectoryW), S(GetSystemWindowsDirectoryW), S(GetDriveTypeW),
     S(GetLogicalDrives), S(GetDiskFreeSpaceExW), S(GetVolumeInformationW),
     S(GetFinalPathNameByHandleW),
     {0, 0}};

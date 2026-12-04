@@ -9202,7 +9202,7 @@ static int desk_find(const char* path, char* out, int max) {
 
 /* Icones de D:\user\default\desktop (ou da mesma pasta em U:). Pasta termina sem barra.
  * Imagem com miniatura ao lado (NOME.THM) aparece como a propria figura. */
-#define DESK_MAX 24
+#define DESK_MAX 1024
 #define DESK_ROOT "D:\\user\\default\\desktop\\"
 #define DESK_ROOT_USB "U:\\user\\default\\desktop\\"
 /* Nome longo inteiro (FAT LFN, ate 255): antes so 8.3 (nome de mais de 12
@@ -9225,7 +9225,7 @@ static int desk_n;
  * na segunda tela da tela estendida; os outros seguem a grade, na primeira
  * tela. As posicoes ficam em D:\SODOS\DESKPOS.CFG ("NOME x y" por linha). */
 #define DESK_POS_CFG "D:\\SODOS\\DESKPOS.CFG"
-#define DESK_POS_MAX 64
+#define DESK_POS_MAX 1024
 static struct { char name[DESK_NAME]; int16_t x, y; } desk_pos[DESK_POS_MAX];
 static int desk_pos_n;
 static int desk_press = -1;          /* icone com o botao apertado em cima */
@@ -9433,7 +9433,7 @@ static void desk_load_thm(struct desk_item* it) {
   it->px = b;
 }
 
-#define DESK_LIST 8192 /* 24 itens com nome longo */
+#define DESK_LIST 65536 /* ~250 nomes longos; os de 8.3 cabem aos milhares */
 static char desk_last[DESK_LIST];
 static int desk_last_n = -1;
 
@@ -9451,7 +9451,7 @@ static int desk_read_list(char* list, const char** prefix) {
 }
 
 static void desk_load(void) {
-  static char list[DESK_LIST]; /* 8 KB: fora da pilha */
+  static char list[DESK_LIST]; /* fora da pilha */
   int n, p;
   const char* prefix;
   int plen = 0;

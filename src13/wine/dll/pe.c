@@ -290,6 +290,28 @@ int pe_delay_name_is(struct wmod* m, const char* p) {
   return 0;
 }
 
+/* m importa estaticamente a DLL p (sem diferenca de maiusculas). O UPX
+ * deixa um import por DLL no EXE e resolve o resto por LoadLibraryA: a DLL
+ * que o WINE nao tem (winspool.drv no IBOConsole) voltava NULL e o UPX
+ * chamava ExitProcess. */
+int pe_import_name_has(struct wmod* m, const char* p) {
+  struct pe_info pi;
+  uint32_t rva, size;
+  const uint8_t* d;
+  char a[WMOD_NAME], q[WMOD_NAME];
+  if (!m || !m->base || !p || pe_parse(m->base, m->size, &pi, m->name) != 0) return 0;
+  dir_of(&pi, DIR_IMPORT, &rva, &size);
+  if (!rva || size < 20 || rva + size > m->size) return 0;
+  wbase(q, p, (int)sizeof(q));
+  for (d = m->base + rva; d + 20 <= m->base + rva + size && RD32(d + 12); d += 20) {
+    uint32_t nr = RD32(d + 12);
+    if (nr >= m->size) continue;
+    wbase(a, (const char*)(m->base + nr), (int)sizeof(a));
+    if (wstreq(a, q)) return 1;
+  }
+  return 0;
+}
+
 /* DLL do Windows que o WINE nao tem (pdh, tbs, winspool...), pedida pela
  * carga atrasada de um programa: modulo embutido vazio. O GetProcAddress nele
  * acha a funcao nas tabelas, se houver, ou da o stub da carga atrasada
@@ -640,6 +662,19 @@ static int find_file(const char* name, char* out, int max) {
    * nao achava o dbxfb.dll nem o libeay32.dll e dava "servidor nao
    * localizado" / erro 0x8000FFFF. Mesma ordem do Windows: pasta do EXE,
    * depois a de sistema. */
+#ifdef __i386__
+  /* EXE de 32 bits: as DLLs de 32 bits ficam no SysWOW64 (o System32 tem
+   * as de 64 que o mesmo instalador pos ali) */
+  {
+    const char* w = wine_dir("SYSWOW64");
+    if (strlen(w) + 1 + strlen(name) < sizeof(cand)) {
+      strcpy(cand, w);
+      strcat(cand, "\\");
+      strcat(cand, name);
+      if (k_fsize(cand) > 0) goto ok;
+    }
+  }
+#endif
   {
     const char* sys = wine_dir("SYSTEM32");
     if (strlen(sys) + 1 + strlen(name) < sizeof(cand)) {
