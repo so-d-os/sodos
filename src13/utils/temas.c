@@ -22,9 +22,15 @@ typedef struct {
   char dir[16];        /* nome da pasta */
   char nome[32];       /* nome= do TEMA.CFG */
   char path[48];       /* X:\SODOS\ICONS\NOME\ */
+  char icons_path[48]; /* iconesde=OUTRO: os .ICN vem da pasta desse tema */
   int modern, icons;
   unsigned desk, barra, painel, destaque, texto, titulo, borda, rotulo, prato_ok;
+  /* TEMA.SET (temas XP e Glasses): 0x80000000 = nao definido */
+  unsigned titulo2, barra2, iniciar, iniciar2, iniciartexto, barratexto, textotitulo;
+  char rotulo_ini[12];
+  int borda_vidro;     /* BORDA_VIDRO: moldura de vidro em volta da janela */
 } tema_t;
+#define SEM_COR 0x80000000u
 
 static tema_t g_t[MAXT];
 static const char* g_items[MAXT];
@@ -56,12 +62,139 @@ static unsigned hex6(const char* s) {
   return v;
 }
 
-/* Le o TEMA.CFG da pasta. As cores que faltam ficam com as do classico. */
-static void tema_read(tema_t* t) {
-  char path[64], buf[2048];
+/* Cores por nome do TEMA.SET: a mesma tabela do kernel (video/visual.c). */
+static const struct { const char* n; unsigned c; } nomes_cor[] = {
+  {"azul", 0x245EDC},     {"azulclaro", 0x6FA8F5}, {"azulescuro", 0x0A246A},
+  {"verde", 0x3C9A3C},    {"verdeclaro", 0x7BC86F},{"verdeescuro", 0x24702A},
+  {"branco", 0xFFFFFF},   {"preto", 0x000000},     {"cinza", 0x808080},
+  {"cinzaclaro", 0xD4D0C8},{"cinzaescuro", 0x3C3C3C},{"prata", 0xC0C0C0},
+  {"grafite", 0x2B2F36},  {"vermelho", 0xE0432B},  {"laranja", 0xF08A24},
+  {"amarelo", 0xF2C200},  {"bege", 0xECE9D8},      {"roxo", 0x7B4FA0},
+  {"vidro", 0x9CC3E6},    {"vidroescuro", 0x1E2A38},
+};
+
+static int is_hex6(const char* s) {
+  int i;
+  for (i = 0; i < 6; i++)
+    if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f') ||
+          (s[i] >= 'A' && s[i] <= 'F')))
+      return 0;
+  return 1;
+}
+
+/* RRGGBB (com ou sem 0x/#) ou nome; l = tamanho do valor */
+static unsigned cor(const char* v, int l, unsigned def) {
+  char low[16];
+  int i, k = 0;
+  if (l > 0 && *v == '#') { v++; l--; }
+  if (l >= 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) { v += 2; l -= 2; }
+  if (l >= 6 && is_hex6(v)) return hex6(v);
+  if (l <= 0 || l >= (int)sizeof(low)) return def;
+  for (i = 0; i < l; i++) {
+    char c = v[i];
+    if (c == '_' || c == ' ' || c == '-') continue;
+    low[k++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  low[k] = 0;
+  for (i = 0; i < (int)(sizeof(nomes_cor) / sizeof(nomes_cor[0])); i++)
+    if (strcmp(low, nomes_cor[i].n) == 0) return nomes_cor[i].c;
+  return def;
+}
+
+/* Le um arquivo chave=valor ou SET CHAVE=VALOR do tema. */
+static void tema_parse(tema_t* t, const char* path) {
+  static char buf[4096];
   FILE* f;
   size_t n;
   char* p;
+  f = fopen(path, "rb");
+  if (!f) return;
+  n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  for (p = buf; *p;) {
+    char* e = p;
+    char* v;
+    char key[32];
+    int kl, vl, i;
+    while (*e && *e != '\n' && *e != '\r') e++;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (e - p > 4 && (p[0] | 32) == 's' && (p[1] | 32) == 'e' && (p[2] | 32) == 't' &&
+        (p[3] == ' ' || p[3] == '\t')) {
+      p += 4;
+      while (p < e && (*p == ' ' || *p == '\t')) p++;
+    }
+    v = p;
+    while (v < e && *v != '=') v++;
+    if (e - p >= 3 && (p[0] | 32) == 'r' && (p[1] | 32) == 'e' && (p[2] | 32) == 'm' &&
+        (e - p == 3 || p[3] == ' '))
+      v = e;   /* REM: comentario */
+    if (p < e && *p != ';' && *p != '#' && v < e) {
+      char* ke = v;
+      while (ke > p && ke[-1] == ' ') ke--;
+      /* minusculas, sem "_" (fica so o de w_*) */
+      for (kl = 0, i = 0; p + i < ke && kl < (int)sizeof(key) - 1; i++) {
+        char c = p[i];
+        if (c == '_' && !(kl == 1 && key[0] == 'w')) continue;
+        key[kl++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+      }
+      key[kl] = 0;
+      v++;
+      while (v < e && *v == ' ') v++;
+      vl = (int)(e - v);
+      while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+#define K(s) (strcmp(key, s) == 0)
+      if (K("nome")) {
+        int l = vl;
+        if (l > (int)sizeof(t->nome) - 1) l = (int)sizeof(t->nome) - 1;
+        memcpy(t->nome, v, (size_t)l);
+        t->nome[l] = 0;
+      } else if (K("estilo")) t->modern = (*v == 'm' || *v == 'M');
+      else if (K("icones")) t->icons = (*v == 'a' || *v == 'A');
+      else if (K("iconesde")) {
+        /* a pasta do outro tema, na mesma unidade deste */
+        /* t->path = "X:\SODOS\ICONS\ESTE\": troca o ultimo nome */
+        char nm[16];
+        int l = vl < 15 ? vl : 15;
+        int pl = (int)strlen(t->path) - 1;
+        memcpy(nm, v, (size_t)l);
+        nm[l] = 0;
+        while (pl > 0 && t->path[pl - 1] != '\\') pl--;
+        if (pl > 0 && !strpbrk(nm, "\\/:."))
+          snprintf(t->icons_path, sizeof(t->icons_path), "%.*s%s\\", pl, t->path, nm);
+      }
+      else if (K("desk")) t->desk = cor(v, vl, t->desk);
+      else if (K("barra")) t->barra = cor(v, vl, t->barra);
+      else if (K("painel")) t->painel = cor(v, vl, t->painel);
+      else if (K("destaque")) t->destaque = cor(v, vl, t->destaque);
+      else if (K("texto")) t->texto = cor(v, vl, t->texto);
+      else if (K("titulo")) t->titulo = cor(v, vl, t->titulo);
+      else if (K("borda")) t->borda = cor(v, vl, t->borda);
+      else if (K("rotulo")) t->rotulo = cor(v, vl, t->rotulo);
+      else if (K("titulo2")) t->titulo2 = cor(v, vl, SEM_COR);
+      else if (K("barra2")) t->barra2 = cor(v, vl, SEM_COR);
+      else if (K("iniciar")) t->iniciar = cor(v, vl, SEM_COR);
+      else if (K("iniciar2")) t->iniciar2 = cor(v, vl, SEM_COR);
+      else if (K("iniciartexto")) t->iniciartexto = cor(v, vl, SEM_COR);
+      else if (K("barratexto")) t->barratexto = cor(v, vl, SEM_COR);
+      else if (K("textotitulo")) t->textotitulo = cor(v, vl, SEM_COR);
+      else if (K("bordavidro")) t->borda_vidro = atoi(v) > 12 ? 12 : atoi(v);
+      else if (K("iniciarrotulo")) {
+        int l = vl < (int)sizeof(t->rotulo_ini) - 1 ? vl : (int)sizeof(t->rotulo_ini) - 1;
+        memcpy(t->rotulo_ini, v, (size_t)l);
+        t->rotulo_ini[l] = 0;
+      }
+#undef K
+    }
+    p = e;
+    while (*p == '\n' || *p == '\r') p++;
+  }
+}
+
+/* Le o TEMA.CFG e depois o TEMA.SET da pasta (o .SET manda no que repetir).
+ * As cores que faltam ficam com as do classico. */
+static void tema_read(tema_t* t) {
+  char path[64];
   t->modern = 0;
   t->icons = 0;
   t->desk = 0x008080;
@@ -72,41 +205,33 @@ static void tema_read(tema_t* t) {
   t->titulo = 0x16283E;
   t->borda = 0x2E4A6C;
   t->rotulo = 0xFFFFFF;
+  t->titulo2 = t->barra2 = t->iniciar = t->iniciar2 = SEM_COR;
+  t->iniciartexto = t->barratexto = t->textotitulo = SEM_COR;
+  t->rotulo_ini[0] = 0;
+  t->icons_path[0] = 0;
+  t->borda_vidro = 0;
   strncpy(t->nome, t->dir, sizeof(t->nome) - 1);
   snprintf(path, sizeof(path), "%sTEMA.CFG", t->path);
-  f = fopen(path, "rb");
-  if (!f) return;
-  n = fread(buf, 1, sizeof(buf) - 1, f);
-  fclose(f);
-  buf[n] = 0;
-  for (p = buf; *p;) {
-    char* e = p;
-    char* v;
-    while (*e && *e != '\n' && *e != '\r') e++;
-    v = strchr(p, '=');
-    if (*p != ';' && *p != '#' && v && v < e) {
-      int kl = (int)(v - p);
-      v++;
-#define K(s) (kl == (int)strlen(s) && strncmp(p, s, (size_t)kl) == 0)
-      if (K("nome")) {
-        int l = (int)(e - v);
-        if (l > (int)sizeof(t->nome) - 1) l = (int)sizeof(t->nome) - 1;
-        memcpy(t->nome, v, (size_t)l);
-        t->nome[l] = 0;
-      } else if (K("estilo")) t->modern = (*v == 'm' || *v == 'M');
-      else if (K("icones")) t->icons = (*v == 'a' || *v == 'A');
-      else if (K("desk")) t->desk = hex6(v);
-      else if (K("barra")) t->barra = hex6(v);
-      else if (K("painel")) t->painel = hex6(v);
-      else if (K("destaque")) t->destaque = hex6(v);
-      else if (K("texto")) t->texto = hex6(v);
-      else if (K("titulo")) t->titulo = hex6(v);
-      else if (K("borda")) t->borda = hex6(v);
-      else if (K("rotulo")) t->rotulo = hex6(v);
-#undef K
+  tema_parse(t, path);
+  snprintf(path, sizeof(path), "%sTEMA.SET", t->path);
+  tema_parse(t, path);
+}
+
+/* Faixa em degrade vertical (c2 = SEM_COR: cor lisa). */
+static void fill_grad(int x, int y, int w, int h, unsigned c1, unsigned c2) {
+  int j;
+  if (c2 == SEM_COR || h < 2) {
+    gui_fill(x, y, w, h, c1);
+    return;
+  }
+  for (j = 0; j < h; j++) {
+    unsigned c = 0;
+    int sh;
+    for (sh = 0; sh < 24; sh += 8) {
+      int a = (int)((c1 >> sh) & 255), b = (int)((c2 >> sh) & 255);
+      c |= (unsigned)(a + (b - a) * j / (h - 1)) << sh;
     }
-    p = e;
-    while (*p == '\n' || *p == '\r') p++;
+    gui_fill(x, y + j, w, 1, c);
   }
 }
 
@@ -175,7 +300,7 @@ static int prev_load(const tema_t* t, const char* name) {
   unsigned char hd[8];
   int i, w, h;
   size_t n;
-  snprintf(key, sizeof(key), "%s%s.ICN", t->path, name);
+  snprintf(key, sizeof(key), "%s%s.ICN", t->icons_path[0] ? t->icons_path : t->path, name);
   for (i = 0; i < g_pi_n; i++)
     if (strcmp(g_pi[i].key, key) == 0) return g_pi[i].px ? i : -1;
   if (g_pi_n >= PI_MAX) return -1;
@@ -271,11 +396,24 @@ static void draw_preview(const tema_t* t, int x, int y, int w, int h) {
     int wx = x + w / 2 - 40, wy = y + 18, ww = w / 2 + 20, wh = h - bar - 40;
     int th = 26;
     if (ww > 10 && wh > th + 10) {
-      gui_fill(wx, wy, ww, th, t->titulo);
+      unsigned tt = t->textotitulo != SEM_COR ? t->textotitulo
+                    : t->modern ? t->texto : 0xE8F0FA;
+      if (t->borda_vidro > 0) {
+        /* moldura de vidro: titulo mais largo, laterais e base na cor do fim
+         * do degrade (a previa nao mistura: fica opaca) */
+        int b = t->borda_vidro;
+        unsigned c = t->titulo2 != SEM_COR ? t->titulo2 : t->titulo;
+        fill_grad(wx - b, wy, ww + 2 * b, th, t->titulo, t->titulo2);
+        gui_fill(wx - b, wy + th, b, wh - th + b, c);
+        gui_fill(wx + ww, wy + th, b, wh - th + b, c);
+        gui_fill(wx, wy + wh, ww, b, c);
+        gui_frame(wx - b, wy, ww + 2 * b, wh + b, t->borda);
+      } else {
+        fill_grad(wx, wy, ww, th, t->titulo, t->titulo2);
+      }
       gui_fill(wx, wy + th, ww, wh - th, t->modern ? t->painel : 0xC0C0C0);
       gui_frame(wx, wy, ww, wh, t->borda);
-      gui_text(wx + 10, wy + 5, "Explorer", -1, t->modern ? t->texto : 0xE8F0FA, t->titulo,
-               GUI_TEXT_NOBG);
+      gui_text(wx + 10, wy + 5, "Explorer", -1, tt, t->titulo, GUI_TEXT_NOBG);
       gui_fill(wx + ww - 22, wy + 6, 14, 14, 0xE5484D);
       if (t->icons) {
         int k;
@@ -290,11 +428,23 @@ static void draw_preview(const tema_t* t, int x, int y, int w, int h) {
     }
   }
   /* barra de tarefas */
-  gui_fill(x, y + h - bar, w, bar, t->barra);
-  gui_fill(x + 6, y + h - bar + 4, 40, bar - 8, t->destaque);
-  gui_text(x + 22, y + h - bar + 7, "S", 1, 0xFFFFFF, t->destaque, GUI_TEXT_NOBG);
-  gui_text(x + 56, y + h - bar + 7, "SODOS", -1, t->texto, t->barra, GUI_TEXT_NOBG);
-  gui_text(x + w - 56, y + h - bar + 7, "13:24", -1, t->texto, t->barra, GUI_TEXT_NOBG);
+  {
+    unsigned bt = t->barratexto != SEM_COR ? t->barratexto : t->texto;
+    unsigned ic = t->iniciar != SEM_COR ? t->iniciar : t->destaque;
+    unsigned it = t->iniciartexto != SEM_COR ? t->iniciartexto : 0xFFFFFF;
+    fill_grad(x, y + h - bar, w, bar, t->barra, t->barra2);
+    if (t->rotulo_ini[0]) {
+      /* o nome dentro do botao, como o Iniciar do XP */
+      int bw = wg_text_w(t->rotulo_ini) + 24;
+      fill_grad(x + 6, y + h - bar + 4, bw, bar - 8, ic, t->iniciar2);
+      gui_text(x + 18, y + h - bar + 7, t->rotulo_ini, -1, it, ic, GUI_TEXT_NOBG);
+    } else {
+      fill_grad(x + 6, y + h - bar + 4, 40, bar - 8, ic, t->iniciar2);
+      gui_text(x + 22, y + h - bar + 7, "S", 1, it, ic, GUI_TEXT_NOBG);
+      gui_text(x + 56, y + h - bar + 7, "SODOS", -1, bt, t->barra, GUI_TEXT_NOBG);
+    }
+    gui_text(x + w - 56, y + h - bar + 7, "13:24", -1, bt, t->barra, GUI_TEXT_NOBG);
+  }
 }
 
 /* ------------------------------------------------------------- aplicar --- */

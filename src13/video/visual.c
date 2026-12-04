@@ -806,6 +806,19 @@ struct ui_theme {
   char name[16];       /* pasta em \SODOS\ICONS */
   char dir[40];        /* "X:\SODOS\ICONS\NOME\" ou "" */
   uint32_t gen;        /* muda a cada troca: programas redesenham */
+  /* 2026-12-04 (temas XP e Glasses). Zero = como antes. */
+  uint32_t title_a2, title_i2, bar2;   /* fim do degrade (titulo2, tituloin2, barra2) */
+  uint32_t start, start2, start_text;  /* botao Iniciar (iniciar, iniciar2, iniciartexto) */
+  uint32_t bar_text, bar_dim;          /* texto da barra (barratexto, barrafraco) */
+  int title_g, title_ig, bar_g, start_on, start_g, start_text_on, bar_text_on, bar_dim_on;
+  int title_alpha;     /* 0 = opaco; senao 1..254 (tituloalfa / titulotransparencia) */
+  char start_label[12];/* iniciarrotulo: texto dentro do botao (SODOS) em vez do "S" */
+  char icon_dir[40];   /* iconesde=OUTRO: icones da pasta de outro tema */
+  int glass_b;         /* bordavidro: moldura de vidro em volta da janela (px) */
+  int plate_glass;     /* prato=VIDRO: prato dos icones e o fundo borrado */
+  uint32_t plate_tint; /* pratocor (BRANCO se faltar) */
+  int plate_tint_a;    /* 0..255; pratotransparencia em % (75% se faltar) */
+  int plate_tint_on;
 };
 
 static const struct ui_theme ui_th_classic = {
@@ -889,6 +902,50 @@ static int th_int(const char* s, int n) {
   return v;
 }
 
+/* Cor por nome, para o TEMA.SET ("SET BARRA=AZUL"). Os tons puxam para os do
+ * XP e do Vista; quem quiser outro usa o hexadecimal. */
+static const struct { const char* n; uint32_t c; } th_names[] = {
+  {"azul", 0x245EDCu},     {"azulclaro", 0x6FA8F5u}, {"azulescuro", 0x0A246Au},
+  {"verde", 0x3C9A3Cu},    {"verdeclaro", 0x7BC86Fu},{"verdeescuro", 0x24702Au},
+  {"branco", 0xFFFFFFu},   {"preto", 0x000000u},     {"cinza", 0x808080u},
+  {"cinzaclaro", 0xD4D0C8u},{"cinzaescuro", 0x3C3C3Cu},{"prata", 0xC0C0C0u},
+  {"grafite", 0x2B2F36u},  {"vermelho", 0xE0432Bu},  {"laranja", 0xF08A24u},
+  {"amarelo", 0xF2C200u},  {"bege", 0xECE9D8u},      {"roxo", 0x7B4FA0u},
+  {"vidro", 0x9CC3E6u},    {"vidroescuro", 0x1E2A38u},
+};
+
+/* Hexadecimal (RRGGBB, com ou sem 0x/#) ou nome da tabela acima. */
+static int th_color(const char* s, int n, uint32_t* out) {
+  char low[16];
+  int i, k;
+  if (n > 0 && s[0] == '#') {
+    s++;
+    n--;
+  }
+  if (th_hex(s, n, out)) return 1;
+  if (n <= 0 || n >= (int)sizeof(low)) return 0;
+  for (i = 0, k = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '_' || c == ' ' || c == '-') continue;
+    low[k++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  low[k] = 0;
+  for (i = 0; i < (int)(sizeof(th_names) / sizeof(th_names[0])); i++)
+    if (th_streq(low, th_names[i].n)) {
+      *out = th_names[i].c;
+      return 1;
+    }
+  return 0;
+}
+
+/* "30%" ou "30" -> 30 (0..100). */
+static int th_pct(const char* s, int n) {
+  int v = th_int(s, n);
+  return v > 100 ? 100 : v;
+}
+
+static int th_find_dir(const char* name, char* out, int max);
+
 /* Uma linha chave=valor do TEMA.CFG da pasta do tema. */
 static void th_key(struct ui_theme* t, const char* k, int kn, const char* v, int vn) {
   static const struct { const char* k; int off; } cols[] = {
@@ -903,22 +960,81 @@ static void th_key(struct ui_theme* t, const char* k, int kn, const char* v, int
     TC("w_destaque", w_accent),
 #undef TC
   };
-  char key[16];
-  int i;
+  char key[32];
+  int i, j;
   if (kn <= 0 || kn >= (int)sizeof(key)) return;
-  for (i = 0; i < kn; i++) key[i] = (char)(k[i] >= 'A' && k[i] <= 'Z' ? k[i] + 32 : k[i]);
-  key[kn] = 0;
+  /* minusculas; no TEMA.SET "BARRA_TRANSPARENCIA" = "barratransparencia"
+   * (o "_" so fica nas chaves w_*) */
+  for (i = 0, j = 0; i < kn; i++) {
+    char c = k[i];
+    if (c == '_' && !(j == 1 && key[0] == 'w')) continue;
+    key[j++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  key[j] = 0;
   for (i = 0; i < (int)(sizeof(cols) / sizeof(cols[0])); i++) {
     if (th_streq(key, cols[i].k)) {
-      th_hex(v, vn, (uint32_t*)((char*)t + cols[i].off));
+      th_color(v, vn, (uint32_t*)((char*)t + cols[i].off));
       return;
     }
   }
+  /* degrade, botao Iniciar e transparencias (temas XP e Glasses) */
+  if (th_streq(key, "titulo2")) { t->title_g = th_color(v, vn, &t->title_a2); return; }
+  if (th_streq(key, "tituloin2")) { t->title_ig = th_color(v, vn, &t->title_i2); return; }
+  if (th_streq(key, "barra2")) { t->bar_g = th_color(v, vn, &t->bar2); return; }
+  if (th_streq(key, "barratexto")) { t->bar_text_on = th_color(v, vn, &t->bar_text); return; }
+  if (th_streq(key, "barrafraco")) { t->bar_dim_on = th_color(v, vn, &t->bar_dim); return; }
+  if (th_streq(key, "iniciar")) { t->start_on = th_color(v, vn, &t->start); return; }
+  if (th_streq(key, "iniciar2")) { t->start_g = th_color(v, vn, &t->start2); return; }
+  if (th_streq(key, "iniciartexto")) {
+    t->start_text_on = th_color(v, vn, &t->start_text);
+    return;
+  }
+  if (th_streq(key, "iniciarrotulo")) {
+    for (i = 0; i < vn && i < (int)sizeof(t->start_label) - 1; i++) t->start_label[i] = v[i];
+    t->start_label[i] = 0;
+    return;
+  }
+  if (th_streq(key, "iconesde")) {
+    char nm[16];
+    th_copy(nm, (int)sizeof(nm), v, vn);
+    for (i = 0; nm[i]; i++)
+      if (nm[i] == '\\' || nm[i] == '/' || nm[i] == ':' || nm[i] == '.') return;
+    if (!th_find_dir(nm, t->icon_dir, (int)sizeof(t->icon_dir))) t->icon_dir[0] = 0;
+    return;
+  }
+  if (th_streq(key, "bordavidro")) {
+    t->glass_b = th_int(v, vn);
+    if (t->glass_b > 12) t->glass_b = 12;
+    return;
+  }
+  if (th_streq(key, "tituloalfa")) {
+    t->title_alpha = th_int(v, vn);
+    if (t->title_alpha >= 255) t->title_alpha = 0;
+    return;
+  }
+  /* transparencia em %: 0 = opaco, 100 = invisivel */
+  if (th_streq(key, "titulotransparencia") || th_streq(key, "barratransparencia") ||
+      th_streq(key, "paineltransparencia")) {
+    int a = 255 - th_pct(v, vn) * 255 / 100;
+    if (a < 16) a = 16;   /* sumir de vez nao ajuda ninguem */
+    if (key[0] == 't') t->title_alpha = a >= 255 ? 0 : a;
+    else if (key[0] == 'b') t->bar_a = a;
+    else t->panel_a = a;
+    return;
+  }
   if (th_streq(key, "estilo")) t->modern = vn >= 7 && (v[0] == 'm' || v[0] == 'M');
   else if (th_streq(key, "icones")) t->icons = vn >= 7 && (v[0] == 'a' || v[0] == 'A');
-  else if (th_streq(key, "prato")) th_copy(t->plate, (int)sizeof(t->plate), v, vn);
+  else if (th_streq(key, "prato")) {
+    th_copy(t->plate, (int)sizeof(t->plate), v, vn);
+    t->plate_glass = th_streq(t->plate, "VIDRO");
+  } else if (th_streq(key, "pratocor")) {
+    t->plate_tint_on = th_color(v, vn, &t->plate_tint);
+  } else if (th_streq(key, "pratotransparencia")) {
+    t->plate_tint_a = 255 - th_pct(v, vn) * 255 / 100;
+    if (t->plate_tint_a < 1) t->plate_tint_a = 1;
+  }
   else if (th_streq(key, "rotulosombra")) {
-    t->label_sh_on = th_hex(v, vn, &t->label_sh);
+    t->label_sh_on = th_color(v, vn, &t->label_sh);
   } else if (th_streq(key, "barraalfa")) t->bar_a = th_int(v, vn);
   else if (th_streq(key, "painelalfa")) t->panel_a = th_int(v, vn);
   else if (th_streq(key, "raio")) t->radius = th_int(v, vn);
@@ -935,6 +1051,14 @@ static void th_parse(const char* cfg, int n, struct ui_theme* t, char* tema, int
     int j = i, e, kq;
     while (j < n && cfg[j] != '\n' && cfg[j] != '\r') j++;
     while (i < j && (cfg[i] == ' ' || cfg[i] == '\t')) i++;
+    /* TEMA.SET: "SET CHAVE=VALOR", como no AUTOEXEC; "REM" e comentario */
+    if (j - i > 4 && (cfg[i] | 32) == 's' && (cfg[i + 1] | 32) == 'e' &&
+        (cfg[i + 2] | 32) == 't' && (cfg[i + 3] == ' ' || cfg[i + 3] == '\t')) {
+      i += 4;
+      while (i < j && (cfg[i] == ' ' || cfg[i] == '\t')) i++;
+    }
+    if (j - i >= 3 && (cfg[i] | 32) == 'r' && (cfg[i + 1] | 32) == 'e' &&
+        (cfg[i + 2] | 32) == 'm' && (j - i == 3 || cfg[i + 3] == ' ')) i = j;
     if (i < j && cfg[i] != ';' && cfg[i] != '#') {
       for (kq = i; kq < j && cfg[kq] != '='; kq++) { }
       if (kq < j) {
@@ -976,7 +1100,12 @@ static int th_find_dir(const char* name, char* out, int max) {
       for (k = 0; path[k]; k++) cfgp[k] = path[k];
       for (j = 0; "TEMA.CFG"[j]; j++) cfgp[k++] = "TEMA.CFG"[j];
       cfgp[k] = 0;
-      if (file_size(cfgp) < 0) continue;
+      if (file_size(cfgp) < 0) {
+        cfgp[k - 3] = 'S';   /* ou so o TEMA.SET */
+        cfgp[k - 2] = 'E';
+        cfgp[k - 1] = 'T';
+        if (file_size(cfgp) < 0) continue;
+      }
     }
     if (i >= max) return 0;
     for (j = 0; j <= i; j++) out[j] = path[j];
@@ -993,7 +1122,7 @@ static int win_api_dirty;
 static int ui_theme_load(const char* name) {
   struct ui_theme t = ui_th_classic;
   char nm[16];
-  static char cfg[2048];
+  static char cfg[4096];   /* o TEMA.SET, com os comentarios, passa de 2 KB */
   int n;
   th_copy(nm, (int)sizeof(nm), name && name[0] ? name : "CLASSICO", 15);
   for (n = 0; nm[n]; n++)
@@ -1007,11 +1136,22 @@ static int ui_theme_load(const char* name) {
     p[i] = 0;
     n = file_load(p, cfg, (int)sizeof(cfg));
     if (n > 0) th_parse(cfg, n, &t, 0, 0);
+    /* TEMA.SET ("SET BARRA=AZUL", "SET BARRA_TRANSPARENCIA=30%") vem depois e
+     * manda no que repetir */
+    p[i - 3] = 'S';
+    p[i - 2] = 'E';
+    p[i - 1] = 'T';
+    n = file_load(p, cfg, (int)sizeof(cfg));
+    if (n > 0) th_parse(cfg, n, &t, 0, 0);
   } else if (!th_streq(nm, "CLASSICO")) {
     serial_puts("[tema] sem \\SODOS\\ICONS\\");
     serial_puts(nm);
     serial_puts("\n");
     return -1;
+  }
+  if (t.plate_glass) {   /* prato=VIDRO sem pratocor/pratotransparencia */
+    if (!t.plate_tint_on) t.plate_tint = 0xFFFFFFu;
+    if (!t.plate_tint_a) t.plate_tint_a = 64;
   }
   if (t.radius < 0 || t.radius > 20) t.radius = 8;
   if (t.icon_px < 16 || t.icon_px > 96) t.icon_px = 32;
@@ -1115,7 +1255,10 @@ static struct icn_ent* icn_get(const char* name) {
     e->sc = 0;
     e->ss = 0;
   }
-  for (i = 0; ui_th.dir[i] && i < 40; i++) path[i] = ui_th.dir[i];
+  {
+    const char* d = ui_th.icon_dir[0] ? ui_th.icon_dir : ui_th.dir;   /* iconesde= */
+    for (i = 0; d[i] && i < 40; i++) path[i] = d[i];
+  }
   for (j = 0; e->name[j]; j++) path[i++] = e->name[j];
   path[i++] = '.';
   path[i++] = 'I';
@@ -1246,13 +1389,174 @@ static void icn_draw(struct icn_ent* e, int x, int y, int s) {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Prato de vidro (prato=VIDRO, 2026-12-04): no lugar do FUNDO.ICN, o mesmo
+ * circulo (centro em 29/64, raio 25/64 do icone) com o que esta atras BORRADO,
+ * como o vidro do iPhone: desfoque (caixa 2x nos dois eixos, quase gaussiano),
+ * cor um pouco mais viva, um veu da pratocor, brilho em cima, um fio de luz na
+ * borda (mais forte nas diagonais) e sombra macia embaixo. Le a tela: so serve
+ * logo depois de pintar o fundo (desktop, barra), e e o que acontece; redesenhar
+ * por cima dele mesmo borraria de novo.
+ * ------------------------------------------------------------------------- */
+#define PG_MAX 160
+static uint32_t pg_a[PG_MAX * PG_MAX], pg_b[PG_MAX * PG_MAX];
+
+static volatile uint32_t* pg_row(int y) {
+  return gfx_offscreen
+           ? (volatile uint32_t*)(gfx_back + (uint32_t)y * gfx_w * 4u)
+           : (volatile uint32_t*)(gfx_lfb + ((uint32_t)y + gfx_draw_y0) * gfx_pitch_bytes);
+}
+
+/* Caixa de raio br ao longo de um eixo: n pontos de passo st, m linhas de passo ls. */
+static void pg_box(const uint32_t* src, uint32_t* dst, int n, int st, int m, int ls, int br) {
+  int l, i;
+  for (l = 0; l < m; l++) {
+    const uint32_t* s = src + l * ls;
+    uint32_t* d = dst + l * ls;
+    uint32_t sr = 0, sg = 0, sb = 0, cnt = (uint32_t)(2 * br + 1);
+    for (i = -br; i <= br; i++) {
+      uint32_t p = s[(i < 0 ? 0 : i >= n ? n - 1 : i) * st];
+      sr += (p >> 16) & 0xFFu;
+      sg += (p >> 8) & 0xFFu;
+      sb += p & 0xFFu;
+    }
+    for (i = 0; i < n; i++) {
+      uint32_t pin, pout;
+      int a = i + br + 1, b = i - br;
+      d[i * st] = ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+      pin = s[(a >= n ? n - 1 : a) * st];
+      pout = s[(b < 0 ? 0 : b) * st];
+      sr += ((pin >> 16) & 0xFFu) - ((pout >> 16) & 0xFFu);
+      sg += ((pin >> 8) & 0xFFu) - ((pout >> 8) & 0xFFu);
+      sb += (pin & 0xFFu) - (pout & 0xFFu);
+    }
+  }
+}
+
+static uint32_t pg_isqrt(uint32_t v) {
+  uint32_t r = 0, b = 1u << 30;
+  while (b > v) b >>= 2;
+  while (b) {
+    if (v >= r + b) {
+      v -= r + b;
+      r = (r >> 1) + b;
+    } else {
+      r >>= 1;
+    }
+    b >>= 2;
+  }
+  return r;
+}
+
+static uint32_t pg_mix(uint32_t c, uint32_t w, uint32_t a) {   /* a: 0..256 */
+  uint32_t r = ((c >> 16) & 0xFFu) * (256u - a) + ((w >> 16) & 0xFFu) * a;
+  uint32_t g = ((c >> 8) & 0xFFu) * (256u - a) + ((w >> 8) & 0xFFu) * a;
+  uint32_t b = (c & 0xFFu) * (256u - a) + (w & 0xFFu) * a;
+  return ((r >> 8) << 16) | ((g >> 8) << 8) | (b >> 8);
+}
+
+/* 1 = desenhou o prato de vidro do icone (x,y,s) */
+static int th_glass_plate(int x, int y, int s) {
+  int cx4 = x * 4 + s * 29 / 16, cy4 = y * 4 + s * 29 / 16, r4 = s * 25 / 16;
+  int r = r4 / 4, cx = cx4 / 4, cy = cy4 / 4, br, bx0, by0, bx1, by1, bw, bh, px, py, k;
+  uint32_t tint = ui_th.plate_tint, ta = (uint32_t)ui_th.plate_tint_a;
+  if (!gfx_bochs || r < 4) return 0;
+  br = r / 3;
+  if (br < 2) br = 2;
+  if (br > 12) br = 12;
+  bx0 = cx - r - br - 2;
+  by0 = cy - r - br - 2;
+  bx1 = cx + r + br + 3;
+  by1 = cy + r + br + 6;
+  if (bx0 < 0) bx0 = 0;
+  if (by0 < 0) by0 = 0;
+  if (bx1 > (int)gfx_w) bx1 = (int)gfx_w;
+  if (by1 > (int)gfx_h) by1 = (int)gfx_h;
+  bw = bx1 - bx0;
+  bh = by1 - by0;
+  if (bw <= 0 || bh <= 0 || bw > PG_MAX || bh > PG_MAX) return 0;
+  for (py = 0; py < bh; py++) {
+    volatile uint32_t* row = pg_row(by0 + py) + bx0;
+    for (px = 0; px < bw; px++) pg_a[py * bw + px] = row[px] & 0xFFFFFFu;
+  }
+  for (k = 0; k < 2; k++) {
+    pg_box(pg_a, pg_b, bw, 1, bh, bw, br);   /* na linha */
+    pg_box(pg_b, pg_a, bh, bw, bw, 1, br);   /* na coluna */
+  }
+  for (py = cy - r - 2; py <= cy + r + 5; py++) {
+    volatile uint32_t* row;
+    if (py < by0 || py >= by1) continue;
+    row = pg_row(py);
+    for (px = cx - r - 3; px <= cx + r + 3; px++) {
+      int dx4, dy4, d4, cov;
+      uint32_t o, c, L, cr, cg, cb;
+      if (px < bx0 || px >= bx1) continue;
+      dx4 = px * 4 + 2 - cx4;
+      dy4 = py * 4 + 2 - cy4;
+      d4 = (int)pg_isqrt((uint32_t)(dx4 * dx4 + dy4 * dy4));
+      o = row[px];
+      if (d4 > r4 + 2) {
+        /* sombra macia, 2 px abaixo, so fora do prato */
+        int sy4 = dy4 - 8, e = (int)pg_isqrt((uint32_t)(dx4 * dx4 + sy4 * sy4));
+        if (e < r4 + 14) {
+          uint32_t a = (uint32_t)(r4 + 14 - e) * 40u / 14u;
+          row[px] = pg_mix(o, 0, a);
+        }
+        continue;
+      }
+      c = pg_a[(py - by0) * bw + (px - bx0)];
+      /* cor mais viva (saturacao x1,3) */
+      cr = (c >> 16) & 0xFFu;
+      cg = (c >> 8) & 0xFFu;
+      cb = c & 0xFFu;
+      L = (cr * 77u + cg * 150u + cb * 29u) >> 8;
+      {
+        int v[3] = {(int)cr, (int)cg, (int)cb}, j;
+        for (j = 0; j < 3; j++) {
+          v[j] = (int)L + (v[j] - (int)L) * 13 / 10;
+          if (v[j] < 0) v[j] = 0;
+          if (v[j] > 255) v[j] = 255;
+        }
+        c = ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | (uint32_t)v[2];
+      }
+      c = pg_mix(c, tint, ta);                           /* veu */
+      {
+        int t = (py - (cy - r)) * 256 / (2 * r + 1);     /* 0 em cima, 256 embaixo */
+        if (t < 0) t = 0;
+        if (t > 256) t = 256;
+        c = pg_mix(c, 0xFFFFFFu, (uint32_t)(48 * (256 - t) / 256));   /* brilho de cima */
+      }
+      {
+        int e = r4 - d4;                                  /* ate a borda, em 1/4 px */
+        if (e < 7) {
+          int hh = dx4 + dy4;
+          if (hh < 0) hh = -hh;
+          hh = d4 > 0 ? hh * 181 / d4 : 0;                /* 0..256: forte nas diagonais */
+          if (hh > 256) hh = 256;
+          c = pg_mix(c, 0xFFFFFFu, (uint32_t)((60 + hh * 150 / 256) * (7 - (e < 0 ? 0 : e)) / 7));
+        }
+      }
+      cov = (r4 + 2 - d4) * 64;                           /* borda lisa (1 px) */
+      if (cov > 256) cov = 256;
+      if (cov < 0) cov = 0;
+      row[px] = pg_mix(o & 0xFFFFFFu, c, (uint32_t)cov);
+    }
+  }
+  return 1;
+}
+
 /* Icone do desktop no tema: prato (FUNDO) e o glifo no centro dele.
  * O prato do mkicons.py tem o circulo centrado em 29/64. 1 = desenhou. */
 static int th_desk_icon(const char* name, int x, int y, int s) {
   struct icn_ent* g = icn_get(name);
   struct icn_ent* p;
   if (!g) return 0;
-  p = ui_th.plate[0] ? icn_get(ui_th.plate) : 0;
+  if (ui_th.plate_glass && th_glass_plate(x, y, s)) {
+    int gs = s * 54 / 100, c = s * 29 / 64;
+    icn_draw(g, x + c - gs / 2, y + c - gs / 2, gs);
+    return 1;
+  }
+  p = ui_th.plate[0] && !ui_th.plate_glass ? icn_get(ui_th.plate) : 0;
   if (p) {
     int gs = s * 54 / 100, c = s * 29 / 64;
     icn_draw(p, x, y, s);
@@ -1551,6 +1855,48 @@ static void round_top(int x, int y, int w, int h, int r, uint32_t rgb) {
   fill_rect(x, y + r, w, h - r, rgb);
 }
 
+/* Mistura c1 -> c2 (0xRRGGBB) na fracao k/n. */
+static uint32_t th_lerp(uint32_t c1, uint32_t c2, int k, int n) {
+  uint32_t r = 0, sh;
+  if (n <= 0) return c1;
+  for (sh = 0; sh < 24; sh += 8) {
+    int a = (int)((c1 >> sh) & 0xFFu), b = (int)((c2 >> sh) & 0xFFu);
+    r |= (uint32_t)(a + (b - a) * k / n) << sh;
+  }
+  return r;
+}
+
+/* round_top com degrade vertical (c1 em cima, c2 embaixo; grad 0 = so c1) e
+ * alfa (0 ou 255 = opaco). Cores em 0xRRGGBB: o gui_col e feito aqui. Sem
+ * mistura na tela (8bpp), fica opaco. */
+static void round_top_g(int x, int y, int w, int h, int r, uint32_t c1, uint32_t c2, int grad,
+                        int alpha) {
+  int j;
+  if (w <= 0 || h <= 0) return;
+  if (!gfx_bochs || alpha <= 0) alpha = 255;
+  if (!grad && alpha >= 255) {
+    round_top(x, y, w, h, r, gui_col(c1));
+    return;
+  }
+  if (r * 2 > w) r = w / 2;
+  if (r > h) r = h;
+  for (j = 0; j < h; j++) {
+    int d = j < r ? round_inset(j, r) : 0;
+    uint32_t c = grad ? th_lerp(c1, c2, j, h - 1) : c1;
+    fill_rect_a(x + d, y + j, w - 2 * d, 1, gui_col(c), alpha);
+  }
+}
+
+/* Barra de titulo do tema: cor, degrade (titulo2/tituloin2) e alfa. */
+static void title_bar(int x, int y, int w, int h, int active) {
+  if (active)
+    round_top_g(x, y, w, h, UI_RADIUS, ui_th.title_a, ui_th.title_a2, ui_th.title_g,
+                ui_th.title_alpha);
+  else
+    round_top_g(x, y, w, h, UI_RADIUS, ui_th.title_i, ui_th.title_i2, ui_th.title_ig,
+                ui_th.title_alpha);
+}
+
 /* Contorno de 1px que acompanha o round_top. */
 static void round_top_frame(int x, int y, int w, int h, int r, uint32_t rgb) {
   int j, prev = 0;
@@ -1572,6 +1918,52 @@ static void round_top_frame(int x, int y, int w, int h, int r, uint32_t rgb) {
   fill_rect(x, y + r, 1, h - r, rgb);
   fill_rect(x + w - 1, y + r, 1, h - r, rgb);
   fill_rect(x, y + h - 1, w, 1, rgb);
+}
+
+/* ---------------------------------------------------------------------------
+ * Moldura de vidro (bordavidro=N, temas Glasses, 2026-12-04). A janela continua
+ * com o mesmo retangulo (clique, tamanho e coordenadas dos programas nao
+ * mudam): a moldura fica POR FORA dele. A barra de titulo cresce N px para
+ * cada lado e as laterais e a base ganham uma faixa de N px, na cor do fim do
+ * degrade do titulo e com a mesma transparencia. Maximizada: sem moldura.
+ * ------------------------------------------------------------------------- */
+static int glass_b(int maxed) {
+  return !maxed && gfx_bochs ? ui_th.glass_b : 0;
+}
+
+static void glass_title_frame(int x, int y, int w, int h, int title_h, int active, int maxed) {
+  int b = glass_b(maxed), a;
+  uint32_t c;
+  if (b <= 0) {
+    title_bar(x, y, w, title_h, active);
+    return;
+  }
+  title_bar(x - b, y, w + 2 * b, title_h, active);
+  c = active ? (ui_th.title_g ? ui_th.title_a2 : ui_th.title_a)
+             : (ui_th.title_ig ? ui_th.title_i2 : ui_th.title_i);
+  a = ui_th.title_alpha ? ui_th.title_alpha : 255;
+  if (h > title_h) {
+    fill_rect_a(x - b, y + title_h, b, h - title_h + b, gui_col(c), a);
+    fill_rect_a(x + w, y + title_h, b, h - title_h + b, gui_col(c), a);
+  }
+  fill_rect_a(x, y + h, w, b, gui_col(c), a);
+}
+
+/* Contorno: por fora da moldura e, com ela, um fio por dentro, onde o
+ * conteudo da janela comeca (como no Vista). */
+static void glass_outline(int x, int y, int w, int h, int title_h, int maxed) {
+  int b = glass_b(maxed);
+  uint32_t bc = gui_col(UI_BORDER);
+  if (b <= 0) {
+    round_top_frame(x, y, w, h, UI_RADIUS, bc);
+    return;
+  }
+  round_top_frame(x - b, y, w + 2 * b, h + b, UI_RADIUS, bc);
+  if (h > title_h + 1) {
+    fill_rect_a(x - 1, y + title_h, 1, h - title_h + 1, bc, 160);
+    fill_rect_a(x + w, y + title_h, 1, h - title_h + 1, bc, 160);
+    fill_rect_a(x, y + h, w, 1, bc, 160);
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -5886,8 +6278,7 @@ static void wm_draw_inner(struct wm_win* w, int focus, int title_h, int scale,
   int ty = w->y + (title_h - ch) / 2;
   /* barra de titulo de vidro, cantos de cima arredondados; nos cantos aparece
      o que esta atras da janela */
-  round_top(w->x, w->y, w->w, title_h, UI_RADIUS,
-            gui_col(focus ? UI_TITLE_A : UI_TITLE_I));
+  glass_title_frame(w->x, w->y, w->w, w->h, title_h, focus, wm_is_max(w));
   fill_rect(w->x, w->y + title_h, w->w, w->h - title_h, col_win);
   if (wf_on())
     wf_text(w->x + 12, w->y + (title_h - wfont_height()) / 2, w->title, gui_col(UI_TTEXT),
@@ -5949,7 +6340,7 @@ static void wm_draw_window(struct wm_win* w, int focus, int title_h, int scale,
                            uint32_t col_black, uint32_t col_btn, uint32_t col_inactive) {
   wm_draw_inner(w, focus, title_h, scale, col_win, col_title, col_white, col_black, col_btn,
                 col_inactive);
-  round_top_frame(w->x, w->y, w->w, w->h, UI_RADIUS, gui_col(UI_BORDER));
+  glass_outline(w->x, w->y, w->w, w->h, title_h, wm_is_max(w));
 }
 
 static int disp_row_h(int scale) {
@@ -9918,7 +10309,8 @@ static void desk_label(int x, int iw, int y, const char* s, int marked, uint32_t
     tw = wf_on() ? wfont_width(s) : n * FONT_W * scale;
     n = 0;
     /* prato do tema: o circulo tem o centro em 29/64 do icone */
-    if (ui_th.icons && ui_th.plate[0] && icn_get(ui_th.plate)) iw = iw * 58 / 64;
+    if (ui_th.icons && ui_th.plate[0] && (ui_th.plate_glass || icn_get(ui_th.plate)))
+      iw = iw * 58 / 64;
     x += (iw - tw) / 2;
     if (x < 2) x = 2;
   }
@@ -11116,8 +11508,7 @@ static void gui_draw_frame(struct gui_win* w, int active, uint32_t col_title, ui
   }
   int max_x = gw_btn_x(w, 1), min_x = gw_btn_x(w, 2);
   int left_x = min_x >= 0 ? min_x : max_x >= 0 ? max_x : close_x; /* o botao mais a esquerda */
-  round_top(w->ox, w->oy, w->cw, w->title_h, UI_RADIUS,
-            gui_col(active ? UI_TITLE_A : UI_TITLE_I));
+  glass_title_frame(w->ox, w->oy, w->cw, hh, w->title_h, active, gw_is_max(w));
   if (wf_on())
     wf_text(w->ox + 12, w->oy + (w->title_h - wfont_height()) / 2, w->title, gui_col(UI_TTEXT),
             left_x - 6);
@@ -11130,12 +11521,13 @@ static void gui_draw_frame(struct gui_win* w, int active, uint32_t col_title, ui
   if (min_x >= 0) title_min_btn(min_x, w->oy + 3, close_s);
   gui_blit_win(w);
   (void)col_black;
-  round_top_frame(w->ox, w->oy, w->cw, hh, UI_RADIUS, gui_col(UI_BORDER));
+  glass_outline(w->ox, w->oy, w->cw, hh, w->title_h, gw_is_max(w));
 }
 
 /* Com paint_only, paint_stacked so desenha o que esta da janela paint_z para
  * cima e encosta no retangulo: o resto da tela nao muda. */
 static int paint_only, paint_z, paint_x, paint_y, paint_w, paint_h;
+static int paint_body;   /* paint_only so do corpo (titulo translucido) */
 
 static int paint_skip(int z, int x, int y, int w, int h) {
   if (!paint_only) return 0;
@@ -11159,6 +11551,10 @@ static void paint_shadow(int z, int x, int y, int w, int h) {
     return;
   }
   if (z == paint_z) return;
+  if (paint_body) {   /* so o corpo, todo refeito: sem cantos de fundo velho */
+    win_shadow(x, y, w, h, px0, py0, px1, py1, (int)gfx_h);
+    return;
+  }
   win_shadow(x, y, w, h, px0, py0 + UI_RADIUS, px1, py1, (int)gfx_h);
   win_shadow(x, y, w, h, px0 + UI_RADIUS, py0, px1 - UI_RADIUS, py0 + UI_RADIUS, (int)gfx_h);
 }
@@ -12110,6 +12506,7 @@ static void tb_monta(void) {
 static int tb_x0(int w, int scale) {
   int lw = c_start_w > 0 ? c_start_w : 44, cw = FONT_W * scale;
   if (ui_menu_pos == 1) return 10;
+  if (ui_th.start_label[0]) return ui_logo_x(w, lw) + lw + 16;   /* "SODOS" dentro do botao */
   return ui_logo_x(w, lw) + lw + 14 + 5 * cw + 24;
 }
 
@@ -12714,26 +13111,65 @@ static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w
   int cw = FONT_W * scale;
 
   int lx = ui_logo_x(w, lw);
-  if (ui_th.modern && gfx_bochs && UI_BAR_A < 255)
-    fill_rect_a(0, by, w, bar_h, gui_col(UI_BAR), UI_BAR_A);
-  else
+  int ba = ui_th.modern && gfx_bochs && UI_BAR_A < 255 ? UI_BAR_A : 255;
+  uint32_t stc = ui_th.start_text_on ? ui_th.start_text
+                                     : ui_th.modern ? 0xFFFFFFu : UI_TEXT;
+  if (ui_th.bar_g && gfx_bochs) {
+    int j;   /* barra2: degrade de cima para baixo, como a do XP */
+    for (j = 0; j < bar_h; j++)
+      fill_rect_a(0, by + j, w, 1, gui_col(th_lerp(UI_BAR, ui_th.bar2, j, bar_h - 1)), ba);
+  } else if (ba < 255) {
+    fill_rect_a(0, by, w, bar_h, gui_col(UI_BAR), ba);
+  } else {
     fill_rect(0, by, w, bar_h, gui_col(UI_BAR));
+  }
   fill_rect(0, by, w, 1, gui_col(UI_BORDER));
-  fill_round(lx, by + 5, lw, bar_h - 10, UI_RADIUS, gui_col(UI_ACCENT));
-  draw_text_t(lx + (lw - cw) / 2, by + (bar_h - ch) / 2, "S",
-              gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
-  if (ui_menu_pos == 1)
-    draw_text_t(lx - 14 - 5 * cw, ty, "SODOS", gui_col(UI_TEXT), scale);
-  else
-    draw_text_t(lx + lw + 14, ty, "SODOS", gui_col(UI_TEXT), scale);
+  if (ui_th.start_on && ui_th.start_g && gfx_bochs) {
+    /* iniciar/iniciar2: botao em degrade, cantos redondos (o verde do XP) */
+    int bh = bar_h - 10, j, r = UI_RADIUS * 2 > bh ? bh / 2 : UI_RADIUS;
+    for (j = 0; j < bh; j++) {
+      int d = j < r ? round_inset(j, r) : j >= bh - r ? round_inset(bh - 1 - j, r) : 0;
+      fill_rect(lx + d, by + 5 + j, lw - 2 * d, 1,
+                gui_col(th_lerp(ui_th.start, ui_th.start2, j, bh - 1)));
+    }
+  } else {
+    fill_round(lx, by + 5, lw, bar_h - 10, UI_RADIUS,
+               gui_col(ui_th.start_on ? ui_th.start : UI_ACCENT));
+  }
+  if (ui_th.start_label[0]) {
+    /* iniciarrotulo=SODOS: o nome vai dentro do botao, como o "Iniciar" do XP */
+    const char* s = ui_th.start_label;
+    int n = 0;
+    while (s[n]) n++;
+    if (wf_on())
+      wf_text(lx + (lw - wfont_width(s)) / 2, by + (bar_h - wfont_height()) / 2, s,
+              gui_col(stc), lx + lw - 2);
+    else
+      draw_text_t(lx + (lw - n * cw) / 2, ty, s, gui_col(stc), scale);
+  } else {
+    draw_text_t(lx + (lw - cw) / 2, by + (bar_h - ch) / 2, "S", gui_col(stc), scale);
+    if (ui_menu_pos == 1)
+      draw_text_t(lx - 14 - 5 * cw, ty, "SODOS", gui_col(UI_TEXT), scale);
+    else
+      draw_text_t(lx + lw + 14, ty, "SODOS", gui_col(UI_TEXT), scale);
+  }
 
   {
-    /* Tela estendida: relogio, bandeja e "mostrar desktop" no fim de cada tela */
-    int x2 = tela2_x();
-    if (x2) bar_direita(x2, x2 / 2, by, bar_h, ty, cw, scale, 0);
-    bar_direita(w, x2 ? x2 + (w - x2) / 2 : w / 2, by, bar_h, ty, cw, scale, x2 ? 1 : 0);
+    /* barratexto/barrafraco: a barra azul do XP pede texto claro, e o menu
+     * (painel branco) continua com o texto escuro. So durante a barra. */
+    uint32_t sv_text = UI_TEXT, sv_dim = UI_DIM;
+    if (ui_th.bar_text_on) UI_TEXT = ui_th.bar_text;
+    if (ui_th.bar_dim_on) UI_DIM = ui_th.bar_dim;
+    {
+      /* Tela estendida: relogio, bandeja e "mostrar desktop" no fim de cada tela */
+      int x2 = tela2_x();
+      if (x2) bar_direita(x2, x2 / 2, by, bar_h, ty, cw, scale, 0);
+      bar_direita(w, x2 ? x2 + (w - x2) / 2 : w / 2, by, bar_h, ty, cw, scale, x2 ? 1 : 0);
+    }
+    tb_desenha(w, h, bar_h, scale);
+    UI_TEXT = sv_text;
+    UI_DIM = sv_dim;
   }
-  tb_desenha(w, h, bar_h, scale);
 }
 
 /* ---------------------------------------------------------------------------
@@ -13523,15 +13959,23 @@ static int wm_present_win(struct wm_win* w) {
   over = !rcm && cursor_saved && old_mx < x1 && old_mx + cur_bw > x0 &&
          old_my < y1 && old_my + cur_bh > y0;
   if (over) cursor_restore();
+  /* Titulo translucido: o retangulo refeito nao tem o fundo de baixo, entao a
+   * barra misturaria de novo sobre ela mesma e ficaria mais opaca a cada
+   * redesenho. So o corpo da janela e copiado; a barra fica como estava. */
+  if (ui_th.title_alpha && gfx_bochs && c_title_h > 0 && c_title_h < w->h) {
+    y0 += c_title_h;
+    paint_body = 1;
+  }
   gfx_frame_begin();
   paint_only = 1;
   paint_z = w->z;
   paint_x = x0;
   paint_y = y0;
   paint_w = w->w;
-  paint_h = w->h;
+  paint_h = y1 - y0;
   paint_stacked(c_wins, c_title_h, c_scale, c_win, c_title, c_white, c_black, c_btn, c_inactive);
   paint_only = 0;
+  paint_body = 0;
   if (rcm) {
     uint64_t f = rc_take();
     if (rc_copy_ok()) {
@@ -15880,8 +16324,12 @@ int ui_theme_api(const char* set, struct ui_theme_info* out) {
     out->icons = ui_th.icons;
     for (i = 0; i < 15 && ui_th.name[i]; i++) out->name[i] = ui_th.name[i];
     out->name[i] = 0;
-    for (i = 0; i < 39 && ui_th.dir[i]; i++) out->dir[i] = ui_th.dir[i];
-    out->dir[i] = 0;
+    {
+      /* os programas usam dir para achar os .ICN: com iconesde=, a outra pasta */
+      const char* d = ui_th.icon_dir[0] ? ui_th.icon_dir : ui_th.dir;
+      for (i = 0; i < 39 && d[i]; i++) out->dir[i] = d[i];
+      out->dir[i] = 0;
+    }
     out->face = ui_th.w_face;
     out->bg = ui_th.w_bg;
     out->panel = ui_th.w_panel;

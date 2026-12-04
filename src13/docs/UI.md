@@ -21,6 +21,48 @@ cantos arredondados e texto claro sobre paineis. Primeira etapa concluida.
 | `UI_BORDER` | `0x2E4A6C` | contornos de 1px |
 | `UI_RADIUS` | `8` | raio dos cantos |
 
+## TEMA.SET: temas XP e Glasses (2026-12-04)
+
+Um tema pode trazer `TEMA.SET` em vez de `TEMA.CFG`, ou alem dele: o WIN le o
+`.CFG` e depois o `.SET`, que manda no que repetir. Cada linha e
+`SET CHAVE=VALOR`, como no AUTOEXEC; `REM`, `;` e `#` sao comentario, e o `_` da
+chave e ignorado (`BARRA_TRANSPARENCIA` = `barratransparencia`). As cores
+aceitam `RRGGBB`, `#RRGGBB` ou um nome: AZUL, AZULCLARO, AZULESCURO, VERDE,
+VERDECLARO, VERDEESCURO, BRANCO, PRETO, CINZA, CINZACLARO, CINZAESCURO, PRATA,
+GRAFITE, VERMELHO, LARANJA, AMARELO, BEGE, ROXO, VIDRO e VIDROESCURO. As
+chaves antigas continuam valendo; estas sao as novas:
+
+| Chave | Exemplo | O que faz |
+|---|---|---|
+| `BARRA_TRANSPARENCIA` | `10%` | transparencia da barra de tarefas (0% = opaca) |
+| `BARRA2` | `1E52C8` | cor de baixo da barra, em degrade a partir de `BARRA` |
+| `BARRA_TEXTO`, `BARRA_FRACO` | `BRANCO` | texto da barra (relogio, data), sem mudar o do menu |
+| `INICIAR`, `INICIAR2` | `VERDE` | cor do botao Iniciar (com `INICIAR2`, em degrade) |
+| `INICIAR_TEXTO` | `BRANCO` | fonte do botao Iniciar |
+| `INICIAR_ROTULO` | `SODOS` | texto dentro do botao, no lugar do "S" (sai o "SODOS" ao lado) |
+| `TITULO2`, `TITULOIN2` | `0050E0` | cor de baixo da barra de titulo (ativa / sem foco), em degrade |
+| `TITULO_TRANSPARENCIA` | `15%` | barra de titulo translucida (`TITULOALFA` = o mesmo em 0..255) |
+| `PAINEL_TRANSPARENCIA` | `5%` | o mesmo que `PAINELALFA`, em % |
+| `ICONESDE` | `MODERNO` | usa os icones da pasta de outro tema |
+| `PRATO=VIDRO` | | fundo dos icones de vidro: o que esta atras, borrado (caixa 2x nos dois eixos), cor mais viva, brilho em cima, fio de luz na borda e sombra macia |
+| `PRATO_COR`, `PRATO_TRANSPARENCIA` | `BRANCO`, `65%` | veu do vidro do prato (sem eles: branco, 75%) |
+| `BORDA_VIDRO` | `4` | moldura de vidro de N px (ate 12) em volta das janelas, na cor do fim do degrade do titulo e com a transparencia dele |
+
+A moldura fica por fora do retangulo da janela: o titulo cresce N px para
+cada lado e as laterais e a base ganham uma faixa, entao clique, tamanho e
+coordenadas dos programas nao mudam. Maximizada, a janela fica sem moldura.
+Enquanto a janela e arrastada, a moldura some (a foto do arrasto e so o
+retangulo da janela) e volta ao soltar. Clique na moldura vai para o que esta
+atras.
+
+Temas que vem com o sistema: XPLIGHT, XPDARK, GLASSESLIGHT e GLASSESDARK.
+Para testar um TEMA.SET editado sem abrir a janela: `TEMAAPL XPLIGHT` (ou so
+`TEMAAPL` para reler o tema em uso). Ele nao grava a escolha no
+`D:\SODOS\TEMA.CFG`; isso continua com o TEMAS.EXE.
+Com o titulo translucido, o redesenho parcial de uma janela (`wm_present_win`)
+so copia o corpo dela: a barra misturaria de novo sobre ela mesma e ficaria
+mais opaca a cada tecla. Em 8bpp tudo fica opaco.
+
 ## Funcoes novas
 
 - `fill_rect_a(x,y,w,h,cor,alfa)` — retangulo com mistura alfa sobre o que ja
