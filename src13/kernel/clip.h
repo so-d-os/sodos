@@ -9,3 +9,15 @@ void clip_set(const char* s, int n);
 int clip_get(char* out, int max);
 /* Tamanho do texto guardado. */
 int clip_len(void);
+
+/* Imagem na area de transferencia (Ctrl+Shift+S, RECORTE.EXE). Guarda o PNG
+ * e o mesmo quadro como DIB do Windows (BITMAPINFOHEADER de 40 bytes e linhas
+ * BGR de baixo para cima, alinhadas a 4): o WINE.DLL entrega um ou outro no
+ * GetClipboardData ("PNG" e CF_DIB). Guardar uma imagem apaga o texto e
+ * guardar texto apaga a imagem, como no Windows. As copias passam a ser da
+ * area de transferencia (umalloc_owned dono 0); 0 se faltou memoria. */
+int clip_img_set(const unsigned char* png, int png_len, const unsigned char* rgb, int w, int h);
+/* fmt 0 = PNG, 1 = DIB. out NULL: so o tamanho (0 = sem imagem). */
+int clip_img_get(int fmt, void* out, int max);
+/* Muda a cada texto ou imagem guardados. */
+unsigned clip_seq(void);

@@ -10,8 +10,9 @@
  * Go trata nil pointer, divisao por zero...) e o contexto que eles deixarem e
  * retomado com iretq.
  *
- * Ainda sem SEH por tabela (.pdata/__C_specific_handler, throw do C++):
- * excecao que nenhum handler vetorizado trata encerra o programa.
+ * Depois dos handlers vetorizados vem o SEH por tabela (.pdata, handlers de
+ * linguagem, RtlUnwindEx): __try/__except e throw/catch do C++. Excecao que
+ * ninguem trata vai para o filtro do programa e encerra.
  */
 #include <so.h>
 #include <string.h>
@@ -60,7 +61,42 @@ static void exc_report(const char* what, const struct exc_record* rec, const uin
   wlogx(what, rec->code);
   wlogx("  rip ", rip);
   wlogx("  rsp ", *(const uint64_t*)(ctx + CTX_RSP));
-  if (rec->nparams >= 2) {
+  { /* CONTEXT: Rax Rcx Rdx Rbx Rsp Rbp Rsi Rdi R8..R15 a partir de CTX_RAX */
+    const uint64_t* g = (const uint64_t*)(ctx + CTX_RAX);
+    wlogx("  rax ", g[0]);
+    wlogx("  rcx ", g[1]);
+    wlogx("  rdx ", g[2]);
+    wlogx("  rbx ", g[3]);
+    wlogx("  rbp ", g[5]);
+  }
+  if (rec->code == 0xE06D7363u && rec->nparams >= 4 && rec->info[2] && rec->info[3]) {
+    /* throw do C++ (MSVC x64): info = magia, objeto, ThrowInfo, base da imagem.
+     * ThrowInfo{attr, unwind, compat, rva CatchableTypeArray};
+     * array{n, rva CatchableType[]}; CatchableType{props, rva TypeDescriptor..};
+     * TypeDescriptor{vftable, spare, nome ".?AV...@@"}. O primeiro e o tipo
+     * lancado (os outros sao as bases). */
+    const uint8_t* base = (const uint8_t*)rec->info[3];
+    const uint32_t* ti = (const uint32_t*)rec->info[2];
+    wlogx("  throw C++: objeto ", rec->info[1]);
+    if (ti[3]) {
+      const uint32_t* cta = (const uint32_t*)(base + ti[3]);
+      uint32_t i, n = cta[0] < 4 ? cta[0] : 4;
+      int is_std = 0;
+      for (i = 0; i < n; i++) {
+        const uint32_t* ct = (const uint32_t*)(base + cta[1 + i]);
+        if (ct[1]) {
+          const char* nm = (const char*)(base + ct[1] + 16);
+          wlog("    tipo ", nm);
+          if (!strcmp(nm, ".?AVexception@std@@")) is_std = 1;
+        }
+      }
+      /* derivado de std::exception: {vftable, _What, _DoFree} -> what() */
+      if (is_std && rec->info[1]) {
+        const char* what = *(const char* const*)(rec->info[1] + 8);
+        if ((uintptr_t)what >= 0x10000) wlog("    what(): ", what);
+      }
+    }
+  } else if (rec->nparams >= 2) {
     wlogx("  endereco ", rec->info[1]);
     wlogx("  acesso (0 ler, 1 escrever, 8 executar) ", rec->info[0]);
     wvm_note(rec->info[1]);
@@ -254,6 +290,374 @@ static void log_unwound_stack(const uint8_t* ctx) {
   }
 }
 
+/* ---------- SEH por tabela (x64) ----------
+ * Como o RtlDispatchException/RtlUnwindEx do Windows: desempilha pelos
+ * UNWIND_INFO da .pdata e chama os handlers de linguagem
+ * (__C_specific_handler, __CxxFrameHandler3/4). O throw do C++ chega ao catch
+ * assim: RaiseException -> despacho -> __CxxFrameHandler acha o catch ->
+ * RtlUnwindEx(STATUS_UNWIND_CONSOLIDATE) chama os destrutores ate o quadro
+ * alvo e depois a callback (__CxxCallCatchBlock), que roda o catch e devolve
+ * onde continuar.
+ * O WINE.DLL nao tem .pdata: os handlers sao chamados por wine_seh_call, que
+ * deixa em [rsp+32] o CONTEXT que o desempilhador assume ao passar por ali
+ * (o do RaiseException, ou o do quadro alvo para a callback). Assim um
+ * RtlUnwindEx de dentro do handler, ou um throw dentro do catch, atravessam
+ * o WINE.DLL. Quadros do WINE.DLL fora disso (WndProc chamada pelo
+ * DispatchMessage) param o desempilhamento. */
+#define UNW_EHANDLER 1
+#define UNW_UHANDLER 2
+#define EH_NONCONTINUABLE 1
+#define EH_UNWINDING 2
+#define EH_EXIT_UNWIND 4
+#define EH_TARGET_UNWIND 0x20
+#define EH_COLLIDED_UNWIND 0x40
+#define CTX_XMM0 0x1A0
+
+struct dispatcher_ctx { /* DISPATCHER_CONTEXT x64 */
+  uint64_t control_pc, image_base;
+  const uint32_t* fentry;
+  uint64_t frame, target_ip;
+  uint8_t* ctx;
+  void* handler;
+  void* hdata;
+  void* history;
+  DWORD scope, fill;
+};
+
+uintptr_t wine_seh_call(void* fn, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, const uint8_t* resume);
+extern const char wine_seh_call_ret[];
+__asm__(
+    ".text\n"
+    ".globl wine_seh_call\n"
+    ".type wine_seh_call,@function\n"
+    "wine_seh_call:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $48, %rsp\n"
+    "  movq %r9, 32(%rsp)\n"
+    "  movq %rdi, %rax\n"
+    "  movq %r8, %r9\n"
+    "  movq %rcx, %r8\n"
+    "  movq %rsi, %rcx\n"
+    "  callq *%rax\n"
+    ".globl wine_seh_call_ret\n"
+    "wine_seh_call_ret:\n"
+    "  leave\n"
+    "  ret\n"
+    ".size wine_seh_call, .-wine_seh_call\n");
+
+static uint64_t* creg(uint8_t* ctx) { return (uint64_t*)(ctx + CTX_RAX); }
+#define CRIP(c) (*(uint64_t*)((c) + CTX_RIP))
+
+/* so le a pilha da thread, acima de quem chama */
+static int stk_ok(uint64_t a, unsigned len) {
+  uint64_t hi = *(uint64_t*)(wteb() + TEB_STACKBASE);
+  uint64_t lo = (uint64_t)(uintptr_t)&hi;
+  return a >= lo && a + len <= hi && a + len > a;
+}
+
+static int in_epilog(const uint8_t* pc, uint64_t base, const uint32_t* fe) {
+  int guard;
+  if ((pc[0] & 0xF8) == 0x48) {
+    switch (pc[1]) {
+      case 0x81: /* add $nnnn,%rsp */
+        if (pc[0] == 0x48 && pc[2] == 0xC4) { pc += 7; break; }
+        return 0;
+      case 0x83: /* add $n,%rsp */
+        if (pc[0] == 0x48 && pc[2] == 0xC4) { pc += 4; break; }
+        return 0;
+      case 0x8D: /* lea n(reg),%rsp */
+        if (pc[0] & 6) return 0;
+        if (((pc[2] >> 3) & 7) != 4) return 0;
+        if ((pc[2] & 7) == 4) return 0;
+        if ((pc[2] >> 6) == 1) { pc += 4; break; }
+        if ((pc[2] >> 6) == 2) { pc += 7; break; }
+        return 0;
+    }
+  }
+  for (guard = 0; guard < 32; guard++) {
+    uint64_t r;
+    if ((*pc & 0xF0) == 0x40) pc++;
+    switch (*pc) {
+      case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        pc++;
+        continue;
+      case 0xC2: case 0xC3: return 1;
+      case 0xF3: return pc[1] == 0xC3;
+      case 0xE9: pc += 5 + *(const int32_t*)(pc + 1); break;
+      case 0xEB: pc += 2 + (int8_t)pc[1]; break;
+      default: return 0;
+    }
+    r = (uint64_t)(uintptr_t)pc - base; /* jmp: so dentro da funcao */
+    if (r < fe[0] || r >= fe[1]) return 0;
+  }
+  return 0;
+}
+static int do_epilog(const uint8_t* pc, uint8_t* ctx) {
+  uint64_t* g = creg(ctx);
+  int guard;
+  for (guard = 0; guard < 64; guard++) {
+    uint8_t rex = 0;
+    if ((*pc & 0xF0) == 0x40) rex = *pc++ & 0x0F;
+    switch (*pc) {
+      case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        if (!stk_ok(g[4], 8)) return 0;
+        g[(*pc - 0x58) + (rex & 1) * 8] = *(const uint64_t*)(uintptr_t)g[4];
+        g[4] += 8;
+        pc++;
+        continue;
+      case 0x81: g[4] += (uint64_t)(int64_t)*(const int32_t*)(pc + 2); pc += 6; continue;
+      case 0x83: g[4] += (uint64_t)(int64_t)(int8_t)pc[2]; pc += 3; continue;
+      case 0x8D:
+        if ((pc[1] >> 6) == 1) {
+          g[4] = g[(pc[1] & 7) + (rex & 1) * 8] + (uint64_t)(int64_t)(int8_t)pc[2];
+          pc += 3;
+        } else {
+          g[4] = g[(pc[1] & 7) + (rex & 1) * 8] + (uint64_t)(int64_t)*(const int32_t*)(pc + 2);
+          pc += 6;
+        }
+        continue;
+      case 0xC2: case 0xC3: case 0xF3:
+        if (!stk_ok(g[4], 8)) return 0;
+        CRIP(ctx) = *(const uint64_t*)(uintptr_t)g[4];
+        g[4] += 8 + (*pc == 0xC2 ? *(const uint16_t*)(pc + 1) : 0);
+        return 1;
+      case 0xE9: pc += 5 + *(const int32_t*)(pc + 1); continue;
+      case 0xEB: pc += 2 + (int8_t)pc[1]; continue;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/* RtlVirtualUnwind: desfaz o prologo de fe em ctx; devolve o handler de
+ * linguagem que casa com type (fora do prologo/epilogo) */
+static void* vunwind(DWORD type, uint64_t base, uint64_t pc, const uint32_t* fe, uint8_t* ctx,
+                     void** hdata, uint64_t* frame_ret, int* bad) {
+  uint64_t* g = creg(ctx);
+  uint64_t frame;
+  uint32_t rva = (uint32_t)(pc - base), prolog_off = ~0u;
+  const uint16_t* hd = 0;
+  uint8_t flags = 0;
+  int mach = 0, first = 1;
+  *bad = 0;
+  if (hdata) *hdata = 0;
+  frame = *frame_ret = g[4];
+  for (;;) {
+    const uint8_t* ui = (const uint8_t*)(uintptr_t)(base + fe[2]);
+    uint8_t ver = ui[0] & 7, ncodes = ui[2], freg = ui[3] & 15, foff = ui[3] >> 4;
+    const uint16_t* code = (const uint16_t*)(ui + 4);
+    int i;
+    flags = ui[0] >> 3;
+    hd = code + ((ncodes + 1) & ~1);
+    if (ver != 1 && ver != 2) goto fail;
+    if (freg) frame = g[freg] - (uint64_t)foff * 16;
+    if (rva >= fe[0] && rva < fe[0] + ui[1]) prolog_off = rva - fe[0];
+    else {
+      prolog_off = ~0u;
+      if (first && in_epilog((const uint8_t*)(uintptr_t)pc, base, fe)) {
+        if (!do_epilog((const uint8_t*)(uintptr_t)pc, ctx)) goto fail;
+        *frame_ret = frame;
+        return 0;
+      }
+    }
+    for (i = 0; i < ncodes;) {
+      uint8_t off = code[i] & 0xFF, op = (code[i] >> 8) & 15, info = code[i] >> 12;
+      int size = 1;
+      uint64_t a;
+      switch (op) {
+        case 1: size = info ? 3 : 2; break;
+        case 4: case 6: case 8: size = 2; break;
+        case 5: case 9: size = 3; break;
+      }
+      if (prolog_off < off) { /* instrucao do prologo que ainda nao rodou */
+        i += size;
+        continue;
+      }
+      switch (op) {
+        case 0: /* push reg */
+          if (!stk_ok(g[4], 8)) goto fail;
+          g[info] = *(const uint64_t*)(uintptr_t)g[4];
+          g[4] += 8;
+          break;
+        case 1: /* sub $nnnn,%rsp */
+          g[4] += info ? (code[i + 1] | ((uint64_t)code[i + 2] << 16)) : (uint64_t)code[i + 1] * 8;
+          break;
+        case 2: g[4] += (uint64_t)info * 8 + 8; break;
+        case 3: g[4] = *frame_ret = frame; break; /* lea n(%rsp),%fp */
+        case 4: case 5: /* mov reg,n(%rsp) */
+          a = frame + (op == 4 ? (uint64_t)code[i + 1] * 8 : (code[i + 1] | ((uint64_t)code[i + 2] << 16)));
+          if (!stk_ok(a, 8)) goto fail;
+          g[info] = *(const uint64_t*)(uintptr_t)a;
+          break;
+        case 8: case 9: /* movaps xmm,n(%rsp) */
+          a = frame + (op == 8 ? (uint64_t)code[i + 1] * 16 : (code[i + 1] | ((uint64_t)code[i + 2] << 16)));
+          if (!stk_ok(a, 16)) goto fail;
+          memcpy(ctx + CTX_XMM0 + info * 16, (const void*)(uintptr_t)a, 16);
+          break;
+        case 10: /* quadro de maquina (interrupcao) */
+          if (info) g[4] += 8;
+          if (!stk_ok(g[4], 32)) goto fail;
+          CRIP(ctx) = *(const uint64_t*)(uintptr_t)g[4];
+          g[4] = *(const uint64_t*)(uintptr_t)(g[4] + 24);
+          mach = 1;
+          break;
+        case 6: if (ver == 2) break; goto fail; /* UWOP_EPILOG (versao 2) */
+        default: goto fail;
+      }
+      i += size;
+    }
+    if (!(flags & 4)) break; /* UNW_FLAG_CHAININFO: segue na funcao principal */
+    fe = (const uint32_t*)hd;
+    first = 0;
+  }
+  if (!mach) {
+    if (!stk_ok(g[4], 8)) goto fail;
+    CRIP(ctx) = *(const uint64_t*)(uintptr_t)g[4];
+    g[4] += 8;
+  }
+  if (!(flags & type) || prolog_off != ~0u) return 0;
+  if (hdata) *hdata = (void*)(hd + 2);
+  return (void*)(uintptr_t)(base + *(const uint32_t*)hd);
+fail:
+  *bad = 1;
+  return 0;
+}
+
+/* um quadro para cima; 0 = nao sabe desempilhar daqui (WINE.DLL, lixo) */
+static int seh_step(DWORD type, struct dispatcher_ctx* d, uint8_t* ctx) {
+  uint64_t* g = creg(ctx);
+  uint64_t pc = CRIP(ctx);
+  struct wmod* m;
+  int bad;
+  d->control_pc = pc;
+  d->image_base = 0;
+  d->fentry = 0;
+  d->handler = 0;
+  d->hdata = 0;
+  d->scope = 0;
+  if (pc == (uint64_t)(uintptr_t)wine_seh_call_ret) {
+    const uint8_t* r;
+    if (!stk_ok(g[4] + 32, 8)) return 0;
+    r = *(const uint8_t* const*)(uintptr_t)(g[4] + 32);
+    if (!r) return 0;
+    d->frame = g[4];
+    memcpy(ctx, r, CTX_SIZE);
+    return 1;
+  }
+  m = pe_from_addr(pc);
+  if (!m || !m->base) return 0;
+  d->image_base = (uint64_t)(uintptr_t)m->base;
+  d->fentry = unw_entry(m, pc);
+  if (d->fentry) {
+    d->handler = vunwind(type, d->image_base, pc, d->fentry, ctx, &d->hdata, &d->frame, &bad);
+    return !bad;
+  }
+  if (!stk_ok(g[4], 8)) return 0; /* folha: so o endereco de retorno */
+  d->frame = g[4];
+  CRIP(ctx) = *(const uint64_t*)(uintptr_t)g[4];
+  g[4] += 8;
+  return 1;
+}
+
+/* fase 1: procura um handler que trate. 1 = continuar com orig */
+static int seh_dispatch(struct exc_record* rec, uint8_t* orig) {
+  uint8_t ctx[CTX_SIZE] __attribute__((aligned(16)));
+  struct dispatcher_ctx d;
+  int n;
+  memcpy(ctx, orig, CTX_SIZE);
+  memset(&d, 0, sizeof(d));
+  d.ctx = ctx;
+  for (n = 0; n < 1000; n++) {
+    uint64_t prev = creg(ctx)[4];
+    if (!seh_step(UNW_EHANDLER, &d, ctx) || !d.frame) break;
+    if (d.handler) {
+      int r = (int)wine_seh_call(d.handler, (uintptr_t)rec, d.frame, (uintptr_t)orig, (uintptr_t)&d, orig);
+      if (r == 0) { /* ExceptionContinueExecution */
+        if (rec->flags & EH_NONCONTINUABLE) {
+          wlogx("SEH: handler mandou continuar excecao nao continuavel, codigo ", rec->code);
+          return 0;
+        }
+        return 1;
+      }
+      /* 1 continuar a busca; 2 aninhada; 3 colidida: segue para cima */
+    }
+    if (creg(ctx)[4] <= prev) break; /* sem progresso */
+  }
+  return 0;
+}
+
+static __attribute__((noreturn)) void restore_ctx(uint8_t* ctx, struct exc_record* rec) {
+  if (rec && rec->code == 0x80000029u && rec->nparams >= 1 && rec->info[0]) {
+    /* STATUS_UNWIND_CONSOLIDATE: a callback roda nesta pilha (abaixo do alvo)
+     * e devolve onde continuar; o unwind por dentro dela volta ao alvo */
+    CRIP(ctx) = wine_seh_call((void*)rec->info[0], (uintptr_t)rec, 0, 0, 0, ctx);
+  } else if (rec && rec->code == 0x80000026u && rec->nparams >= 1 && rec->info[0]) {
+    /* STATUS_LONGJUMP: _JUMP_BUFFER x64 */
+    const uint64_t* j = (const uint64_t*)rec->info[0];
+    uint64_t* g = creg(ctx);
+    g[3] = j[1];
+    g[4] = j[2];
+    g[5] = j[3];
+    g[6] = j[4];
+    g[7] = j[5];
+    g[12] = j[6];
+    g[13] = j[7];
+    g[14] = j[8];
+    g[15] = j[9];
+    CRIP(ctx) = j[10];
+    memcpy(ctx + CTX_XMM0 + 6 * 16, (const uint8_t*)j + 96, 160);
+  }
+  wine_ctx_resume(ctx);
+}
+
+static void exc_fatal(const struct exc_record* rec, const uint8_t* ctx);
+
+/* RtlUnwindEx; cap = contexto de quem chamou (pego na entrada em asm) */
+__attribute__((noreturn, used)) void wine_unwind_impl(uint64_t end_frame, uint64_t target_ip, struct exc_record* rec,
+                                                      uint64_t retval, uint8_t* context, const uint8_t* cap) {
+  uint8_t newc[CTX_SIZE] __attribute__((aligned(16)));
+  uint8_t own[CTX_SIZE] __attribute__((aligned(16)));
+  struct exc_record local;
+  struct dispatcher_ctx d;
+  int n;
+  if (!context) context = own;
+  memcpy(context, cap, CTX_SIZE);
+  memcpy(newc, cap, CTX_SIZE);
+  if (!rec) {
+    memset(&local, 0, sizeof(local));
+    local.code = 0xC0000027u; /* STATUS_UNWIND */
+    local.address = (void*)(uintptr_t)CRIP(context);
+    rec = &local;
+  }
+  rec->flags |= EH_UNWINDING | (end_frame ? 0 : EH_EXIT_UNWIND);
+  memset(&d, 0, sizeof(d));
+  d.target_ip = target_ip;
+  d.ctx = context;
+  for (n = 0; n < 1000; n++) {
+    if (!seh_step(UNW_UHANDLER, &d, newc)) {
+      wlogx("RtlUnwindEx: nao deu para desempilhar em ", d.control_pc);
+      wlogx("  quadro alvo ", end_frame);
+      exc_fatal(rec, context);
+    }
+    if (!d.frame) break;
+    if (end_frame && d.frame > end_frame) {
+      wlogx("RtlUnwindEx: passou do quadro alvo ", end_frame);
+      exc_fatal(rec, context);
+    }
+    if (d.handler) {
+      if (d.frame == end_frame) rec->flags |= EH_TARGET_UNWIND;
+      wine_seh_call(d.handler, (uintptr_t)rec, d.frame, (uintptr_t)context, (uintptr_t)&d, context);
+      rec->flags &= ~EH_COLLIDED_UNWIND;
+    }
+    if (d.frame == end_frame) break;
+    memcpy(context, newc, CTX_SIZE);
+  }
+  creg(context)[0] = retval;
+  CRIP(context) = target_ip;
+  restore_ctx(context, rec);
+}
+
 /* 1 = algum handler mandou continuar (o contexto pode ter mudado). */
 static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
   struct wproc* p = wp();
@@ -263,6 +667,7 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
   ep.ctx = ctx;
   for (i = 0; i < WVEH_MAX && !cont; i++)
     if (p->veh[i] && ((veh_fn)p->veh[i])(&ep) == -1) cont = 1;
+  if (!cont && seh_dispatch(rec, ctx)) cont = 1;
   if (cont && wine_debug >= 2) { /* tratada pelo VEH do programa: so o codigo e onde */
     static int n;
     if (n++ < 20) {
@@ -500,20 +905,71 @@ static WINAPI long UnhandledExceptionFilter(void* e) {
   return 1; /* EXCEPTION_EXECUTE_HANDLER */
 }
 
-static WINAPI void RaiseException(DWORD code, DWORD fl, DWORD n, const uintptr_t* args) {
-  uint8_t ctx[CTX_SIZE] __attribute__((aligned(16)));
+/* RaiseException, RtlUnwindEx e RtlUnwind entram em asm e guardam o
+ * CONTEXT de quem chamou (rip = retorno, rsp = depois dele, registros como
+ * estavam): o desempilhamento comeca no programa, que tem .pdata. */
+#define WCAP                                                                                   \
+  "  subq $1240, %rsp\n"                                                                       \
+  "  movq %rax, 0x78(%rsp)\n  movq %rcx, 0x80(%rsp)\n  movq %rdx, 0x88(%rsp)\n"                \
+  "  movq %rbx, 0x90(%rsp)\n  leaq 1248(%rsp), %rax\n  movq %rax, 0x98(%rsp)\n"                \
+  "  movq %rbp, 0xA0(%rsp)\n  movq %rsi, 0xA8(%rsp)\n  movq %rdi, 0xB0(%rsp)\n"                \
+  "  movq %r8, 0xB8(%rsp)\n  movq %r9, 0xC0(%rsp)\n  movq %r10, 0xC8(%rsp)\n"                  \
+  "  movq %r11, 0xD0(%rsp)\n  movq %r12, 0xD8(%rsp)\n  movq %r13, 0xE0(%rsp)\n"                \
+  "  movq %r14, 0xE8(%rsp)\n  movq %r15, 0xF0(%rsp)\n  movq 1240(%rsp), %rax\n"                \
+  "  movq %rax, 0xF8(%rsp)\n  pushfq\n  popq %rax\n  movl %eax, 0x44(%rsp)\n"                  \
+  "  movl $0x10000B, 0x30(%rsp)\n  movw %cs, 0x38(%rsp)\n  movw %ss, 0x42(%rsp)\n"             \
+  "  fxsave64 0x100(%rsp)\n  stmxcsr 0x34(%rsp)\n"
+__asm__(
+    ".text\n"
+    ".globl wine_RaiseException\n"
+    ".type wine_RaiseException,@function\n"
+    "wine_RaiseException:\n" WCAP
+    "  movq %rcx, %rdi\n"
+    "  movq %rdx, %rsi\n"
+    "  movq %r8, %rdx\n"
+    "  movq %r9, %rcx\n"
+    "  movq %rsp, %r8\n"
+    "  movabsq $wine_raise_impl, %rax\n"
+    "  callq *%rax\n"
+    "  ud2\n"
+    ".size wine_RaiseException, .-wine_RaiseException\n"
+    /* RtlUnwindEx(frame, ip, rec, retval, [rsp+40] context, [rsp+48] tabela) */
+    ".globl wine_RtlUnwindEx\n"
+    ".type wine_RtlUnwindEx,@function\n"
+    "wine_RtlUnwindEx:\n" WCAP
+    "  movq 1280(%rsp), %r8\n"
+    "  jmp 1f\n"
+    /* RtlUnwind(frame, ip, rec, retval): sem CONTEXT de saida */
+    ".globl wine_RtlUnwind\n"
+    "wine_RtlUnwind:\n" WCAP
+    "  xorl %r8d, %r8d\n"
+    "1:\n"
+    "  movq %rcx, %rdi\n"
+    "  movq %rdx, %rsi\n"
+    "  movq 0xB8(%rsp), %rdx\n" /* rec = r8 de entrada */
+    "  movq %r9, %rcx\n"
+    "  movq %rsp, %r9\n"
+    "  movabsq $wine_unwind_impl, %rax\n"
+    "  callq *%rax\n"
+    "  ud2\n"
+    ".size wine_RtlUnwindEx, .-wine_RtlUnwindEx\n");
+void WINAPI wine_RaiseException(DWORD code, DWORD fl, DWORD n, const uintptr_t* args);
+void WINAPI wine_RtlUnwindEx(void* a, void* b, void* c, void* d, void* e, void* f);
+void WINAPI wine_RtlUnwind(void* a, void* b, void* c, void* d);
+
+__attribute__((noreturn, used)) void wine_raise_impl(DWORD code, DWORD fl, DWORD n, const uintptr_t* args,
+                                                     uint8_t* ctx) {
   struct exc_record rec;
   DWORD i;
-  wine_RtlCaptureContext(ctx);
   memset(&rec, 0, sizeof(rec));
   rec.code = code;
-  rec.flags = fl;
-  rec.address = __builtin_return_address(0);
+  rec.flags = fl & EH_NONCONTINUABLE;
+  rec.address = (void*)(uintptr_t)CRIP(ctx);
   if (n > 15) n = 15;
   rec.nparams = args ? n : 0;
   for (i = 0; i < rec.nparams; i++) rec.info[i] = args[i];
-  if (exc_dispatch(&rec, ctx)) return;
-  exc_fatal(&rec, ctx);
+  if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
+  wine_ctx_resume(ctx); /* volta ao chamador (ou onde o handler mandou) */
 }
 static WINAPI void RaiseFailFastException(struct exc_record* rec, uint8_t* ctx, DWORD fl) {
   (void)ctx;
@@ -522,9 +978,8 @@ static WINAPI void RaiseFailFastException(struct exc_record* rec, uint8_t* ctx, 
   k_puts("wine: o programa abortou (fail fast)\n");
   wterminate(rec ? (int)rec->code : (int)0xC0000409);
 }
-static WINAPI __attribute__((noreturn)) void RtlRestoreContext(uint8_t* ctx, void* rec) {
-  (void)rec;
-  wine_ctx_resume(ctx);
+static WINAPI __attribute__((noreturn)) void RtlRestoreContext(uint8_t* ctx, struct exc_record* rec) {
+  restore_ctx(ctx, rec);
 }
 static WINAPI long NtContinue(uint8_t* ctx, BOOL alert) {
   (void)alert;
@@ -552,14 +1007,14 @@ static WINAPI void* RtlLookupFunctionEntry(uint64_t pc, uint64_t* base, void* hi
 }
 static WINAPI void* RtlVirtualUnwind(DWORD t, uint64_t b, uint64_t pc, void* f, void* c, void** h,
                                      uint64_t* e, void* p) {
-  (void)t; (void)b; (void)pc; (void)f; (void)c; (void)e; (void)p;
-  if (h) *h = 0;
-  return 0;
-}
-static WINAPI void RtlUnwindEx(void* a, void* b, void* c, void* d, void* e, void* f) {
-  (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
-  wsay("RtlUnwindEx: SEH por tabela/excecoes C++ ainda nao suportados", 0);
-  wexit((int)0xC0000027);
+  uint64_t fr = 0;
+  int bad;
+  void* r;
+  (void)p;
+  r = vunwind(t, b, pc, (const uint32_t*)f, (uint8_t*)c, h, &fr, &bad);
+  if (bad) wlogx("RtlVirtualUnwind: UNWIND_INFO que nao entendi, pc ", pc);
+  if (e) *e = fr;
+  return r;
 }
 static WINAPI DWORD WerSetFlags(DWORD f) {
   (void)f;
@@ -580,8 +1035,9 @@ static WINAPI DWORD GetErrorMode(void) { return 0; }
 const struct wine_sym exc_syms[] = {
     S(AddVectoredExceptionHandler), S(AddVectoredContinueHandler), S(RemoveVectoredExceptionHandler),
     S(RemoveVectoredContinueHandler), S(SetUnhandledExceptionFilter), S(UnhandledExceptionFilter),
-    S(RaiseException), S(RaiseFailFastException), S(RtlRestoreContext), S(NtContinue),
+    {"RaiseException", (void*)wine_RaiseException}, S(RaiseFailFastException), S(RtlRestoreContext), S(NtContinue),
     {"RtlCaptureContext", (void*)wine_RtlCaptureContext}, S(RtlLookupFunctionEntry),
-    S(RtlVirtualUnwind), S(RtlUnwindEx), S(WerSetFlags), S(WerGetFlags), S(SetErrorMode),
+    S(RtlVirtualUnwind), {"RtlUnwindEx", (void*)wine_RtlUnwindEx},
+    {"RtlUnwind", (void*)wine_RtlUnwind}, S(WerSetFlags), S(WerGetFlags), S(SetErrorMode),
     S(GetErrorMode),
     {0, 0}};

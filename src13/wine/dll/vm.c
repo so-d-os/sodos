@@ -115,13 +115,19 @@ struct vmreg* vm_reserve(size_t n, int kind, int committed) {
   if (!n) return 0;
   r = reg_new(n, kind, committed);
   if (!r) return 0;
-  /* pequeno: arena abaixo de 4 GB; grande: acima (cota HIMEM do kernel) */
-  if (n <= (16u << 20)) raw = k_malloc_aligned((unsigned)n, 0x10000);
-  if (!raw) {
-    raw = k_hmalloc(n, 0x10000);
-    high = raw != 0;
+  /* pequeno: arena abaixo de 4 GB; grande: acima (cota HIMEM do kernel).
+   * Com a arena baixa apertada (wlow_tight), tudo acima: ela fica para o
+   * kernel. */
+  {
+    int tight = wlow_tight();
+    if (n <= (16u << 20) && !tight) raw = k_malloc_aligned((unsigned)n, 0x10000);
+    if (!raw) {
+      raw = k_hmalloc(n, 0x10000);
+      high = raw != 0;
+    }
+    if (!raw && n < 0xFFF00000u && !tight) raw = k_malloc_aligned((unsigned)n, 0x10000);
+    if (raw && !high && n >= (4u << 20)) wlogx("VirtualAlloc: na arena baixa, bytes ", (uint64_t)n);
   }
-  if (!raw && n < 0xFFF00000u) raw = k_malloc_aligned((unsigned)n, 0x10000);
   if (!raw) {
     if (r->commit) k_free(r->commit);
     k_free(r);
@@ -245,6 +251,22 @@ static void vm_oom_log(const char* what, uint64_t n) {
   wlogx("  HIMEM usado (MB) ", u >> 20);
   wlogx("  RAM total (MB) ", t >> 20);
   wlogx("  arena baixa livre (MB) ", (uint64_t)(lf >> 20));
+#if !defined(__x86_64__)
+  { /* quem pediu: palavras da pilha que caem num modulo do programa
+     * (candidatas a retorno; Delphi: GetMem de um tamanho absurdo). O WINE32
+     * e -O2 sem ponteiro de quadro: a cadeia do ebp nao serve aqui. */
+    volatile uintptr_t here = 0;
+    const uintptr_t* sp = (const uintptr_t*)&here;
+    int i, shown = 0;
+    for (i = 0; i < 1024 && shown < 14; i++) {
+      struct wmod* mm = pe_from_addr(sp[i]);
+      if (!mm) continue;
+      wlog("  pilha: modulo ", mm->name);
+      wlogx("    rva ", sp[i] - (uintptr_t)mm->base);
+      shown++;
+    }
+  }
+#endif
 }
 
 void* WINAPI wVirtualAlloc(void* addr, size_t n, DWORD type, DWORD prot) {

@@ -513,6 +513,60 @@ static void isr_prog_abort(void) {
   for (;;) __asm__ volatile ("hlt");
 }
 
+
+/* ---- Chamada protegida (kguard_call) ----
+ * O kernel chama codigo de fora dele no proprio contexto: o WINE.DLL no fim
+ * de cada processo (wine_pid_gone) e no [wine-dump]. Uma falta ali, sem
+ * programa corrente, virava tela azul (CRASH.LOG de 04/12/2026: #GP no
+ * wnet_pid_gone, a tabela do TCP local lida com o layout errado). Com o
+ * kguard_call, uma falta nesta CPU fora do codigo do kernel volta para quem
+ * chamou (-1) e o sistema segue; falta no proprio kernel continua fatal. */
+#define KG_MAX 64
+static struct {
+  volatile int on;
+  void* jb[5];
+  uint64_t rip;
+  uint64_t vec;
+} kg[KG_MAX];
+static void kguard_resume(void) __attribute__((noreturn, used));
+static void kguard_resume(void) {
+  int c = kt_cpu_index();
+  kg[c].on = 0;
+  __builtin_longjmp(kg[c].jb, 1);
+}
+int kguard_call(void (*fn)(uintptr_t), uintptr_t a, uint64_t* fault_rip) {
+  int c = kt_cpu_index();
+  if (c < 0 || c >= KG_MAX || kg[c].on) { /* aninhada: sem protecao propria */
+    fn(a);
+    return 0;
+  }
+  if (__builtin_setjmp(kg[c].jb)) {
+    if (fault_rip) *fault_rip = kg[c].rip;
+    serial_puts("[kguard] falta na chamada protegida, vetor=0x");
+    serial_hex32((uint32_t)kg[c].vec);
+    serial_puts(" rip=0x");
+    serial_hex32((uint32_t)(kg[c].rip >> 32));
+    serial_hex32((uint32_t)kg[c].rip);
+    serial_puts(": voltou ao kernel, sistema segue\n");
+    return -1;
+  }
+  kg[c].on = 1;
+  fn(a);
+  kg[c].on = 0;
+  return 0;
+}
+static int kguard_hit(const isr_frame_t* f) {
+  int c = kt_cpu_index();
+  uint64_t v = f->int_no;
+  if (c < 0 || c >= KG_MAX || !kg[c].on) return 0;
+  if (v != 0 && v != 3 && v != 4 && v != 5 && v != 6 && v != 13 && v != 14 && v != 16 && v != 17 && v != 19) return 0;
+  if (f->eip >= KERNEL_LOAD && f->eip < (uint64_t)(uintptr_t)__bss_start) return 0; /* no kernel: fatal */
+  if (troca_texto(f->eip)) return 0;
+  kg[c].rip = f->eip;
+  kg[c].vec = v;
+  return 1;
+}
+
 /* Chama fn com RSP no topo da pilha top; volta para a pilha antiga. */
 static void call_on_stack(void (*fn)(void), void* top) {
   __asm__ volatile (
@@ -644,6 +698,16 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
     irq_handle(f);
     kt_irq_leave();
     return isr_ret0;
+  }
+
+  /* Falta dentro de uma chamada protegida do kernel (kguard_call): volta
+   * para quem chamou. Antes da entrada de falhas: o processo cujo pid esta
+   * corrente nao e quem falhou. */
+  if (f->int_no < 32 && kguard_hit(f)) {
+    isr_ret_t r;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(r.cr2));
+    r.entry = (uint64_t)(uintptr_t)kguard_resume;
+    return r;
   }
 
   /* Programa com entrada de falhas: ele decide (sinal). CR2 volta em rdx. */

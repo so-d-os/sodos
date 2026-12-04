@@ -127,7 +127,6 @@ void aviso(const char* titulo, const char* msg);
 int pergunta(const char* titulo, const char* msg);
 
 /* ---------- dados.c ---------- */
-#define MAX_PROC 48
 #define MAPA_MAX 16384
 
 struct proc {
@@ -151,7 +150,7 @@ struct resumo {
   int n_exe, n_dll, n_svc;
 };
 
-extern struct proc procs[MAX_PROC];
+extern struct proc* procs;   /* cresce ate caber tudo o que o k_ps devolve */
 extern int n_procs;
 extern int ordem;
 extern struct resumo res;

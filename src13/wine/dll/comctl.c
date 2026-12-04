@@ -401,10 +401,150 @@ static void lv_activate(struct wwin* w, struct lv* l, int code, int item, int su
   nm.param = (item >= 0 && item < l->n && !lv_owner(w)) ? l->rows[item].param : 0;
   notify(w, &nm.h, code);
 }
+/* ---- mensagens ANSI (LVM_*A) ----
+ * Programas ANSI (Delphi 7: o Lucrativo) mandam LVM_INSERTITEMA, GETITEMA...
+ * Sem elas caiam no default e voltavam 0: o TListItems.Add achava que o item
+ * entrou no indice 0, o Items[i] (LVM_GETITEMA com LVIF_PARAM) devolvia nil e
+ * o TListItem.SetCaption lia Self+0x20 ("Access violation ... Read of address
+ * 00000020" em "Montando os menus e atalhos"). Viram as W: o LVITEMA tem o
+ * mesmo layout, so o texto e char*. So os campos do LVITEM da versao 1 (ate
+ * o lParam, mais o iIndent) sao lidos e escritos: o do Delphi 7 e o curto. */
+struct lvitema {
+  DWORD mask;
+  int item, sub;
+  DWORD state, state_mask;
+  char* text;
+  int cch;
+  int image;
+  intptr_t param;
+};
+struct lvcolumna {
+  DWORD mask;
+  int fmt, cx;
+  char* text;
+  int cch;
+  int sub;
+};
+#define LV_TEXTCB ((intptr_t)-1) /* LPSTR_TEXTCALLBACK */
+static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp);
+static void a_from_w(const wchar16* s, char* buf, int n) {
+  static const wchar16 empty[1] = {0};
+  char* t;
+  int k;
+  if (!buf || n <= 0) return;
+  t = wdup16to8(s ? s : empty);
+  k = t ? (int)strlen(t) : 0;
+  if (k > n - 1) k = n - 1;
+  if (k) memcpy(buf, t, (size_t)k);
+  buf[k] = 0;
+  k_free(t);
+}
+static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
+  switch (m) {
+    case 0x1007:   /* LVM_INSERTITEMA */
+    case 0x1006:   /* LVM_SETITEMA */
+    case 0x102E: { /* LVM_SETITEMTEXTA */
+      const struct lvitema* a = (const struct lvitema*)lp;
+      struct lvitemw c;
+      wchar16* t = 0;
+      intptr_t r;
+      if (!a) return m == 0x1007 ? -1 : 0;
+      memset(&c, 0, sizeof(c));
+      c.mask = a->mask;
+      c.item = a->item;
+      c.sub = a->sub;
+      c.state = a->state;
+      c.state_mask = a->state_mask;
+      c.cch = a->cch;
+      c.image = a->image;
+      c.param = a->param;
+      if ((intptr_t)a->text == LV_TEXTCB) c.text = (wchar16*)LV_TEXTCB;
+      else if (a->text) c.text = t = wdup8to16(a->text);
+      r = lv_proc(w, m == 0x1007 ? 0x104D : m == 0x1006 ? 0x104C : 0x1074, wp_, (intptr_t)&c);
+      k_free(t);
+      return r;
+    }
+    case 0x1005:   /* LVM_GETITEMA */
+    case 0x102D: { /* LVM_GETITEMTEXTA */
+      struct lvitema* a = (struct lvitema*)lp;
+      struct lvitemw c;
+      wchar16* t = 0;
+      intptr_t r;
+      int want = m == 0x102D || (a && (a->mask & LVIF_TEXT));
+      if (!a) return 0;
+      memset(&c, 0, sizeof(c));
+      c.mask = a->mask;
+      c.item = a->item;
+      c.sub = a->sub;
+      c.state_mask = a->state_mask;
+      c.cch = a->cch;
+      if (want && a->text && a->cch > 0) {
+        t = (wchar16*)wzalloc(((size_t)a->cch + 1) * 2);
+        c.text = t;
+      }
+      r = lv_proc(w, m == 0x1005 ? 0x104B : 0x1073, wp_, (intptr_t)&c);
+      if (m == 0x1005) {
+        if (a->mask & LVIF_STATE) a->state = c.state;
+        if (a->mask & LVIF_PARAM) a->param = c.param;
+        if (a->mask & LVIF_IMAGE) a->image = c.image;
+      }
+      if (want && a->text && a->cch > 0) {
+        if ((intptr_t)c.text == LV_TEXTCB) a->text = (char*)LV_TEXTCB;
+        else a_from_w(t, a->text, a->cch);
+        if (m == 0x102D) r = (intptr_t)strlen(a->text);
+      }
+      k_free(t);
+      return r;
+    }
+    case 0x101B:   /* LVM_INSERTCOLUMNA */
+    case 0x101A: { /* LVM_SETCOLUMNA */
+      const struct lvcolumna* a = (const struct lvcolumna*)lp;
+      struct lvcolumnw c;
+      wchar16* t = 0;
+      intptr_t r;
+      if (!a) return m == 0x101B ? -1 : 0;
+      memset(&c, 0, sizeof(c));
+      c.mask = a->mask & 0xF; /* fmt, cx, texto, subitem (o resto o LVCOLUMNA curto nao tem) */
+      c.fmt = a->fmt;
+      c.cx = a->cx;
+      c.cch = a->cch;
+      c.sub = a->sub;
+      if ((c.mask & 4) && a->text) c.text = t = wdup8to16(a->text);
+      else c.mask &= ~4u;
+      r = lv_proc(w, m == 0x101B ? 0x1061 : 0x1060, wp_, (intptr_t)&c);
+      k_free(t);
+      return r;
+    }
+    case 0x1019: { /* LVM_GETCOLUMNA */
+      struct lvcolumna* a = (struct lvcolumna*)lp;
+      struct lvcolumnw c;
+      wchar16* t = 0;
+      intptr_t r;
+      if (!a) return 0;
+      memset(&c, 0, sizeof(c));
+      c.mask = a->mask & 0xF;
+      c.cch = a->cch;
+      if ((c.mask & 4) && a->text && a->cch > 0) c.text = t = (wchar16*)wzalloc(((size_t)a->cch + 1) * 2);
+      else c.mask &= ~4u;
+      r = lv_proc(w, 0x105F, wp_, (intptr_t)&c);
+      if (a->mask & 1) a->fmt = c.fmt;
+      if (a->mask & 2) a->cx = c.cx;
+      if (a->mask & 8) a->sub = c.sub;
+      if (t) a_from_w(t, a->text, a->cch);
+      k_free(t);
+      return r;
+    }
+  }
+  return 0;
+}
+
 static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct lv* l = lv_of(w);
   if (!l) return wDefWindowProcW(w, m, wp_, lp);
   switch (m) {
+    case 0x1007: case 0x1006: case 0x1005: case 0x102E: case 0x102D:
+    case 0x101B: case 0x101A: case 0x1019:
+      return lv_ansi(w, m, wp_, lp);
     case WM_PAINT: lv_paint(w); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_GETDLGCODE: return 0x85; /* arrows | chars | wantallkeys */
@@ -978,6 +1118,8 @@ static intptr_t tb_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     }
     case 0x41E: return 0;                                          /* TB_BUTTONSTRUCTSIZE */
     case 0x420:                                                    /* TB_SETBITMAPSIZE */
+      /* sem GDI+ o WinRAR manda lixo (0x31eeff72): fica o tamanho de antes */
+      if ((lp & 0xFFFF) == 0 || (lp & 0xFFFF) > 256 || ((lp >> 16) & 0xFFFF) == 0 || ((lp >> 16) & 0xFFFF) > 256) return 0;
       t->bw = (int)(lp & 0xFFFF);
       t->bh = (int)((lp >> 16) & 0xFFFF);
       if (t->bw > 64) t->bw = 64;
@@ -1345,6 +1487,7 @@ static void rb_layout(struct wwin* w, struct rb* r) {
   }
   r->height = y;
   if (w->parent && !(w->style & (CCS_NORESIZE | CCS_NOPARENTALIGN))) move_child(w, 0, 0, width, y);
+  else if (!(w->style & CCS_NORESIZE) && w->h != y) move_child(w, w->x, w->y, w->w, y); /* so a altura (WinRAR) */
   if (oldh != y) {
     struct nmhdr h;
     notify(w, &h, RBN_HEIGHTCHANGE);
@@ -1532,9 +1675,968 @@ int comboex_msg(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp, intptr_t* r
   return 0;
 }
 
-intptr_t comctl_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
-  switch (w->cls->kind) {
+/* ======================= SysTreeView32 =======================
+ * Arvore com botoes +/-, linhas e texto (sem icones: as ImageList daqui so
+ * guardam a contagem). Os HTREEITEM sao ponteiros para os nos. Notificacoes
+ * em Unicode (TVN_*W), ou em ANSI quando a mae responde NFR_ANSI ao
+ * WM_NOTIFYFORMAT ou o programa manda TVM_*A (o TTreeView do Delphi 7).
+ * Antes a classe era generica (caixa vazia): o FlameRobin abria com a arvore
+ * de servidores em branco. */
+#define TV_MAGIC 0x54564E31u /* "TVN1" */
+#define TVI_ROOT_ ((intptr_t)-0x10000)
+#define TVI_FIRST_ ((intptr_t)-0xFFFF)
+#define TVI_LAST_ ((intptr_t)-0xFFFE)
+#define TVI_SORT_ ((intptr_t)-0xFFFD)
+#define TVIF_TEXT 0x01
+#define TVIF_IMAGE 0x02
+#define TVIF_PARAM 0x04
+#define TVIF_STATE 0x08
+#define TVIF_HANDLE 0x10
+#define TVIF_SELECTEDIMAGE 0x20
+#define TVIF_CHILDREN 0x40
+#define TVIS_SELECTED 0x02
+#define TVIS_DROPHILITED 0x08
+#define TVIS_EXPANDED 0x20
+#define TVIS_EXPANDEDONCE 0x40
+#define TVS_HASBUTTONS 0x01
+#define TVS_HASLINES 0x02
+#define TVS_LINESATROOT 0x04
+#define TVS_SHOWSELALWAYS 0x20
+#define TVS_FULLROWSELECT 0x1000
+#define TVE_COLLAPSE 1
+#define TVE_EXPAND 2
+#define TVE_TOGGLE 3
+#define TVE_COLLAPSERESET 0x8000
+#define TVC_UNKNOWN 0
+#define TVC_BYMOUSE 1
+#define TVC_BYKEYBOARD 2
+#define TVHT_NOWHERE 0x01
+#define TVHT_ONITEMLABEL 0x04
+#define TVHT_ONITEMINDENT 0x08
+#define TVHT_ONITEMBUTTON 0x10
+#define TVHT_ONITEMRIGHT 0x20
+#define TVHT_ABOVE 0x100
+#define TVHT_BELOW 0x200
+#define TVHT_TORIGHT 0x400
+#define TVHT_TOLEFT 0x800
+/* codigos W; o A correspondente e W + 49 (TVN_SELCHANGINGA = -401) */
+#define TVN_SELCHANGINGW (-450)
+#define TVN_SELCHANGEDW (-451)
+#define TVN_GETDISPINFOW (-452)
+#define TVN_ITEMEXPANDINGW (-454)
+#define TVN_ITEMEXPANDEDW (-455)
+#define TVN_DELETEITEMW (-458)
+#define TVN_KEYDOWN (-412)
+
+struct tvitemw {
+  DWORD mask;
+  HANDLE item;
+  DWORD state, state_mask;
+  wchar16* text;
+  int cch;
+  int image, simage;
+  int children;
+  intptr_t param;
+};
+struct tvitema {
+  DWORD mask;
+  HANDLE item;
+  DWORD state, state_mask;
+  char* text;
+  int cch;
+  int image, simage;
+  int children;
+  intptr_t param;
+};
+struct tvinsertw {
+  HANDLE parent, after;
+  struct tvitemw item; /* (TVITEMEX: o resto nao e lido) */
+};
+struct tvinserta {
+  HANDLE parent, after;
+  struct tvitema item;
+};
+struct nmtreeview {
+  struct nmhdr h;
+  DWORD action;
+  struct tvitemw old, nw;
+  struct point drag;
+};
+struct nmtvdispinfo {
+  struct nmhdr h;
+  struct tvitemw item;
+};
+struct __attribute__((packed)) nmtvkeydown {
+  struct nmhdr h;
+  uint16_t vk;
+  DWORD flags;
+};
+struct tvhit {
+  struct point pt;
+  DWORD flags;
+  HANDLE item;
+};
+
+struct tvnode {
+  DWORD magic;
+  struct tv* owner;
+  struct tvnode *parent, *first, *last, *next, *prev;
+  wchar16* text; /* (wchar16*)-1 = LPSTR_TEXTCALLBACK */
+  int image, simage;
+  int children; /* -2: pelos filhos de verdade; -1: I_CHILDRENCALLBACK; >= 0: o que o programa disse */
+  DWORD state;
+  intptr_t param;
+};
+struct tv {
+  struct tvnode root;
+  struct tvnode *sel, *drop;
+  int top;   /* primeira linha visivel (indice entre as visiveis) */
+  int count; /* itens (sem a raiz) */
+  int indent, ih;
+  DWORD bk, fg, line, exstyle;
+  HANDLE il[3];
+  int ansi;  /* notificacoes TVN_*A */
+  int asked; /* ja perguntou o WM_NOTIFYFORMAT */
+};
+
+static struct tv* tv_of(struct wwin* w) {
+  struct tv** s = (struct tv**)state_slot(w);
+  if (!*s) {
+    *s = (struct tv*)wzalloc(sizeof(struct tv));
+    if (*s) {
+      (*s)->root.magic = TV_MAGIC;
+      (*s)->root.owner = *s;
+      (*s)->root.state = TVIS_EXPANDED;
+      (*s)->root.children = -2;
+      (*s)->indent = 19;
+      (*s)->bk = 0xFFFFFFFFu; /* -1: a cor do sistema */
+      (*s)->fg = 0xFFFFFFFFu;
+      (*s)->line = 0xFFFFFFFFu;
+    }
+  }
+  return *s;
+}
+/* HTREEITEM -> no (0 se nao for um no vivo desta arvore) */
+static struct tvnode* tv_node(struct tv* t, HANDLE h) {
+  struct tvnode* n = (struct tvnode*)h;
+  /* nulo, ordinal baixo ou TVI_ROOT/FIRST/LAST/SORT (-0x10000..-1) */
+  if ((uintptr_t)h < 0x10000 || ((intptr_t)h < 0 && (intptr_t)h >= -0x10000)) return 0;
+  if (n->magic != TV_MAGIC || n->owner != t || n == &t->root) return 0;
+  return n;
+}
+static int tv_ih(struct tv* t) { return t->ih > 0 ? t->ih : row_h(); }
+static int tv_inner(struct wwin* w) { return ((w->style & WS_BORDER) || (w->exstyle & 0x200)) ? 1 : 0; }
+static int tv_page(struct wwin* w, struct tv* t) {
+  int n = (w->h - 2 * tv_inner(w)) / tv_ih(t);
+  return n < 1 ? 1 : n;
+}
+static int tv_depth(struct tvnode* n) {
+  int d = 0;
+  while (n->parent && n->parent->parent) {
+    d++;
+    n = n->parent;
+  }
+  return d;
+}
+static int tv_level(struct wwin* w, struct tvnode* n) {
+  return tv_depth(n) + ((w->style & TVS_LINESATROOT) ? 1 : 0);
+}
+/* proximo/anterior na ordem da tela (so dentro de pais abertos) */
+static struct tvnode* tv_vnext(struct tvnode* n) {
+  if ((n->state & TVIS_EXPANDED) && n->first) return n->first;
+  while (n && n->parent) {
+    if (n->next) return n->next;
+    n = n->parent;
+  }
+  return 0;
+}
+static struct tvnode* tv_vprev(struct tvnode* n) {
+  struct tvnode* p;
+  if (!n->prev) return (n->parent && n->parent->parent) ? n->parent : 0;
+  p = n->prev;
+  while ((p->state & TVIS_EXPANDED) && p->last) p = p->last;
+  return p;
+}
+static int tv_visible(struct tvnode* n) {
+  for (n = n->parent; n && n->parent; n = n->parent)
+    if (!(n->state & TVIS_EXPANDED)) return 0;
+  return 1;
+}
+static int tv_nvis(struct tv* t) {
+  int k = 0;
+  struct tvnode* n;
+  for (n = t->root.first; n; n = tv_vnext(n)) k++;
+  return k;
+}
+static int tv_row(struct tv* t, struct tvnode* x) {
+  int k = 0;
+  struct tvnode* n;
+  for (n = t->root.first; n; n = tv_vnext(n), k++)
+    if (n == x) return k;
+  return -1;
+}
+static struct tvnode* tv_at_row(struct tv* t, int r) {
+  struct tvnode* n;
+  if (r < 0) return 0;
+  for (n = t->root.first; n && r > 0; n = tv_vnext(n)) r--;
+  return n;
+}
+static void tv_clamp(struct wwin* w, struct tv* t) {
+  int mx = tv_nvis(t) - tv_page(w, t);
+  if (t->top > mx) t->top = mx;
+  if (t->top < 0) t->top = 0;
+}
+static void tv_ensure(struct wwin* w, struct tv* t, struct tvnode* n) {
+  int r, pg = tv_page(w, t);
+  struct tvnode* p;
+  for (p = n->parent; p && p->parent; p = p->parent) p->state |= TVIS_EXPANDED;
+  r = tv_row(t, n);
+  if (r < 0) return;
+  if (r < t->top) t->top = r;
+  else if (r >= t->top + pg) t->top = r - pg + 1;
+  tv_clamp(w, t);
+}
+
+/* notificacao: W, ou A com o codigo deslocado */
+static intptr_t tv_notify(struct wwin* w, struct tv* t, struct nmhdr* h, int wcode) {
+  int code = wcode;
+  if (t->ansi && wcode <= -450 && wcode >= -499) code = wcode + 49;
+  return notify(w, h, code);
+}
+static void tv_fill_item(struct tvitemw* it, struct tvnode* n) {
+  memset(it, 0, sizeof(*it));
+  if (!n) return;
+  it->mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM;
+  it->item = (HANDLE)n;
+  it->state = n->state;
+  it->param = n->param;
+}
+static intptr_t tv_notify_tv(struct wwin* w, struct tv* t, int code, DWORD action, struct tvnode* o, struct tvnode* nw) {
+  struct nmtreeview nm;
+  memset(&nm, 0, sizeof(nm));
+  nm.action = action;
+  tv_fill_item(&nm.old, o);
+  tv_fill_item(&nm.nw, nw);
+  return tv_notify(w, t, &nm.h, code);
+}
+/* texto: guardado ou pedido a mae (TVN_GETDISPINFO) */
+static const wchar16* tv_text(struct wwin* w, struct tv* t, struct tvnode* n, wchar16* buf, int cap) {
+  struct nmtvdispinfo di;
+  if ((intptr_t)n->text != -1) return n->text;
+  memset(&di, 0, sizeof(di));
+  buf[0] = 0;
+  di.item.mask = TVIF_TEXT;
+  di.item.item = (HANDLE)n;
+  di.item.state = n->state;
+  di.item.param = n->param;
+  if (t->ansi) {
+    char a[262];
+    a[0] = 0;
+    di.item.text = (wchar16*)a;
+    di.item.cch = (int)sizeof(a);
+    tv_notify(w, t, &di.h, TVN_GETDISPINFOW);
+    if ((uintptr_t)di.item.text >= 0x10000 && (intptr_t)di.item.text != -1) {
+      wchar16* c = wdup8to16((const char*)di.item.text);
+      if (c) {
+        copy_out(c, buf, cap);
+        k_free(c);
+      }
+    }
+    return buf;
+  }
+  di.item.text = buf;
+  di.item.cch = cap;
+  tv_notify(w, t, &di.h, TVN_GETDISPINFOW);
+  if ((uintptr_t)di.item.text < 0x10000 || (intptr_t)di.item.text == -1) return buf;
+  return di.item.text;
+}
+static int tv_has_kids(struct wwin* w, struct tv* t, struct tvnode* n) {
+  if (n->children == -2) return n->first != 0;
+  if (n->children >= 0) return n->children != 0 || n->first != 0;
+  { /* I_CHILDRENCALLBACK */
+    struct nmtvdispinfo di;
+    memset(&di, 0, sizeof(di));
+    di.item.mask = TVIF_CHILDREN;
+    di.item.item = (HANDLE)n;
+    di.item.param = n->param;
+    tv_notify(w, t, &di.h, TVN_GETDISPINFOW);
+    return di.item.children != 0;
+  }
+}
+
+/* geometria de uma linha: coluna do botao e inicio do texto */
+static int tv_text_x(struct wwin* w, struct tv* t, struct tvnode* n) {
+  return tv_inner(w) + tv_level(w, n) * t->indent + 3;
+}
+
+static void tv_paint(struct wwin* w) {
+  struct tv* t = tv_of(w);
+  struct wdc* d = &w->dc;
+  int in, ih, y, focused;
+  DWORD bk, fg, lc;
+  struct tvnode* n;
+  wchar16 buf[262];
+  dc_prepare(d, w);
+  if (!t) return;
+  in = tv_inner(w);
+  ih = tv_ih(t);
+  focused = win_top(w) && win_top(w)->focus == w;
+  bk = t->bk == 0xFFFFFFFFu ? sys_color(5) : t->bk;  /* COLOR_WINDOW */
+  fg = t->fg == 0xFFFFFFFFu ? sys_color(8) : t->fg;  /* COLOR_WINDOWTEXT */
+  lc = t->line == 0xFFFFFFFFu ? 0xA0A0A0 : t->line;
+  dc_fill(d, 0, 0, w->w, w->h, bk);
+  for (n = tv_at_row(t, t->top), y = in; n && y < w->h - in; n = tv_vnext(n), y += ih) {
+    int lev = tv_level(w, n), tx = tv_text_x(w, t, n), mid = y + ih / 2, tw;
+    const wchar16* s = tv_text(w, t, n, buf, 260);
+    int sel = (n == t->sel) || (n->state & TVIS_DROPHILITED) || n == t->drop;
+    DWORD tc = fg;
+    if (lev >= 1) {
+      int cx = in + (lev - 1) * t->indent + t->indent / 2;
+      struct tvnode* a;
+      if (w->style & TVS_HASLINES) {
+        int top = (n->prev || (n->parent && n->parent->parent)) ? y : mid;
+        dc_line(d, cx, mid, cx + t->indent / 2 + 1, mid, lc);
+        dc_line(d, cx, top, cx, n->next ? y + ih : mid, lc);
+        /* linhas dos ancestrais que ainda tem irmaos abaixo */
+        for (a = n->parent; a && a->parent; a = a->parent) {
+          int la = tv_level(w, a);
+          if (la >= 1 && a->next) {
+            int ax = in + (la - 1) * t->indent + t->indent / 2;
+            dc_line(d, ax, y, ax, y + ih, lc);
+          }
+        }
+      }
+      if ((w->style & TVS_HASBUTTONS) && tv_has_kids(w, t, n)) {
+        int bx = cx - 4, by = mid - 4;
+        dc_fill(d, bx, by, bx + 9, by + 9, bk);
+        dc_frame(d, bx, by, bx + 9, by + 9, 0x909090);
+        dc_line(d, bx + 2, mid, bx + 7, mid, 0x404040);
+        if (!(n->state & TVIS_EXPANDED)) dc_line(d, cx, by + 2, cx, by + 7, 0x404040);
+      }
+    }
+    tw = s ? text_width(s, -1) : 0;
+    if (sel && (focused || n == t->drop || (w->style & TVS_SHOWSELALWAYS))) {
+      int l = (w->style & TVS_FULLROWSELECT) ? in : tx - 2;
+      int r = (w->style & TVS_FULLROWSELECT) ? w->w - in : tx + tw + 3;
+      int on = focused || n == t->drop;
+      dc_fill(d, l, y, r, y + ih, on ? C_SELF : C_SEL);
+      if (on) tc = 0xFFFFFF;
+    }
+    cell(w, tx, y, w->w - in, y + ih, s, tc, DT_END_ELLIPSIS);
+  }
+  if (in) dc_frame(d, 0, 0, w->w, w->h, focused ? C_SELF : 0xA0A0A0);
+}
+
+static struct tvnode* tv_hit(struct wwin* w, struct tv* t, int x, int y, DWORD* fl) {
+  int in = tv_inner(w), ih = tv_ih(t), lev, tx, tw;
+  struct tvnode* n;
+  wchar16 buf[262];
+  const wchar16* s;
+  DWORD f = 0;
+  if (y < 0) f |= TVHT_ABOVE;
+  if (y >= w->h) f |= TVHT_BELOW;
+  if (x < 0) f |= TVHT_TOLEFT;
+  if (x >= w->w) f |= TVHT_TORIGHT;
+  if (f) {
+    if (fl) *fl = f;
+    return 0;
+  }
+  n = tv_at_row(t, t->top + (y - in) / ih);
+  if (!n || y < in) {
+    if (fl) *fl = TVHT_NOWHERE;
+    return 0;
+  }
+  lev = tv_level(w, n);
+  tx = tv_text_x(w, t, n);
+  s = tv_text(w, t, n, buf, 260);
+  tw = s ? text_width(s, -1) : 0;
+  if (x >= tx - 2 && x < tx + tw + 3) f = TVHT_ONITEMLABEL;
+  else if (x >= tx + tw + 3) f = TVHT_ONITEMRIGHT;
+  else if (lev >= 1 && x >= in + (lev - 1) * t->indent && x < in + lev * t->indent && tv_has_kids(w, t, n) &&
+           (w->style & TVS_HASBUTTONS))
+    f = TVHT_ONITEMBUTTON;
+  else f = TVHT_ONITEMINDENT;
+  if (fl) *fl = f;
+  return n;
+}
+
+/* selecao com TVN_SELCHANGING/ED (0: a mae recusou) */
+static int tv_select(struct wwin* w, struct tv* t, struct tvnode* n, DWORD action) {
+  struct tvnode* o = t->sel;
+  if (n == o) return 1;
+  if (tv_notify_tv(w, t, TVN_SELCHANGINGW, action, o, n)) return 0;
+  if (o) o->state &= ~(DWORD)TVIS_SELECTED;
+  t->sel = n;
+  if (n) {
+    n->state |= TVIS_SELECTED;
+    tv_ensure(w, t, n);
+  }
+  tv_notify_tv(w, t, TVN_SELCHANGEDW, action, o, n);
+  win_invalidate(w);
+  return 1;
+}
+static int tv_inside(struct tvnode* n, struct tvnode* anc) {
+  for (; n; n = n->parent)
+    if (n == anc) return 1;
+  return 0;
+}
+/* abre/fecha; com notify, manda TVN_ITEMEXPANDING/ED (o TVM_EXPAND do
+ * programa nao manda, como no Windows) */
+static int tv_expand(struct wwin* w, struct tv* t, struct tvnode* n, DWORD code, int with_notify) {
+  DWORD op = code & 3, nst;
+  if (!n) return 0;
+  if (op == TVE_TOGGLE) op = (n->state & TVIS_EXPANDED) ? TVE_COLLAPSE : TVE_EXPAND;
+  if (op != TVE_EXPAND && op != TVE_COLLAPSE) return 0;
+  nst = op == TVE_EXPAND ? (n->state | TVIS_EXPANDED) : (n->state & ~(DWORD)TVIS_EXPANDED);
+  if (nst == n->state && !(code & TVE_COLLAPSERESET)) return op == TVE_EXPAND;
+  if (with_notify && tv_notify_tv(w, t, TVN_ITEMEXPANDINGW, op, 0, n)) return 0;
+  if (op == TVE_EXPAND) n->state |= TVIS_EXPANDED | TVIS_EXPANDEDONCE;
+  else {
+    n->state &= ~(DWORD)TVIS_EXPANDED;
+    if (t->sel && t->sel != n && tv_inside(t->sel, n)) tv_select(w, t, n, TVC_UNKNOWN);
+  }
+  if (with_notify) tv_notify_tv(w, t, TVN_ITEMEXPANDEDW, op, 0, n);
+  tv_clamp(w, t);
+  win_invalidate(w);
+  return 1;
+}
+
+static void tv_unlink(struct tvnode* n) {
+  struct tvnode* p = n->parent;
+  if (n->prev) n->prev->next = n->next;
+  else if (p) p->first = n->next;
+  if (n->next) n->next->prev = n->prev;
+  else if (p) p->last = n->prev;
+  n->prev = n->next = 0;
+}
+/* apaga n e os filhos (TVN_DELETEITEM de cada um, filhos antes) */
+static void tv_free(struct wwin* w, struct tv* t, struct tvnode* n, int with_notify) {
+  while (n->first) {
+    struct tvnode* c = n->first;
+    tv_unlink(c);
+    tv_free(w, t, c, with_notify);
+  }
+  if (n == &t->root) return;
+  if (with_notify) {
+    struct nmtreeview nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.old.mask = TVIF_HANDLE | TVIF_PARAM;
+    nm.old.item = (HANDLE)n;
+    nm.old.param = n->param;
+    tv_notify(w, t, &nm.h, TVN_DELETEITEMW);
+  }
+  if (t->sel == n) t->sel = 0;
+  if (t->drop == n) t->drop = 0;
+  if (n->text && (intptr_t)n->text != -1) k_free(n->text);
+  n->magic = 0;
+  t->count--;
+  k_free(n);
+}
+static void tv_delete(struct wwin* w, struct tv* t, struct tvnode* n) {
+  if (!n || n == &t->root) {
+    tv_free(w, t, &t->root, 1);
+    t->top = 0;
+  } else {
+    tv_unlink(n);
+    tv_free(w, t, n, 1);
+  }
+  tv_clamp(w, t);
+  win_invalidate(w);
+}
+
+static void tv_set(struct wwin* w, struct tv* t, struct tvnode* n, const struct tvitemw* it) {
+  DWORD m = it->mask;
+  if (m & TVIF_TEXT) {
+    if (n->text && (intptr_t)n->text != -1) k_free(n->text);
+    n->text = (intptr_t)it->text == -1 ? (wchar16*)(intptr_t)-1 : dup16(it->text);
+  }
+  if (m & TVIF_IMAGE) n->image = it->image;
+  if (m & TVIF_SELECTEDIMAGE) n->simage = it->simage;
+  if (m & TVIF_PARAM) n->param = it->param;
+  if (m & TVIF_CHILDREN) n->children = it->children == -1 ? -1 : (it->children ? 1 : 0);
+  if (m & TVIF_STATE) {
+    DWORD keep = ~(DWORD)it->state_mask;
+    DWORD nst = (n->state & keep) | (it->state & it->state_mask);
+    if ((it->state_mask & TVIS_SELECTED) && ((nst ^ n->state) & TVIS_SELECTED)) {
+      if (nst & TVIS_SELECTED) {
+        if (t->sel && t->sel != n) t->sel->state &= ~(DWORD)TVIS_SELECTED;
+        t->sel = n;
+      } else if (t->sel == n) t->sel = 0;
+    }
+    n->state = nst;
+  }
+  (void)w;
+}
+static void tv_get(struct wwin* w, struct tv* t, struct tvnode* n, struct tvitemw* it) {
+  DWORD m = it->mask;
+  if (m & TVIF_STATE) it->state = n->state & (it->state_mask ? it->state_mask : 0xFFFFFFFFu);
+  if (m & TVIF_IMAGE) it->image = n->image;
+  if (m & TVIF_SELECTEDIMAGE) it->simage = n->simage;
+  if (m & TVIF_PARAM) it->param = n->param;
+  if (m & TVIF_CHILDREN) it->children = n->children == -1 ? -1 : tv_has_kids(w, t, n);
+  if (m & TVIF_TEXT) {
+    if ((intptr_t)n->text == -1) {
+      wchar16 buf[262];
+      copy_out(tv_text(w, t, n, buf, 260), it->text, it->cch);
+    } else copy_out(n->text, it->text, it->cch);
+  }
+}
+static int tv_cmp_text(const wchar16* a, const wchar16* b) {
+  static const wchar16 empty[1] = {0};
+  if (!a || (intptr_t)a == -1) a = empty;
+  if (!b || (intptr_t)b == -1) b = empty;
+  for (;; a++, b++) {
+    wchar16 x = *a, y = *b;
+    if (x >= 'A' && x <= 'Z') x += 32;
+    if (y >= 'A' && y <= 'Z') y += 32;
+    if (x != y) return (int)x - (int)y;
+    if (!x) return 0;
+  }
+}
+static struct tvnode* tv_insert(struct wwin* w, struct tv* t, const struct tvinsertw* ins) {
+  struct tvnode *p, *n, *after;
+  intptr_t a = (intptr_t)ins->after;
+  p = tv_node(t, ins->parent);
+  if (!p) p = &t->root;
+  n = (struct tvnode*)wzalloc(sizeof(*n));
+  if (!n) return 0;
+  n->magic = TV_MAGIC;
+  n->owner = t;
+  n->parent = p;
+  n->children = -2;
+  {
+    struct tvitemw it = ins->item; /* selecionar e com TVM_SELECTITEM, depois de ligado */
+    it.state_mask &= ~(DWORD)TVIS_SELECTED;
+    tv_set(w, t, n, &it);
+  }
+  if (a == TVI_FIRST_) after = 0;
+  else if (a == TVI_SORT_) {
+    struct tvnode* c;
+    after = 0;
+    for (c = p->first; c && tv_cmp_text(c->text, n->text) <= 0; c = c->next) after = c;
+  } else {
+    after = tv_node(t, ins->after);
+    if (!after || after->parent != p) after = p->last; /* TVI_LAST, 0 ou um item de outro pai */
+  }
+  n->prev = after;
+  n->next = after ? after->next : p->first;
+  if (n->next) n->next->prev = n;
+  else p->last = n;
+  if (after) after->next = n;
+  else p->first = n;
+  t->count++;
+  win_invalidate(w);
+  return n;
+}
+static struct tvnode* tv_lastvis(struct tv* t) {
+  struct tvnode *n, *l = 0;
+  for (n = t->root.first; n; n = tv_vnext(n)) l = n;
+  return l;
+}
+static struct tvnode* tv_getnext(struct wwin* w, struct tv* t, DWORD code, HANDLE h) {
+  struct tvnode* n = tv_node(t, h);
+  switch (code) {
+    case 0: return t->root.first;                                   /* TVGN_ROOT */
+    case 1: return n ? n->next : 0;                                 /* NEXT */
+    case 2: return n ? n->prev : 0;                                 /* PREVIOUS */
+    case 3: return (n && n->parent != &t->root) ? n->parent : 0;   /* PARENT */
+    case 4: return n ? n->first : (!h || (intptr_t)h == TVI_ROOT_) ? t->root.first : 0; /* CHILD */
+    case 5: return tv_at_row(t, t->top);                            /* FIRSTVISIBLE */
+    case 6: return (n && tv_visible(n)) ? tv_vnext(n) : 0;          /* NEXTVISIBLE */
+    case 7: return (n && tv_visible(n)) ? tv_vprev(n) : 0;          /* PREVIOUSVISIBLE */
+    case 8: return t->drop;                                         /* DROPHILITE */
+    case 9: return t->sel;                                          /* CARET */
+    case 10: return tv_lastvis(t);                                  /* LASTVISIBLE */
+    case 11: return 0;                                              /* NEXTSELECTED */
+  }
+  (void)w;
+  return 0;
+}
+/* ordena os filhos de p (cmp: 0 = pelo texto) */
+typedef int(WINAPI* tv_cmp_fn)(intptr_t, intptr_t, intptr_t);
+static void tv_sort(struct tv* t, struct tvnode* p, int recurse, tv_cmp_fn cmp, intptr_t arg) {
+  struct tvnode *done = 0, *c, *nx;
+  for (c = p->first; c; c = nx) { /* insercao numa lista nova */
+    struct tvnode *a = 0, *b;
+    nx = c->next;
+    for (b = done; b; a = b, b = b->next) {
+      int r = cmp ? cmp(b->param, c->param, arg) : tv_cmp_text(b->text, c->text);
+      if (r > 0) break;
+    }
+    c->prev = a;
+    c->next = b;
+    if (b) b->prev = c;
+    if (a) a->next = c;
+    else done = c;
+  }
+  p->first = done;
+  p->last = 0;
+  for (c = done; c; c = c->next) {
+    p->last = c;
+    if (recurse && c->first) tv_sort(t, c, 1, cmp, arg);
+  }
+}
+static void tv_item_rect(struct wwin* w, struct tv* t, struct tvnode* n, int text_only, struct rect* r) {
+  int ih = tv_ih(t), row = tv_row(t, n), tx = tv_text_x(w, t, n);
+  r->top = tv_inner(w) + (row - t->top) * ih;
+  r->bottom = r->top + ih;
+  if (text_only) {
+    wchar16 buf[262];
+    const wchar16* s = tv_text(w, t, n, buf, 260);
+    r->left = tx - 2;
+    r->right = tx + (s ? text_width(s, -1) : 0) + 3;
+  } else {
+    r->left = 0;
+    r->right = w->w;
+  }
+}
+static void tv_context_menu(struct wwin* w) {
+  typedef DWORD(WINAPI * gmp_fn)(void);
+  static gmp_fn f;
+  if (!f) f = (gmp_fn)builtin_lookup("GetMessagePos");
+  wsend(w, 0x007B /* WM_CONTEXTMENU */, (uintptr_t)w, f ? (intptr_t)f() : -1);
+}
+
+/* TVM_*A: viram as W (e a arvore passa a notificar em ANSI) */
+static intptr_t tv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp);
+static void tv_a2w(const struct tvitema* a, struct tvitemw* c, wchar16** t) {
+  memset(c, 0, sizeof(*c));
+  c->mask = a->mask;
+  c->item = a->item;
+  c->state = a->state;
+  c->state_mask = a->state_mask;
+  c->cch = a->cch;
+  c->image = a->image;
+  c->simage = a->simage;
+  c->children = a->children;
+  c->param = a->param;
+  *t = 0;
+  if ((a->mask & TVIF_TEXT) && (intptr_t)a->text == -1) c->text = (wchar16*)(intptr_t)-1;
+  else if ((a->mask & TVIF_TEXT) && a->text) c->text = *t = wdup8to16(a->text);
+}
+static intptr_t tv_ansi(struct wwin* w, struct tv* t, DWORD m, uintptr_t wp_, intptr_t lp) {
+  t->ansi = 1;
+  switch (m) {
+    case 0x1100: { /* TVM_INSERTITEMA */
+      const struct tvinserta* a = (const struct tvinserta*)lp;
+      struct tvinsertw c;
+      wchar16* tx;
+      intptr_t r;
+      if (!a) return 0;
+      c.parent = a->parent;
+      c.after = a->after;
+      tv_a2w(&a->item, &c.item, &tx);
+      r = tv_proc(w, 0x1132, wp_, (intptr_t)&c);
+      k_free(tx);
+      return r;
+    }
+    case 0x110D: { /* TVM_SETITEMA */
+      const struct tvitema* a = (const struct tvitema*)lp;
+      struct tvitemw c;
+      wchar16* tx;
+      intptr_t r;
+      if (!a) return 0;
+      tv_a2w(a, &c, &tx);
+      r = tv_proc(w, 0x113F, wp_, (intptr_t)&c);
+      k_free(tx);
+      return r;
+    }
+    case 0x110C: { /* TVM_GETITEMA */
+      struct tvitema* a = (struct tvitema*)lp;
+      struct tvitemw c;
+      intptr_t r;
+      if (!a) return 0;
+      memset(&c, 0, sizeof(c)); /* o texto de a e buffer de saida: nao converter */
+      c.mask = a->mask;
+      c.item = a->item;
+      c.state_mask = a->state_mask;
+      c.cch = a->cch;
+      if ((a->mask & TVIF_TEXT) && a->text && a->cch > 0) c.text = (wchar16*)wzalloc(((size_t)a->cch + 1) * 2);
+      r = tv_proc(w, 0x113E, wp_, (intptr_t)&c);
+      if (a->mask & TVIF_STATE) a->state = c.state;
+      if (a->mask & TVIF_IMAGE) a->image = c.image;
+      if (a->mask & TVIF_SELECTEDIMAGE) a->simage = c.simage;
+      if (a->mask & TVIF_PARAM) a->param = c.param;
+      if (a->mask & TVIF_CHILDREN) a->children = c.children;
+      if (c.text) {
+        a_from_w(c.text, a->text, a->cch);
+        k_free(c.text);
+      }
+      return r;
+    }
+  }
+  return 0;
+}
+
+static intptr_t tv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
+  struct tv* t = tv_of(w);
+  if (!t) return wDefWindowProcW(w, m, wp_, lp);
+  if (!t->asked && w->parent) {
+    t->asked = 1;
+    if (wsend(w->parent, 0x0055 /* WM_NOTIFYFORMAT */, (uintptr_t)w, 3 /* NF_QUERY */) == 1 /* NFR_ANSI */)
+      t->ansi = 1;
+  }
+  switch (m) {
+    case 0x1100: case 0x110D: case 0x110C: return tv_ansi(w, t, m, wp_, lp);
+    case WM_PAINT: tv_paint(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_GETDLGCODE: return 0x81; /* setas e caracteres */
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+      struct nmhdr h;
+      win_invalidate(w);
+      notify(w, &h, m == WM_SETFOCUS ? NM_SETFOCUS : NM_KILLFOCUS);
+      return 0;
+    }
+    case WM_DESTROY:
+      tv_free(w, t, &t->root, 1);
+      return wDefWindowProcW(w, m, wp_, lp);
+    case WM_NCDESTROY:
+      tv_free(w, t, &t->root, 0);
+      k_free(t);
+      *state_slot(w) = 0;
+      return wDefWindowProcW(w, m, wp_, lp);
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK_:
+    case WM_RBUTTONDOWN: {
+      int x = (int)(int16_t)(lp & 0xFFFF), y = (int)(int16_t)((lp >> 16) & 0xFFFF);
+      DWORD fl = 0;
+      struct tvnode* n = tv_hit(w, t, x, y, &fl);
+      struct nmhdr h;
+      win_set_focus(w);
+      if (m == WM_RBUTTONDOWN) {
+        if (!notify(w, &h, NM_RCLICK)) tv_context_menu(w);
+        return 0;
+      }
+      if (m == WM_LBUTTONDBLCLK_) {
+        if (!notify(w, &h, NM_DBLCLK) && n && (fl & (TVHT_ONITEMLABEL | TVHT_ONITEMBUTTON)))
+          tv_expand(w, t, n, TVE_TOGGLE, 1);
+        return 0;
+      }
+      if (n && (fl & TVHT_ONITEMBUTTON)) tv_expand(w, t, n, TVE_TOGGLE, 1);
+      else if (n && ((fl & TVHT_ONITEMLABEL) || (w->style & TVS_FULLROWSELECT))) tv_select(w, t, n, TVC_BYMOUSE);
+      notify(w, &h, NM_CLICK);
+      return 0;
+    }
+    case WM_MOUSEWHEEL:
+      t->top -= 3 * (int)(int16_t)(wp_ >> 16) / 120;
+      tv_clamp(w, t);
+      win_invalidate(w);
+      return 0;
+    case WM_VSCROLL:
+      switch (wp_ & 0xFFFF) {
+        case 0: t->top--; break;                  /* SB_LINEUP */
+        case 1: t->top++; break;                  /* SB_LINEDOWN */
+        case 2: t->top -= tv_page(w, t); break;   /* SB_PAGEUP */
+        case 3: t->top += tv_page(w, t); break;   /* SB_PAGEDOWN */
+        case 4: case 5: t->top = (int)(wp_ >> 16); break; /* SB_THUMB* */
+        case 6: t->top = 0; break;                /* SB_TOP */
+        case 7: t->top = tv_nvis(t); break;       /* SB_BOTTOM */
+      }
+      tv_clamp(w, t);
+      win_invalidate(w);
+      return 0;
+    case WM_KEYDOWN: {
+      struct nmtvkeydown kd;
+      struct tvnode *s = t->sel, *n = 0;
+      int k;
+      memset(&kd, 0, sizeof(kd));
+      kd.vk = (uint16_t)wp_;
+      tv_notify(w, t, &kd.h, TVN_KEYDOWN);
+      if (!s) {
+        if (t->root.first && (wp_ == 0x26 || wp_ == 0x28 || wp_ == 0x24)) tv_select(w, t, t->root.first, TVC_BYKEYBOARD);
+        return 0;
+      }
+      switch (wp_) {
+        case 0x26: n = tv_vprev(s); break; /* cima */
+        case 0x28: n = tv_vnext(s); break; /* baixo */
+        case 0x24: n = t->root.first; break; /* Home */
+        case 0x23: n = tv_lastvis(t); break; /* End */
+        case 0x21: /* PgUp */
+          for (n = s, k = tv_page(w, t) - 1; k > 0 && tv_vprev(n); k--) n = tv_vprev(n);
+          break;
+        case 0x22: /* PgDn */
+          for (n = s, k = tv_page(w, t) - 1; k > 0 && tv_vnext(n); k--) n = tv_vnext(n);
+          break;
+        case 0x25: /* esquerda: fecha ou vai ao pai */
+          if ((s->state & TVIS_EXPANDED) && tv_has_kids(w, t, s)) tv_expand(w, t, s, TVE_COLLAPSE, 1);
+          else if (s->parent != &t->root) n = s->parent;
+          break;
+        case 0x27: /* direita: abre ou vai ao primeiro filho */
+          if (!(s->state & TVIS_EXPANDED) && tv_has_kids(w, t, s)) tv_expand(w, t, s, TVE_EXPAND, 1);
+          else n = s->first;
+          break;
+        case 0x6B: tv_expand(w, t, s, TVE_EXPAND, 1); break;   /* + do teclado numerico */
+        case 0x6D: tv_expand(w, t, s, TVE_COLLAPSE, 1); break; /* - */
+        case 0x0D: {
+          struct nmhdr h;
+          notify(w, &h, NM_RETURN);
+          break;
+        }
+      }
+      if (n) tv_select(w, t, n, TVC_BYKEYBOARD);
+      return 0;
+    }
+    case 0x1132: { /* TVM_INSERTITEMW */
+      const struct tvinsertw* ins = (const struct tvinsertw*)lp;
+      return ins ? (intptr_t)tv_insert(w, t, ins) : 0;
+    }
+    case 0x1101: /* TVM_DELETEITEM */
+      if (lp && lp != TVI_ROOT_ && !tv_node(t, (HANDLE)lp)) return 0;
+      tv_delete(w, t, tv_node(t, (HANDLE)lp));
+      return 1;
+    case 0x1102: { /* TVM_EXPAND */
+      struct tvnode* n = tv_node(t, (HANDLE)lp);
+      if (n && (wp_ & TVE_COLLAPSERESET)) {
+        while (n->first) {
+          struct tvnode* c = n->first;
+          tv_unlink(c);
+          tv_free(w, t, c, 1);
+        }
+        n->state &= ~(DWORD)(TVIS_EXPANDED | TVIS_EXPANDEDONCE);
+        tv_clamp(w, t);
+        win_invalidate(w);
+        return 1;
+      }
+      return tv_expand(w, t, n, (DWORD)wp_, 0);
+    }
+    case 0x1104: { /* TVM_GETITEMRECT: entra o HTREEITEM em *lp */
+      struct rect* r = (struct rect*)lp;
+      struct tvnode* n;
+      if (!r) return 0;
+      n = tv_node(t, *(HANDLE*)lp);
+      if (!n || !tv_visible(n)) return 0;
+      tv_item_rect(w, t, n, (int)wp_, r);
+      return 1;
+    }
+    case 0x1105: return t->count;                     /* TVM_GETCOUNT */
+    case 0x1106: return t->indent;                    /* TVM_GETINDENT */
+    case 0x1107:                                      /* TVM_SETINDENT */
+      t->indent = (int)wp_ < 8 ? 8 : (int)wp_;
+      win_invalidate(w);
+      return 1;
+    case 0x1108: return (intptr_t)t->il[wp_ % 3];     /* TVM_GETIMAGELIST */
+    case 0x1109: {                                    /* TVM_SETIMAGELIST */
+      HANDLE old = t->il[wp_ % 3];
+      t->il[wp_ % 3] = (HANDLE)lp;
+      return (intptr_t)old;
+    }
+    case 0x110A: return (intptr_t)tv_getnext(w, t, (DWORD)wp_ & 0xFF, (HANDLE)lp); /* TVM_GETNEXTITEM */
+    case 0x110B: { /* TVM_SELECTITEM */
+      struct tvnode* n = tv_node(t, (HANDLE)lp);
+      switch (wp_ & 0xFF) {
+        case 9: return tv_select(w, t, n, TVC_UNKNOWN); /* TVGN_CARET */
+        case 8:                                        /* TVGN_DROPHILITE */
+          t->drop = n;
+          win_invalidate(w);
+          return 1;
+        case 5:                                        /* TVGN_FIRSTVISIBLE */
+          if (n) {
+            tv_ensure(w, t, n);
+            t->top = tv_row(t, n);
+            tv_clamp(w, t);
+            win_invalidate(w);
+          }
+          return 1;
+      }
+      return 0;
+    }
+    case 0x113E: { /* TVM_GETITEMW */
+      struct tvitemw* it = (struct tvitemw*)lp;
+      struct tvnode* n = it ? tv_node(t, it->item) : 0;
+      if (!n) return 0;
+      tv_get(w, t, n, it);
+      return 1;
+    }
+    case 0x113F: { /* TVM_SETITEMW */
+      const struct tvitemw* it = (const struct tvitemw*)lp;
+      struct tvnode* n = it ? tv_node(t, it->item) : 0;
+      if (!n) return 0;
+      tv_set(w, t, n, it);
+      win_invalidate(w);
+      return 1;
+    }
+    case 0x110E: case 0x1141: case 0x110F: case 0x1116: return 0; /* edicao do rotulo: nao ha */
+    case 0x1110: return tv_page(w, t);                /* TVM_GETVISIBLECOUNT */
+    case 0x1111: {                                    /* TVM_HITTEST */
+      struct tvhit* h = (struct tvhit*)lp;
+      struct tvnode* n;
+      if (!h) return 0;
+      n = tv_hit(w, t, h->pt.x, h->pt.y, &h->flags);
+      h->item = (HANDLE)n;
+      return (intptr_t)n;
+    }
+    case 0x1112: return 0;                            /* TVM_CREATEDRAGIMAGE */
+    case 0x1113: {                                    /* TVM_SORTCHILDREN */
+      struct tvnode* p = tv_node(t, (HANDLE)lp);
+      tv_sort(t, p ? p : &t->root, (int)wp_, 0, 0);
+      win_invalidate(w);
+      return 1;
+    }
+    case 0x1115: {                                    /* TVM_SORTCHILDRENCB */
+      const struct { HANDLE parent; tv_cmp_fn cmp; intptr_t arg; }* s = (const void*)lp;
+      struct tvnode* p;
+      if (!s) return 0;
+      p = tv_node(t, s->parent);
+      tv_sort(t, p ? p : &t->root, (int)wp_, s->cmp, s->arg);
+      win_invalidate(w);
+      return 1;
+    }
+    case 0x1114: {                                    /* TVM_ENSUREVISIBLE */
+      struct tvnode* n = tv_node(t, (HANDLE)lp);
+      if (!n) return 0;
+      tv_ensure(w, t, n);
+      win_invalidate(w);
+      return 1;
+    }
+    case 0x1117: case 0x1140: return 0;               /* TVM_GETISEARCHSTRING */
+    case 0x1118: case 0x1119: return 0;               /* TOOLTIPS */
+    case 0x111A: return 1;                            /* TVM_SETINSERTMARK */
+    case 0x111B: {                                    /* TVM_SETITEMHEIGHT */
+      int old = tv_ih(t);
+      t->ih = (int)(int16_t)wp_ <= 0 ? 0 : (int)wp_;
+      tv_clamp(w, t);
+      win_invalidate(w);
+      return old;
+    }
+    case 0x111C: return tv_ih(t);                     /* TVM_GETITEMHEIGHT */
+    case 0x111D: { DWORD o = t->bk; t->bk = (DWORD)lp; win_invalidate(w); return (intptr_t)(int32_t)o; }
+    case 0x111E: { DWORD o = t->fg; t->fg = (DWORD)lp; win_invalidate(w); return (intptr_t)(int32_t)o; }
+    case 0x111F: return (intptr_t)(int32_t)t->bk;
+    case 0x1120: return (intptr_t)(int32_t)t->fg;
+    case 0x1121: return 0;                            /* TVM_SETSCROLLTIME */
+    case 0x1122: return 0;
+    case 0x1125: case 0x1126: return 0;               /* INSERTMARKCOLOR */
+    case 0x1127: {                                    /* TVM_GETITEMSTATE */
+      struct tvnode* n = tv_node(t, (HANDLE)wp_);
+      return n ? (intptr_t)(n->state & (DWORD)lp) : 0;
+    }
+    case 0x1128: { DWORD o = t->line; t->line = (DWORD)lp; win_invalidate(w); return (intptr_t)(int32_t)o; }
+    case 0x1129: return (intptr_t)(int32_t)t->line;
+    case 0x112B: return 1;                            /* TVM_SETAUTOSCROLLINFO */
+    case 0x112C: {                                    /* TVM_SETEXTENDEDSTYLE */
+      DWORD old = t->exstyle, mask = wp_ ? (DWORD)wp_ : 0xFFFFFFFFu;
+      t->exstyle = (t->exstyle & ~mask) | ((DWORD)lp & mask);
+      (void)old;
+      return 0; /* S_OK */
+    }
+    case 0x112D: return t->exstyle;                   /* TVM_GETEXTENDEDSTYLE */
+    case 0x2005: { int u = !t->ansi; t->ansi = !wp_; return u; } /* CCM_SETUNICODEFORMAT */
+    case 0x2006: return !t->ansi;                     /* CCM_GETUNICODEFORMAT */
+  }
+  return wDefWindowProcW(w, m, wp_, lp);
+}
+
+/* kind: o tipo de quem despachou (ctl_dispatch), nao o da classe da janela.
+ * O Delphi registra a classe TListView com o proprio WndProc (tipo da
+ * classe: programa) e repassa ao kp_listview pelo CallWindowProc; escolher
+ * pelo w->cls->kind mandava tudo ao DefWindowProc, que devolvia 0: o
+ * LVM_INSERTITEM nao inseria, Items[Count-1] pedia o item -1 e vinha nil
+ * (Lucrativo: "Access violation ... Read of address 00000020"). */
+intptr_t comctl_proc(struct wwin* w, int kind, DWORD m, uintptr_t wp_, intptr_t lp) {
+  switch (kind) {
     case CK_LISTVIEW: return lv_proc(w, m, wp_, lp);
+    case CK_TREEVIEW: return tv_proc(w, m, wp_, lp);
     case CK_TOOLBAR: return tb_proc(w, m, wp_, lp);
     case CK_STATUS: return sb_proc(w, m, wp_, lp);
     case CK_REBAR: return rb_proc(w, m, wp_, lp);

@@ -86,22 +86,64 @@ static WINAPI struct safearray* SafeArrayCreateVector(uint16_t vt, int32_t lb, D
   b.lbound = lb;
   return SafeArrayCreate(vt, 1, &b);
 }
-static void release_elems(struct safearray* a) {
+/* libera os elementos [from, to) (BSTR, interfaces e VARIANT tem dono) */
+static void release_range(struct safearray* a, uint64_t from, uint64_t to) {
   typedef void(WINAPI * sfs)(void*);
   typedef long(WINAPI * vc)(void*);
-  uint64_t i, n = total(a);
+  uint64_t i;
+  if (!a->data) return;
   if (a->features & FADF_BSTR) {
     sfs f = (sfs)builtin_lookup("SysFreeString");
-    for (i = 0; f && i < n; i++) f(((void**)a->data)[i]);
+    for (i = from; f && i < to; i++) f(((void**)a->data)[i]);
   } else if (a->features & (FADF_UNKNOWN | FADF_DISPATCH)) {
-    for (i = 0; i < n; i++) {
+    for (i = from; i < to; i++) {
       void** o = ((void***)a->data)[i];
       if (o) ((DWORD(WINAPI*)(void*))((void**)*o)[2])(o); /* Release */
     }
   } else if (a->features & FADF_VARIANT) {
     vc f = (vc)builtin_lookup("VariantClear");
-    for (i = 0; f && i < n; i++) f(a->data + i * VARIANT_SZ);
+    for (i = from; f && i < to; i++) f(a->data + i * VARIANT_SZ);
   }
+}
+static void release_elems(struct safearray* a) { release_range(a, 0, total(a)); }
+
+/* Muda a dimensao mais a direita (b[0]: os limites ficam ao contrario), como
+ * no Windows; os dados sao contiguos com essa dimensao variando mais devagar,
+ * entao crescer acrescenta no fim e encolher corta o fim. Antes era stub que
+ * devolvia 0 (S_OK) sem crescer nada: o VarArrayRedim do Delphi (dbExpress
+ * do Lucrativo, "Montando os menus") escrevia alem do bloco, estragava o heap
+ * ([mm] lista de livres corrompida) e caia lendo o endereco 0x20. */
+#define FADF_FIXEDSIZE 0x10
+static WINAPI long SafeArrayRedim(struct safearray* a, const struct sabound* nb) {
+  uint64_t per, oldn, newn;
+  uint8_t* d;
+  if (!a || !nb || !a->dims) return E_INVALIDARG_;
+  if (a->features & FADF_FIXEDSIZE) return E_INVALIDARG_; /* DISP_E_ARRAYISFIXED? o Windows da E_INVALIDARG */
+  if (a->locks) return DISP_E_ARRAYISLOCKED_;
+  oldn = total(a);
+  per = a->b[0].count ? oldn / a->b[0].count : 1; /* elementos por indice da dimensao b[0] */
+  if (!a->b[0].count) { /* dimensao vazia: o resto ainda da o tamanho */
+    int i;
+    per = 1;
+    for (i = 1; i < a->dims; i++) per *= a->b[i].count;
+  }
+  newn = per * nb->count;
+  if (!a->data || !a->elem_size) { /* so o descritor: guarda o limite */
+    a->b[0] = *nb;
+    return 0;
+  }
+  if (newn == oldn) {
+    a->b[0] = *nb;
+    return 0;
+  }
+  d = (uint8_t*)wzalloc(newn * a->elem_size ? (size_t)(newn * a->elem_size) : 1);
+  if (!d) return E_OUTOFMEMORY_;
+  if (newn < oldn) release_range(a, newn, oldn);
+  memcpy(d, a->data, (size_t)((newn < oldn ? newn : oldn) * a->elem_size));
+  k_free(a->data);
+  a->data = d;
+  a->b[0] = *nb;
+  return 0;
 }
 static WINAPI long SafeArrayDestroy(struct safearray* a) {
   if (!a) return 0;
@@ -313,7 +355,7 @@ const struct wine_sym safearray_syms[] = {
     S(SafeArrayAllocDescriptorEx), S(SafeArrayAllocData), S(SafeArrayDestroyData), S(SafeArrayDestroyDescriptor), S(SafeArrayGetDim), S(SafeArrayGetElemsize),
     S(SafeArrayGetUBound), S(SafeArrayGetLBound), S(SafeArrayLock), S(SafeArrayUnlock), S(SafeArrayAccessData),
     S(SafeArrayUnaccessData), S(SafeArrayGetElement), S(SafeArrayPutElement), S(SafeArrayGetVartype),
-    S(SafeArrayCopy), {0, 0}};
+    S(SafeArrayCopy), S(SafeArrayRedim), {0, 0}};
 
 /* ordinais do oleaut32 */
 void* safearray_ordinal(unsigned ord) {
@@ -331,6 +373,12 @@ void* safearray_ordinal(unsigned ord) {
     case 25: return (void*)SafeArrayGetElement;
     case 26: return (void*)SafeArrayPutElement;
     case 27: return (void*)SafeArrayCopy;
+    case 36: return (void*)SafeArrayAllocDescriptor;
+    case 37: return (void*)SafeArrayAllocData;
+    case 38: return (void*)SafeArrayDestroyDescriptor;
+    case 39: return (void*)SafeArrayDestroyData;
+    case 40: return (void*)SafeArrayRedim;
+    case 41: return (void*)SafeArrayAllocDescriptorEx;
     case 77: return (void*)SafeArrayGetVartype;
     case 411: return (void*)SafeArrayCreateVector;
   }

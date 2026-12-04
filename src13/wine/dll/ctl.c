@@ -1116,13 +1116,15 @@ KPROC(kp_toolbar, CK_TOOLBAR)
 KPROC(kp_status, CK_STATUS)
 KPROC(kp_rebar, CK_REBAR)
 KPROC(kp_tab, CK_TAB)
+KPROC(kp_treeview, CK_TREEVIEW)
 static const struct {
   int kind;
   wndproc_fn fn;
 } kprocs[] = {{CK_BUTTON, kp_button},     {CK_STATIC, kp_static},   {CK_EDIT, kp_edit},
               {CK_LISTBOX, kp_listbox},   {CK_COMBO, kp_combo},     {CK_PROGRESS, kp_progress},
               {CK_LINK, kp_link},         {CK_LISTVIEW, kp_listview}, {CK_TOOLBAR, kp_toolbar},
-              {CK_STATUS, kp_status},     {CK_REBAR, kp_rebar},     {CK_TAB, kp_tab}};
+              {CK_STATUS, kp_status},     {CK_REBAR, kp_rebar},     {CK_TAB, kp_tab},
+              {CK_TREEVIEW, kp_treeview}};
 wndproc_fn ctl_proc_kind(int kind) {
   unsigned i;
   for (i = 0; i < sizeof(kprocs) / sizeof(kprocs[0]); i++)
@@ -1150,7 +1152,8 @@ static intptr_t ctl_dispatch(struct wwin* w, int kind, DWORD m, uintptr_t wp_, i
       if (m >= 0x400 && m < 0x420 && comboex_msg(w, m, wp_, lp, &r)) return r;
       return combo_proc(w, m, wp_, lp);
     }
-    case CK_LISTVIEW: case CK_TOOLBAR: case CK_STATUS: case CK_REBAR: return comctl_proc(w, m, wp_, lp);
+    case CK_LISTVIEW: case CK_TOOLBAR: case CK_STATUS: case CK_REBAR: case CK_TREEVIEW:
+      return comctl_proc(w, kind, m, wp_, lp);
     case CK_PROGRESS: return progress_proc(w, m, wp_, lp);
     case CK_LINK: return link_proc(w, m, wp_, lp);
   }

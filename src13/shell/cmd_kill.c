@@ -87,12 +87,13 @@ struct kw_buf {
   uint32_t pids[KW_PIDS];
   uint32_t tpids[KW_TASKS];
   char nomes[KW_TASKS][32];
+  char wnomes[KW_PIDS][32];   /* EXE do Windows de cada pid (fbserver.exe) */
   char msg[KW_MSG];
 };
 
 static int kill_wine_run(struct kw_buf* k, int so_mostra) {
   int n, nt, i, j, total = 0, r;
-  n = wine_pids(k->pids, KW_PIDS);
+  n = wine_pid_list(k->pids, k->wnomes, KW_PIDS);
   nt = win_task_list(k->nomes, k->tpids, KW_TASKS);
   if (n == 0) {
     puts_k("Nenhum EXE do Windows rodando.\n");
@@ -104,7 +105,9 @@ static int kill_wine_run(struct kw_buf* k, int so_mostra) {
       for (j = 0; j < nt; j++)
         if (k->tpids[j] == k->pids[i]) break;
       puts_k("  ");
-      puts_k(j < nt ? k->nomes[j] : "(filho de outro EXE)");
+      puts_k(k->wnomes[i][0] ? k->wnomes[i] : j < nt ? k->nomes[j] : "?");
+      /* sem tarefa propria no WIN: aberto por um BAT ou por outro EXE */
+      if (j >= nt) puts_k("  (sem tarefa no WIN)");
       puts_k("\n");
     }
   }

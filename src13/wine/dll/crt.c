@@ -280,6 +280,73 @@ static WCDECL int __stdio_common_vsnprintf_s(uint64_t opt, char* buf, size_t n, 
   (void)opt;
   return __stdio_common_vsprintf(0, buf, lim, fmt, loc, ap);
 }
+/* sprintf_s: nao coube = texto vazio e -1 */
+static WCDECL int __stdio_common_vsprintf_s(uint64_t opt, char* buf, size_t n, const char* fmt, void* loc,
+                                            msva ap) {
+  int r;
+  (void)opt;
+  if (!buf || !n) return -1;
+  r = __stdio_common_vsprintf(2, buf, n, fmt, loc, ap);
+  if (r < 0 || (size_t)r >= n) {
+    buf[0] = 0;
+    return -1;
+  }
+  return r;
+}
+
+/* O resto do CRT que o fbclient.dll, o vcruntime140.dll, a ICU e os plugins
+ * do Firebird (FlameRobin) importam. Faltando, o import virava o stub que
+ * encerra o processo (0xC0000139) na primeira chamada. */
+static int dbl_class(double d) { /* _dclass: FP_INFINITE 1, FP_NAN 2, FP_NORMAL -1, FP_SUBNORMAL -2, FP_ZERO 0 */
+  uint64_t u;
+  unsigned e;
+  memcpy(&u, &d, 8);
+  e = (unsigned)(u >> 52) & 0x7FFu;
+  if (e == 0x7FFu) return (u & 0xFFFFFFFFFFFFFull) ? 2 : 1;
+  if (e == 0) return (u & 0xFFFFFFFFFFFFFull) ? -2 : 0;
+  return -1;
+}
+static WCDECL short ms_dclass(double d) { return (short)dbl_class(d); }
+static WCDECL short ms_dtest(double* d) { return (short)(d ? dbl_class(*d) : 0); }
+static WCDECL int ms_dsign(double d) {
+  uint64_t u;
+  memcpy(&u, &d, 8);
+  return (u >> 63) ? 0x8000 : 0;
+}
+static WCDECL int ms_seh_filter_dll(unsigned long code, void* ptrs) {
+  (void)code; (void)ptrs;
+  return 0; /* EXCEPTION_CONTINUE_SEARCH */
+}
+static WCDECL void ms_terminate(void) {
+  typedef void(WCDECL * fn)(void);
+  fn a = (fn)builtin_lookup("abort");
+  if (a) a();
+  wexit(3);
+}
+static WCDECL int ms_callnewh(size_t n) {
+  (void)n;
+  return 0; /* sem new_handler: o operator new falha */
+}
+static WCDECL float ms_strtof(const char* s, char** e) { return (float)strtod(s, e); }
+static WCDECL int ms_memicmp(const void* a, const void* b, size_t n) {
+  const unsigned char* x = (const unsigned char*)a;
+  const unsigned char* y = (const unsigned char*)b;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    int c = x[i] >= 'A' && x[i] <= 'Z' ? x[i] + 32 : x[i];
+    int d = y[i] >= 'A' && y[i] <= 'Z' ? y[i] + 32 : y[i];
+    if (c != d) return c - d;
+  }
+  return 0;
+}
+static WCDECL char* ms_strlwr(char* s) {
+  char* p;
+  for (p = s; p && *p; p++)
+    if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+  return s;
+}
+static WCDECL int ms_resetstkoflw(void) { return 1; }
+
 static WCDECL int __stdio_common_vswprintf(uint64_t opt, wchar16* buf, size_t n, const wchar16* fmt, void* loc,
                                            msva ap) {
   struct sink s;
@@ -441,6 +508,32 @@ static WCDECL void* _set_invalid_parameter_handler(void* h) {
 }
 static WCDECL void __setusermatherr(void* f) { (void)f; }
 static WCDECL void _fpreset(void) {}
+/* _statusfp/_clearfp: flags de excecao do SSE (MXCSR bits 0-5) como _SW_*;
+ * o _clearfp tambem os zera (o wxWidgets chama depois de tratar excecao) */
+static unsigned fp_sw(unsigned mx) {
+  unsigned r = 0;
+  if (mx & 0x01) r |= 0x10;    /* _SW_INVALID */
+  if (mx & 0x02) r |= 0x80000; /* _SW_DENORMAL */
+  if (mx & 0x04) r |= 0x08;    /* _SW_ZERODIVIDE */
+  if (mx & 0x08) r |= 0x04;    /* _SW_OVERFLOW */
+  if (mx & 0x10) r |= 0x02;    /* _SW_UNDERFLOW */
+  if (mx & 0x20) r |= 0x01;    /* _SW_INEXACT */
+  return r;
+}
+static WCDECL unsigned _statusfp(void) {
+  unsigned mx;
+  __asm__ volatile("stmxcsr %0" : "=m"(mx));
+  return fp_sw(mx);
+}
+static WCDECL unsigned _clearfp(void) {
+  unsigned mx, r;
+  __asm__ volatile("stmxcsr %0" : "=m"(mx));
+  r = fp_sw(mx);
+  mx &= ~0x3Fu;
+  __asm__ volatile("ldmxcsr %0" : : "m"(mx));
+  __asm__ volatile("fnclex");
+  return r;
+}
 static WCDECL unsigned _controlfp(unsigned n, unsigned m) {
   (void)n;
   (void)m;
@@ -457,6 +550,10 @@ static WCDECL int _seh_filter_exe(unsigned code, void* ep) {
   (void)ep;
   return 0; /* EXCEPTION_CONTINUE_SEARCH */
 }
+/* vcruntime140: na saida, libera a lista de nomes decorados do type_info
+ * (type_info::name). Nada aqui guarda essa lista; sem ela o FlameRobin caia
+ * na saida em "funcao nao implementada". */
+static WCDECL void __std_type_info_destroy_list(void* head) { (void)head; }
 static WCDECL int __C_specific_handler(void* a, void* b, void* c, void* d) {
   (void)a;
   (void)b;
@@ -793,7 +890,11 @@ static WCDECL void* ms_memcpy_s(void* d, size_t dn, const void* s2, size_t n) {
 const struct wine_sym crt_syms[] = {
     /* stdio */
     S(__acrt_iob_func), S(__stdio_common_vfprintf), S(__stdio_common_vfwprintf),
-    S(__stdio_common_vsprintf), S(__stdio_common_vsnprintf_s), S(__stdio_common_vswprintf),
+    S(__stdio_common_vsprintf), S(__stdio_common_vsnprintf_s), S(__stdio_common_vsprintf_s), S(__stdio_common_vswprintf),
+    {"_dclass", (void*)ms_dclass}, {"_dtest", (void*)ms_dtest}, {"_dsign", (void*)ms_dsign},
+    {"_seh_filter_dll", (void*)ms_seh_filter_dll}, {"terminate", (void*)ms_terminate}, {"_callnewh", (void*)ms_callnewh},
+    {"strtof", (void*)ms_strtof}, {"_memicmp", (void*)ms_memicmp}, {"_strlwr", (void*)ms_strlwr},
+    {"_resetstkoflw", (void*)ms_resetstkoflw},
     M(printf), M(fprintf), M(sprintf), {"_snprintf", (void*)ms_snprintf}, M(snprintf), M(vprintf),
     M(vfprintf), {"_vsnprintf", (void*)ms_vsnprintf}, M(vsnprintf), M(vsprintf), M(fwrite), M(fputs),
     M(puts), M(fputc), {"putc", (void*)ms_fputc}, M(putchar), M(fflush), M(fgetc), {"getc", (void*)ms_fgetc},
@@ -805,7 +906,7 @@ const struct wine_sym crt_syms[] = {
     S(_initialize_narrow_environment), S(_initialize_wide_environment),
     S(_get_initial_narrow_environment), S(_get_initial_wide_environment), S(_set_app_type),
     S(_set_fmode), S(_set_new_mode), S(_set_invalid_parameter_handler), S(__setusermatherr),
-    S(_fpreset), S(_controlfp), S(_controlfp_s), S(_seh_filter_exe), S(__C_specific_handler),
+    S(_fpreset), S(_statusfp), S(_clearfp), S(_controlfp), S(_controlfp_s), S(_seh_filter_exe), S(__C_specific_handler), S(__std_type_info_destroy_list),
     S(_initterm), S(_initterm_e), S(_crt_atexit), S(_crt_at_quick_exit), {"atexit", (void*)_crt_atexit},
     {"_onexit", (void*)ms_onexit}, S(_initialize_onexit_table), S(_register_onexit_function),
     S(_execute_onexit_table), S(_cexit), S(_c_exit), M(exit), {"_exit", (void*)ms__exit},

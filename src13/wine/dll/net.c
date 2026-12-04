@@ -80,6 +80,8 @@ struct wsock {
   uint64_t rx, tx;          /* bytes (log) */
   int rx_logged;
   int last_st;              /* ultimo k_sock_poll visto pelo select (rastro) */
+  int lport;                /* porta do bind (ordem do host) */
+  int listening;            /* listen: k e uma porta do TCP local */
 };
 
 struct wnet {
@@ -120,6 +122,305 @@ static struct wsock* sock_of(uintptr_t s, struct wobj** obj) {
     return 0;
   }
   return (struct wsock*)o->p2;
+}
+
+/* ---------- TCP local (127.0.0.1) entre programas do Windows ----------
+ * O kernel so tem soquete cliente (k_sock_connect): listen/accept nao
+ * existiam e um servidor (o fbserver.exe do Firebird na porta 3050) achava
+ * que escutava, nao recebia ninguem e criava threads ate acabar a memoria.
+ * Aqui o servidor e o cliente sao programas do WINE: bind+listen registram a
+ * porta numa tabela de memoria compartilhada (k_malloc_shared, abaixo de
+ * 4 GB: vale para o WINE de 32 e de 64 bits) publicada no registro de nomes
+ * do kernel ("WINELB": vale para todas as copias do WINE.DLL); connect para
+ * 127.0.0.1 numa porta registrada vira uma conexao com duas filas circulares
+ * (uma por sentido), e o accept tira da fila do servidor. Porta sem servidor
+ * local continua indo ao kernel, como antes.
+ * Handles: LB_FLAG | (conexao << 1) | lado (0 cliente, 1 servidor), ou
+ * LB_FLAG | LB_LSN | porta registrada. */
+void* k_svc_get(const char* name);
+int k_svc_set(const char* name, void* p);
+#define LB_FLAG 0x40000000
+#define LB_LSN 0x20000000
+#define LB_PORTS 32
+#define LB_CONNS 128
+#define LB_RING (32 * 1024)
+#define LB_MAGIC 0x324C4E57u /* "WNL2": layout fixo (32 e 64 bits) */
+struct lb_ring {
+  volatile uint32_t w, r; /* contadores livres: w - r = bytes na fila */
+  uint8_t d[LB_RING];
+};
+struct lb_conn {
+  volatile int wclosed[2];   /* o lado nao envia mais (shutdown/close) */
+  volatile int gone[2];      /* o lado fechou o handle */
+  uint32_t kpid[2];
+  uint16_t port, cport;      /* porta do servidor e "porta" do cliente */
+  struct lb_ring ring[2];    /* ring[lado] = o que o lado envia */
+};
+struct lb_lsn {
+  volatile int used;
+  uint16_t port;
+  uint32_t kpid;
+  volatile uint32_t qh, qt;  /* fila de conexoes ainda sem accept */
+  int q[32];
+};
+struct lb_tab {
+  uint32_t magic;
+  volatile int lock;
+  uint16_t eph;
+  struct lb_lsn L[LB_PORTS];
+  uint32_t C[LB_CONNS];      /* ponteiros em 32 bits: a mesma tabela e lida pelo WINE de
+                              * 32 e pelo de 64 (CRASH.LOG de 04/12/2026: com ponteiros
+                              * de 8 bytes o 64 lia lixo no wnet_pid_gone) */
+};
+#define LBC(t, i) ((struct lb_conn*)(uintptr_t)(t)->C[i])
+static struct lb_tab* lb_tab_p;
+static struct lb_tab* lb_get(int create) {
+  struct lb_tab* t = lb_tab_p;
+  if (t) return t;
+  t = (struct lb_tab*)k_svc_get("WINELB");
+  if (t && (uintptr_t)t < 0xFFFFFFFFu && t->magic == LB_MAGIC) return lb_tab_p = t;
+  if (!create) return 0;
+  t = (struct lb_tab*)k_malloc_shared((uint32_t)sizeof(*t));
+  if (!t || (uintptr_t)t >= 0xFFFFFFFFu) return 0;
+  memset(t, 0, sizeof(*t));
+  t->magic = LB_MAGIC;
+  t->eph = 49152;
+  if (k_svc_set("WINELB", t) != 0) {
+    k_free_shared(t);
+    return 0;
+  }
+  /* dois processos criando ao mesmo tempo: vale o que ficou registrado */
+  lb_tab_p = (struct lb_tab*)k_svc_get("WINELB");
+  if (lb_tab_p != t) k_free_shared(t);
+  return lb_tab_p;
+}
+static int lb_is(int k) { return (k & LB_FLAG) != 0; }
+static struct lb_conn* lb_conn_of(int k, int* side) {
+  struct lb_tab* t = lb_get(0);
+  int ci = (k & 0xFFFF) >> 1;
+  if (!t || (k & LB_LSN) || ci >= LB_CONNS) return 0;
+  if (side) *side = k & 1;
+  return LBC(t, ci);
+}
+static uint32_t lb_used(const struct lb_ring* r) { return r->w - r->r; }
+
+/* bits como o k_sock_poll: 1 ler, 2 escrever, 4 fechado/erro, 8 conectado */
+static int lb_poll(int k) {
+  struct lb_tab* t = lb_get(0);
+  if (!t) return 4;
+  if (k & LB_LSN) {
+    struct lb_lsn* l = &t->L[k & 0xFF];
+    return l->used && l->qh != l->qt ? 1 : 0;
+  }
+  {
+    int side, st = 8;
+    struct lb_conn* c = lb_conn_of(k, &side);
+    const struct lb_ring* in;
+    if (!c) return 4;
+    in = &c->ring[!side];
+    if (lb_used(in)) st |= 1;
+    if (LB_RING - lb_used(&c->ring[side]) > 0 && !c->gone[!side]) st |= 2;
+    if (c->wclosed[!side] && !lb_used(in)) st |= 1 | 4; /* o outro lado acabou: recv devolve 0 */
+    return st;
+  }
+}
+/* como o k_sock_recv: lidos, 0 fim, -1 sem dados agora, -2 erro */
+static int lb_recv(int k, char* buf, int cap, int peek) {
+  int side;
+  struct lb_conn* c = lb_conn_of(k, &side);
+  struct lb_ring* in;
+  uint32_t n, i, r;
+  if (!c) return -2;
+  in = &c->ring[!side];
+  n = lb_used(in);
+  if (!n) return c->wclosed[!side] ? 0 : -1;
+  if (cap <= 0) return 0;
+  if (n > (uint32_t)cap) n = (uint32_t)cap;
+  r = in->r;
+  for (i = 0; i < n; i++) buf[i] = (char)in->d[(r + i) % LB_RING];
+  if (!peek) {
+    __sync_synchronize();
+    in->r = r + n;
+  }
+  return (int)n;
+}
+/* como o k_sock_send: aceitos, -1 cheio, -2 erro */
+static int lb_send(int k, const char* buf, int len) {
+  int side;
+  struct lb_conn* c = lb_conn_of(k, &side);
+  struct lb_ring* out;
+  uint32_t space, n, i, w;
+  if (!c) return -2;
+  if (c->gone[!side] || c->wclosed[side]) return -2;
+  out = &c->ring[side];
+  space = LB_RING - lb_used(out);
+  if (!space) return -1;
+  n = (uint32_t)len < space ? (uint32_t)len : space;
+  w = out->w;
+  for (i = 0; i < n; i++) out->d[(w + i) % LB_RING] = (uint8_t)buf[i];
+  __sync_synchronize();
+  out->w = w + n;
+  return (int)n;
+}
+static void lb_free_conn_locked(struct lb_tab* t, int ci) {
+  struct lb_conn* c = LBC(t, ci);
+  if (!c) return;
+  t->C[ci] = 0;
+  k_free_shared(c);
+}
+static void lb_close(int k) {
+  struct lb_tab* t = lb_get(0);
+  if (!t) return;
+  wglock(&t->lock);
+  if (k & LB_LSN) {
+    struct lb_lsn* l = &t->L[k & 0xFF];
+    /* conexoes que ninguem aceitou: o cliente ve o fim */
+    while (l->qh != l->qt) {
+      int ci = l->q[l->qh % 32];
+      l->qh++;
+      if (t->C[ci]) {
+        LBC(t, ci)->wclosed[1] = 1;
+        LBC(t, ci)->gone[1] = 1;
+      }
+    }
+    l->used = 0;
+  } else {
+    int ci = (k & 0xFFFF) >> 1, side = k & 1;
+    struct lb_conn* c = ci < LB_CONNS ? LBC(t, ci) : 0;
+    if (c) {
+      c->wclosed[side] = 1;
+      c->gone[side] = 1;
+      if (c->gone[!side]) lb_free_conn_locked(t, ci);
+    }
+  }
+  wgunlock(&t->lock);
+}
+static void lb_shutdown_send(int k) {
+  int side;
+  struct lb_conn* c = lb_conn_of(k, &side);
+  if (c) c->wclosed[side] = 1;
+}
+/* listen: registra a porta (0 = escolhe uma). Devolve o handle ou 0. */
+static int lb_listen(int* port) {
+  struct lb_tab* t = lb_get(1);
+  int i, li = -1;
+  if (!t) return 0;
+  wglock(&t->lock);
+  if (!*port) *port = t->eph++;
+  for (i = 0; i < LB_PORTS; i++) {
+    if (t->L[i].used && t->L[i].port == *port) {
+      wgunlock(&t->lock);
+      return -1; /* WSAEADDRINUSE */
+    }
+    if (!t->L[i].used && li < 0) li = i;
+  }
+  if (li >= 0) {
+    t->L[li].port = (uint16_t)*port;
+    t->L[li].kpid = wp()->kpid;
+    t->L[li].qh = t->L[li].qt = 0;
+    t->L[li].used = 1;
+  }
+  wgunlock(&t->lock);
+  return li < 0 ? 0 : LB_FLAG | LB_LSN | li;
+}
+/* connect a 127.0.0.1:port: 0 = ninguem escuta aqui (vai ao kernel) */
+static int lb_connect(int port) {
+  struct lb_tab* t = lb_get(0);
+  struct lb_conn* c;
+  int i, li = -1, ci = -1;
+  if (!t) return 0;
+  wglock(&t->lock);
+  for (i = 0; i < LB_PORTS; i++)
+    if (t->L[i].used && t->L[i].port == port) li = i;
+  if (li >= 0 && t->L[li].qt - t->L[li].qh < 32)
+    for (i = 0; i < LB_CONNS; i++)
+      if (!t->C[i]) {
+        ci = i;
+        break;
+      }
+  if (li < 0 || ci < 0) {
+    wgunlock(&t->lock);
+    if (li >= 0 && wine_debug) wlogx("rede local: fila cheia, porta ", (uint64_t)port);
+    return 0;
+  }
+  c = (struct lb_conn*)k_malloc_shared((uint32_t)sizeof(*c));
+  if (!c || (uintptr_t)c >= 0xFFFFFFFFu) {
+    wgunlock(&t->lock);
+    return 0;
+  }
+  memset(c, 0, sizeof(*c));
+  c->port = (uint16_t)port;
+  c->cport = t->eph++;
+  if (t->eph < 49152) t->eph = 49152;
+  c->kpid[0] = wp()->kpid;
+  t->C[ci] = (uint32_t)(uintptr_t)c;
+  t->L[li].q[t->L[li].qt % 32] = ci;
+  __sync_synchronize();
+  t->L[li].qt++;
+  wgunlock(&t->lock);
+  if (wine_debug) wlogx("rede local: conectado a porta ", (uint64_t)port);
+  return LB_FLAG | (ci << 1);
+}
+/* accept: a proxima conexao da fila, ou 0 */
+static int lb_accept(int lk) {
+  struct lb_tab* t = lb_get(0);
+  struct lb_lsn* l;
+  int ci = -1;
+  if (!t) return 0;
+  l = &t->L[lk & 0xFF];
+  wglock(&t->lock);
+  while (l->qh != l->qt && ci < 0) {
+    int c = l->q[l->qh % 32];
+    l->qh++;
+    if (t->C[c] && !LBC(t, c)->gone[0]) ci = c;
+  }
+  if (ci >= 0) LBC(t, ci)->kpid[1] = wp()->kpid;
+  wgunlock(&t->lock);
+  return ci < 0 ? 0 : LB_FLAG | (ci << 1) | 1;
+}
+/* enderecos: tudo em 127.0.0.1 */
+static void lb_info(int k, int* lport, int* rport) {
+  struct lb_tab* t = lb_get(0);
+  *lport = *rport = 0;
+  if (!t) return;
+  if (k & LB_LSN) {
+    *lport = t->L[k & 0xFF].port;
+  } else {
+    int side;
+    struct lb_conn* c = lb_conn_of(k, &side);
+    if (!c) return;
+    *lport = side ? c->port : c->cport;
+    *rport = side ? c->cport : c->port;
+  }
+}
+/* fim de um processo (wine_pid_gone): as portas e conexoes dele saem */
+void wnet_pid_gone(uint32_t kpid) {
+  struct lb_tab* t = lb_get(0);
+  int i;
+  if (!t || !kpid) return;
+  wglock(&t->lock);
+  for (i = 0; i < LB_PORTS; i++)
+    if (t->L[i].used && t->L[i].kpid == kpid) t->L[i].used = 0;
+  for (i = 0; i < LB_CONNS; i++) {
+    struct lb_conn* c = LBC(t, i);
+    int s;
+    if (!c) continue;
+    for (s = 0; s < 2; s++)
+      if (c->kpid[s] == kpid) {
+        c->wclosed[s] = 1;
+        c->gone[s] = 1;
+      }
+    if (c->gone[0] && c->gone[1]) lb_free_conn_locked(t, i);
+  }
+  wgunlock(&t->lock);
+}
+/* o resto do net.c chama estas no lugar do k_sock_* */
+static int sk_poll(int k) { return lb_is(k) ? lb_poll(k) : k_sock_poll(k); }
+static int sk_recv(int k, char* b, int n, int peek) { return lb_is(k) ? lb_recv(k, b, n, peek) : k_sock_recv(k, b, n, peek); }
+static int sk_send(int k, const char* b, int n) { return lb_is(k) ? lb_send(k, b, n) : k_sock_send(k, b, n); }
+static void sk_close(int k) {
+  if (lb_is(k)) lb_close(k);
+  else k_sock_close(k);
 }
 
 static DWORD st_to_wsa(uintptr_t st) {
@@ -165,7 +466,7 @@ static void count_io(struct wsock* s, int rx, int n) {
 static void sock_step(struct wsock* s) {
   int st;
   if (!s->k) return;
-  st = k_sock_poll(s->k);
+  st = sk_poll(s->k);
   if (s->c_ov) {
     if (st & 8) {
       struct overlapped* ov = s->c_ov;
@@ -184,7 +485,7 @@ static void sock_step(struct wsock* s) {
     s->connected = 1;
   }
   if (s->r_ov && (st & (1 | 4))) {
-    int n = k_sock_recv(s->k, s->r_buf, (int)s->r_len, 0);
+    int n = sk_recv(s->k, s->r_buf, (int)s->r_len, 0);
     count_io(s, 1, n);
     if (n == -2 && wine_debug) wlogx("rede: conexao fechada pelo outro lado, soquete ", (uint64_t)s->k);
     if (n != -1) {
@@ -194,7 +495,7 @@ static void sock_step(struct wsock* s) {
     }
   }
   if (s->s_ov && (st & (2 | 4))) {
-    int n = k_sock_send(s->k, s->s_buf, (int)s->s_len);
+    int n = sk_send(s->k, s->s_buf, (int)s->s_len);
     count_io(s, 0, n);
     if (n != -1) {
       struct overlapped* ov = s->s_ov;
@@ -223,7 +524,14 @@ static void ev_fire(struct wsock* s, long what, int bit, int err) {
 static void sock_events(struct wsock* s) {
   int st;
   if (!s->ev || !s->k) return;
-  st = k_sock_poll(s->k);
+  st = sk_poll(s->k);
+  if (s->listening) { /* porta do TCP local: alguem esperando o accept */
+    if (s->rd_armed && (st & 1)) {
+      s->rd_armed = 0;
+      ev_fire(s, 8 /* FD_ACCEPT */, 3, 0);
+    }
+    return;
+  }
   if (!s->conn_seen && (st & (8 | 4))) {
     s->conn_seen = 1;
     if (wine_debug) wlogx((st & 8) ? "rede: FD_CONNECT ok, soquete " : "rede: FD_CONNECT falhou, soquete ", (uint64_t)s->k);
@@ -369,7 +677,7 @@ static int sock_ready(struct wsock* k, int* rd, int* wr, int* ex) {
   int st;
   *rd = *wr = *ex = 0;
   if (!k->k) return 0; /* ainda sem conexao */
-  st = k_sock_poll(k->k);
+  st = sk_poll(k->k);
   if (st & 8) k->connected = 1;
   if (st != k->last_st) {
     k->last_st = st;
@@ -543,7 +851,7 @@ void wsock_close(struct wobj* o) {
     wlogx("  bytes enviados ", s->tx);
     wlogx("  bytes recebidos ", s->rx);
   }
-  if (s->k) k_sock_close(s->k);
+  if (s->k) sk_close(s->k);
   k_free(s);
   o->p2 = 0;
 }
@@ -556,14 +864,20 @@ static WINAPI int closesocket(uintptr_t s) {
   return 0;
 }
 static WINAPI int ms_shutdown(uintptr_t s, int how) {
-  (void)s;
-  (void)how;
+  struct wsock* k = sock_of(s, 0);
+  if (!k) return SOCKET_ERROR;
+  /* SD_SEND / SD_BOTH no TCP local: o outro lado ve o fim (recv = 0) */
+  if (k->k && lb_is(k->k) && (how == 1 || how == 2)) lb_shutdown_send(k->k);
   return 0;
 }
 static WINAPI int ms_bind(uintptr_t s, const void* addr, int len) {
-  (void)addr;
-  (void)len;
-  return sock_of(s, 0) ? 0 : SOCKET_ERROR;
+  struct wsock* k = sock_of(s, 0);
+  if (!k) return SOCKET_ERROR;
+  if (addr && len >= 4) {
+    const struct sockaddr_in4* a = (const struct sockaddr_in4*)addr;
+    k->lport = (a->port >> 8) | ((a->port & 0xFF) << 8);
+  }
+  return 0;
 }
 static WINAPI int ms_setsockopt(uintptr_t s, int lvl, int opt, const char* v, int len) {
   NTR("ms_setsockopt", s);
@@ -590,7 +904,7 @@ static WINAPI int ioctlsocket(uintptr_t s, long cmd, DWORD* arg) {
   if ((DWORD)cmd == 0x8004667Eu) k->nonblock = arg && *arg; /* FIONBIO */
   if ((DWORD)cmd == 0x4004667Fu && arg) {                     /* FIONREAD: quanto da para ler */
     static char peekbuf[16384];
-    int n = k->k ? k_sock_recv(k->k, peekbuf, (int)sizeof(peekbuf), 1) : 0;
+    int n = k->k ? sk_recv(k->k, peekbuf, (int)sizeof(peekbuf), 1) : 0;
     *arg = n > 0 ? (DWORD)n : 0;
   }
   return 0;
@@ -604,6 +918,14 @@ static int start_connect(struct wsock* k, const struct sockaddr_in4* a) {
   if (a->family != 2) {
     wset_lasterr(WSAEAFNOSUPPORT);
     return 0;
+  }
+  if (ip == 0x7F000001u || ip == 0) {
+    int lk = lb_connect(port);
+    if (lk) {
+      k->k = lk;
+      k->connected = 1;
+      return 1;
+    }
   }
   h = k_sock_connect(ip, port);
   if (wine_debug) wlogx("rede: conectar (ip<<16|porta) ", ((uint64_t)ip << 16) | (unsigned)port);
@@ -645,7 +967,7 @@ static WINAPI int ms_connect(uintptr_t s, const struct sockaddr_in4* addr, int l
   for (;;) {
     int st;
     poll_wait(2);
-    st = k_sock_poll(k->k);
+    st = sk_poll(k->k);
     if (st & 8) {
       k->connected = 1;
       return 0;
@@ -673,7 +995,7 @@ static WINAPI int WSARecv(uintptr_t s, struct wsabuf* bufs, DWORD nb, DWORD* got
   }
   k->rd_armed = 1; /* FD_READ volta a valer depois de cada recv */
   for (;;) {
-    n = bufs[0].len ? k_sock_recv(k->k, bufs[0].buf, (int)bufs[0].len, 0) : 0;
+    n = bufs[0].len ? sk_recv(k->k, bufs[0].buf, (int)bufs[0].len, 0) : 0;
     count_io(k, 1, n);
     if (!ov) ntrace(n >= 0 ? "rede# recv leu (soquete<<32|n) " : (k->nonblock ? "rede# recv vazio, nao bloqueia (soquete<<32|erro) " : "rede# recv vazio, BLOQUEIA (soquete<<32|erro) "), k, n);
     if (n >= 0) {
@@ -720,7 +1042,7 @@ static WINAPI int WSASend(uintptr_t s, struct wsabuf* bufs, DWORD nb, DWORD* sen
     return SOCKET_ERROR;
   }
   for (;;) {
-    n = bufs[0].len ? k_sock_send(k->k, bufs[0].buf, (int)bufs[0].len) : 0;
+    n = bufs[0].len ? sk_send(k->k, bufs[0].buf, (int)bufs[0].len) : 0;
     count_io(k, 0, n);
     if (!ov) ntrace(n >= 0 ? "rede# send aceitou (soquete<<32|n) " : "rede# send cheio (soquete<<32|pedido) ", k, n >= 0 ? n : (int64_t)bufs[0].len);
     if (n >= 0) {
@@ -773,7 +1095,7 @@ static WINAPI int ms_recv(uintptr_t s, char* buf, int len, int flags) {
       return SOCKET_ERROR;
     }
     for (;;) {
-      n = k_sock_recv(k->k, buf, len, 1);
+      n = sk_recv(k->k, buf, len, 1);
       if (n >= 0) return n;
       if (n == -2) {
         wset_lasterr(WSAECONNRESET);
@@ -916,8 +1238,12 @@ static int name_of(uintptr_t s, struct sockaddr_in4* a, int* len, int peer) {
     wset_lasterr(WSAEFAULT);
     return SOCKET_ERROR;
   }
-  if (k->k) k_sock_info(k->k, &lip, &lport, &rip, &rport);
-  else if (peer) {
+  if (k->k && lb_is(k->k)) {
+    lb_info(k->k, &lport, &rport);
+    lip = rip = 0x7F000001u;
+  } else if (k->k) k_sock_info(k->k, &lip, &lport, &rip, &rport);
+  else if (!peer && k->lport) lport = k->lport;
+  if (!k->k && peer) {
     wset_lasterr(WSAENOTCONN);
     return SOCKET_ERROR;
   }
@@ -928,6 +1254,82 @@ static int name_of(uintptr_t s, struct sockaddr_in4* a, int* len, int peer) {
 static WINAPI int getsockname(uintptr_t s, struct sockaddr_in4* a, int* len) { return name_of(s, a, len, 0); }
 static WINAPI int getpeername(uintptr_t s, struct sockaddr_in4* a, int* len) { return name_of(s, a, len, 1); }
 
+static WINAPI int ms_listen(uintptr_t s, int backlog) {
+  struct wsock* k = sock_of(s, 0);
+  int port, lk;
+  (void)backlog;
+  if (!k) return SOCKET_ERROR;
+  if (k->listening) return 0;
+  port = k->lport;
+  lk = lb_listen(&port);
+  if (lk == -1) {
+    wset_lasterr(10048); /* WSAEADDRINUSE */
+    return SOCKET_ERROR;
+  }
+  if (!lk) {
+    wset_lasterr(WSAENOBUFS);
+    return SOCKET_ERROR;
+  }
+  k->k = lk;
+  k->lport = port;
+  k->listening = 1;
+  k->rd_armed = 1;
+  wlogx("rede local: escutando na porta ", (uint64_t)port);
+  return 0;
+}
+static WINAPI uintptr_t ms_accept(uintptr_t s, struct sockaddr_in4* a, int* len) {
+  struct wsock* k = sock_of(s, 0);
+  if (!k) return (uintptr_t)-1;
+  if (!k->listening) {
+    wset_lasterr(WSAEINVAL);
+    return (uintptr_t)-1;
+  }
+  for (;;) {
+    int ck = lb_accept(k->k);
+    if (ck) {
+      uintptr_t h = new_socket(2, 1);
+      struct wsock* n = h != (uintptr_t)-1 ? sock_of(h, 0) : 0;
+      if (!n) {
+        lb_close(ck);
+        return (uintptr_t)-1;
+      }
+      n->k = ck;
+      n->connected = 1;
+      if (a && len && *len >= 16) {
+        int lp, rp;
+        lb_info(ck, &lp, &rp);
+        put_addr(a, 0x7F000001u, rp);
+        *len = 16;
+      }
+      k->rd_armed = 1; /* FD_ACCEPT de novo */
+      if (wine_debug) wlogx("rede local: conexao aceita na porta ", (uint64_t)k->lport);
+      return h;
+    }
+    if (k->nonblock) {
+      wset_lasterr(WSAEWOULDBLOCK);
+      return (uintptr_t)-1;
+    }
+    poll_wait(5);
+  }
+}
+static WINAPI uintptr_t WSAAccept(uintptr_t s, struct sockaddr_in4* a, int* len, void* cond, uintptr_t data) {
+  (void)cond;
+  (void)data;
+  return ms_accept(s, a, len);
+}
+/* FD_ISSET */
+static WINAPI int ms_WSAFDIsSet(uintptr_t fd, const struct ws_fdset* set) {
+  uint32_t i;
+  if (!set) return 0;
+  for (i = 0; i < set->count && i < 64; i++)
+    if (set->fd[i] == fd) return 1;
+  return 0;
+}
+static WINAPI void* ms_getservbyname(const char* name, const char* proto) {
+  (void)name; (void)proto;
+  wset_lasterr(11004); /* WSANO_DATA: quem chama usa a porta padrao */
+  return 0;
+}
 static WINAPI BOOL AcceptEx_stub(void) {
   wset_lasterr(WSAEOPNOTSUPP);
   return 0;
@@ -964,12 +1366,59 @@ static WINAPI int WSAIoctl(uintptr_t s, DWORD code, const DWORD* in, DWORD inlen
   wset_lasterr(WSAEOPNOTSUPP);
   return SOCKET_ERROR;
 }
+/* WSAPROTOCOL_INFOA/W: 116 bytes de campos + szProtocol (256 CHAR ou WCHAR).
+ * So TCP e UDP em IPv4, como o SODOS atende. O fbclient.dll (FlameRobin)
+ * chama o A ao conectar; sem ele o processo saia com 0xC0000139. */
+static int enum_protocols(const int* protos, uint8_t* buf, DWORD* len, int wide) {
+  static const struct {
+    int type, proto;
+    DWORD flags, msg, id;
+    const char* name;
+  } pt[] = {{1, 6, 0x20066u, 0, 1001, "MSAFD Tcpip [TCP/IP]"}, {2, 17, 0x20609u, 65527u, 1002, "MSAFD Tcpip [UDP/IP]"}};
+  int size = wide ? 116 + 512 : 116 + 256;
+  int i, k, n = 0, pick[2];
+  for (i = 0; i < 2; i++) {
+    int ok = !protos;
+    for (k = 0; protos && protos[k]; k++)
+      if (protos[k] == pt[i].proto) ok = 1;
+    if (ok) pick[n++] = i;
+  }
+  if (!len) {
+    wset_lasterr(WSAEFAULT);
+    return SOCKET_ERROR;
+  }
+  if (!buf || *len < (DWORD)(n * size)) {
+    *len = (DWORD)(n * size);
+    wset_lasterr(WSAENOBUFS);
+    return SOCKET_ERROR;
+  }
+  memset(buf, 0, (size_t)(n * size));
+  for (k = 0; k < n; k++) {
+    uint8_t* e = buf + k * size;
+    const char* s = pt[pick[k]].name;
+    *(DWORD*)(e + 0) = pt[pick[k]].flags;
+    *(DWORD*)(e + 16) = 8;                  /* PFL_MATCHES_PROTOCOL_ZERO */
+    *(DWORD*)(e + 36) = pt[pick[k]].id;     /* dwCatalogEntryId */
+    *(int*)(e + 40) = 1;                    /* ProtocolChain.ChainLen = BASE_PROTOCOL */
+    *(int*)(e + 72) = 2;                    /* iVersion */
+    *(int*)(e + 76) = 2;                    /* AF_INET */
+    *(int*)(e + 80) = 16;                   /* iMaxSockAddr */
+    *(int*)(e + 84) = 16;                   /* iMinSockAddr */
+    *(int*)(e + 88) = pt[pick[k]].type;     /* iSocketType */
+    *(int*)(e + 92) = pt[pick[k]].proto;    /* iProtocol */
+    *(DWORD*)(e + 108) = pt[pick[k]].msg;   /* dwMessageSize */
+    for (i = 0; s[i]; i++) {
+      if (wide) ((wchar16*)(e + 116))[i] = (wchar16)s[i];
+      else e[116 + i] = (uint8_t)s[i];
+    }
+  }
+  return n;
+}
 static WINAPI int WSAEnumProtocolsW(int* protos, void* buf, DWORD* len) {
-  (void)protos;
-  (void)buf;
-  if (len) *len = 0;
-  wset_lasterr(WSAENOBUFS);
-  return SOCKET_ERROR;
+  return enum_protocols(protos, (uint8_t*)buf, len, 1);
+}
+static WINAPI int WSAEnumProtocolsA(int* protos, void* buf, DWORD* len) {
+  return enum_protocols(protos, (uint8_t*)buf, len, 0);
 }
 
 /* ---------- nomes ---------- */
@@ -1030,6 +1479,25 @@ static WINAPI int GetAddrInfoW(const wchar16* node, const wchar16* service, cons
   if (service) {
     const wchar16* q;
     for (q = service; *q >= '0' && *q <= '9'; q++) port = port * 10 + (*q - '0');
+    if (*q) {
+      /* nome de servico, como no \etc\services do Windows. O fbclient do
+       * Firebird 3+ (FlameRobin) pede "gds_db"; antes virava a porta 0 e a
+       * conexao falhava ("Failed to establish a connection"). */
+      static const struct {
+        const char* name;
+        int port;
+      } svc[] = {{"gds_db", 3050}, {"http", 80}, {"https", 443}, {"ftp", 21}, {"ssh", 22}, {"smtp", 25},
+                 {"pop3", 110}, {"imap", 143}, {"domain", 53}, {"ms-sql-s", 1433}, {"mysql", 3306},
+                 {"postgresql", 5432}, {0, 0}};
+      char sn[32];
+      int i, k = wutf16_to_8(service, -1, sn, (int)sizeof(sn) - 1);
+      if (k > 0 && !sn[k - 1]) k--;
+      sn[k < 0 ? 0 : k] = 0;
+      for (i = 0; svc[i].name && !wstreq(sn, svc[i].name); i++) {
+      }
+      if (!svc[i].name) return 10109; /* WSATYPE_NOT_FOUND (EAI_SERVICE) */
+      port = svc[i].port;
+    }
   }
   if (!n) {
     ip = (hints && (hints->flags & 1)) ? 0 : 0x7F000001u; /* AI_PASSIVE */
@@ -1293,8 +1761,9 @@ const struct wine_sym net_syms[] = {
     {"connect", (void*)ms_connect}, S(WSARecv), S(WSASend), {"recv", (void*)ms_recv},
     {"send", (void*)ms_send}, S(WSAGetOverlappedResult), S(GetOverlappedResult), S(CancelIoEx),
     S(CancelIo), S(SetFileCompletionNotificationModes), S(getsockname), S(getpeername),
-    S(WSAIoctl), S(WSAEnumProtocolsW), S(GetAddrInfoW), S(FreeAddrInfoW),
+    S(WSAIoctl), S(WSAEnumProtocolsW), S(WSAEnumProtocolsA),S(GetAddrInfoW), S(FreeAddrInfoW),
     {"gethostname", (void*)ms_gethostname}, {"htons", (void*)ms_htons},
     {"ntohs", (void*)ms_htons}, {"htonl", (void*)ms_htonl}, {"ntohl", (void*)ms_htonl},
-    S(GetAdaptersAddresses),
+    S(GetAdaptersAddresses), {"listen", (void*)ms_listen}, {"accept", (void*)ms_accept}, S(WSAAccept),
+    {"__WSAFDIsSet", (void*)ms_WSAFDIsSet}, {"getservbyname", (void*)ms_getservbyname},
     {0, 0}};

@@ -694,7 +694,23 @@ static WINAPI int GetObjectW(HANDLE h, int n, void* out) {
       *(DWORD*)(ih + 20) = (DWORD)b->width_bytes * (DWORD)o->s.h;
       *(DWORD*)(ih + 32) = o->dsh ? (DWORD)o->dsh->ncol : 0;
       if (o->dsh && o->dsh->bpp == 16) memcpy(ih + 40, o->dsh->mask, 12);
-      return (int)(sizeof(*b) + 40 + 12 + sizeof(void*) + 4);
+      {
+        /* sizeof(DIBSECTION): com o fim alinhado ao ponteiro (dshSection).
+         * x86: 84; x64: 96 + 8 de enchimento = 104. O wxWidgets (FlameRobin)
+         * exige GetObject == sizeof(DIBSECTION) no GetRawData; com 96 ele
+         * recebia bits nulos e escrevia no endereco 2 ao montar os icones. */
+        /* BITMAP, BITMAPINFOHEADER (40), dsBitfields (12), [alinha] dshSection,
+         * dsOffset (4), [alinha]: x64 32+40+12=84 -> 88, +8 = 96, +4 = 100 -> 104 */
+        const int pa = (int)sizeof(void*);
+        int raw = (int)(sizeof(*b) + 40 + 12 + sizeof(void*) + 4);
+        int sec = ((int)sizeof(*b) + 40 + 12 + pa - 1) & ~(pa - 1);
+        int full = (sec + pa + 4 + pa - 1) & ~(pa - 1);
+        if (n >= full) {
+          memset((uint8_t*)out + sizeof(*b) + 52, 0, (size_t)(full - (int)sizeof(*b) - 52)); /* secao e deslocamento: nulos */
+          return full;
+        }
+        return raw;
+      }
     }
     return (int)sizeof(*b);
   }

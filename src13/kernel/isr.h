@@ -36,3 +36,7 @@ isr_ret_t isr_dispatch(isr_frame_t* f);
 int isr_fault_set(uint64_t entry);
 /* Double Fault: escreve em VGA e trava; nao retorna */
 void isr_df_panic(isr_frame_t* f);
+
+/* Chama fn(a) protegido: falta fora do codigo do kernel nesta CPU volta com
+ * -1 (rip em *fault_rip) em vez de tela azul. 0 = fn voltou normal. */
+int kguard_call(void (*fn)(uintptr_t), uintptr_t a, uint64_t* fault_rip);

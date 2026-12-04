@@ -554,6 +554,14 @@ int k_pendrive(int op, int arg, char* out, int max);
  * k_clip_set: n < 0 = ate o '\0'. k_clip_get devolve o tamanho copiado. */
 void k_clip_set(const char* s, int n);
 int k_clip_get(char* out, int max);
+/* Imagem na area de transferencia (build com Ctrl+Shift+S; procure com
+ * k_dl_sym). k_clip_img: fmt 0 PNG, 1 DIB do Windows; out NULL = tamanho (0 =
+ * sem imagem). k_clip_seq muda a cada texto ou imagem. k_clip_area: RGBA w x h
+ * vira D:\TEMP\printscreenpartial-AAAAMMDD-HHMMSS.png (caminho em out) e vai
+ * para a area de transferencia; devolve o tamanho do PNG ou < 0. */
+int k_clip_img(int fmt, void* out, int max);
+unsigned k_clip_seq(void);
+int k_clip_area(const void* rgba, int w, int h, char* out, int max);
 /* Som (docs/AUDIO.md). Com SET AUDIO=0 (ou sem a variavel) o driver e o nulo:
  * tudo funciona e o som vai para lugar nenhum.
  * k_audio_open: rate 8000..192000 Hz, channels 1 ou 2, bits 8 (sem sinal) ou

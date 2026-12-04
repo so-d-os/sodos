@@ -1,7 +1,8 @@
 /* dados.c - Le do kernel o que ocupa a memoria (k_ps, k_memmap) e formata. */
 #include "top.h"
 
-struct proc procs[MAX_PROC];
+struct proc* procs;
+static int procs_cap;
 int n_procs;
 int ordem = ORD_MEM;
 struct resumo res;
@@ -53,10 +54,26 @@ static void resume(void) {
 }
 
 void dados_le(void) {
-  static struct k_proc lidos[MAX_PROC];
-  int i;
-  n_procs = k_ps(lidos, MAX_PROC);
-  if (n_procs < 0) n_procs = 0;
+  /* Sem limite: se o k_ps encheu o buffer, dobra e le de novo. */
+  static struct k_proc* lidos;
+  int i, n;
+  if (!procs_cap) procs_cap = 128;
+  for (;;) {
+    if (!lidos) {
+      lidos = (struct k_proc*)malloc((size_t)procs_cap * sizeof(*lidos));
+      procs = (struct proc*)realloc(procs, (size_t)procs_cap * sizeof(*procs));
+      if (!lidos || !procs) {
+        n_procs = 0;
+        return;
+      }
+    }
+    n = k_ps(lidos, procs_cap);
+    if (n < procs_cap || procs_cap >= 65536) break;
+    free(lidos);
+    lidos = 0;
+    procs_cap *= 2;
+  }
+  n_procs = n < 0 ? 0 : n;
   for (i = 0; i < n_procs; i++) {
     procs[i].k = lidos[i];
     procs[i].total_kb = lidos[i].image_kb + lidos[i].data_kb;

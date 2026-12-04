@@ -186,6 +186,7 @@ int wndclass_kind(const wchar16* name) {
   if (wcs_ieq8(name, "msctls_progress32")) return CK_PROGRESS;
   if (wcs_ieq8(name, "SysLink")) return CK_LINK;
   if (wcs_ieq8(name, "SysListView32")) return CK_LISTVIEW;
+  if (wcs_ieq8(name, "SysTreeView32")) return CK_TREEVIEW;
   if (wcs_ieq8(name, "ToolbarWindow32")) return CK_TOOLBAR;
   if (wcs_ieq8(name, "msctls_statusbar32")) return CK_STATUS;
   if (wcs_ieq8(name, "ReBarWindow32")) return CK_REBAR;
@@ -194,6 +195,7 @@ int wndclass_kind(const wchar16* name) {
   return CK_APP;
 }
 
+static int combo_closed_h(struct wwin* w, int cy);
 static struct wclass* class_find(struct wgui* g, const wchar16* name) {
   struct wclass* c;
   if ((uintptr_t)name < 0x10000) {
@@ -212,7 +214,7 @@ static struct wclass* class_builtin(struct wgui* g, const wchar16* name) {
   int kind = wndclass_kind(name);
   if (kind == CK_APP) {
     /* classe comum que o programa nao registrou (SysListView32...): generica */
-    static const char* const known[] = {"SysListView32", "SysTreeView32", "msctls_trackbar32", "SysTabControl32",
+    static const char* const known[] = {"SysListView32", "msctls_trackbar32", "SysTabControl32",
                                         "msctls_updown32", "SysAnimate32", "ScrollBar", "SysHeader32",
                                         "tooltips_class32", "SysPager", "SysIPAddress32", "SysDateTimePick32",
                                         "SysMonthCal32", "msctls_hotkey32", "NativeFontCtl", "DirectUIHWND", 0};
@@ -246,7 +248,8 @@ struct wndclassexw {
   HANDLE icon_sm;
 };
 static uint16_t atom_seq = 0xC100;
-static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, int extra) {
+static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, int extra, HANDLE inst,
+                               const wchar16* menu) {
   struct wgui* g = gui_get();
   struct wclass* c;
   if (!g || !name) return 0;
@@ -258,6 +261,8 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   c->bg_sys = (uintptr_t)bg <= 31 ? (uintptr_t)bg : 0;
   c->extra = extra;
   c->kind = CK_APP;
+  c->menu_inst = inst; /* lpszMenuName: o menu das janelas de topo da classe */
+  c->menu_name = (uintptr_t)menu < 0x10000 ? (wchar16*)menu : wcs_dup(menu);
   { /* subclasse de um controle embutido (o Delphi registra TButton, TEdit,
      * TPageControl... com o wndproc que o GetClassInfo deu): o tipo vem do
      * wndproc. Antes ficava CK_APP e o ctl_proc caia no controle generico
@@ -276,7 +281,7 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   return c->atom;
 }
 static WINAPI uint16_t RegisterClassExW(const struct wndclassexw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu);
 }
 struct wndclassw {
   uint32_t style;
@@ -287,7 +292,7 @@ struct wndclassw {
   const wchar16* name;
 };
 static WINAPI uint16_t RegisterClassW(const struct wndclassw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu);
 }
 static WINAPI BOOL UnregisterClassW(const wchar16* name, HANDLE inst) {
   (void)name;
@@ -607,6 +612,7 @@ static void layout_on(struct wgui* g, struct wwin* root) {
       continue;
     }
     w->framed = w != m;
+    fh += w->mb;
     if (w->framed) {
       fw += 2 * FRAME_BORDER;
       fh += FRAME_TITLE + 2 * FRAME_BORDER;
@@ -619,6 +625,7 @@ static void layout_on(struct wgui* g, struct wwin* root) {
       w->cx += FRAME_BORDER;
       w->cy += FRAME_TITLE + FRAME_BORDER;
     }
+    w->cy += w->mb; /* barra de menus entre o titulo e o cliente */
   }
 }
 static void layout(struct wgui* g) { layout_on(g, 0); }
@@ -636,6 +643,10 @@ struct winpos {
 static void top_resize(struct wwin* w, int cw, int ch, int maxed) {
   struct surf ns;
   struct winpos wp;
+  /* a barra de menus fica acima do cliente: ch e o que cabe abaixo da barra
+   * de titulo (como no Windows, onde o cy de fora inclui o menu) */
+  w->mb = menubar_h(w);
+  if (w->mb && ch - w->mb >= 1) ch -= w->mb;
   if (cw < 1 || ch < 1 || (cw == w->w && ch == w->h && cw == w->s.w && ch == w->s.h)) return;
   if (!surf_alloc(&ns, cw, ch, 1)) return;
   if (w->layered) memset(ns.px, 0, (size_t)cw * (size_t)ch * 4); /* transparente ate o UpdateLayeredWindow */
@@ -657,6 +668,38 @@ static void top_resize(struct wwin* w, int cw, int ch, int maxed) {
   wsend(w, WM_SIZE, maxed ? 2 : 0, ((intptr_t)ch << 16) | (cw & 0xFFFF)); /* SIZE_MAXIMIZED / RESTORED */
   w->dirty = 1;
   win_invalidate(w);
+}
+
+/* ---------- barra de menus (o desenho e o clique estao no uimisc.c) ---------- */
+void win_canvas_redraw(struct wgui* g) {
+  if (!g) return;
+  g->canvas_dirty = 1;
+  g->present_pending = 1;
+}
+struct surf* win_screen(struct wwin* w, struct wwin** root) {
+  struct wgui* g = gui_get();
+  struct wwin* r = g ? scr_root(g, win_top(w)) : 0;
+  if (root) *root = r;
+  return g ? scr_canvas(g, r) : 0;
+}
+/* SetMenu/DrawMenuBar: a barra apareceu, sumiu ou mudou. O cliente encolhe ou
+ * cresce pela altura dela (o programa recebe WM_SIZE, como no Windows). */
+void win_menu_changed(struct wwin* w) {
+  struct wgui* g = gui_get();
+  int old, nw;
+  if (!w || w->parent || !g) return;
+  old = w->mb;
+  nw = menubar_h(w);
+  if (nw != old) {
+    if (w->s.px) {
+      top_resize(w, w->s.w, w->s.h + old, 0); /* recalcula w->mb */
+    } else {
+      w->mb = nw;
+      if (w->h + old - nw >= 1) w->h += old - nw;
+    }
+    layout_on(g, scr_root(g, w));
+  }
+  win_canvas_redraw(g);
 }
 
 /* A principal: a de baixo que nao e pop-up; so com pop-ups, a de baixo. */
@@ -832,7 +875,7 @@ static void canvas_update(struct wgui* g) {
     int cw = 0, ch = 0;
     int i2, n8 = 0;
     g->req_w = main->s.w;
-    g->req_h = main->s.h;
+    g->req_h = main->s.h + main->mb;
     if (main->text) n8 = title_850(main->text, g->req_title, (int)sizeof(g->req_title) - 1);
     g->req_title[n8] = 0;
     for (i2 = 0; i2 < n8; i2++)
@@ -841,13 +884,13 @@ static void canvas_update(struct wgui* g) {
     if (world_request(g, 1) != 0) return;
     k_gui_size(&cw, &ch);
     if (cw < main->s.w) cw = main->s.w;
-    if (ch < main->s.h) ch = main->s.h;
+    if (ch < main->s.h + main->mb) ch = main->s.h + main->mb;
     if (g->canvas.px) k_free(g->canvas.px);
     if (!surf_alloc(&g->canvas, cw, ch, 1)) return;
     g->canvas_open = 1;
     /* a janela do WIN pode abrir maior que a pedida: a principal ocupa a
      * area toda (antes ficava no meio, com margem embaixo e dos lados) */
-    if (main->s.w != cw || main->s.h != ch) top_resize(main, cw, ch, 0);
+    if (main->s.w != cw || main->s.h + main->mb != ch) top_resize(main, cw, ch, 0);
   } else if (main->text) {
     char t[96];
     int k = title_850(main->text, t, (int)sizeof(t) - 1);
@@ -901,7 +944,7 @@ static void compose_on(struct wgui* g, struct wwin* root) {
   for (i = 0; i < n; i++) {
     struct wwin* w = v[i];
     if (w->framed) {
-      int l = w->cx - FRAME_BORDER, t = w->cy - FRAME_TITLE - FRAME_BORDER;
+      int l = w->cx - FRAME_BORDER, t = w->cy - w->mb - FRAME_TITLE - FRAME_BORDER;
       int r = w->cx + w->s.w + FRAME_BORDER, b = w->cy + w->s.h + FRAME_BORDER;
       struct rect tr = {l + 10, t + 1, r - 34, t + FRAME_TITLE};
       wchar16 x[2] = {'x', 0};
@@ -917,7 +960,9 @@ static void compose_on(struct wgui* g, struct wwin* root) {
     }
     if (w->layered) surf_blend_pm(cv, w->cx, w->cy, &w->s);
     else surf_blit(cv, w->cx, w->cy, w->s.w, w->s.h, &w->s, 0, 0, w->s.w, w->s.h, 0);
+    if (w->mb) menubar_paint(g, cv, w);
   }
+  menupop_paint(g, cv, root); /* menu aberto por cima de tudo */
   if (!root) g->canvas_dirty = 0;
 }
 
@@ -1089,7 +1134,7 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
   w->x = x;
   w->y = y;
   w->w = cw;
-  w->h = ch;
+  w->h = combo_closed_h(w, ch);
   if (title && (uintptr_t)title >= 0x10000) w->text = wcs_dup(title);
   else if (title) w->res_id = (uintptr_t)title; /* ordinal: recurso (icone/bitmap do static) */
   w->dc.magic = DC_MAGIC;
@@ -1138,6 +1183,17 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
     xwin_add_locked(w, g);
     wunlock();
   }
+  /* menu da janela de topo: o hMenu do CreateWindowEx ou o lpszMenuName da
+   * classe (o WinRAR, o Bloco de Notas do Windows...) */
+  if (!(parent && (style & WS_CHILD))) {
+    typedef BOOL(WINAPI * setmenu_fn)(HANDLE, HANDLE);
+    typedef HANDLE(WINAPI * loadmenu_fn)(HANDLE, const wchar16*);
+    setmenu_fn sm = (setmenu_fn)builtin_lookup("SetMenu");
+    loadmenu_fn lm = (loadmenu_fn)builtin_lookup("LoadMenuW");
+    HANDLE menu = (HANDLE)id;
+    if (!menu && c->menu_name && lm) menu = lm(c->menu_inst, c->menu_name);
+    if (menu && sm) sm((HANDLE)w, menu);
+  }
   memset(&cs, 0, sizeof(cs));
   cs.param = param;
   cs.parent = parent;
@@ -1159,6 +1215,15 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
     if (wine_debug) wlogx("CreateWindow: o programa recusou no WM_NCCREATE/WM_CREATE, estilo ", style);
     win_destroy(w);
     return 0;
+  }
+  /* Como o Windows: depois do WM_CREATE a filha recebe WM_SIZE e WM_MOVE. O
+   * Delphi so reorganiza os filhos (Realign/AlignControls) no WM_SIZE; o
+   * caderno de paginas do Inno Setup (TNewNotebook) nasce ja no tamanho final
+   * e, sem isto, a pagina ativa ficava 0x0: a licenca, o "I accept" e o
+   * resto da pagina nao apareciam. (As de topo recebem no win_show.) */
+  if (w->parent) {
+    wsend(w, WM_SIZE, 0, ((intptr_t)w->h << 16) | (w->w & 0xFFFF));
+    wsend(w, WM_MOVE, 0, ((intptr_t)w->y << 16) | (w->x & 0xFFFF));
   }
   if (style & WS_VISIBLE) {
     w->visible = 0;
@@ -1475,6 +1540,13 @@ static WINAPI int MapWindowPoints(HANDLE from, HANDLE to, struct point* pts, DWO
   }
   return ((fy - ty) << 16) | ((fx - tx) & 0xFFFF);
 }
+/* ComboBox fechado (CBS_DROPDOWN/DROPDOWNLIST): no Windows a altura da janela
+ * e a da caixa; o cy do CreateWindow/SetWindowPos e o da lista aberta. Sem
+ * isso o WinRAR media 220 px no combo de endereco e o rebar ficava enorme. */
+static int combo_closed_h(struct wwin* w, int cy) {
+  if (w->cls && w->cls->kind == CK_COMBO && (w->style & 3) != 1 && cy > text_height() + 8) return text_height() + 8;
+  return cy;
+}
 static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, int cy, DWORD fl) {
   struct wwin* w = win_of(h);
   (void)after;
@@ -1492,7 +1564,7 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
     }
     if (!(fl & 1) && cx >= 0 && cy >= 0) { /* SWP_NOSIZE */
       w->w = cx;
-      w->h = cy;
+      w->h = cy = combo_closed_h(w, cy);
       wsend(w, WM_SIZE, 0, ((intptr_t)cy << 16) | (cx & 0xFFFF));
     }
   } else if (!(fl & 1) && cx > 0 && cy > 0) {
@@ -1830,8 +1902,12 @@ static struct wwin* hit_top(struct wgui* g, struct wwin* root, int x, int y, int
   for (i = n - 1; i >= 0; i--) {
     struct wwin* w = v[i];
     if (x >= w->cx && x < w->cx + w->s.w && y >= w->cy && y < w->cy + w->s.h) return w;
+    if (w->mb && x >= w->cx && x < w->cx + w->s.w && y >= w->cy - w->mb && y < w->cy) {
+      *title = 3; /* barra de menus */
+      return w;
+    }
     if (w->framed && x >= w->cx - FRAME_BORDER && x < w->cx + w->s.w + FRAME_BORDER &&
-        y >= w->cy - FRAME_TITLE - FRAME_BORDER && y < w->cy) {
+        y >= w->cy - w->mb - FRAME_TITLE - FRAME_BORDER && y < w->cy - w->mb) {
       *title = x >= w->cx + w->s.w - 34 ? 2 : 1;
       return w;
     }
@@ -1953,6 +2029,12 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
   int title, x, y;
   struct wwin* t;
   struct wwin* target;
+  {
+    /* menu aberto: o rato e dele; clique na barra de menus abre */
+    int tt = 0;
+    struct wwin* bw = hit_top(g, root, cxp, cyp, &tt);
+    if (menu_mouse(g, root, tt == 3 && !g->capture ? bw : 0, m, cxp, cyp, scr_canvas(g, root))) return;
+  }
   if (g->capture && !g->capture->destroyed) {
     int ax = 0, ay = 0;
     struct wwin* ct = win_top(g->capture);
@@ -1964,6 +2046,7 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
     t = hit_top(g, root, cxp, cyp, &title);
     if (!t) return;
     if (title) {
+      if (title == 3) return;
       if (title == 2 && m == WM_LBUTTONUP) q_push(g, t, WM_SYSCOMMAND, 0xF060, 0, 0); /* SC_CLOSE */
       return;
     }
@@ -2229,6 +2312,7 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
         struct wwin* a = top_active(g, root);
         struct wwin* f;
         int ch, vk = vk_of(cp850_uni(ev[3]), &ch);
+        if (menu_key(g, root, a, ev[3] < 0x80 || ev[3] > 0xFF ? ev[3] : cp850_uni(ev[3]), scr_canvas(g, root))) break;
         if (!a || !a->enabled) break;
         f = a->focus && !a->focus->destroyed ? a->focus : a;
         /* Ctrl+Enter (o WIN manda 10; o Enter e 13): como no Windows, Ctrl

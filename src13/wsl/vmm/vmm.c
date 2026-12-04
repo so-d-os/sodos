@@ -785,8 +785,13 @@ static int vcpu_thread(void* arg) {
       }
       if (pic_pending_vector(vm) < 0) {
         uint64_t now = rdtsc_(), next = dev_next_event(vm);
-        uint64_t ms2 = vm->tsc_hz / 500;
-        if (next > now + ms2) k_futex_wait(&g_wake, 0, 1);
+        /* Dorme 1 ms se o proximo evento esta a mais de 0,25 ms. Antes o
+         * limite era 2 ms, mas com a rede ligada o NAT agenda uma leitura a
+         * cada 1 ms (dev_poll): o proximo evento nunca passava de 1 ms e a
+         * thread girava em pause com o Linux ocioso (CPU da VM a ~91% no
+         * smp, 04/12/2026). Comandos da caixa acordam pelo g_wake. */
+        uint64_t q = vm->tsc_hz / 4000;
+        if (next > now + q) k_futex_wait(&g_wake, 0, 1);
         else __asm__ volatile("pause");
         continue;
       }

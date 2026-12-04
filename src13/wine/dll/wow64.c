@@ -353,7 +353,16 @@ int wow64_vm_protect(uint64_t v, uint64_t s, int p, void* o) { (void)v; (void)s;
 int wow64_vm_query(uint64_t v, void* o) { (void)v; (void)o; return 0; }
 int wow64_vm_alias(uint64_t v, uint64_t ph, uint64_t s, int p) { (void)v; (void)ph; (void)s; (void)p; return 0; }
 void* wow64_win_lowmem(unsigned addr, unsigned size) { return k_win_lowmem(addr, size); }
-void* wow64_svc_get(void* name, void* out, int max) { (void)name; (void)out; (void)max; return 0; }
+/* Registro de nomes do kernel para o WINE32: so devolve o que um programa de
+ * 32 bits consegue usar (abaixo de 4 GB; o TCP local guarda la a tabela). */
+void* k_svc_get(const char* name);
+void* wow64_svc_get(void* name, void* out, int max) {
+  void* p;
+  (void)out;
+  (void)max;
+  p = name ? k_svc_get((const char*)name) : 0;
+  return (uintptr_t)p < 0x100000000ull ? p : 0;
+}
 
 /* Falta da CPU no codigo de 64 bits do WINE32 (wowk64.c, trampolins): nao ha
  * CONTEXT de 32 bits para entregar ao programa. Diz onde e encerra. */

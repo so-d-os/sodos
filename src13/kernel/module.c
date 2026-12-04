@@ -115,6 +115,7 @@ void mod_cpu_save(struct mod_cpu* s) {
 void mod_cpu_load(const struct mod_cpu* s) {
   cur_ctx = s->ctx;
   cur_pid = s->pid;
+  kt_vm_set(s->pid);   /* memoria do programa da tarefa do WIN (vspace.c) */
   um_set_owner(s->owner);
   mod_depth = s->depth;
   exe_drive = s->drive;
@@ -938,6 +939,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
   prev_pid = cur_pid;
   prev_drive = exe_drive;
   cur_pid = pid;
+  kt_vm_set(pid);      /* EXE de base fixa: o espaco nasce no k_win_lowmem */
   um_set_owner(pid);
   exe_drive = has_drive(path) ? up(path[0]) : drives_current();
   /* EXE do Windows (MZ/PE): roda pelo WINE.DLL, so com SET WINE=1. */
@@ -949,18 +951,21 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
     if (!entry) {
       um_set_owner(prev_owner);
       cur_pid = prev_pid;
+      kt_vm_set(prev_pid);
       exe_drive = prev_drive;
       return MOD_ERR_FORMAT;
     }
     is64 = 1;
     ssz = WINE_STACK;
     pname = "WINE";
+    wine_pid_name(pid, path); /* TOP: fbserver.exe em vez de so "WINE" */
   } else {
     id = load(path, 0);
   }
   if (!pe && id < 0) {
     um_set_owner(prev_owner);
     cur_pid = prev_pid;
+    kt_vm_set(prev_pid);
     exe_drive = prev_drive;
     return MOD_ERR_IMPORT;
   }
@@ -975,6 +980,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
     unload(id);
     um_set_owner(prev_owner);
     cur_pid = prev_pid;
+    kt_vm_set(prev_pid);
     exe_drive = prev_drive;
     return MOD_ERR_FORMAT;
   }
@@ -985,6 +991,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
     unload(id);
     um_set_owner(prev_owner);
     cur_pid = prev_pid;
+    kt_vm_set(prev_pid);
     exe_drive = prev_drive;
     return MOD_ERR_MEMORY;
   }
@@ -1021,6 +1028,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
       unload(id);
       um_set_owner(prev_owner);
       cur_pid = prev_pid;
+      kt_vm_set(prev_pid);
       ufree_owner(pid);
       exe_drive = prev_drive;
       return MOD_ERR_MEMORY;
@@ -1085,6 +1093,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
   }
   um_set_owner(prev_owner);
   cur_pid = prev_pid;
+  kt_vm_set(prev_pid);
   exec_release(pid, id);
   exe_drive = prev_drive;
   return rc;

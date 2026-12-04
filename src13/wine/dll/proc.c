@@ -55,6 +55,42 @@ struct inh_spec {
  * so depois de pegar a vez: antes, um CreateProcess de outra thread (o Claude
  * Code abre git, bash e "claude.exe --files" em paralelo) trocava os handles
  * do pedido que ainda esperava, e a saida do filho ia para o lugar errado. */
+static int split_args(char* s, char** argv, int max);
+static int is_explorer(const char* path);
+
+/* O programa da linha, com pasta, nao existe: o CreateProcess do Windows
+ * falha na hora (ERROR_FILE_NOT_FOUND). Aqui o pedido ia para o WIN, que
+ * recusava depois ("nao e programa"), e o objeto de processo nunca terminava:
+ * o Inno Setup esperava o firebird.exe para sempre (o Yes seguinte so
+ * fechava o dialogo e o Exit Setup nao saia). Nome sem pasta fica como
+ * antes (busca no PATH, git, explorer...). */
+static int spawn_missing(const char* cmdline) {
+  char* tmp = (char*)k_malloc((unsigned)strlen(cmdline) + 1);
+  char* argv[2];
+  char path[300];
+  int r = 0;
+  if (!tmp) return 0;
+  strcpy(tmp, cmdline);
+  if (split_args(line_body(tmp, 0), argv, 1) >= 1 && !is_explorer(argv[0]) &&
+      (strchr(argv[0], '\\') || strchr(argv[0], '/') || strchr(argv[0], ':'))) {
+    wpath(argv[0], path, (int)sizeof(path));
+    wfile_materialize(path); /* EXE extraido para TEMP e guardado em RAM */
+    if (k_fsize(path) < 0) {
+      const char* b = strrchr(path, '\\');
+      size_t n = strlen(path);
+      r = 1;
+      if (!strchr(b ? b : path, '.') && n + 4 < sizeof(path)) {
+        strcpy(path + n, ".exe");
+        wfile_materialize(path);
+        if (k_fsize(path) >= 0) r = 0;
+      }
+      if (r) wlog("CreateProcess: o programa nao existe: ", path);
+    }
+  }
+  k_free(tmp);
+  return r;
+}
+
 static HANDLE spawn(const char* cmdline, DWORD* err, const struct inh_spec* spec, char* env, char* dir,
                     const HANDLE* std) {
   struct wproc* p = wp();
@@ -63,6 +99,12 @@ static HANDLE spawn(const char* cmdline, DWORD* err, const struct inh_spec* spec
   char* c;
   size_t n = strlen(cmdline) + 1;
   uint64_t t0 = wnow_ms();
+  if (spawn_missing(cmdline)) {
+    *err = ERROR_FILE_NOT_FOUND;
+    if (env) k_free_shared(env);
+    if (dir) k_free_shared(dir);
+    return 0;
+  }
   o = wobj_new(OBJ_PROCESS);
   c = (char*)k_malloc((unsigned)n);
   if (!o || !c) {
@@ -823,6 +865,39 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
     }
     k_futex_wait(&p->exit_req, 0, 20);
   }
+  /* O WIN aceitou o pedido, mas ainda pode recusar o programa ("nao e
+   * programa", sem memoria...): o filho nunca assume o registro e quem espera
+   * o processo no pai ficava parado para sempre. Sem o filho em 20 s, o
+   * registro sai (um filho atrasado desiste ao subir) e o processo termina
+   * com erro. */
+  t0 = wnow_ms();
+  while (!r->claimed) {
+    if (wnow_ms() - t0 > 20000 || p->exit_req) {
+      int gone = 0;
+      sp_lock();
+      if (!r->claimed) {
+        inh_drop(r->inh);
+        r->inh = 0;
+        if (r->env) k_free_shared(r->env);
+        if (r->dir) k_free_shared(r->dir);
+        r->env = r->dir = 0;
+        r->used = 0;
+        gone = 1;
+      }
+      sp_unlock();
+      if (gone) {
+        wlog("processo filho: o WIN nao abriu o programa em 20 s, conta como encerrado: ", path);
+        wlock();
+        o->exit_code = 1;
+        o->exited = 1;
+        wunlock();
+        wsignal_obj(o);
+        return 2; /* ja terminou: quem chamou so solta o pedido */
+      }
+      break;
+    }
+    k_futex_wait(&p->exit_req, 0, 20);
+  }
   return 1;
 }
 
@@ -1091,17 +1166,26 @@ void wspawn_world_service(void) {
           p->spawn_dir = (char*)k_malloc_shared((uint32_t)strlen(p->cwd) + 1);
           if (p->spawn_dir) strcpy(p->spawn_dir, p->cwd);
         }
-        if (spawn_async(p, o, p->exe->path, whole, 1)) {
+        int sa = spawn_async(p, o, p->exe->path, whole, 1);
+        if (sa) {
           /* em paralelo: o carregador grava o codigo e acorda o pai ao sair */
-          wlog("processo filho do SODOS em paralelo (carregador): ", path);
+          if (sa == 1) wlog("processo filho do SODOS em paralelo (carregador): ", path);
+          else {
+            k_free(cmd); /* o WIN nao abriu: o processo ja terminou */
+            k_free(whole);
+          }
           __sync_lock_release(&p->spawn_req);
           return;
         }
       }
       rc = run_sodos_child(p, path, argc, argv);
-    } else if (whole && wine_wants_async() && spawn_async(p, o, path, whole, 0)) {
+    } else if (whole && wine_wants_async() && (rc = spawn_async(p, o, path, whole, 0)) != 0) {
       /* roda em paralelo: o filho grava o codigo e acorda o pai ao sair */
-      wlog("processo filho iniciado em paralelo: ", path);
+      if (rc == 1) wlog("processo filho iniciado em paralelo: ", path);
+      else {
+        k_free(cmd); /* o WIN nao abriu: o processo ja terminou */
+        k_free(whole);
+      }
       __sync_lock_release(&p->spawn_req);
       return; /* cmd fica com o registro ate o filho copiar */
     } else {

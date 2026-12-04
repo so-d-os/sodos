@@ -443,6 +443,23 @@ static WINAPI BOOL ConnectNamedPipe(HANDLE h, struct overlapped* ov) {
     wset_lasterr(ERROR_INVALID_HANDLE);
     return 0;
   }
+  if (ov) {
+    /* Como no Windows: a operacao overlapped que comeca deixa o evento NAO
+     * sinalizado. Sem isso o servidor WNET do Firebird (fbserver.exe -a)
+     * achava o evento ainda ligado da volta anterior, lia sem cliente
+     * (ERROR_PIPE_LISTENING, 536) e recomecava com outra thread: centenas de
+     * threads ate acabar a memoria abaixo de 4 GB.
+     * ANTES do wlock: o ResetEvent pega a trava global, que nao e
+     * reentrante; chamado com ela presa, a thread esperava por si mesma e
+     * todos os EXEs do Windows (o Claude inclusive) paravam no wlock. */
+    uintptr_t evh = (uintptr_t)ov->event & ~(uintptr_t)1;
+    if (evh) {
+      typedef BOOL(WINAPI * re_fn)(HANDLE);
+      static re_fn re;
+      if (!re) re = (re_fn)builtin_lookup("ResetEvent");
+      if (re) re((HANDLE)evh);
+    }
+  }
   wlock();
   if (pi->connected) {
     wunlock();

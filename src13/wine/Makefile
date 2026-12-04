@@ -19,8 +19,15 @@ CFLAGS = -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffree
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd
-OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(B)/wowk64.o $(B)/wow32bin.o
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml
+# Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
+# Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
+# malloc da libc guarda estado num static (compartilhado pelos processos no
+# WINE.DLL): aqui ele vira o wbr_malloc do mshtml.c, no heap do processo.
+BRSRC = html url docview
+BRDIR = $(CC_DIR)/browser
+BRFLAGS = -Dmalloc=wbr_malloc -Dcalloc=wbr_calloc -Drealloc=wbr_realloc -Dfree=wbr_free -Wno-unused-variable
+OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(patsubst %,$(B)/br_%.o,$(BRSRC)) $(B)/gui_menu.o $(B)/wowk64.o $(B)/wow32bin.o
 
 # ---------- WINE32 (EXEs de 32 bits, docs/07-32bits.md) ----------
 # O mesmo codigo em i386, com exc32/wow no lugar do exc e sem o que so serve
@@ -30,9 +37,9 @@ CFLAGS32 = -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath=sse -
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 ucrt kbd,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 ucrt kbd mshtml,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
-OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
+OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
   $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC))
 SRC_ALL_C = $(wildcard dll/*.c)
 
@@ -84,6 +91,19 @@ $(B) $(B)/tests:
 
 $(B)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h ../kernel/wine.h | $(B)
 	gcc $(CFLAGS) -I../video -c $< -o $@
+
+$(B)/mshtml.o: dll/mshtml.c $(BRDIR)/docview.h $(BRDIR)/browser.h dll/wine_int.h | $(B)
+	gcc $(CFLAGS) -c $< -o $@
+
+$(B)/br_%.o: $(BRDIR)/%.c $(BRDIR)/browser.h $(BRDIR)/docview.h | $(B)
+	gcc $(CFLAGS) $(BRFLAGS) -c $< -o $@
+
+# menus (barra e suspensos) comuns do SODOS: c_compiler/gui/menu.c
+$(B)/gui_menu.o: $(CC_DIR)/gui/menu.c $(CC_DIR)/gui/menu.h | $(B)
+	gcc $(CFLAGS) -DMN_NO_KERNEL -c $< -o $@
+
+$(B32)/gui_menu.o: $(CC_DIR)/gui/menu.c $(CC_DIR)/gui/menu.h | $(B32)
+	gcc $(CFLAGS32) -DMN_NO_KERNEL -c $< -o $@
 
 # fonte TrueType: o mesmo rasterizador do WIN, com o Latin-1
 $(B)/wfont.o: ../video/wfont.c ../video/wfont.h | $(B)

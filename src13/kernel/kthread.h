@@ -55,6 +55,9 @@ void* kt_cur_task(void);         /* dono de travas recursivas (xhci.c) */
 int kt_cpu_index(void);
 /* pid do programa dono da thread corrente. */
 uint32_t kt_cur_pid(void);
+/* A tarefa corrente passa a ver a memoria do programa pid: o CR3 do espaco
+ * proprio dele, se for EXE do Windows de base fixa (vspace.c). */
+void kt_vm_set(uint32_t pid);
 /* CPU0 na tarefa ociosa (para a estatistica do TOP). */
 int kt_cpu_idle(int idx);
 void kt_cpu_times(int idx, uint32_t* busy_ms, uint32_t* idle_ms);

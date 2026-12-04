@@ -1354,10 +1354,7 @@ static WINAPI long NtCreateNamedPipeFile(HANDLE* out, DWORD access, const uint8_
   if (io) { io->status = 0; io->info = 2; /* FILE_CREATED */ }
   return 0;
 }
-static WINAPI void RtlUnwind(void* frame, void* target, void* rec, void* ret) {
-  (void)frame; (void)target; (void)rec; (void)ret;
-  wsay("RtlUnwind: SEH por tabela ainda nao suportado", 0);
-}
+/* RtlUnwind: exc.c (x64) e exc32.c (i386) */
 /* apiset: "IsApiSetImplemented" responde nao para tudo (o chamador cai no
  * caminho antigo) */
 static WINAPI BOOL IsApiSetImplemented(const char* name) {
@@ -1554,7 +1551,7 @@ const struct wine_sym fill_syms[] = {
     S(NtWriteFile), {"ZwWriteFile", (void*)NtWriteFile},
     S(NtOpenFile), {"ZwOpenFile", (void*)NtOpenFile}, S(NtQueryAttributesFile), S(NtClose), {"ZwClose", (void*)NtClose},
     S(NtQuerySecurityObject), S(NtSetSecurityObject), S(NtOpenDirectoryObject), S(NtFsControlFile),
-    S(NtCreateNamedPipeFile), S(RtlUnwind), S(IsApiSetImplemented), S(QueryUnbiasedInterruptTime), S(IsProcessInJob),
+    S(NtCreateNamedPipeFile), S(IsApiSetImplemented), S(QueryUnbiasedInterruptTime), S(IsProcessInJob),
     S(GetApplicationUserModelId), S(UnregisterApplicationRestart), S(OpenFileById), S(StartServiceW), S(DwmFlush), S(DwmIsCompositionEnabled),
     S(GetExtendedTcpTable), S(WNetOpenEnumW), S(WNetEnumResourceW), S(WNetCloseEnum), S(NCryptOpenStorageProvider),
     S(NCryptOpenKey), S(NCryptCreatePersistedKey), S(NCryptFinalizeKey), S(NCryptExportKey), S(NCryptSignHash),

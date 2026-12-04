@@ -36,8 +36,9 @@ int k_vm_protect(uint64_t va, uint64_t size, int prot, int* old);
 int k_vm_query(uint64_t va, void* out);
 int k_vm_alias(uint64_t va, uint64_t phys, uint64_t size, int prot);
 int k_svc_get(const char* name, void* out, int max);
+int k_svc_set(const char* name, void* p);
 int k_capture_slots(void);
-int k_win_launch_arg(const char* arg);
+int k_win_launch_arg(const char* exe, const char* arg);
 void* k_win_lowmem(unsigned addr, unsigned size);
 int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize);
 """

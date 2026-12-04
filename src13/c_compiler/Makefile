@@ -40,7 +40,7 @@ CC_SRC = cc/main.c cc/util.c cc/lex.c cc/pp.c cc/type.c cc/parse.c cc/gen.c cc/g
 all: $(LINK) $(SOXRUN) $(HCC) $(O)/KERNEL.IMP $(O)/LIBC.DLL $(O)/CRT0.OBJ $(O)/HELLO.EXE $(O)/CRASHT.EXE $(O)/SOCKT.EXE $(O)/SIGT64.EXE $(O)/FAT32T.EXE \
 	$(O)/CC.EXE $(O)/LINK.EXE $(O)/TLS.DLL $(O)/HTTPS.EXE $(O)/GUI.DLL $(O)/IMG.DLL \
 	$(O)/BROWSER.EXE $(O)/IMAGEVW.EXE $(O)/VIDPLAY.EXE $(O)/WEBCAMV.EXE $(O)/FONTADV.EXE $(O)/COMMAND.EXE $(O)/HTTPD.EXE \
-	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/WINTAB.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/SOMDIAG.EXE \
+	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/SOMDIAG.EXE \
 	$(O)/WGET.EXE $(O)/BAT.EXE $(O)/POSIX.DLL $(O)/LIBCX.DLL $(O)/XHELLO.EXE \
 	$(O)/TERM.DLL $(O)/TTERM.EXE $(O)/GLIB.DLL $(O)/TGLIB.EXE \
 	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE $(O)/RECVID.EXE \
@@ -71,8 +71,8 @@ $(O)/IMGBIG.DLL: $(B)/img_img_big.obj $(O)/LIBC.DLL $(LINK)
 	$(HCC) -dll -o $@ $(B)/img_img_big.obj
 
 BROWSER_OBJ = $(B)/br_main.obj $(B)/br_url.obj $(B)/br_http.obj $(B)/br_html.obj $(B)/br_js.obj \
-	$(B)/br_search.obj $(B)/br_youtube.obj $(B)/br_inflate.obj $(B)/br_cache.obj
-$(B)/br_%.obj: browser/%.c browser/browser.h $(HCC) $(HEADERS) | $(B)
+	$(B)/br_search.obj $(B)/br_youtube.obj $(B)/br_inflate.obj $(B)/br_cache.obj $(B)/br_docview.obj
+$(B)/br_%.obj: browser/%.c browser/browser.h browser/docview.h $(HCC) $(HEADERS) | $(B)
 	$(HCC) -c $< -o $@
 $(B)/br_cache.obj: browser/cache.cpp browser/cache.h $(HCC) $(HEADERS) | $(B)
 	$(HCC) -c $< -o $@
@@ -653,6 +653,11 @@ $(O)/AUTOCLIQ.EXE: ../utils/autocliq.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LI
 # WINTAB.EXE: pilha do Alt+Tab do WIN (\SODOS), roda so enquanto o Alt esta apertado.
 $(O)/WINTAB.EXE: ../utils/wintab.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ ../utils/wintab.c
+
+# RECORTE.EXE: Ctrl+Shift+S do WIN (\SODOS): marca um pedaco da tela, que vai
+# para D:\TEMP\printscreenpartial-*.png e para a area de transferencia.
+$(O)/RECORTE.EXE: ../utils/recorte.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
+	$(HCC) -o $@ ../utils/recorte.c
 
 # WINMENU.EXE: menu da tecla Win (\SODOS), busca num painel transparente;
 # fica residente depois da primeira tecla, como o WINTAB.

@@ -18,6 +18,7 @@
 #include <img.h>
 #include "browser.h"
 #include "cache.h"
+#include "docview.h"
 
 #define HIST_MAX 32
 #define SCROLL_W 14
@@ -1526,6 +1527,54 @@ static void thumb_geom(int* ty, int* th) {
   *ty = content_y + (max_scroll() ? (track - *th) * scroll / max_scroll() : 0);
 }
 
+/* desenho do documento (docview.c), o mesmo do IE do WINE.DLL */
+static int gui_flags(int f) {
+  int tf = 0;
+  if (f & DV_NOBG) tf |= GUI_TEXT_NOBG;
+  if (f & DV_BOLD) tf |= GUI_TEXT_BOLD;
+  if (f & DV_ULINE) tf |= GUI_TEXT_UNDERLINE;
+  return tf;
+}
+static void dv_fill_cb(void* c, int x, int y, int w, int h, unsigned rgb) {
+  (void)c;
+  gui_fill(x, y, w, h, rgb);
+}
+static void dv_text_cb(void* c, int x, int y, const char* s, int n, unsigned fg, unsigned bg, int f) {
+  (void)c;
+  gui_text(x, y, s, n, fg, bg, gui_flags(f));
+}
+static int dv_image_cb(void* c, int idx, int x, int y, int w, int h, int clip_y, int clip_h) {
+  (void)c;
+  if (doc.imgs[idx].state <= 0 || !pics[idx].rgba) return 0;
+  gui_image(x, y, w, h, pics[idx].rgba, pics[idx].w, pics[idx].h, 0, clip_y, W - SCROLL_W, clip_h);
+  return 1;
+}
+static int dv_field_cb(void* c, const run_t* r, int x, int y, unsigned bg, int fl) {
+  doc_field_t* f = &doc.fields[r->field];
+  int tf = gui_flags(fl);
+  int box, n, show, from, on, k, cc;
+  char cell[48];
+  (void)c;
+  if (f->submit || f->hidden) return 0;
+  box = f->box > 0 ? f->box : (r->len > 2 ? r->len - 2 : 1);
+  n = (int)strlen(f->value);
+  if (box > 40) box = 40;
+  if (box < 1) box = 1;
+  show = n > box ? box : n;
+  from = n - show;
+  on = r->field == focus_field;
+  cell[0] = '[';
+  for (cc = 0; cc < box; cc++) cell[1 + cc] = (cc < show) ? f->value[from + cc] : '_';
+  cell[box + 1] = ']';
+  gui_text(x, y, cell, box + 2, r->color, on ? 0xFFFF99 : bg, tf & ~GUI_TEXT_NOBG);
+  if (on) {
+    k = 1 + show;
+    if (k > box) k = box;
+    gui_fill(x + k * CW, y + CH - 2, CW > 2 ? CW - 1 : 1, 2, 0x000080);
+  }
+  return 1;
+}
+
 static void draw(void) {
   int small = W < 500;
   int i, ty, th;
@@ -1540,93 +1589,23 @@ static void draw(void) {
   gui_edit_draw(&addr, addr_x, 4, addr_w, CH + 4, focus_addr);
   gui_button(btn_go_x, 4, btn_go_w, CH + 4, "Ir", 1);
 
-  gui_fill(0, content_y, sx, content_h, doc.page_bg);
-  /* fundos e bordas de blocos e celulas, antes do texto */
-  for (i = 0; i < doc.nrects; i++) {
-    const doc_rect_t* q = &doc.rects[i];
-    int y0, y1, x0, x1, cy0, cy1, cx0, cx1;
-    if (!q->flags || q->line1 < q->line0) continue;
-    if (q->line1 < scroll || q->line0 > scroll + rows) continue;
-    y0 = content_y + (q->line0 - scroll) * CH;
-    y1 = content_y + (q->line1 + 1 - scroll) * CH;
-    x0 = 8 + q->col0 * CW - CW / 2;
-    x1 = 8 + q->col1 * CW + CW / 2;
-    cy0 = y0 < content_y ? content_y : y0;
-    cy1 = y1 > content_y + content_h ? content_y + content_h : y1;
-    cx0 = x0 < 0 ? 0 : x0;
-    cx1 = x1 > sx ? sx : x1;
-    if (cx1 <= cx0 || cy1 <= cy0) continue;
-    if (q->flags & RECT_FILL) gui_fill(cx0, cy0, cx1 - cx0, cy1 - cy0, q->bg);
-    if ((q->flags & RECT_TOP) && y0 >= cy0) gui_fill(cx0, y0, cx1 - cx0, 1, q->border);
-    if ((q->flags & RECT_BOTTOM) && y1 - 1 < cy1) gui_fill(cx0, y1 - 1, cx1 - cx0, 1, q->border);
-    if ((q->flags & RECT_LEFT) && x0 >= cx0) gui_fill(x0, cy0, 1, cy1 - cy0, q->border);
-    if ((q->flags & RECT_RIGHT) && x1 - 1 < cx1) gui_fill(x1 - 1, cy0, 1, cy1 - cy0, q->border);
-  }
-  for (i = doc_first_run(&doc, scroll); i < doc.nruns; i++) {
-    const run_t* r = &doc.runs[i];
-    int y, x;
-    if (r->line >= scroll + rows) break;
-    y = content_y + (r->line - scroll) * CH;
-    x = 8 + r->col * CW;
-    if (r->flags & RUN_HR) {
-      gui_fill(x, y + CH / 2, r->len * CW, 1, 0x808080);
-      continue;
-    }
-    if (r->flags & RUN_IMG) {
-      /* uma vez por figura: na linha de cima ou na primeira visivel */
-      int first = r->img_row == 0 || r->line == scroll;
-      if (first && r->img >= 0 && r->img < doc.nimgs) {
-        int top = r->line - r->img_row;
-        int iy = content_y + (top - scroll) * CH;
-        int iw = r->len * CW;
-        int ih = doc.imgs[r->img].lines * CH;
-        if (doc.imgs[r->img].state > 0 && pics[r->img].rgba) {
-          gui_image(x, iy, iw, ih, pics[r->img].rgba, pics[r->img].w, pics[r->img].h,
-                    0, content_y, sx, content_h);
-        } else {
-          int y0 = iy < content_y ? content_y : iy;
-          int y1 = iy + ih;
-          if (y1 > content_y + content_h) y1 = content_y + content_h;
-          if (y1 > y0) gui_fill(x, y0, iw, y1 - y0, 0xC0C0C0);
-        }
-      }
-      continue;
-    }
-    {
-      unsigned bg = 0xFFFFFF;
-      int tf = GUI_TEXT_NOBG;
-      if (r->flags & RUN_BG) {
-        bg = r->bg;
-        tf = 0;
-      }
-      if (r->flags & RUN_BOLD) tf |= GUI_TEXT_BOLD;
-      if (r->flags & RUN_ULINE) tf |= GUI_TEXT_UNDERLINE;
-      if (r->field >= 0 && r->field < doc.nfields && !doc.fields[r->field].submit &&
-          !doc.fields[r->field].hidden) {
-        doc_field_t* f = &doc.fields[r->field];
-        int box = f->box > 0 ? f->box : (r->len > 2 ? r->len - 2 : 1);
-        int n = (int)strlen(f->value);
-        int show, from, on, k;
-        char cell[48];
-        int c;
-        if (box > 40) box = 40;
-        if (box < 1) box = 1;
-        show = n > box ? box : n;
-        from = n - show;
-        on = r->field == focus_field;
-        cell[0] = '[';
-        for (c = 0; c < box; c++) cell[1 + c] = (c < show) ? f->value[from + c] : '_';
-        cell[box + 1] = ']';
-        gui_text(x, y, cell, box + 2, r->color, on ? 0xFFFF99 : bg, tf & ~GUI_TEXT_NOBG);
-        if (on) {
-          k = 1 + show;
-          if (k > box) k = box;
-          gui_fill(x + k * CW, y + CH - 2, CW > 2 ? CW - 1 : 1, 2, 0x000080);
-        }
-        continue;
-      }
-      gui_text(x, y, doc.text + r->off, r->len, r->color, bg, tf);
-    }
+  {
+    dv_geom_t g;
+    dv_ops_t o;
+    g.x = 0;
+    g.y = content_y;
+    g.w = sx;
+    g.h = content_h;
+    g.cw = CW;
+    g.ch = CH;
+    g.margin = 8;
+    g.scroll = scroll;
+    o.ctx = 0;
+    o.fill = dv_fill_cb;
+    o.text = dv_text_cb;
+    o.image = dv_image_cb;
+    o.field = dv_field_cb;
+    dv_draw(&doc, &g, &o);
   }
 
   gui_fill(sx, content_y, SCROLL_W, content_h, 0xE0E0E0);

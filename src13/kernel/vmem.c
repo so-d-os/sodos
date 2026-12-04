@@ -25,6 +25,7 @@
  */
 #include <stdint.h>
 #include "vmem.h"
+#include "vspace.h"
 #include "mm.h"
 #include "kthread.h"
 #include "serial.h"
@@ -131,11 +132,9 @@ static void tlb_flush(void) {
   kt_tlb_shootdown();
 }
 
-static uint64_t* pml4(void) {
-  uint64_t cr3;
-  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-  return (uint64_t*)(uintptr_t)(cr3 & PA_MASK);
-}
+/* a tabela global, nao o CR3 da CPU: uma thread de EXE de base fixa roda com
+ * o PML4 do espaco dela, que so espelha o global (vspace.c) */
+static uint64_t* pml4(void) { return (uint64_t*)(uintptr_t)VS_KERNEL_PML4; }
 /* PTE de va; create = monta as tabelas que faltarem */
 static uint64_t* pte_of(uint64_t va, int create) {
   uint64_t* t = pml4();
@@ -148,6 +147,7 @@ static uint64_t* pte_of(uint64_t va, int create) {
       n = table_get();
       if (!n) return 0;
       *e = n | PTE_P | PTE_W;
+      if (sh == 39) vs_global_changed();   /* entrada nova no PML4: os espacos copiam */
     }
     t = (uint64_t*)(uintptr_t)(*e & PA_MASK);
   }

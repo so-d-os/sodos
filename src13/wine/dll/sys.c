@@ -81,6 +81,21 @@ static WINAPI BOOL IsWow64Process2(HANDLE h, uint16_t* proc, uint16_t* native) {
   if (native) *native = 0x8664;
   return 1;
 }
+/* Sem redirecionamento de System32 no SODOS: desligar e voltar sempre dao
+ * certo. Com o "devolve 0" o Inno Setup 5 nao lia a versao da _shfoldr.dll
+ * ("Internal error: Failed to get version numbers"). */
+static WINAPI BOOL Wow64DisableWow64FsRedirection(void** old) {
+  if (old) *old = 0;
+  return 1;
+}
+static WINAPI BOOL Wow64RevertWow64FsRedirection(void* old) {
+  (void)old;
+  return 1;
+}
+static WINAPI BOOL Wow64EnableWow64FsRedirection(BOOL on) {
+  (void)on;
+  return 1;
+}
 static WINAPI BOOL GetProductInfo(DWORD a, DWORD b, DWORD c, DWORD d, DWORD* type) {
   (void)a; (void)b; (void)c; (void)d;
   *type = 0x30; /* PRODUCT_PROFESSIONAL */
@@ -485,6 +500,339 @@ static WINAPI long CoGetApartmentType(int* type, int* qual) {
   *type = -1;
   return (long)0x800401F0; /* CO_E_NOTINITIALIZED */
 }
+/* ---------- ShellLink (atalhos .lnk) ----------
+ * CoCreateInstance(CLSID_ShellLink): IShellLinkA/W + IPersistFile, o que os
+ * instaladores (Inno Setup: "Creating shortcuts") usam. O Save grava um .lnk
+ * de verdade, so com textos (caminho relativo = alvo completo, pasta,
+ * argumentos, descricao e icone): o Windows e o Explorer leem esse formato.
+ * Antes: "CoCreateInstance failed; code 0x80040154" no fim da instalacao. */
+#define SL_MAX 520
+struct shlink {
+  const void* vt_a;  /* IShellLinkA */
+  const void* vt_w;  /* IShellLinkW */
+  const void* vt_pf; /* IPersistFile */
+  volatile long refs;
+  wchar16 path[SL_MAX], args[SL_MAX * 2], dir[SL_MAX], desc[SL_MAX], icon[SL_MAX];
+  int icon_idx, show;
+  uint16_t hotkey;
+};
+static const uint8_t iid_unknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t iid_sla[16] = {0xEE, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t iid_slw[16] = {0xF9, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t iid_pf[16] = {0x0B, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t iid_persist[16] = {0x0C, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t clsid_shlink[16] = {0x01, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+
+static struct shlink* sl_of(void* p, int which) { return (struct shlink*)((uint8_t*)p - which * sizeof(void*)); }
+static void sl_w2w(wchar16* d, const wchar16* s, int max) {
+  int i = 0;
+  if (s)
+    for (; s[i] && i < max - 1; i++) d[i] = s[i];
+  d[i] = 0;
+}
+static void sl_a2w(wchar16* d, const char* s, int max) {
+  int i = 0;
+  if (s)
+    for (; s[i] && i < max - 1; i++) d[i] = (uint8_t)s[i];
+  d[i] = 0;
+}
+static void sl_w2a(char* d, const wchar16* s, int max) {
+  int i = 0;
+  if (!d || max <= 0) return;
+  for (; s[i] && i < max - 1; i++) d[i] = s[i] < 256 ? (char)s[i] : '?';
+  d[i] = 0;
+}
+static long sl_qi(struct shlink* o, const void* iid, void** out) {
+  if (!out) return (long)0x80004003; /* E_POINTER */
+  if (!memcmp(iid, iid_unknown, 16) || !memcmp(iid, iid_slw, 16)) *out = &o->vt_w;
+  else if (!memcmp(iid, iid_sla, 16)) *out = &o->vt_a;
+  else if (!memcmp(iid, iid_pf, 16) || !memcmp(iid, iid_persist, 16)) *out = &o->vt_pf;
+  else {
+    *out = 0;
+    return (long)0x80004002; /* E_NOINTERFACE */
+  }
+  __sync_add_and_fetch(&o->refs, 1);
+  return 0;
+}
+static DWORD sl_release(struct shlink* o) {
+  long r = __sync_sub_and_fetch(&o->refs, 1);
+  if (!r) k_free(o);
+  return (DWORD)r;
+}
+/* Atalho no formato do SODOS: .LNK de texto, a primeira linha e o programa
+ * que o desktop abre (como D:\USER\DEFAULT\DESKTOP\CLAUDE.LNK, que tem
+ * "D:\RODACLAUDE.BAT"). A linha nao leva argumentos: com argumentos ou pasta
+ * de trabalho, o comando vai para D:\WINE\ATALHOS\<nome>.BAT (cd + programa
+ * entre aspas + argumentos) e o .LNK aponta para ele. */
+static int sl_cat(char* d, int n, int max, const char* s) {
+  while (*s && n < max - 1) d[n++] = *s++;
+  d[n] = 0;
+  return n;
+}
+static void sl_w2s(char* d, const wchar16* s, int max) {
+  /* textos do atalho -> CP do SODOS (Latin-1 basta para caminhos e opcoes) */
+  int i = 0;
+  for (; s[i] && i < max - 1; i++) d[i] = s[i] < 256 ? (char)s[i] : '?';
+  d[i] = 0;
+}
+static long sl_save(struct shlink* o, const wchar16* file) {
+  char lnk[300], tgt[300], txt[1400], bat[300], name[120];
+  const char* bn;
+  int n = 0, rc, i;
+  if (!file || !wpath16(file, lnk, (int)sizeof(lnk)) || !o->path[0]) return (long)0x80070057;
+  if (!wpath16(o->path, tgt, (int)sizeof(tgt))) return (long)0x80070057;
+  if (!o->args[0] && !o->dir[0]) {
+    n = sl_cat(txt, 0, (int)sizeof(txt), tgt);
+    n = sl_cat(txt, n, (int)sizeof(txt), "\r\n");
+  } else {
+    char dir[300], args[1100];
+    /* nome do .BAT = nome do .LNK sem a extensao */
+    bn = strrchr(lnk, '\\');
+    bn = bn ? bn + 1 : lnk;
+    for (i = 0; bn[i] && bn[i] != '.' && i < (int)sizeof(name) - 1; i++) name[i] = bn[i];
+    name[i] = 0;
+    k_mkdir("D:\\WINE\\ATALHOS");
+    n = sl_cat(bat, 0, (int)sizeof(bat), "D:\\WINE\\ATALHOS\\");
+    n = sl_cat(bat, n, (int)sizeof(bat), name);
+    sl_cat(bat, n, (int)sizeof(bat), ".BAT");
+    n = 0;
+    if (o->dir[0] && wpath16(o->dir, dir, (int)sizeof(dir))) {
+      n = sl_cat(txt, n, (int)sizeof(txt), strchr(dir, ' ') ? "cd \"" : "cd ");
+      n = sl_cat(txt, n, (int)sizeof(txt), dir);
+      n = sl_cat(txt, n, (int)sizeof(txt), strchr(dir, ' ') ? "\"\r\n" : "\r\n");
+    }
+    n = sl_cat(txt, n, (int)sizeof(txt), strchr(tgt, ' ') ? "\"" : "");
+    n = sl_cat(txt, n, (int)sizeof(txt), tgt);
+    n = sl_cat(txt, n, (int)sizeof(txt), strchr(tgt, ' ') ? "\"" : "");
+    if (o->args[0]) {
+      sl_w2s(args, o->args, (int)sizeof(args));
+      n = sl_cat(txt, n, (int)sizeof(txt), " ");
+      n = sl_cat(txt, n, (int)sizeof(txt), args);
+    }
+    n = sl_cat(txt, n, (int)sizeof(txt), "\r\n");
+    if (k_fsave(bat, txt, n) < 0) return (long)0x80070005;
+    n = sl_cat(txt, 0, (int)sizeof(txt), bat);
+    n = sl_cat(txt, n, (int)sizeof(txt), "\r\n");
+  }
+  rc = k_fsave(lnk, txt, n);
+  wlog("ShellLink: atalho do SODOS ", lnk);
+  return rc < 0 ? (long)0x80070005 : 0; /* E_ACCESSDENIED */
+}
+
+/* --- IShellLinkW (posicao 1) --- */
+#define SLW(p) sl_of(p, 1)
+static WINAPI long slw_qi(void* p, const void* iid, void** out) { return sl_qi(SLW(p), iid, out); }
+static WINAPI DWORD slw_addref(void* p) { return (DWORD)__sync_add_and_fetch(&SLW(p)->refs, 1); }
+static WINAPI DWORD slw_release(void* p) { return sl_release(SLW(p)); }
+static WINAPI long slw_getpath(void* p, wchar16* f, int n, void* fd, DWORD fl) {
+  (void)fl;
+  if (fd) memset(fd, 0, 592); /* WIN32_FIND_DATAW */
+  if (f && n > 0) sl_w2w(f, SLW(p)->path, n);
+  return SLW(p)->path[0] ? 0 : 1; /* S_FALSE sem caminho */
+}
+static WINAPI long sl_getidlist(void* p, void** id) {
+  (void)p;
+  if (id) *id = 0;
+  return 1;
+}
+static WINAPI long sl_setidlist(void* p, const void* id) {
+  (void)p; (void)id;
+  return 0;
+}
+static WINAPI long slw_getdesc(void* p, wchar16* s, int n) {
+  if (s && n > 0) sl_w2w(s, SLW(p)->desc, n);
+  return 0;
+}
+static WINAPI long slw_setdesc(void* p, const wchar16* s) {
+  sl_w2w(SLW(p)->desc, s, SL_MAX);
+  return 0;
+}
+static WINAPI long slw_getdir(void* p, wchar16* s, int n) {
+  if (s && n > 0) sl_w2w(s, SLW(p)->dir, n);
+  return 0;
+}
+static WINAPI long slw_setdir(void* p, const wchar16* s) {
+  sl_w2w(SLW(p)->dir, s, SL_MAX);
+  return 0;
+}
+static WINAPI long slw_getargs(void* p, wchar16* s, int n) {
+  if (s && n > 0) sl_w2w(s, SLW(p)->args, n);
+  return 0;
+}
+static WINAPI long slw_setargs(void* p, const wchar16* s) {
+  sl_w2w(SLW(p)->args, s, SL_MAX * 2);
+  return 0;
+}
+static WINAPI long sla_gethotkey_any(struct shlink* o, uint16_t* h) {
+  if (h) *h = o->hotkey;
+  return 0;
+}
+static WINAPI long slw_gethotkey(void* p, uint16_t* h) { return sla_gethotkey_any(SLW(p), h); }
+static WINAPI long slw_sethotkey(void* p, uint16_t h) {
+  SLW(p)->hotkey = h;
+  return 0;
+}
+static WINAPI long slw_getshow(void* p, int* s) {
+  if (s) *s = SLW(p)->show ? SLW(p)->show : 1;
+  return 0;
+}
+static WINAPI long slw_setshow(void* p, int s) {
+  SLW(p)->show = s;
+  return 0;
+}
+static WINAPI long slw_geticon(void* p, wchar16* s, int n, int* idx) {
+  if (s && n > 0) sl_w2w(s, SLW(p)->icon, n);
+  if (idx) *idx = SLW(p)->icon_idx;
+  return 0;
+}
+static WINAPI long slw_seticon(void* p, const wchar16* s, int idx) {
+  sl_w2w(SLW(p)->icon, s, SL_MAX);
+  SLW(p)->icon_idx = idx;
+  return 0;
+}
+static WINAPI long slw_setrel(void* p, const wchar16* s, DWORD r) {
+  (void)p; (void)s; (void)r;
+  return 0;
+}
+static WINAPI long sl_resolve(void* p, HANDLE h, DWORD fl) {
+  (void)p; (void)h; (void)fl;
+  return 0;
+}
+static WINAPI long slw_setpath(void* p, const wchar16* s) {
+  sl_w2w(SLW(p)->path, s, SL_MAX);
+  return 0;
+}
+static const void* const slw_vt[] = {
+    (void*)slw_qi, (void*)slw_addref, (void*)slw_release, (void*)slw_getpath, (void*)sl_getidlist,
+    (void*)sl_setidlist, (void*)slw_getdesc, (void*)slw_setdesc, (void*)slw_getdir, (void*)slw_setdir,
+    (void*)slw_getargs, (void*)slw_setargs, (void*)slw_gethotkey, (void*)slw_sethotkey, (void*)slw_getshow,
+    (void*)slw_setshow, (void*)slw_geticon, (void*)slw_seticon, (void*)slw_setrel, (void*)sl_resolve,
+    (void*)slw_setpath};
+
+/* --- IShellLinkA (posicao 0) --- */
+#define SLA(p) sl_of(p, 0)
+static WINAPI long sla_qi(void* p, const void* iid, void** out) { return sl_qi(SLA(p), iid, out); }
+static WINAPI DWORD sla_addref(void* p) { return (DWORD)__sync_add_and_fetch(&SLA(p)->refs, 1); }
+static WINAPI DWORD sla_release(void* p) { return sl_release(SLA(p)); }
+static WINAPI long sla_getpath(void* p, char* f, int n, void* fd, DWORD fl) {
+  (void)fl;
+  if (fd) memset(fd, 0, 320); /* WIN32_FIND_DATAA */
+  sl_w2a(f, SLA(p)->path, n);
+  return SLA(p)->path[0] ? 0 : 1;
+}
+static WINAPI long sla_getdesc(void* p, char* s, int n) {
+  sl_w2a(s, SLA(p)->desc, n);
+  return 0;
+}
+static WINAPI long sla_setdesc(void* p, const char* s) {
+  sl_a2w(SLA(p)->desc, s, SL_MAX);
+  return 0;
+}
+static WINAPI long sla_getdir(void* p, char* s, int n) {
+  sl_w2a(s, SLA(p)->dir, n);
+  return 0;
+}
+static WINAPI long sla_setdir(void* p, const char* s) {
+  sl_a2w(SLA(p)->dir, s, SL_MAX);
+  return 0;
+}
+static WINAPI long sla_getargs(void* p, char* s, int n) {
+  sl_w2a(s, SLA(p)->args, n);
+  return 0;
+}
+static WINAPI long sla_setargs(void* p, const char* s) {
+  sl_a2w(SLA(p)->args, s, SL_MAX * 2);
+  return 0;
+}
+static WINAPI long sla_gethotkey(void* p, uint16_t* h) { return sla_gethotkey_any(SLA(p), h); }
+static WINAPI long sla_sethotkey(void* p, uint16_t h) {
+  SLA(p)->hotkey = h;
+  return 0;
+}
+static WINAPI long sla_getshow(void* p, int* s) {
+  if (s) *s = SLA(p)->show ? SLA(p)->show : 1;
+  return 0;
+}
+static WINAPI long sla_setshow(void* p, int s) {
+  SLA(p)->show = s;
+  return 0;
+}
+static WINAPI long sla_geticon(void* p, char* s, int n, int* idx) {
+  sl_w2a(s, SLA(p)->icon, n);
+  if (idx) *idx = SLA(p)->icon_idx;
+  return 0;
+}
+static WINAPI long sla_seticon(void* p, const char* s, int idx) {
+  sl_a2w(SLA(p)->icon, s, SL_MAX);
+  SLA(p)->icon_idx = idx;
+  return 0;
+}
+static WINAPI long sla_setrel(void* p, const char* s, DWORD r) {
+  (void)p; (void)s; (void)r;
+  return 0;
+}
+static WINAPI long sla_setpath(void* p, const char* s) {
+  sl_a2w(SLA(p)->path, s, SL_MAX);
+  return 0;
+}
+static const void* const sla_vt[] = {
+    (void*)sla_qi, (void*)sla_addref, (void*)sla_release, (void*)sla_getpath, (void*)sl_getidlist,
+    (void*)sl_setidlist, (void*)sla_getdesc, (void*)sla_setdesc, (void*)sla_getdir, (void*)sla_setdir,
+    (void*)sla_getargs, (void*)sla_setargs, (void*)sla_gethotkey, (void*)sla_sethotkey, (void*)sla_getshow,
+    (void*)sla_setshow, (void*)sla_geticon, (void*)sla_seticon, (void*)sla_setrel, (void*)sl_resolve,
+    (void*)sla_setpath};
+
+/* --- IPersistFile (posicao 2) --- */
+#define SLP(p) sl_of(p, 2)
+static WINAPI long slp_qi(void* p, const void* iid, void** out) { return sl_qi(SLP(p), iid, out); }
+static WINAPI DWORD slp_addref(void* p) { return (DWORD)__sync_add_and_fetch(&SLP(p)->refs, 1); }
+static WINAPI DWORD slp_release(void* p) { return sl_release(SLP(p)); }
+static WINAPI long slp_getclassid(void* p, void* id) {
+  (void)p;
+  if (id) memcpy(id, clsid_shlink, 16);
+  return 0;
+}
+static WINAPI long slp_isdirty(void* p) {
+  (void)p;
+  return 0;
+}
+static WINAPI long slp_load(void* p, const wchar16* f, DWORD mode) {
+  (void)p; (void)f; (void)mode;
+  return (long)0x80004001; /* E_NOTIMPL: so gravamos */
+}
+static WINAPI long slp_save(void* p, const wchar16* f, BOOL remember) {
+  (void)remember;
+  return sl_save(SLP(p), f);
+}
+static WINAPI long slp_savecompleted(void* p, const wchar16* f) {
+  (void)p; (void)f;
+  return 0;
+}
+static WINAPI long slp_getcurfile(void* p, wchar16** f) {
+  (void)p;
+  if (f) *f = 0;
+  return 1;
+}
+static const void* const slp_vt[] = {(void*)slp_qi,     (void*)slp_addref, (void*)slp_release,
+                                     (void*)slp_getclassid, (void*)slp_isdirty, (void*)slp_load,
+                                     (void*)slp_save,   (void*)slp_savecompleted, (void*)slp_getcurfile};
+
+static int wshelllink_create(const void* clsid, const void* iid, void** out) {
+  struct shlink* o;
+  if (memcmp(clsid, clsid_shlink, 16)) return 0;
+  o = (struct shlink*)k_malloc(sizeof(*o));
+  if (!o) return 0;
+  memset(o, 0, sizeof(*o));
+  o->vt_a = sla_vt;
+  o->vt_w = slw_vt;
+  o->vt_pf = slp_vt;
+  o->refs = 0;
+  if (sl_qi(o, iid ? iid : iid_unknown, out) != 0) {
+    k_free(o);
+    return 0;
+  }
+  return 1;
+}
 int wmf_cocreate(const void* clsid, void** out); /* mf.c */
 static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, const void* iid, void** out) {
   (void)outer;
@@ -492,9 +840,11 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   (void)iid;
   if (wine_debug) wlogx("CoCreateInstance: classe ", *(const DWORD*)clsid);
   *out = 0;
+  if (wshelllink_create(clsid, iid, out)) return 0; /* atalhos .lnk */
   if (wpicker_create(clsid, out)) return 0;
   if (wmf_cocreate(clsid, out)) return 0; /* webcam (mf.c) */
   if (waudio_cocreate(clsid, out)) return 0; /* som (wasapi.c) */
+  if (wie_cocreate(clsid, iid, out)) return 0;  /* IE embutido (mshtml.c) */
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
 /* RO_INIT_SINGLETHREADED (0) = STA, RO_INIT_MULTITHREADED (1) = MTA */
@@ -505,7 +855,8 @@ static WINAPI void RoUninitialize(void) { wcom_uninit(); }
 const struct wine_sym sys_syms[] = {
     S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(rand_s), S(RtlGetVersion),
     S(RtlGetNtVersionNumbers), S(GetVersionExW), S(GetVersionExA), S(RtlGetCurrentPeb),
-    S(IsWow64Process), S(IsWow64Process2), S(GetProductInfo), S(RtlNtStatusToDosError),
+    S(IsWow64Process), S(IsWow64Process2), S(Wow64DisableWow64FsRedirection), S(Wow64RevertWow64FsRedirection),
+    S(Wow64EnableWow64FsRedirection), S(GetProductInfo), S(RtlNtStatusToDosError),
     S(timeBeginPeriod), S(timeEndPeriod), S(timeGetTime), S(GetUserNameW), S(GetComputerNameW),
     S(GetComputerNameExW), S(GetUserProfileDirectoryW), S(OpenProcessToken), S(OpenThreadToken),
     S(GetTokenInformation), S(ConvertSidToStringSidW), S(GetLengthSid), S(IsValidSid), S(CopySid),

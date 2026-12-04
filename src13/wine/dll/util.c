@@ -388,6 +388,29 @@ void wmem_info(uint64_t* total, uint64_t* avail) {
   if (avail) *avail = a;
 }
 
+/* Arena baixa (< 4 GB, ~1,5 GB para o sistema todo) com menos que isto livre
+ * (MB): o WINE para de pedir a ela o que pode ir acima de 4 GB e deixa o resto
+ * para o kernel (threads, arquivos, rede). Em 04/12/2026 as sessoes do
+ * claude.exe levaram ~700 MB dela e o sistema quase parou. SET WINELOWMIN=n
+ * muda o limite (0 = sempre que couber, o jeito antigo). */
+int wlow_tight(void) {
+  static volatile int min_mb = -1;
+  unsigned lt = 0, lf = 0;
+  if (min_mb < 0) {
+    char v[16];
+    int i, m = 0;
+    if (k_getenv("WINELOWMIN", v, (int)sizeof(v)) > 0 && v[0] >= '0' && v[0] <= '9') {
+      for (i = 0; v[i] >= '0' && v[i] <= '9'; i++) m = m * 10 + (v[i] - '0');
+    } else {
+      m = 400;
+    }
+    min_mb = m;
+  }
+  if (!min_mb) return 0;
+  k_meminfo(&lt, &lf);
+  return (lf >> 20) < (unsigned)min_mb;
+}
+
 void* wzalloc(size_t n) {
   void* p = k_malloc((unsigned)(n ? n : 1));
   if (p) memset(p, 0, n);
@@ -662,7 +685,7 @@ void* wheap_alloc(size_t n) {
   if (!n) n = 1;
   s = n <= WH_BIG ? ws_get() : 0;
   if (s && !s->off) p = ws_alloc(s, n);
-  if (!p && s && s->off && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n);
+  if (!p && s && s->off && n < 0xFFFFFFF0u && !wlow_tight()) p = k_malloc((unsigned)n);
   if (!p) p = wh_high_alloc(n);
   if (!p && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n); /* sem HIMEM: tenta a arena baixa */
   if (!p && wine_debug) wlogx("heap: sem memoria para ", n);
@@ -704,7 +727,7 @@ void* wheap_realloc(void* p, size_t n) {
       h[0] = (h[0] & 0xFFFFFFFF00000000ull) | (uint32_t)n;
       return p;
     }
-  } else if (!WH_HIGH(p) && n < WH_BIG) {
+  } else if (!WH_HIGH(p) && n < WH_BIG && !wlow_tight()) {
     q = k_realloc(p, (unsigned)n);
     if (q) return q;
   }
@@ -834,6 +857,10 @@ void wine_pid_gone(uint32_t kpid) {
   {
     void wpipe_pid_gone(uint32_t kpid); /* pipe.c: leituras pendentes com buffer na memoria dele */
     wpipe_pid_gone(kpid);
+  }
+  {
+    void wnet_pid_gone(uint32_t kpid); /* net.c: portas e conexoes do TCP local */
+    wnet_pid_gone(kpid);
   }
   {
     void wspawn_pid_gone(uint32_t kpid); /* proc.c: registro de filho em paralelo; o pai ve o fim */

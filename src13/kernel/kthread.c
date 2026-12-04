@@ -24,6 +24,7 @@
 #include "irq.h"
 #include "sched.h"
 #include "vt.h"
+#include "vspace.h"
 int fs_held_by_me(void); /* kexports.c */
 
 void con_break_poll(void);
@@ -83,6 +84,7 @@ struct task {
   uint64_t teb;             /* TEB do Windows (WINE.DLL); 0 = nao e thread Windows */
   int rt;                   /* tempo real (a RIT): fila na frente, CPU propria */
   uint64_t irq_rip;         /* RIP do tique que a tirou da CPU (troca.c); 0 = nenhum */
+  uint32_t vm_pid;          /* espaco de enderecos que ela ve (vspace.c); 0 = o global */
 };
 
 /* self e curr nos offsets 0 e 0x18: lidos com um mov %gs:N (atomico frente a
@@ -600,6 +602,9 @@ static void kt_schedule(void) {
   }
   next->on_cpu = 1;
   c->last = prev;
+  /* EXE de base fixa: o CR3 do espaco que a proxima ve (pilhas do kernel
+   * ficam na identidade, iguais em todos os espacos) */
+  vs_switch(c->index, next->kind == K_IDLE ? 0 : next->vm_pid);
   ctx_switch(&prev->rsp, next->rsp);
   /* De volta como prev, talvez noutra CPU. */
   c = this_cpu();
@@ -898,6 +903,17 @@ void kt_set_cpu_cap(int n) {
 }
 int kt_cpu_cap(void) { return cpu_cap < n_online ? cpu_cap : n_online; }
 uint32_t kt_cur_pid(void) { return cur()->pid; }
+/* A tarefa corrente passa a ver a memoria do programa pid (module.c, a cada
+ * troca de programa no mundo ou num mod_exec). Sem EXE de base fixa rodando o
+ * CR3 nao muda (vspace.c). */
+void kt_vm_set(uint32_t pid) {
+  uint64_t fl;
+  if (!kt_up) return;
+  fl = irq_save();
+  cur()->vm_pid = pid;
+  vs_switch(this_cpu()->index, pid);
+  irq_restore(fl);
+}
 void* kt_cur_task(void) { return kt_up ? (void*)cur() : (void*)1; }   /* nunca 0 */
 /* Funcao de entrada da thread do kernel em curso; 0 no mundo e em
  * threads de programa. DSTAT usa para dizer qual servico mexe no disco. */
@@ -1994,6 +2010,8 @@ int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t 
   {
     struct task* me = cur();
     t->pid = kt_create_kernel ? 0 : me->kind == K_THREAD ? me->pid : mod_current_pid();
+    /* ve a memoria que quem criou ve (EXE de base fixa: vspace.c) */
+    t->vm_pid = kt_create_kernel ? 0 : me->vm_pid;
   }
   /* Acima da pilha principal do programa: o bloco livre mais baixo acima
    * dela; depois o fim da arena; por ultimo qualquer um. O port do Firefox
@@ -2360,6 +2378,9 @@ void kt_tlb_shootdown(void) {
   uint32_t g;
   int i;
   struct cpu* me;
+  /* quem chega aqui mexeu nas tabelas globais: os espacos dos EXEs de base
+   * fixa copiam as entradas de novo antes das CPUs recarregarem o CR3 */
+  vs_global_changed();
   if (n_online < 2) return;
   me = this_cpu();
   g = __atomic_add_fetch(&tlb_gen, 1, __ATOMIC_SEQ_CST);

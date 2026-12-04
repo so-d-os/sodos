@@ -522,6 +522,7 @@ void exc_arm(void);
 /* Caminho do Windows -> caminho do SODOS (D:\X). Devolve out. */
 char* wpath(const char* in, char* out, int max);
 char* wpath16(const wchar16* in, char* out, int max);
+int wfile_materialize(const char* path); /* file.c: temporario em RAM -> disco */
 
 /* ---------- util.c ---------- */
 void wlog(const char* a, const char* b);           /* serial */
@@ -540,6 +541,7 @@ int wutf8_to_16(const char* s, int n, wchar16* d, int max);
 char* wdup16to8(const wchar16* s);
 wchar16* wdup8to16(const char* s);
 void* wzalloc(size_t n);
+int wlow_tight(void); /* util.c: arena baixa abaixo de SET WINELOWMIN (400 MB): nao pedir a ela */
 int wcpu_count(void);                              /* util.c: CPUs do SODOS (SET WINECPUS limita) */
 uint64_t wcpu_mask(void);                          /* util.c: mascara de afinidade com todas */
 void wmem_info(uint64_t* total, uint64_t* avail);  /* util.c: RAM total e livre (cota HIMEM + arena baixa) */
@@ -571,6 +573,8 @@ void wgui_proc_exit(void); /* user.c: HWNDs do processo saem do registro global 
 void wpick_world_service(void); /* picker.c: abre o Explorer no modo selecionar pasta */
 int wpick_folder(const char* title, const char* init, char* out, int max);
 int wpicker_create(const void* clsid, void** out); /* CLSID_FileOpenDialog */
+int wie_cocreate(const void* clsid, const void* iid, void** out); /* mshtml.c: CLSID_WebBrowser */
+extern const struct wine_sym mshtml_syms[]; /* mshtml.c: OleRun... */
 void wurl_world_service(void); /* proc.c: abre o navegador pedido por ShellExecute */
 /* proc.c: mostrar no Explorer do SODOS (de qualquer thread). Pasta: abre
  * ela; arquivo: abre a pasta dele com ele marcado. */

@@ -577,6 +577,23 @@ static WINAPI BOOL InitCommonControlsEx(const void* p) {
   return 1;
 }
 static WINAPI void InitCommonControls(void) {}
+/* DLLVERSIONINFO(2): cbSize, major, minor, build, plataforma [, flags, ull].
+ * 6.10 = o comctl32 v6 (Windows 7+); vale tambem para o shell32 (6.x desde o
+ * XP). Sem ele o "devolve 0" deixava a versao zerada e o wxWidgets (o
+ * FlameRobin) avisava "doesn't use a correct manifest ... Common Controls
+ * Library v6" ao abrir. */
+static WINAPI long DllGetVersion(DWORD* v) {
+  if (!v || (v[0] != 20 && v[0] != 32)) return (long)0x80070057; /* E_INVALIDARG */
+  v[1] = 6;
+  v[2] = 10;
+  v[3] = 7601;
+  v[4] = 2; /* DLLVER_PLATFORM_NT */
+  if (v[0] == 32) {
+    v[5] = 0;
+    *(uint64_t*)(v + 6) = ((uint64_t)6 << 48) | ((uint64_t)10 << 32) | ((uint64_t)7601 << 16);
+  }
+  return 0;
+}
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym shell_syms[] = {
@@ -591,7 +608,7 @@ const struct wine_sym shell_syms[] = {
     S(SetThreadExecutionState), S(InitializeSecurityDescriptor), S(SetSecurityDescriptorDacl), S(SetEntriesInAclW),
     S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
     S(SHChangeNotify), S(SHAutoComplete), S(SHGetMalloc), S(CoGetMalloc), S(OleInitialize), S(OleUninitialize),
-    S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls),
+    S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls), S(DllGetVersion),
     {"ShellExecuteExA", (void*)ShellExecuteExA_stub},
     {"SHCreateItemFromParsingName", (void*)SHCreateItemFromParsingName_stub},
     {0, 0}};

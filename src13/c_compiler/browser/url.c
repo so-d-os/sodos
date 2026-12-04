@@ -147,6 +147,19 @@ int url_resolve(const char* base, const char* href, char* out, int max) {
   if (starts_ci(tmp, "javascript:") || starts_ci(tmp, "mailto:") || starts_ci(tmp, "tel:") ||
       starts_ci(tmp, "data:"))
     return -1;
+  {
+    /* outro esquema (fr://, ftp://, file:///...): fica como veio. Quem embute o
+     * navegador decide (o FlameRobin trata os fr:// das paginas dele); antes
+     * virava um caminho relativo a pagina ("D:\PASTA\fr://page"). */
+    const char* c = strstr(tmp, "://");
+    int k, ok = c && c - tmp >= 2 && c - tmp < 16;
+    for (k = 0; ok && tmp + k < c; k++)
+      ok = isalnum((unsigned char)tmp[k]) || tmp[k] == '+' || tmp[k] == '.' || tmp[k] == '-';
+    if (ok && !starts_ci(tmp, "http://") && !starts_ci(tmp, "https://")) {
+      copy_n(out, max, tmp, (int)strlen(tmp));
+      return 0;
+    }
+  }
   if (starts_ci(tmp, "http://") || starts_ci(tmp, "https://") || starts_ci(tmp, "about:")) {
     url_t u;
     if (url_parse(tmp, &u) != 0) return -1;

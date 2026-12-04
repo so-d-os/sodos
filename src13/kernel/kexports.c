@@ -12,6 +12,7 @@
 #include "env.h"
 #include "isr.h"
 #include "clip.h"
+#include "prtscr.h"
 #include "visual.h"
 #include "fbcon.h"
 #include "sched.h"
@@ -1359,6 +1360,15 @@ static void k_clip_set(const char* s, int n) { clip_set(s, n); }
 
 static int k_clip_get(char* out, int max) { return clip_get(out, max); }
 
+/* imagem da area de transferencia: fmt 0 PNG, 1 DIB (WINE.DLL) */
+static int k_clip_img(int fmt, void* out, int max) { return clip_img_get(fmt, out, max); }
+static unsigned k_clip_seq(void) { return clip_seq(); }
+/* Ctrl+Shift+S (RECORTE.EXE): grava o PNG em D:\TEMP e poe na area de
+ * transferencia */
+static int k_clip_area(const void* rgba, int w, int h, char* out, int max) {
+  return prtscr_area(rgba, w, h, out, max);
+}
+
 static int k_win_wallpaper(const void* rgba, int w, int h) {
   return win_wall_set((const uint8_t*)rgba, w, h);
 }
@@ -1520,7 +1530,7 @@ static void ps_name(struct k_proc* p, const char* s) {
 
 /* Programas do Windows (tarefas do WIN sem modulo, pelo WINE.DLL) e a
  * memoria compartilhada do WINE: somados pelo dono do bloco. */
-#define PS_EXTRA 20
+#define PS_EXTRA 512 /* tarefas do WIN + EXEs do Windows (o Claude abre ~30) */
 static struct {
   int n;
   uint32_t pid[PS_EXTRA];
@@ -1570,16 +1580,27 @@ static int k_ps(struct k_proc* out, int max) {
     p->refs = (uint32_t)m->refs;
     p->pad = 0;
   }
-  { /* tarefas do WIN sem modulo proprio: EXEs do Windows (Claude, ...) */
+  { /* tarefas do WIN sem modulo proprio e todos os EXEs do Windows, cada um
+     * com o proprio nome (fbserver.exe aberto por um BAT nao e tarefa do WIN
+     * e antes so aparecia somado no WINE) */
     static char nm[PS_EXTRA][32];
     static uint32_t pids[PS_EXTRA];
+    static char wnm[PS_EXTRA][32];
+    static uint32_t wpids[PS_EXTRA];
     int t = win_task_list(nm, pids, PS_EXTRA - 1), j, k;
+    int wt = wine_pid_list(wpids, wnm, PS_EXTRA - 1);
     ps_x.n = 0;
     for (j = 0; j < t; j++) {
       int dup = 0;
       for (k = 0; k < top_nmod; k++)
         if (!top_mod[k].is_dll && top_mod[k].pid == pids[j]) dup = 1;
       if (!dup) ps_x.pid[ps_x.n++] = pids[j];
+    }
+    for (j = 0; j < wt && ps_x.n < PS_EXTRA - 1; j++) {
+      int dup = 0;
+      for (k = 0; k < ps_x.n; k++)
+        if (ps_x.pid[k] == wpids[j]) dup = 1;
+      if (!dup) ps_x.pid[ps_x.n++] = wpids[j];
     }
     ps_x.pid[ps_x.n++] = WINE_SHARED_OWNER;
     for (j = 0; j < ps_x.n; j++) ps_x.bytes[j] = 0;
@@ -1594,6 +1615,8 @@ static int k_ps(struct k_proc* out, int max) {
         const char* nmj = "?";
         for (k = 0; k < t; k++)
           if (pids[k] == pid) nmj = nm[k];
+        for (k = 0; k < wt; k++) /* EXE do Windows: o nome que o WINE rodou */
+          if (wpids[k] == pid && wnm[k][0]) nmj = wnm[k];
         ps_name(p, nmj);
       }
       p->kind = pid == WINE_SHARED_OWNER ? KP_SYS : KP_EXE;
@@ -2034,6 +2057,9 @@ static const struct kexp table[] = {
   EXP(k_free_shared),
   EXP(k_clip_set),
   EXP(k_clip_get),
+  EXP(k_clip_img),
+  EXP(k_clip_seq),
+  EXP(k_clip_area),
   EXP(k_ui_menu_pos),
   EXP(k_ui_glass),
   EXP(k_ui_ia),

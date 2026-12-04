@@ -155,7 +155,7 @@ struct wdc {
 
 /* classes embutidas (controles do Windows) */
 enum { CK_APP = 0, CK_BUTTON, CK_STATIC, CK_EDIT, CK_LISTBOX, CK_COMBO, CK_PROGRESS, CK_DIALOG, CK_LINK,
-       CK_LISTVIEW, CK_TOOLBAR, CK_STATUS, CK_REBAR, CK_TAB, CK_OTHER };
+       CK_LISTVIEW, CK_TOOLBAR, CK_STATUS, CK_REBAR, CK_TAB, CK_TREEVIEW, CK_OTHER };
 
 struct wclass {
   struct wclass* next;
@@ -166,6 +166,8 @@ struct wclass {
   int extra;              /* cbWndExtra */
   int kind;
   uint16_t atom;          /* devolvido pelo RegisterClass (MAKEINTATOM) */
+  HANDLE menu_inst;       /* lpszMenuName (recurso do modulo menu_inst) */
+  wchar16* menu_name;
   int sub;                /* registrada pelo programa com o wndproc de um controle
                            * embutido (subclasse: TButton do Delphi sobre Button);
                            * kind e o do controle, mas o proc e do programa */
@@ -220,6 +222,7 @@ struct wwin {
   /* janela de topo que nao tem janela do WIN propria (pop-up, dialogo): a
    * janela a mais do WIN (wgui.xtra) onde ela aparece; 0 = a principal */
   struct wwin* xhost;
+  int mb;                       /* de topo: altura da barra de menus (0 = sem), acima do cliente */
 };
 
 /* ---------- estado por processo ---------- */
@@ -304,9 +307,20 @@ struct wgui {
   } xtra[8];
   struct wwin* cur_root; /* janela a mais do ultimo clique/tecla (0 = a principal) */
   int req_id;
+  void* menu_ui;         /* menu aberto (uimisc.c, c_compiler/gui/menu.c) */
 };
 
 struct wgui* gui_get(void);
+/* barra de menus e menus suspensos (uimisc.c, com c_compiler/gui/menu.c) */
+int menubar_h(struct wwin* w);
+void menubar_paint(struct wgui* g, struct surf* cv, struct wwin* w);
+void menupop_paint(struct wgui* g, struct surf* cv, struct wwin* root);
+int menu_mouse(struct wgui* g, struct wwin* root, struct wwin* barwin, DWORD m, int x, int y, struct surf* cv);
+int menu_key(struct wgui* g, struct wwin* root, struct wwin* active, int code, struct surf* cv);
+/* user.c: a barra mudou (SetMenu, DrawMenuBar); tela e canvas de uma janela; redesenhar */
+void win_menu_changed(struct wwin* w);
+struct surf* win_screen(struct wwin* w, struct wwin** root);
+void win_canvas_redraw(struct wgui* g);
 struct wwin* win_of(HANDLE h);
 struct wwin* win_any(HANDLE h, struct wgui** gp); /* HWND de qualquer processo */
 void wgui_proc_exit(void);
@@ -360,7 +374,7 @@ int text_box(struct surf* s, const struct rect* clip, const struct rect* r, cons
 
 #define MAKELONG_(a, b) ((intptr_t)(((DWORD)(a) & 0xFFFF) | (((DWORD)(b) & 0xFFFF) << 16)))
 /* comctl.c */
-intptr_t comctl_proc(struct wwin* w, DWORD m, uintptr_t wp, intptr_t lp);
+intptr_t comctl_proc(struct wwin* w, int kind, DWORD m, uintptr_t wp, intptr_t lp);
 int comboex_msg(struct wwin* w, DWORD m, uintptr_t wp, intptr_t lp, intptr_t* res);
 /* ctl.c */
 intptr_t WINAPI ctl_proc(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);

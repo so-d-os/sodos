@@ -190,6 +190,34 @@ static struct wmod* builtin_load(const char* name) {
   return m;
 }
 
+/* vcruntime140 que o programa traz na pasta do EXE: usa o do disco. O
+ * embutido nao tem _CxxThrowException nem __CxxFrameHandler3/4 de verdade
+ * (compat.c), e o do disco usa o desempilhamento por .pdata do exc.c. O
+ * FlameRobin caia no segundo throw, que saia do fbclient.dll. So o x64: o
+ * WINE32 ainda nao tem o RtlUnwindEx. */
+static int app_crt_on_disk(const char* name) {
+#ifdef __i386__
+  (void)name;
+  return 0;
+#else
+  char n[WMOD_NAME];
+  char cand[300];
+  struct wproc* p = wp();
+  int i;
+  norm_name(n, name);
+  if (!wstreq(n, "vcruntime140.dll") && !wstreq(n, "vcruntime140_1.dll")) return 0;
+  if (!p->exe || !p->exe->path[0] || strlen(p->exe->path) + strlen(n) >= sizeof(cand)) return 0;
+  strcpy(cand, p->exe->path);
+  for (i = (int)strlen(cand) - 1; i >= 0 && cand[i] != '\\'; i--) {
+  }
+  cand[i + 1] = 0;
+  strcat(cand, n);
+  if (k_fsize(cand) <= 0) return 0;
+  wlog("runtime C++ da pasta do programa: ", cand);
+  return 1;
+#endif
+}
+
 struct wmod* pe_from_addr(uint64_t addr) {
   struct wmod* m;
   for (m = wp()->mods; m; m = m->next)
@@ -580,6 +608,7 @@ void pe_thread_notify(uint32_t reason) {
 }
 
 /* ---------- carga ---------- */
+const char* wine_dir(const char* rel); /* file.c */
 static int find_file(const char* name, char* out, int max) {
   char dir[160];
   char cand[200];
@@ -605,6 +634,20 @@ static int find_file(const char* name, char* out, int max) {
     strcpy(cand, dir);
     strcat(cand, name);
     if (k_fsize(cand) > 0) goto ok;
+  }
+  /* a pasta de sistema que o GetSystemDirectory devolve (D:\WINE\SYSTEM32):
+   * os instaladores gravam ali. Sem ela o Lucrativo (instalado pelo setup)
+   * nao achava o dbxfb.dll nem o libeay32.dll e dava "servidor nao
+   * localizado" / erro 0x8000FFFF. Mesma ordem do Windows: pasta do EXE,
+   * depois a de sistema. */
+  {
+    const char* sys = wine_dir("SYSTEM32");
+    if (strlen(sys) + 1 + strlen(name) < sizeof(cand)) {
+      strcpy(cand, sys);
+      strcat(cand, "\\");
+      strcat(cand, name);
+      if (k_fsize(cand) > 0) goto ok;
+    }
   }
   /* PATHSODOS\WINE\SYSTEM32, depois D:\SODOS\WINE\SYSTEM32 */
   if (k_getenv("PATHSODOS", dir, (int)sizeof(dir)) <= 0) strcpy(dir, "U:\\SODOS");
@@ -696,8 +739,9 @@ struct wmod* pe_load(const char* name, int is_exe) {
   if (!is_exe) {
     m = pe_find(name);
     if (m) return m;
-    /* DLLs do sistema sao embutidas; .dll em disco so se nao houver a embutida */
-    m = builtin_load(name);
+    /* DLLs do sistema sao embutidas; .dll em disco so se nao houver a embutida
+     * (fora o vcruntime140 que o programa traz) */
+    m = app_crt_on_disk(name) ? 0 : builtin_load(name);
     if (m) return m;
   }
   if (find_file(name, path, (int)sizeof(path)) != 0) {
@@ -758,7 +802,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
       /* sem relocacoes: so serve no endereco pedido (kernel/wine.h) */
       base = (uint8_t*)k_win_lowmem((unsigned)pi.image_base, pi.size_image);
       if (!base) {
-        wsay(path, ": base fixa e o endereco nao esta livre no SODOS (outro EXE de base fixa rodando, ou imagem grande demais)");
+        wsay(path, ": base fixa fora da faixa 0x110000-0x9F0000 do SODOS, imagem grande demais ou sem memoria");
         if (!cached) img_file_free(file, fsz);
         return 0;
       }

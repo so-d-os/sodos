@@ -281,6 +281,36 @@ __attribute__((noreturn)) void wow_fault32(struct wow_fault* f) {
       if (f->eip >= (uint32_t)(uintptr_t)__executable_start && f->eip < (uint32_t)(uintptr_t)etext)
         exc_report("falta da CPU dentro do WINE32, codigo ", &rec, ctx);
     }
+    {
+      /* As primeiras violacoes de acesso, mesmo as que o programa trata (o
+       * Delphi mostra "Access violation at address X" sem dizer a base em
+       * que o EXE relocado caiu): modulo e rva para achar a instrucao. Poucas
+       * por copia do WINE.DLL, para nao encher a serial. */
+      static volatile int av_reports;
+      if (rec.code == 0xC0000005u && __sync_fetch_and_add(&av_reports, 1) < 20) {
+        /* e quem chamou: palavras da pilha que caem dentro de um modulo
+         * (candidatas a endereco de retorno), ate 12 */
+        const uint32_t* sp = (const uint32_t*)(uintptr_t)C32(ctx, CTX_ESP);
+        uint32_t bp = C32(ctx, CTX_EBP), lo = C32(ctx, CTX_ESP);
+        int i;
+        exc_report("violacao de acesso (antes dos handlers), codigo ", &rec, ctx);
+        for (i = 0; i < 4; i++) { /* topo da pilha cru: o retorno de uma funcao sem quadro esta aqui */
+          struct wmod* mm = pe_from_addr(sp[i]);
+          wlogx("  [esp+4*i] ", sp[i]);
+          if (mm) wlogx("    rva no modulo ", sp[i] - (uint32_t)(uintptr_t)mm->base);
+        }
+        for (i = 0; i < 10 && bp > lo && bp < lo + 0x100000 && !(bp & 3); i++) { /* cadeia do ebp */
+          uint32_t ret = ((const uint32_t*)(uintptr_t)bp)[1];
+          struct wmod* mm = pe_from_addr(ret);
+          if (mm) {
+            wlog("  quadro: modulo ", mm->name);
+            wlogx("    rva ", ret - (uint32_t)(uintptr_t)mm->base);
+          } else wlogx("  quadro: retorno fora de modulo ", ret);
+          lo = bp;
+          bp = ((const uint32_t*)(uintptr_t)bp)[0];
+        }
+      }
+    }
     if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
     if (dropped && C32(ctx, CTX_EIP) == f->eip) wlock();
   }

@@ -9,6 +9,7 @@
  */
 #include "kthread.h"
 #include "mm.h"
+#include "vspace.h"
 #include "bootinfo.h"
 #include "bootpak.h"
 #include "serial.h"
@@ -1873,8 +1874,9 @@ int mm_map_wc(uint64_t phys, uint64_t size) {
   uint64_t* pdpt;
   int n = 0;
   if (!size) return 0;
-  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-  pml4 = (uint64_t*)(uintptr_t)(cr3 & 0x000FFFFFFFFFF000ULL);
+  /* a tabela global, nao o CR3 da CPU (pode ser o de um EXE de base fixa) */
+  cr3 = VS_KERNEL_PML4;
+  pml4 = (uint64_t*)(uintptr_t)cr3;
   if (!(pml4[0] & 1u)) return 0;
   pdpt = (uint64_t*)(uintptr_t)(pml4[0] & 0x000FFFFFFFFFF000ULL);
   for (a = phys & ~(HM_PAGE - 1u); a < end; a += HM_PAGE) {
@@ -1889,7 +1891,7 @@ int mm_map_wc(uint64_t phys, uint64_t size) {
     n++;
   }
   if (n) {
-    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
     kt_tlb_shootdown();   /* as outras CPUs tambem tinham o mapeamento velho */
   }
   return n;
@@ -1925,7 +1927,7 @@ int mm_alias_page(uint64_t va, uint64_t pa) {
   uint32_t gi = (uint32_t)(va >> 30), pi = (uint32_t)((va >> 21) & 511), ti = (uint32_t)((va >> 12) & 511);
   uint32_t i;
   if (alias_pd_e || alias_pt_e || va >= (512ULL << 30) || (va & 0xFFF) || (pa & 0xFFF)) return 0;
-  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  cr3 = VS_KERNEL_PML4;   /* a tabela global (vspace.h) */
   pml4 = (uint64_t*)(uintptr_t)(cr3 & PG_ADDR);
   if (!(pml4[0] & 1u)) return 0;
   pdpt = (uint64_t*)(uintptr_t)(pml4[0] & PG_ADDR);
@@ -1998,7 +2000,7 @@ void mm_null_guard(int on) {
   uint64_t cr3, *pml4, *pdpt, *pd;
   uint32_t i;
   if (on == null_on) return;
-  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  cr3 = VS_KERNEL_PML4;   /* a tabela global (vspace.h) */
   pml4 = (uint64_t*)(uintptr_t)(cr3 & PG_ADDR);
   if (!(pml4[0] & 1u)) return;
   pdpt = (uint64_t*)(uintptr_t)(pml4[0] & PG_ADDR);

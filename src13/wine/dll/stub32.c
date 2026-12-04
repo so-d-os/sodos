@@ -9,15 +9,25 @@ const struct wine_sym winrt_syms[] = {{0, 0}};
 const struct wine_sym sig_syms[] = {{0, 0}};
 const struct wine_sym mf_syms[] = {{0, 0}};
 const struct wine_sym dwrite_syms[] = {{0, 0}};
+const struct wine_sym mshtml_syms[] = {{0, 0}};
 
+/* 0 = esta classe nao e daqui: o CoCreateInstance (sys.c) segue e responde
+ * REGDB_E_CLASSNOTREG. Devolvia 0x80040154 (nao zero = "criei"), e todo
+ * CoCreateInstance de 32 bits dava S_OK com o objeto NULL: o instalador do
+ * Firebird (ITaskbarList3) lia o endereco 0. */
 int wpicker_create(const void* clsid, void** out) {
   (void)clsid;
   if (out) *out = 0;
-  return (int)0x80040154; /* REGDB_E_CLASSNOTREG */
+  return 0;
 }
 void wpick_world_service(void) {}
 int wmf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 int waudio_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
+/* IE embutido (mshtml.c): so no x64 */
+int wie_cocreate(const void* clsid, const void* iid, void** out) {
+  (void)iid;
+  return wpicker_create(clsid, out);
+}
 void waudio_pid_gone(uint32_t kpid) { (void)kpid; }
 int wine_noverify(void) { return 0; }
 /* bash do Claude Code (bashbox.c): nao existe no WINE32 */

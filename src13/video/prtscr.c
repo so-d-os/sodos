@@ -23,6 +23,7 @@
 #include "env.h"
 #include "fbcon.h"
 #include "visual.h"
+#include "clip.h"
 
 int win_screen_bgr(int y, uint8_t* dst, int max);
 
@@ -223,4 +224,89 @@ int prtscr_text_save(char* out_path, int max) {
     }
   }
   return shot_store(path, rgb, w, h, out_path, max);
+}
+
+/* Ctrl+Shift+S (RECORTE.EXE): o pedaco marcado, RGBA w x h, vira
+ * D:\TEMP\printscreenpartial-AAAAMMDD-HHMMSS.png (SET PRTSCRCOPY=pasta troca
+ * a pasta; =0 nao grava) e vai para a area de transferencia (PNG e DIB).
+ * Devolve o tamanho do PNG e o caminho gravado em out_path ("" se nao
+ * gravou); -1 parametros, -3 sem memoria, -4 nao coube na area de
+ * transferencia. */
+int prtscr_area(const void* rgba, int w, int h, char* out_path, int max) {
+  return prtscr_area_as(rgba, w, h, "printscreenpartial-", out_path, max);
+}
+
+/* O mesmo com outro comeco de nome (Alt+PrtSc: "printscreenwindow-"). */
+int prtscr_area_as(const void* rgba, int w, int h, const char* pre, char* out_path, int max) {
+  const uint8_t* src = (const uint8_t*)rgba;
+  const char* dir = env_get("PRTSCRCOPY");
+  uint8_t* rgb;
+  uint8_t* png;
+  uint32_t i, n;
+  int len = 0, date, t, k, tries, ok;
+  char path[160];
+  if (out_path && max > 0) out_path[0] = 0;
+  if (!src || !pre || w < 1 || h < 1 || w > 16384 || h > 16384) return -1;
+  n = (uint32_t)w * (uint32_t)h;
+  rgb = (uint8_t*)umalloc_owned(n * 3u, 0);
+  if (!rgb) {
+    serial_puts("[prtscr] recorte: sem memoria\n");
+    return -3;
+  }
+  for (i = 0; i < n; i++) {
+    rgb[i * 3 + 0] = src[i * 4 + 0];
+    rgb[i * 3 + 1] = src[i * 4 + 1];
+    rgb[i * 3 + 2] = src[i * 4 + 2];
+  }
+  png = png_encode_rgb(rgb, w, h, w * 3, SHOT_LEVEL, &len);
+  if (!png) {
+    ufree(rgb);
+    serial_puts("[prtscr] recorte: PNG falhou\n");
+    return -3;
+  }
+  ok = clip_img_set(png, len, rgb, w, h);
+  ufree(rgb);
+  serial_puts(ok ? "[prtscr] recorte na area de transferencia\n"
+                 : "[prtscr] recorte: sem memoria para a area de transferencia\n");
+  if (!dir || !*dir) dir = "D:\\TEMP";
+  if (!(dir[0] == '0' && !dir[1]) && drives_is_mounted(dir[0] & ~32)) {
+    char* p;
+    const char* q;
+    int base;
+    drives_mkdir(dir);
+    k = 0;
+    for (q = dir; *q && k < 100; q++) path[k++] = *q;
+    if (k && path[k - 1] != '\\') path[k++] = '\\';
+    for (q = pre; *q && k < 130; q++) path[k++] = *q;
+    base = k;
+    date = rtc_date();
+    t = rtc_time();
+    if (date <= 0) date = 19800101;
+    if (t < 0) t = 0;
+    for (tries = 0; tries < 60; tries++) {
+      p = path + base;
+      p = put2(p, date / 1000000);
+      p = put2(p, (date / 10000) % 100);
+      p = put2(p, (date / 100) % 100);
+      p = put2(p, date % 100);
+      *p++ = '-';
+      p = put2(p, t / 10000);
+      p = put2(p, (t / 100) % 100);
+      p = put2(p, t % 100);
+      for (q = ".png"; *q; q++) *p++ = *q;
+      *p = 0;
+      if (file_size(path) < 0) break;
+      t = next_sec(t);
+    }
+    k = file_save(path, (const char*)png, len);
+    serial_puts("[prtscr] ");
+    serial_puts(path);
+    serial_puts(k == 0 ? " ok\n" : " ERRO ao gravar\n");
+    if (k == 0 && out_path && max > 0) {
+      for (k = 0; path[k] && k < max - 1; k++) out_path[k] = path[k];
+      out_path[k] = 0;
+    }
+  }
+  ufree(png);
+  return ok ? len : -4;
 }

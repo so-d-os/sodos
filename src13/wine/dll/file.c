@@ -60,6 +60,10 @@ char* wpath(const char* in, char* out, int max) {
   /* "D:\PASTA\" -> "D:\PASTA" (a raiz fica) */
   while (o > 3 && out[o - 1] == '\\') o--;
   out[o] = 0;
+  /* C: sem unidade C: no SODOS: e a unidade do sistema, vira D:. O Lucrativo
+   * guarda o banco como "localhost:c:\Lucrativo\dados\..." e o servidor do
+   * Firebird abre esse caminho. */
+  if (o >= 2 && (out[0] | 32) == 'c' && out[1] == ':' && !(k_drive_mask() & 4u)) out[0] = 'D';
   return out;
 }
 
@@ -121,7 +125,7 @@ static void ram_drop(struct ramfile* r) {
     }
   /* so o dono pode devolver a memoria (e de outro pid) */
   if (r->owner == wp()) {
-    if (r->data) k_free(r->data);
+    if (r->data) wheap_free(r->data);
     k_free(r->path);
     k_free(r);
   } else {
@@ -292,6 +296,26 @@ static int wsave(const char* path, const char* data, int n) {
   if (r >= 0) mtab_touch(path);
   return r;
 }
+
+/* O EXE que um programa do Windows vai abrir (CreateProcess) e um temporario
+ * em RAM: vai para o disco antes. O WIN e o carregador do filho leem do disco;
+ * o Inno Setup extrai o firebird.exe (6,5 MB) para {tmp} e ele ficava so na
+ * memoria do WINE ("nao e programa", depois Erro do Windows 2). 1 = gravou. */
+int wfile_materialize(const char* path) {
+  struct ramfile* r;
+  int rc = 0;
+  ram_lock();
+  r = ram_find(path);
+  if (r && r->data && r->size < 0x7FF00000u) {
+    rc = wsave(path, (const char*)r->data, (int)r->size) >= 0;
+    if (rc) {
+      wlogx("temporario em RAM gravado no disco para rodar, bytes ", r->size);
+      ram_drop(r);
+    }
+  }
+  ram_unlock();
+  return rc;
+}
 static int wrename(const char* from, const char* to) {
   int r = k_frename(from, to);
   if (r == 0) mtab_touch(to);
@@ -419,7 +443,7 @@ void wfile_close(struct wobj* f) {
     }
     if (wine_debug >= 2) wlog("apagado ao fechar: ", f->path);
   }
-  if (f->data) k_free(f->data);
+  if (f->data) wheap_free(f->data);
   if (f->path) k_free(f->path);
   if (f->p2) k_free(f->p2);
   f->data = 0;
@@ -476,7 +500,7 @@ static int fgo_direct(struct wobj* f) {
     f->dirty = 1;
     return 0;
   }
-  if (f->data) k_free(f->data);
+  if (f->data) wheap_free(f->data);
   f->data = 0;
   f->cap = 0;
   f->dirty = 0;
@@ -492,7 +516,9 @@ static int grow(struct wobj* f, uint64_t need) {
   if (need > 0x7FF00000u) return 0;
   ncap = f->cap ? f->cap : 4096;
   while (ncap < need) ncap = ncap < (64u << 20) ? ncap * 2 : ncap + (64u << 20);
-  nd = (uint8_t*)k_realloc(f->data, ncap);
+  /* acima de 4 GB pelo heap do WINE (wheap): o arquivo inteiro na arena
+   * baixa tomava dezenas de MB dela por handle */
+  nd = (uint8_t*)wheap_realloc(f->data, ncap);
   if (!nd) return 0;
   f->data = nd;
   f->cap = ncap;
@@ -644,8 +670,8 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
        * de 8192 e o 0 caia no cabecalho do bloco seguinte do heap do kernel */
       if (!grow(f, (uint64_t)size + 1) || k_fload(path, (char*)f->data, (int)size + 1) < 0) {
         /* k_fload poe um 0 no fim: pede size+1 */
-        if (f->data) k_free(f->data);
-        f->data = (uint8_t*)k_malloc(size + 1);
+        if (f->data) wheap_free(f->data);
+        f->data = (uint8_t*)wheap_alloc((size_t)size + 1);
         f->cap = size + 1;
         if (!f->data || k_fread(path, 0, (char*)f->data, (int)size) != (int)size) {
           wfile_close(f);

@@ -509,14 +509,117 @@ static void ver_fill(uint8_t* d) {
   *(uint16_t*)(d + 92) = 0x0409; /* \VarFileInfo\Translation: en-US */
   *(uint16_t*)(d + 94) = 1200;   /* Unicode */
 }
+/* Recurso de versao (RT_VERSION) de um arquivo PE de verdade: o Inno Setup le
+ * a versao da _shfoldr.dll que ele mesmo extrai ("Failed to get version
+ * numbers of _shfoldr.dll"). Devolve o bloco VS_VERSIONINFO (k_malloc) e o
+ * tamanho em *len; 0 se o arquivo nao tem. */
+static uint8_t* ver_file(const wchar16* f, DWORD* len) {
+  char path[300];
+  uint8_t* b;
+  uint8_t* out = 0;
+  int fsz;
+  uint32_t pe, nsec, sec, rsrc_rva = 0, i;
+  uint16_t magic;
+  *len = 0;
+  if (!f || !wpath16(f, path, (int)sizeof(path))) return 0;
+  fsz = k_fsize(path);
+  if (fsz < 512 || fsz > (64 << 20)) return 0;
+  b = (uint8_t*)k_malloc((unsigned)fsz + 1u);
+  if (!b) return 0;
+  /* como no pe.c: o k_fload quer um byte a mais que o arquivo */
+  if (k_fload(path, (char*)b, fsz + 1) != fsz || b[0] != 'M' || b[1] != 'Z') goto fim;
+  pe = *(uint32_t*)(b + 0x3C);
+  if (pe + 0x18 + 0x70 > (uint32_t)fsz || *(uint32_t*)(b + pe) != 0x4550u) goto fim;
+  nsec = *(uint16_t*)(b + pe + 6);
+  magic = *(uint16_t*)(b + pe + 0x18);
+  /* diretorio 2 (recursos): 0x60 + 16 no PE32, 0x70 + 16 no PE32+ */
+  {
+    uint32_t dd = pe + 0x18 + (magic == 0x20B ? 0x70u : 0x60u) + 2u * 8u;
+    if (dd + 8 > (uint32_t)fsz) goto fim;
+    rsrc_rva = *(uint32_t*)(b + dd);
+  }
+  sec = pe + 0x18 + *(uint16_t*)(b + pe + 0x14);
+  if (!rsrc_rva) goto fim;
+  /* RVA -> posicao no arquivo */
+#define VER_OFF(rva, res)                                                        \
+  do {                                                                           \
+    res = 0xFFFFFFFFu;                                                           \
+    for (i = 0; i < nsec && sec + 40 * i + 40 <= (uint32_t)fsz; i++) {           \
+      const uint8_t* sh = b + sec + 40 * i;                                      \
+      uint32_t va = *(uint32_t*)(sh + 12), vs = *(uint32_t*)(sh + 8);             \
+      uint32_t rs = *(uint32_t*)(sh + 16), ro = *(uint32_t*)(sh + 20);            \
+      if (vs < rs) vs = rs;                                                      \
+      if ((rva) >= va && (rva) < va + vs) {                                      \
+        res = ro + ((rva) - va);                                                 \
+        break;                                                                   \
+      }                                                                          \
+    }                                                                            \
+  } while (0)
+  {
+    uint32_t root, dir, ent, n, k, off, want = 16; /* RT_VERSION */
+    int level;
+    VER_OFF(rsrc_rva, root);
+    if (root == 0xFFFFFFFFu || root + 16 > (uint32_t)fsz) goto fim;
+    dir = root;
+    /* tipo 16, depois o primeiro nome e o primeiro idioma */
+    for (level = 0; level < 3; level++) {
+      if (dir + 16 > (uint32_t)fsz) goto fim;
+      n = (uint32_t)*(uint16_t*)(b + dir + 12) + *(uint16_t*)(b + dir + 14);
+      ent = 0xFFFFFFFFu;
+      for (k = 0; k < n; k++) {
+        uint32_t e = dir + 16 + 8 * k;
+        if (e + 8 > (uint32_t)fsz) goto fim;
+        if (level > 0 || *(uint32_t*)(b + e) == want) {
+          ent = *(uint32_t*)(b + e + 4);
+          break;
+        }
+      }
+      if (ent == 0xFFFFFFFFu) goto fim;
+      off = root + (ent & 0x7FFFFFFFu);
+      if (level < 2) {
+        if (!(ent & 0x80000000u)) goto fim;
+        dir = off;
+      } else {
+        uint32_t drva, dsz, dof;
+        if (ent & 0x80000000u || off + 16 > (uint32_t)fsz) goto fim;
+        drva = *(uint32_t*)(b + off);
+        dsz = *(uint32_t*)(b + off + 4);
+        VER_OFF(drva, dof);
+        if (dof == 0xFFFFFFFFu || dsz < 40 || dof + dsz > (uint32_t)fsz) goto fim;
+        out = (uint8_t*)k_malloc(dsz);
+        if (out) {
+          memcpy(out, b + dof, dsz);
+          *len = dsz;
+        }
+      }
+    }
+  }
+#undef VER_OFF
+fim:
+  k_free(b);
+  return out;
+}
 static WINAPI DWORD GetFileVersionInfoSizeW(const wchar16* f, DWORD* h) {
+  DWORD n = 0;
+  uint8_t* v = ver_file(f, &n);
   if (h) *h = 0;
+  if (v) {
+    k_free(v);
+    return n;
+  }
   if (ver_builtin(f)) return VI_SIZE;
   wset_lasterr(1813); /* ERROR_RESOURCE_TYPE_NOT_FOUND */
   return 0;
 }
 static WINAPI BOOL GetFileVersionInfoW(const wchar16* f, DWORD h, DWORD n, void* d) {
+  DWORD len = 0;
+  uint8_t* v = ver_file(f, &len);
   (void)h;
+  if (v) {
+    if (d && n) memcpy(d, v, len < n ? len : n);
+    k_free(v);
+    return d && n ? 1 : 0;
+  }
   if (!ver_builtin(f) || !d || n < VI_SIZE) {
     wset_lasterr(1813);
     return 0;
@@ -542,23 +645,73 @@ static int sub_is(const wchar16* a, const char* b) {
   }
   return *a == 0;
 }
+/* Um bloco do VS_VERSIONINFO: wLength, wValueLength, wType, chave UTF-16,
+ * alinha a 4, valor (bytes; em caracteres quando wType = 1), alinha, filhos. */
+static const uint8_t* ver_child(const uint8_t* blk, const wchar16* key, int klen) {
+  uint16_t len = *(const uint16_t*)blk, vl = *(const uint16_t*)(blk + 2), ty = *(const uint16_t*)(blk + 4);
+  const wchar16* k = (const wchar16*)(blk + 6);
+  uint32_t p = 6;
+  while (*k) k++, p += 2;
+  p += 2;
+  p = (p + 3) & ~3u;
+  p += ty == 1 ? vl * 2u : vl;
+  p = (p + 3) & ~3u;
+  while (p + 6 < len) {
+    const uint8_t* c = blk + p;
+    uint16_t cl = *(const uint16_t*)c;
+    const wchar16* ck = (const wchar16*)(c + 6);
+    int i;
+    if (cl < 6) break;
+    for (i = 0; i < klen; i++) {
+      wchar16 a = ck[i], z = key[i];
+      if (a >= 'A' && a <= 'Z') a += 32;
+      if (z >= 'A' && z <= 'Z') z += 32;
+      if (a != z) break;
+    }
+    if (i == klen && ck[klen] == 0) return c;
+    p = (p + cl + 3) & ~3u;
+  }
+  return 0;
+}
 static WINAPI BOOL VerQueryValueW(const void* b, const wchar16* sub, void** out, DWORD* n) {
   const uint8_t* d = (const uint8_t*)b;
+  const uint8_t* blk = d;
+  const wchar16* s = sub;
+  uint32_t p;
+  const wchar16* k;
+  uint16_t vl, ty;
   if (out) *out = 0;
   if (n) *n = 0;
-  /* so o bloco que montamos: raiz (VS_FIXEDFILEINFO) e a traducao */
-  if (!d || !sub || *(const uint16_t*)(d + 2) != 52 || *(const DWORD*)(d + 40) != 0xFEEF04BDu) return 0;
-  if (sub_is(sub, "\\")) {
-    if (out) *out = (void*)(d + 40);
-    if (n) *n = 52;
-    return 1;
-  }
-  if (sub_is(sub, "\\VarFileInfo\\Translation")) {
+  if (!d || !sub) return 0;
+  /* o bloco montado para as DLLs embutidas (ver_fill): a traducao fica solta */
+  if (*(const uint16_t*)d == VI_SIZE && *(const DWORD*)(d + 40) == 0xFEEF04BDu &&
+      sub_is(sub, "\\VarFileInfo\\Translation")) {
     if (out) *out = (void*)(d + 92);
     if (n) *n = 4;
     return 1;
   }
-  return 0; /* StringFileInfo: sem textos */
+  /* desce pelo caminho \a\b\c */
+  for (;;) {
+    const wchar16* e;
+    while (*s == '\\') s++;
+    if (!*s) break;
+    for (e = s; *e && *e != '\\'; e++) {}
+    blk = ver_child(blk, s, (int)(e - s));
+    if (!blk) return 0;
+    s = e;
+  }
+  vl = *(const uint16_t*)(blk + 2);
+  ty = *(const uint16_t*)(blk + 4);
+  k = (const wchar16*)(blk + 6);
+  p = 6;
+  while (*k) k++, p += 2;
+  p += 2;
+  p = (p + 3) & ~3u;
+  if (!vl) return 0;
+  if (out) *out = (void*)(blk + p);
+  if (n) *n = vl; /* texto: em caracteres, como no Windows */
+  (void)ty;
+  return 1;
 }
 static WINAPI long DwmSetWindowAttribute(HANDLE w, DWORD a, const void* v, DWORD n) {
   (void)w; (void)a; (void)v; (void)n;

@@ -13,3 +13,9 @@ int prtscr_text_save(char* out_path, int max);
 /* Copia que o ultimo print deixou em D:\TEMP (SET PRTSCRCOPY); "" se nao
  * houve copia. */
 const char* prtscr_last_copy(void);
+
+/* Ctrl+Shift+S: RGBA w x h -> D:\TEMP\printscreenpartial-AAAAMMDD-HHMMSS.png
+ * e area de transferencia (ver prtscr.c). */
+int prtscr_area(const void* rgba, int w, int h, char* out_path, int max);
+/* O mesmo com outro comeco de nome; Alt+PrtSc usa "printscreenwindow-". */
+int prtscr_area_as(const void* rgba, int w, int h, const char* pre, char* out_path, int max);

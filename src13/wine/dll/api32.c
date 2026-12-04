@@ -460,8 +460,16 @@ static WINAPI DWORD GetPrivateProfileSectionNamesW(wchar16* out, DWORD size, con
 
 /* ---------- user32 ---------- */
 typedef LRESULT(WINAPI* sendmsg_fn)(HANDLE, DWORD, uintptr_t, intptr_t);
+static int proc_is_wine(const void* proc);
+static LRESULT ansi_text_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
 static WINAPI LRESULT SendMessageA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   sendmsg_fn f = W("SendMessageW", sendmsg_fn);
+  if (m == 0x000C || m == 0x000D) { /* texto para um controle do WINE nao subclassificado: converte */
+    typedef intptr_t(WINAPI * gwl_fn)(HANDLE, int);
+    gwl_fn g = W("GetWindowLongPtrW", gwl_fn);
+    void* proc = g ? (void*)g(h, -4) : 0; /* GWLP_WNDPROC */
+    if (proc_is_wine(proc)) return ansi_text_msg(proc, h, m, wp, lp);
+  }
   return f ? f(h, m, wp, lp) : 0;
 }
 static WINAPI BOOL PostMessageA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
@@ -469,14 +477,57 @@ static WINAPI BOOL PostMessageA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   fn f = W("PostMessageW", fn);
   return f ? f(h, m, wp, lp) : 0;
 }
+/* Texto de janela num programa ANSI (Delphi antigo: o firebird.tmp do Inno
+ * 5.3). Aqui toda janela e Unicode por dentro: WM_SETTEXT com texto ANSI
+ * virava titulo embaralhado e WM_GETTEXT gravava UTF-16 (o dobro de bytes)
+ * no buffer ANSI do Delphi, que estourava ("Invalid pointer operation").
+ * Para um procedimento do WINE (o DefWindowProc e os controles embutidos) o
+ * texto e convertido (ANSI = Latin-1); para um do programa, passa como esta. */
+static LRESULT wcall_text(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
+  if (proc) {
+    typedef LRESULT(WINAPI * fn)(void*, HANDLE, DWORD, uintptr_t, intptr_t);
+    fn f = W("CallWindowProcW", fn);
+    return f ? f(proc, h, m, wp, lp) : 0;
+  } else {
+    sendmsg_fn f = W("DefWindowProcW", sendmsg_fn);
+    return f ? f(h, m, wp, lp) : 0;
+  }
+}
+static LRESULT ansi_text_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
+  if (m == 0x000C && lp) { /* WM_SETTEXT */
+    const uint8_t* a = (const uint8_t*)lp;
+    size_t n = strlen((const char*)a), i;
+    wchar16* w = (wchar16*)k_malloc((unsigned)(n + 1) * 2u);
+    LRESULT r;
+    if (!w) return 0;
+    for (i = 0; i <= n; i++) w[i] = a[i];
+    r = wcall_text(proc, h, m, wp, (intptr_t)w);
+    k_free(w);
+    return r;
+  }
+  if (m == 0x000D && lp && wp) { /* WM_GETTEXT: wp = tamanho do buffer em caracteres */
+    wchar16* w = (wchar16*)k_malloc((unsigned)(wp + 1) * 2u);
+    LRESULT r;
+    if (!w) return 0;
+    w[0] = 0;
+    r = wcall_text(proc, h, m, wp, (intptr_t)w);
+    if (r < 0) r = 0;
+    if ((uintptr_t)r >= wp) r = (LRESULT)(wp - 1);
+    w[r] = 0;
+    w2a((char*)lp, w, (int)wp);
+    k_free(w);
+    return (LRESULT)strlen((const char*)lp);
+  }
+  return wcall_text(proc, h, m, wp, lp);
+}
+static int proc_is_wine(const void* proc) { return proc && !pe_from_addr((uint64_t)(uintptr_t)proc); }
 static WINAPI LRESULT DefWindowProcA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
-  sendmsg_fn f = W("DefWindowProcW", sendmsg_fn);
-  return f ? f(h, m, wp, lp) : 0;
+  return ansi_text_msg(0, h, m, wp, lp);
 }
 static WINAPI LRESULT CallWindowProcA(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
-  typedef LRESULT(WINAPI * fn)(void*, HANDLE, DWORD, uintptr_t, intptr_t);
-  fn f = W("CallWindowProcW", fn);
-  return f ? f(proc, h, m, wp, lp) : 0;
+  if (proc == (void*)DefWindowProcA) return DefWindowProcA(h, m, wp, lp);
+  if ((m == 0x000C || m == 0x000D) && proc_is_wine(proc)) return ansi_text_msg(proc, h, m, wp, lp);
+  return wcall_text(proc, h, m, wp, lp);
 }
 static WINAPI BOOL PeekMessageA(void* msg, HANDLE h, DWORD a, DWORD b, DWORD rm) {
   typedef BOOL(WINAPI * fn)(void*, HANDLE, DWORD, DWORD, DWORD);
@@ -1045,6 +1096,564 @@ static WINAPI long SHCLSIDFromString(const wchar16* s, uint8_t* out) {
   fn f = W("CLSIDFromString", fn);
   return f ? f(s, out) : (long)0x800401F3; /* CO_E_CLASSSTRING */
 }
+/* ---------- Inno Setup ANSI (firebird.exe, Inno 5.3) ----------
+ * O SetupLdr procura os proprios recursos com FindResourceA e anda nos
+ * caminhos com CharPrevA; com o "devolve 0" quebrava na partida (acesso a 0). */
+static wchar16* res_name16(const char* s) {
+  /* id numerico (MAKEINTRESOURCE) passa como esta */
+  return (uintptr_t)s < 0x10000 ? (wchar16*)s : wdup8to16(s);
+}
+static WINAPI HANDLE FindResourceA(HANDLE mod, const char* name, const char* type) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, const wchar16*, const wchar16*);
+  fn f = W("FindResourceW", fn);
+  wchar16* n = res_name16(name);
+  wchar16* t = res_name16(type);
+  HANDLE r = f ? f(mod, n, t) : 0;
+  if ((uintptr_t)name >= 0x10000) k_free(n);
+  if ((uintptr_t)type >= 0x10000) k_free(t);
+  return r;
+}
+static WINAPI char* CharPrevA(const char* start, const char* cur) {
+  return (char*)(cur > start ? cur - 1 : start);
+}
+static WINAPI BOOL LookupPrivilegeValueA(const char* sys, const char* name, uint64_t* luid) {
+  typedef BOOL(WINAPI * fn)(const wchar16*, const wchar16*, uint64_t*);
+  fn f = W("LookupPrivilegeValueW", fn);
+  wchar16* sw = sys ? wdup8to16(sys) : 0;
+  wchar16* nw = name ? wdup8to16(name) : 0;
+  BOOL r = f ? f(sw, nw, luid) : 0;
+  k_free(sw);
+  k_free(nw);
+  return r;
+}
+/* ---------- camada ANSI (programas Delphi antigos, nao-Unicode) ----------
+ * O firebird.tmp (Inno Setup 5.3 ANSI) chama as versoes "A" de dezenas de
+ * funcoes que aqui so existiam em "W"; com o "devolve 0" ele parava em
+ * "Error creating window class" (GetClassInfoA). Cada uma converte os textos
+ * (ANSI = Latin-1, como o a2w) e chama a W. */
+#define AW(name, type) __typeof__(type) f_ = W(name, type)
+static wchar16* adup(const char* s) { return (uintptr_t)s < 0x10000 ? (wchar16*)s : wdup8to16(s); }
+static void afree(const char* orig, wchar16* w) {
+  if ((uintptr_t)orig >= 0x10000) k_free(w);
+}
+static wchar16* adupn(const char* s, int n, int* outn) {
+  wchar16* w;
+  int i;
+  if (n < 0) n = s ? (int)strlen(s) : 0;
+  w = (wchar16*)k_malloc((unsigned)(n + 1) * 2u);
+  if (!w) return 0;
+  for (i = 0; i < n; i++) w[i] = (uint8_t)s[i];
+  w[n] = 0;
+  if (outn) *outn = n;
+  return w;
+}
+struct wndclassa_ {
+  uint32_t style;
+  void* proc;
+  int cls_extra, wnd_extra;
+  HANDLE inst, icon, cursor, brush;
+  const void* menu;
+  const void* name;
+};
+static WINAPI BOOL GetClassInfoA(HANDLE inst, const char* name, struct wndclassa_* out) {
+  AW("GetClassInfoW", BOOL(WINAPI*)(HANDLE, const wchar16*, struct wndclassa_*));
+  wchar16* n = adup(name);
+  BOOL r = f_ && out ? f_(inst, n, out) : 0;
+  afree(name, n);
+  if (r) {
+    out->name = name; /* os nomes do W apontariam para texto UTF-16 */
+    out->menu = 0;
+  }
+  return r;
+}
+static WINAPI int DrawTextA(HANDLE dc, const char* s, int n, void* rc, DWORD fmt) {
+  AW("DrawTextW", int(WINAPI*)(HANDLE, const wchar16*, int, void*, DWORD));
+  int wn = 0, r;
+  wchar16* w = s ? adupn(s, n, &wn) : 0;
+  r = f_ && w ? f_(dc, w, wn, rc, fmt & ~0x10000u /* DT_MODIFYSTRING */) : 0;
+  k_free(w);
+  return r;
+}
+static WINAPI BOOL GetTextExtentPoint32A(HANDLE dc, const char* s, int n, void* sz) {
+  AW("GetTextExtentPoint32W", BOOL(WINAPI*)(HANDLE, const wchar16*, int, void*));
+  int wn = 0;
+  BOOL r;
+  wchar16* w = adupn(s, n, &wn);
+  r = f_ && w ? f_(dc, w, wn, sz) : 0;
+  k_free(w);
+  return r;
+}
+static WINAPI BOOL GetTextExtentPointA(HANDLE dc, const char* s, int n, void* sz) {
+  return GetTextExtentPoint32A(dc, s, n, sz);
+}
+/* TEXTMETRIC: 11 LONG; W tem 4 WCHAR e A 4 BYTE; depois 5 BYTE */
+static WINAPI BOOL GetTextMetricsA(HANDLE dc, uint8_t* tm) {
+  AW("GetTextMetricsW", BOOL(WINAPI*)(HANDLE, uint8_t*));
+  uint8_t w[64];
+  int i;
+  if (!f_ || !tm || !f_(dc, w)) return 0;
+  memcpy(tm, w, 44);
+  for (i = 0; i < 4; i++) {
+    uint16_t c = *(uint16_t*)(w + 44 + 2 * i);
+    tm[44 + i] = (uint8_t)(c < 256 ? c : '?');
+  }
+  memcpy(tm + 48, w + 52, 5);
+  return 1;
+}
+/* LOGFONT: 5 LONG + 8 BYTE (28), depois o nome: 32 CHAR (A) ou 32 WCHAR (W) */
+static void lf_a2w(uint8_t* w, const uint8_t* a) {
+  int i;
+  memcpy(w, a, 28);
+  for (i = 0; i < 32; i++) ((uint16_t*)(w + 28))[i] = a[28 + i];
+  ((uint16_t*)(w + 28))[31] = 0;
+}
+static void lf_w2a(uint8_t* a, const uint8_t* w) {
+  int i;
+  memcpy(a, w, 28);
+  for (i = 0; i < 32; i++) {
+    uint16_t c = ((const uint16_t*)(w + 28))[i];
+    a[28 + i] = (uint8_t)(c < 256 ? c : '?');
+  }
+  a[28 + 31] = 0;
+}
+static WINAPI HANDLE CreateFontIndirectA(const uint8_t* lfa) {
+  AW("CreateFontIndirectW", HANDLE(WINAPI*)(const uint8_t*));
+  uint8_t w[92];
+  if (!f_ || !lfa) return 0;
+  lf_a2w(w, lfa);
+  return f_(w);
+}
+static WINAPI int GetObjectA(HANDLE h, int n, void* buf) {
+  AW("GetObjectW", int(WINAPI*)(HANDLE, int, void*));
+  if (!f_) return 0;
+  if (buf && n == 60) { /* LOGFONTA */
+    uint8_t w[92];
+    int r = f_(h, 92, w);
+    if (r == 92) {
+      lf_w2a((uint8_t*)buf, w);
+      return 60;
+    }
+    if (r > 0 && r <= 60) memcpy(buf, w, (size_t)r);
+    return r;
+  }
+  return f_(h, n, buf);
+}
+static WINAPI HANDLE LoadIconA(HANDLE inst, const char* name) {
+  AW("LoadIconW", HANDLE(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* n = adup(name);
+  HANDLE r = f_ ? f_(inst, n) : 0;
+  afree(name, n);
+  return r;
+}
+static WINAPI HANDLE LoadBitmapA(HANDLE inst, const char* name) {
+  AW("LoadBitmapW", HANDLE(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* n = adup(name);
+  HANDLE r = f_ ? f_(inst, n) : 0;
+  afree(name, n);
+  return r;
+}
+static WINAPI int GetWindowTextA(HANDLE h, char* buf, int n) {
+  AW("GetWindowTextW", int(WINAPI*)(HANDLE, wchar16*, int));
+  wchar16 w[1024];
+  int r;
+  if (!f_ || !buf || n <= 0) return 0;
+  r = f_(h, w, n < 1024 ? n : 1024);
+  w2a(buf, w, n);
+  return r > 0 ? (int)strlen(buf) : 0;
+}
+static WINAPI BOOL SetPropA(HANDLE h, const char* name, HANDLE v) {
+  AW("SetPropW", BOOL(WINAPI*)(HANDLE, const wchar16*, HANDLE));
+  wchar16* n = adup(name);
+  BOOL r = f_ ? f_(h, n, v) : 0;
+  afree(name, n);
+  return r;
+}
+static WINAPI HANDLE GetPropA(HANDLE h, const char* name) {
+  AW("GetPropW", HANDLE(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* n = adup(name);
+  HANDLE r = f_ ? f_(h, n) : 0;
+  afree(name, n);
+  return r;
+}
+static WINAPI HANDLE RemovePropA(HANDLE h, const char* name) {
+  AW("RemovePropW", HANDLE(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* n = adup(name);
+  HANDLE r = f_ ? f_(h, n) : 0;
+  afree(name, n);
+  return r;
+}
+static WINAPI HANDLE FindWindowA(const char* cls, const char* title) {
+  AW("FindWindowW", HANDLE(WINAPI*)(const wchar16*, const wchar16*));
+  wchar16* c = cls ? adup(cls) : 0;
+  wchar16* t = title ? adup(title) : 0;
+  HANDLE r = f_ ? f_(c, t) : 0;
+  if (cls) afree(cls, c);
+  if (title) afree(title, t);
+  return r;
+}
+static WINAPI intptr_t SendMessageTimeoutA(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp, DWORD fl, DWORD ms,
+                                           uintptr_t* res) {
+  AW("SendMessageTimeoutW", intptr_t(WINAPI*)(HANDLE, DWORD, uintptr_t, intptr_t, DWORD, DWORD, uintptr_t*));
+  return f_ ? f_(h, m, wp_, lp, fl, ms, res) : 0;
+}
+static WINAPI BOOL SendNotifyMessageA(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
+  AW("SendNotifyMessageW", BOOL(WINAPI*)(HANDLE, DWORD, uintptr_t, intptr_t));
+  return f_ ? f_(h, m, wp_, lp) : 0;
+}
+static WINAPI HANDLE SetWindowsHookExA(int id, void* proc, HANDLE inst, DWORD tid) {
+  AW("SetWindowsHookExW", HANDLE(WINAPI*)(int, void*, HANDLE, DWORD));
+  return f_ ? f_(id, proc, inst, tid) : 0;
+}
+static WINAPI DWORD MapVirtualKeyA(DWORD code, DWORD type) {
+  AW("MapVirtualKeyW", DWORD(WINAPI*)(DWORD, DWORD));
+  return f_ ? f_(code, type) : 0;
+}
+static WINAPI BOOL ReplyMessage(intptr_t r) {
+  (void)r;
+  return 0; /* nao veio de outra thread */
+}
+static WINAPI DWORD GetShortPathNameA(const char* lng, char* shrt, DWORD n) {
+  AW("GetShortPathNameW", DWORD(WINAPI*)(const wchar16*, wchar16*, DWORD));
+  wchar16 w[600];
+  wchar16* l = lng ? adup(lng) : 0;
+  DWORD r = f_ && l ? f_(l, w, 600) : 0;
+  if (lng) afree(lng, l);
+  if (r && r < 600) {
+    if (shrt && n > r) w2a(shrt, w, (int)n);
+    else return r + 1;
+  }
+  return r;
+}
+static WINAPI BOOL MoveFileExA(const char* a, const char* b, DWORD fl) {
+  AW("MoveFileExW", BOOL(WINAPI*)(const wchar16*, const wchar16*, DWORD));
+  wchar16* wa = a ? adup(a) : 0;
+  wchar16* wb = b ? adup(b) : 0;
+  BOOL r = f_ ? f_(wa, wb, fl) : 0;
+  if (a) afree(a, wa);
+  if (b) afree(b, wb);
+  return r;
+}
+static WINAPI HANDLE ShellExecuteA(HANDLE h, const char* op, const char* file, const char* par, const char* dir,
+                                   int show) {
+  AW("ShellExecuteW", HANDLE(WINAPI*)(HANDLE, const wchar16*, const wchar16*, const wchar16*, const wchar16*, int));
+  wchar16* o = op ? adup(op) : 0;
+  wchar16* f = file ? adup(file) : 0;
+  wchar16* p = par ? adup(par) : 0;
+  wchar16* d = dir ? adup(dir) : 0;
+  HANDLE r = f_ ? f_(h, o, f, p, d, show) : 0;
+  if (op) afree(op, o);
+  if (file) afree(file, f);
+  if (par) afree(par, p);
+  if (dir) afree(dir, d);
+  return r;
+}
+/* ---- registro ---- */
+static WINAPI long RegCreateKeyExA(HANDLE k, const char* sub, DWORD res, char* cls, DWORD opt, DWORD sam, void* sa,
+                                   HANDLE* out, DWORD* disp) {
+  AW("RegCreateKeyExW", long(WINAPI*)(HANDLE, const wchar16*, DWORD, wchar16*, DWORD, DWORD, void*, HANDLE*, DWORD*));
+  wchar16* s = sub ? adup(sub) : 0;
+  long r = f_ ? f_(k, s, res, 0, opt, sam, sa, out, disp) : 2;
+  (void)cls;
+  if (sub) afree(sub, s);
+  return r;
+}
+static int reg_is_text(DWORD t) { return t == 1 || t == 2 || t == 7; } /* SZ, EXPAND_SZ, MULTI_SZ */
+static WINAPI long RegSetValueExA(HANDLE k, const char* name, DWORD res, DWORD type, const uint8_t* data, DWORD cb) {
+  AW("RegSetValueExW", long(WINAPI*)(HANDLE, const wchar16*, DWORD, DWORD, const uint8_t*, DWORD));
+  wchar16* n = name ? adup(name) : 0;
+  long r;
+  if (!f_) return 2;
+  if (reg_is_text(type) && data) {
+    wchar16* w = (wchar16*)k_malloc((cb + 2) * 2u);
+    DWORD i;
+    if (!w) {
+      if (name) afree(name, n);
+      return 8;
+    }
+    for (i = 0; i < cb; i++) w[i] = data[i];
+    w[cb] = 0;
+    r = f_(k, n, res, type, (const uint8_t*)w, cb * 2);
+    k_free(w);
+  } else {
+    r = f_(k, n, res, type, data, cb);
+  }
+  if (name) afree(name, n);
+  return r;
+}
+static WINAPI long RegDeleteKeyA(HANDLE k, const char* sub) {
+  AW("RegDeleteKeyW", long(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* s = sub ? adup(sub) : 0;
+  long r = f_ ? f_(k, s) : 2;
+  if (sub) afree(sub, s);
+  return r;
+}
+static WINAPI long RegDeleteValueA(HANDLE k, const char* name) {
+  AW("RegDeleteValueW", long(WINAPI*)(HANDLE, const wchar16*));
+  wchar16* n = name ? adup(name) : 0;
+  long r = f_ ? f_(k, n) : 2;
+  if (name) afree(name, n);
+  return r;
+}
+static WINAPI long RegEnumKeyExA(HANDLE k, DWORD i, char* name, DWORD* cname, DWORD* res, char* cls, DWORD* ccls,
+                                 void* ft) {
+  AW("RegEnumKeyExW", long(WINAPI*)(HANDLE, DWORD, wchar16*, DWORD*, DWORD*, wchar16*, DWORD*, void*));
+  wchar16 w[260];
+  DWORD wn = 260;
+  long r;
+  (void)cls;
+  if (ccls) *ccls = 0;
+  if (!f_ || !name || !cname) return 87;
+  r = f_(k, i, w, &wn, res, 0, 0, ft);
+  if (r == 0) {
+    if (wn + 1 > *cname) return 234; /* ERROR_MORE_DATA */
+    w2a(name, w, (int)*cname);
+    *cname = wn;
+  }
+  return r;
+}
+static WINAPI long RegEnumValueA(HANDLE k, DWORD i, char* name, DWORD* cname, DWORD* res, DWORD* type, uint8_t* data,
+                                 DWORD* cb) {
+  AW("RegEnumValueW", long(WINAPI*)(HANDLE, DWORD, wchar16*, DWORD*, DWORD*, DWORD*, uint8_t*, DWORD*));
+  wchar16 w[1024];
+  DWORD wn = 1024, t = 0, wcb = 0;
+  uint8_t* wd = 0;
+  long r;
+  if (!f_ || !name || !cname) return 87;
+  if (cb) {
+    wcb = (*cb + 1) * 2;
+    wd = (uint8_t*)k_malloc(wcb + 2);
+  }
+  r = f_(k, i, w, &wn, res, &t, wd, cb ? &wcb : 0);
+  if (r == 0 || r == 234) {
+    if (wn + 1 > *cname) r = 234;
+    else {
+      w2a(name, w, (int)*cname);
+      *cname = wn;
+    }
+    if (type) *type = t;
+    if (cb) {
+      if (reg_is_text(t)) {
+        DWORD n = wcb / 2, j;
+        if (data && r == 0 && wd) {
+          if (n > *cb) r = 234;
+          else
+            for (j = 0; j < n; j++) data[j] = (uint8_t)(((uint16_t*)wd)[j] < 256 ? ((uint16_t*)wd)[j] : '?');
+        }
+        *cb = n;
+      } else {
+        if (data && r == 0 && wd) {
+          if (wcb > *cb) r = 234;
+          else memcpy(data, wd, wcb);
+        }
+        *cb = wcb;
+      }
+    }
+  }
+  k_free(wd);
+  return r;
+}
+static WINAPI long RegQueryInfoKeyA(HANDLE k, char* cls, DWORD* ccls, DWORD* res, DWORD* nsub, DWORD* maxsub,
+                                    DWORD* maxcls, DWORD* nval, DWORD* maxname, DWORD* maxval, DWORD* sd, void* ft) {
+  AW("RegQueryInfoKeyW", long(WINAPI*)(HANDLE, wchar16*, DWORD*, DWORD*, DWORD*, DWORD*, DWORD*, DWORD*, DWORD*,
+                                      DWORD*, DWORD*, void*));
+  if (cls && ccls && *ccls) cls[0] = 0;
+  if (ccls) *ccls = 0;
+  return f_ ? f_(k, 0, 0, res, nsub, maxsub, maxcls, nval, maxname, maxval, sd, ft) : 2;
+}
+/* ---- INI ---- */
+static WINAPI DWORD GetPrivateProfileStringA(const char* sec, const char* key, const char* def, char* out, DWORD n,
+                                             const char* file) {
+  AW("GetPrivateProfileStringW",
+     DWORD(WINAPI*)(const wchar16*, const wchar16*, const wchar16*, wchar16*, DWORD, const wchar16*));
+  wchar16* s = sec ? adup(sec) : 0;
+  wchar16* k = key ? adup(key) : 0;
+  wchar16* d = def ? adup(def) : 0;
+  wchar16* fl = file ? adup(file) : 0;
+  wchar16* w = (wchar16*)k_malloc((n + 2) * 2u);
+  DWORD r = 0, i;
+  if (f_ && w && out && n) {
+    memset(w, 0, (n + 2) * 2u);
+    r = f_(s, k, d, w, n, fl);
+    /* lista de chaves/secoes (sec ou key NULL) termina em dois zeros */
+    for (i = 0; i < r + 2 && i < n; i++) out[i] = (char)(w[i] < 256 ? w[i] : '?');
+    if (r < n) out[r] = 0;
+  }
+  k_free(w);
+  if (sec) afree(sec, s);
+  if (key) afree(key, k);
+  if (def) afree(def, d);
+  if (file) afree(file, fl);
+  return r;
+}
+static WINAPI BOOL WritePrivateProfileStringA(const char* sec, const char* key, const char* val, const char* file) {
+  AW("WritePrivateProfileStringW", BOOL(WINAPI*)(const wchar16*, const wchar16*, const wchar16*, const wchar16*));
+  wchar16* s = sec ? adup(sec) : 0;
+  wchar16* k = key ? adup(key) : 0;
+  wchar16* v = val ? adup(val) : 0;
+  wchar16* fl = file ? adup(file) : 0;
+  BOOL r = f_ ? f_(s, k, v, fl) : 0;
+  if (sec) afree(sec, s);
+  if (key) afree(key, k);
+  if (val) afree(val, v);
+  if (file) afree(file, fl);
+  return r;
+}
+static WINAPI DWORD GetProfileStringA(const char* sec, const char* key, const char* def, char* out, DWORD n) {
+  return GetPrivateProfileStringA(sec, key, def, out, n, "win.ini");
+}
+static WINAPI BOOL WriteProfileStringA(const char* sec, const char* key, const char* val) {
+  return WritePrivateProfileStringA(sec, key, val, "win.ini");
+}
+/* ---- versao ---- */
+static WINAPI DWORD GetFileVersionInfoSizeA(const char* f, DWORD* h) {
+  AW("GetFileVersionInfoSizeW", DWORD(WINAPI*)(const wchar16*, DWORD*));
+  wchar16* w = f ? adup(f) : 0;
+  DWORD r = f_ && w ? f_(w, h) : 0;
+  if (f) afree(f, w);
+  return r;
+}
+static WINAPI BOOL GetFileVersionInfoA(const char* f, DWORD h, DWORD n, void* d) {
+  AW("GetFileVersionInfoW", BOOL(WINAPI*)(const wchar16*, DWORD, DWORD, void*));
+  wchar16* w = f ? adup(f) : 0;
+  BOOL r = f_ && w ? f_(w, h, n, d) : 0;
+  if (f) afree(f, w);
+  return r;
+}
+static WINAPI BOOL VerQueryValueA(const void* b, const char* sub, void** out, DWORD* n) {
+  AW("VerQueryValueW", BOOL(WINAPI*)(const void*, const wchar16*, void**, DWORD*));
+  wchar16* w = sub ? adup(sub) : 0;
+  BOOL r = f_ && w ? f_(b, w, out, n) : 0;
+  if (sub) afree(sub, w);
+  return r;
+}
+/* ---- menus ---- */
+static int menu_text(DWORD fl) { return !(fl & 0x4u) && !(fl & 0x100u) && !(fl & 0x800u); } /* BITMAP/OWNERDRAW/SEPARATOR */
+static WINAPI BOOL AppendMenuA(HANDLE m, DWORD fl, uintptr_t id, const char* item) {
+  AW("AppendMenuW", BOOL(WINAPI*)(HANDLE, DWORD, uintptr_t, const void*));
+  int t = menu_text(fl) && item;
+  wchar16* w = t ? adup(item) : (wchar16*)item;
+  BOOL r = f_ ? f_(m, fl, id, w) : 0;
+  if (t) afree(item, w);
+  return r;
+}
+static WINAPI BOOL InsertMenuA(HANDLE m, DWORD pos, DWORD fl, uintptr_t id, const char* item) {
+  AW("InsertMenuW", BOOL(WINAPI*)(HANDLE, DWORD, DWORD, uintptr_t, const void*));
+  int t = menu_text(fl) && item;
+  wchar16* w = t ? adup(item) : (wchar16*)item;
+  BOOL r = f_ ? f_(m, pos, fl, id, w) : 0;
+  if (t) afree(item, w);
+  return r;
+}
+/* MENUITEMINFO (32 bits): dwTypeData em +36 */
+static WINAPI BOOL InsertMenuItemA(HANDLE m, DWORD item, BOOL bypos, const uint8_t* mii) {
+  AW("InsertMenuItemW", BOOL(WINAPI*)(HANDLE, DWORD, BOOL, const uint8_t*));
+  uint8_t c[64];
+  DWORD mask, type, sz;
+  char* txt;
+  wchar16* w = 0;
+  BOOL r;
+  if (!f_ || !mii) return 0;
+  sz = *(const DWORD*)mii;
+  if (sz > sizeof(c)) sz = sizeof(c);
+  memset(c, 0, sizeof(c));
+  memcpy(c, mii, sz);
+  mask = *(DWORD*)(c + 4);
+  type = *(DWORD*)(c + 8);
+  txt = *(char**)(c + 36);
+  if (txt && ((mask & 0x40u) || ((mask & 0x10u) && menu_text(type)))) { /* MIIM_STRING / MIIM_TYPE texto */
+    w = adup(txt);
+    *(wchar16**)(c + 36) = w;
+  }
+  r = f_(m, item, bypos, c);
+  if (w) afree(txt, w);
+  return r;
+}
+static WINAPI int GetMenuStringA(HANDLE m, DWORD id, char* buf, int n, DWORD fl) {
+  AW("GetMenuStringW", int(WINAPI*)(HANDLE, DWORD, wchar16*, int, DWORD));
+  wchar16 w[512];
+  int r;
+  if (!f_) return 0;
+  w[0] = 0;
+  r = f_(m, id, w, 512, fl);
+  if (buf && n > 0) {
+    w2a(buf, w, n);
+    return (int)strlen(buf);
+  }
+  return r;
+}
+/* ---- o resto: respostas seguras ---- */
+static WINAPI int GetKeyNameTextA(long lp, char* buf, int n) {
+  (void)lp;
+  if (buf && n > 0) buf[0] = 0;
+  return 0;
+}
+static WINAPI HANDLE ExtractIconA(HANDLE inst, const char* f, DWORD i) {
+  (void)inst; (void)f; (void)i;
+  return 0;
+}
+static WINAPI uintptr_t SHGetFileInfoA(const char* p, DWORD attr, void* sfi, DWORD n, DWORD fl) {
+  (void)p; (void)attr; (void)fl;
+  if (sfi && n) memset(sfi, 0, n);
+  return 0;
+}
+static WINAPI void* SHBrowseForFolderA(void* bi) {
+  (void)bi;
+  return 0; /* como se o usuario cancelasse */
+}
+static WINAPI BOOL SHGetPathFromIDListA(const void* pidl, char* path) {
+  (void)pidl;
+  if (path) path[0] = 0;
+  return 0;
+}
+static WINAPI BOOL IsEqualGUID(const void* a, const void* b) { return a && b && !memcmp(a, b, 16); }
+static WINAPI BOOL WinHelpA(HANDLE h, const char* f, DWORD c, uintptr_t d) {
+  (void)h; (void)f; (void)c; (void)d;
+  return 1;
+}
+static WINAPI BOOL TranslateMDISysAccel(HANDLE h, void* m) {
+  (void)h; (void)m;
+  return 0;
+}
+static WINAPI intptr_t DefFrameProcA(HANDLE h, HANDLE mdi, DWORD m, uintptr_t wp_, intptr_t lp) {
+  AW("DefWindowProcW", intptr_t(WINAPI*)(HANDLE, DWORD, uintptr_t, intptr_t));
+  (void)mdi;
+  return f_ ? f_(h, m, wp_, lp) : 0;
+}
+static WINAPI intptr_t DefMDIChildProcA(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
+  AW("DefWindowProcW", intptr_t(WINAPI*)(HANDLE, DWORD, uintptr_t, intptr_t));
+  return f_ ? f_(h, m, wp_, lp) : 0;
+}
+static WINAPI int AddFontResourceA(const char* f) {
+  (void)f;
+  return 1;
+}
+static WINAPI BOOL RemoveFontResourceA(const char* f) {
+  (void)f;
+  return 1;
+}
+static WINAPI DWORD WNetGetConnectionA(const char* local, char* remote, DWORD* n) {
+  (void)local;
+  if (remote && n && *n) remote[0] = 0;
+  return 2250; /* ERROR_NOT_CONNECTED: unidade local */
+}
+static WINAPI BOOL IsBadWritePtr(void* p, uintptr_t n) {
+  (void)n;
+  return p == 0;
+}
+static WINAPI HANDLE GlobalHandle(const void* p) { return (HANDLE)p; }
+static WINAPI HANDLE GlobalReAlloc(HANDLE h, size_t n, DWORD fl) {
+  void* p;
+  size_t old;
+  if (!h) return 0;
+  if (fl & 0x80u) return h; /* GMEM_MODIFY */
+  old = wheap_size(h);
+  p = wheap_alloc(n ? n : 1);
+  if (!p) return 0;
+  memcpy(p, h, old < n ? old : n);
+  if ((fl & 0x40u) && n > old) memset((uint8_t*)p + old, 0, n - old); /* GMEM_ZEROINIT */
+  wheap_free(h);
+  return p;
+}
 /* ---------- o que o GDK (GTK do Inkscape) pede na partida ---------- */
 typedef void(WINAPI* setlasterr_fn)(DWORD);
 static void set_err(DWORD e) {
@@ -1370,6 +1979,25 @@ static WINAPI BOOL ImmAssociateContextEx(HANDLE w, HANDLE c, DWORD f) {
   return 1;
 }
 
+static WINAPI BOOL ImmGetConversionStatus(HANDLE c, DWORD* conv, DWORD* sent) {
+  (void)c;
+  if (conv) *conv = 0;
+  if (sent) *sent = 0;
+  return 0;
+}
+static WINAPI BOOL ImmSetConversionStatus(HANDLE c, DWORD conv, DWORD sent) {
+  (void)c; (void)conv; (void)sent;
+  return 0;
+}
+static WINAPI BOOL ImmIsIME(HANDLE hkl) {
+  (void)hkl;
+  return 0;
+}
+static WINAPI BOOL ImmSetOpenStatus(HANDLE c, BOOL on) {
+  (void)c; (void)on;
+  return 0;
+}
+
 /* mensagem entre threads nao chega por SendMessage aqui: nunca "dentro" de uma */
 static WINAPI BOOL InSendMessage(void) { return 0; }
 
@@ -1602,7 +2230,25 @@ const struct wine_sym api32_syms[] = {
     {"_crt_debugger_hook", (void*)ms_nop}, {"__clean_type_info_names_internal", (void*)ms_nop},
     {"__CppXcptFilter", (void*)ms_cppxcptfilter}, {"_except_handler4_common", (void*)ms_except_handler4_common},
     {"_adjust_fdiv", (void*)&ms_adjust_fdiv}, S(wvsprintfA), S(wvsprintfW), S(CharPrevW), S(RegEnumKeyW),
-    S(MessageBoxIndirectW), S(SearchPathW), {0, 0}};
+    S(MessageBoxIndirectW), S(SearchPathW), S(FindResourceA), S(CharPrevA), S(LookupPrivilegeValueA),
+    S(GetClassInfoA), S(DrawTextA), S(GetTextExtentPoint32A), S(GetTextExtentPointA), S(GetTextMetricsA), S(CreateFontIndirectA),
+    S(GetObjectA), S(LoadIconA), S(LoadBitmapA), S(GetWindowTextA), S(SetPropA), S(GetPropA),
+    S(RemovePropA), S(FindWindowA), S(SendMessageTimeoutA), S(SendNotifyMessageA), S(SetWindowsHookExA), S(MapVirtualKeyA),
+    S(ReplyMessage), S(GetShortPathNameA), S(MoveFileExA), S(ShellExecuteA), S(RegCreateKeyExA), S(RegSetValueExA),
+    S(RegDeleteKeyA), S(RegDeleteValueA), S(RegEnumKeyExA), S(RegEnumValueA), S(RegQueryInfoKeyA), S(GetPrivateProfileStringA),
+    S(WritePrivateProfileStringA), S(GetProfileStringA), S(WriteProfileStringA), S(GetFileVersionInfoSizeA), S(GetFileVersionInfoA), S(VerQueryValueA),
+    S(AppendMenuA), S(InsertMenuA), S(InsertMenuItemA), S(GetMenuStringA), S(GetKeyNameTextA), S(ExtractIconA),
+    S(SHGetFileInfoA), S(IsEqualGUID), S(WinHelpA), S(TranslateMDISysAccel), S(DefFrameProcA), S(DefMDIChildProcA),
+    S(AddFontResourceA), S(RemoveFontResourceA), S(WNetGetConnectionA), S(IsBadWritePtr), S(GlobalHandle), S(GlobalReAlloc),
+    {"SHBrowseForFolder", (void*)SHBrowseForFolderA}, {"SHGetPathFromIDList", (void*)SHGetPathFromIDListA},
+    {"SHBrowseForFolderA", (void*)SHBrowseForFolderA}, {"SHGetPathFromIDListA", (void*)SHGetPathFromIDListA},
+    /* imm32 tambem no 32 bits: o Delphi 2009+ (setup.tmp do Inno Setup 5)
+     * chama ImmGetContext etc. sem conferir o GetProcAddress */
+    S(ImmGetContext), {"ImmReleaseContext", (void*)imm_true2}, {"ImmGetOpenStatus", (void*)imm_false},
+    S(ImmNotifyIME), {"ImmSetCandidateWindow", (void*)imm_set2}, {"ImmSetCompositionFontA", (void*)imm_set2},
+    {"ImmSetCompositionFontW", (void*)imm_set2}, {"ImmSetCompositionWindow", (void*)imm_set2},
+    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx),
+    S(ImmGetConversionStatus), S(ImmSetConversionStatus), S(ImmIsIME), S(ImmSetOpenStatus), {0, 0}};
 
 /* No x64 so o que ainda faltava la (instaladores NSIS de 64 bits) */
 const struct wine_sym api64_syms[] = {
@@ -1624,4 +2270,8 @@ const struct wine_sym api64_syms[] = {
     S(ImmGetContext), {"ImmReleaseContext", (void*)imm_true2}, {"ImmGetOpenStatus", (void*)imm_false},
     S(ImmNotifyIME), {"ImmSetCandidateWindow", (void*)imm_set2}, {"ImmSetCompositionFontA", (void*)imm_set2},
     {"ImmSetCompositionFontW", (void*)imm_set2}, {"ImmSetCompositionWindow", (void*)imm_set2},
-    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx), S(InSendMessage), S(RegQueryValueExA), {0, 0}};
+    S(ImmGetCompositionStringW), S(ImmAssociateContext), S(ImmAssociateContextEx), S(InSendMessage), S(RegQueryValueExA),
+    S(ImmGetConversionStatus), S(ImmSetConversionStatus), S(ImmIsIME), S(ImmSetOpenStatus),
+    /* fbclient.dll (FlameRobin) ao conectar */
+    S(GetComputerNameA), S(GetUserNameA), S(CharLowerA), {"CharLowerBuffA", (void*)CharLowerBuffA_},
+    S(CharUpperBuffA), {0, 0}};

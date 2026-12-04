@@ -4709,6 +4709,8 @@ static void font_draw(struct wm_win* w, int title_h, int scale,
 #define CMD_ROWS 400
 #define CMD_COLS 80
 #define CMD_IN 128
+#define CMD_PMAX 128                 /* prompt: pasta + "> " */
+#define CMD_TXT (CMD_PMAX + CMD_IN)  /* prompt + linha digitada */
 
 /* Tela de texto de um programa que roda no Command: k_vput, k_cursor e k_getc
  * dele vem para ca (kexp_set_textscr). Pertence a tarefa; a janela so mostra.
@@ -5116,16 +5118,25 @@ static void cmd_prompt(struct cmd_con* c, char* out, int max) {
 
 /* Mostra prompt + linha no Command e roda a linha nele, com a unidade e a
  * pasta dele (um .EXE aberto aqui comeca nelas: task_spawn). */
+/* Prompt + s[0..n) no texto do Command; o que passa de uma linha continua na
+ * de baixo (antes era cortado). */
+static void cmd_push_typed(struct cmd_con* c, const char* s, int n) {
+  char t[CMD_PMAX + 256];
+  char part[CMD_COLS];
+  int len = 0, i = 0, k;
+  cmd_prompt(c, t, CMD_PMAX);
+  while (t[len]) len++;
+  for (k = 0; k < n && s[k] && len < (int)sizeof(t) - 1; k++) t[len++] = s[k];
+  t[len] = '\0';
+  do {
+    for (k = 0; k < CMD_COLS - 1 && i < len; k++) part[k] = t[i++];
+    part[k] = '\0';
+    cmd_push(c, part);
+  } while (i < len);
+}
+
 static void cmd_run_in(struct cmd_con* c, char* buf) {
-  char shown[CMD_COLS];
-  char prompt[48];
-  int i, plen = 0;
-  cmd_prompt(c, prompt, (int)sizeof(prompt));
-  while (prompt[plen]) plen++;
-  for (i = 0; i < plen && i < CMD_COLS - 1; i++) shown[i] = prompt[i];
-  for (i = 0; buf[i] && plen + i < CMD_COLS - 1; i++) shown[plen + i] = buf[i];
-  shown[plen + i] = '\0';
-  cmd_push(c, shown);
+  cmd_push_typed(c, buf, 256);
   c->ocol = 0;
   if (buf[0]) {
     struct drives_state* dprev = cmd_drv_enter(c);
@@ -5152,7 +5163,7 @@ static void cmd_run_in(struct cmd_con* c, char* buf) {
 }
 
 static int cmd_plen_of(struct cmd_con* c) {
-  char prompt[48];
+  char prompt[CMD_PMAX];
   int n = 0;
   cmd_prompt(c, prompt, (int)sizeof(prompt));
   while (prompt[n]) n++;
@@ -5166,7 +5177,7 @@ static int cmd_row_text(struct cmd_con* c, int r, char* out, int max) {
   if (r >= 0 && r < c->n) {
     for (k = 0; c->line[r][k] && n < max - 1; k++) out[n++] = c->line[r][k];
   } else if (r == c->n) {
-    cmd_prompt(c, out, max);
+    cmd_prompt(c, out, max < CMD_PMAX ? max : CMD_PMAX);
     while (out[n]) n++;
     for (k = 0; k < c->inlen && n < max - 1; k++) out[n++] = c->in[k];
   }
@@ -5189,7 +5200,7 @@ static int cmd_sel_span(struct cmd_con* c, int* r0, int* c0, int* r1, int* c1) {
 /* Ctrl+C: o trecho marcado vai para a area de transferencia do kernel. */
 static void cmd_clip_copy(struct cmd_con* c) {
   static char out[CLIP_MAX];
-  char row[CMD_COLS + 48 + CMD_IN];
+  char row[CMD_TXT];
   int r0, c0, r1, c1, r, n = 0;
   if (!cmd_sel_span(c, &r0, &c0, &r1, &c1)) return;
   for (r = r0; r <= r1; r++) {
@@ -5345,9 +5356,7 @@ static void tab_cap(char ch) {
 static void cmd_tab(struct cmd_con* c) {
   char buf[CMD_IN];
   char tail[CMD_IN];
-  char shown[CMD_COLS];
-  char prompt[48];
-  int len, tl, i, plen = 0;
+  int len, tl, i;
   if (c->cur > c->inlen) c->cur = c->inlen;
   len = c->cur;
   tl = c->inlen - c->cur;
@@ -5366,12 +5375,7 @@ static void cmd_tab(struct cmd_con* c) {
   tab_out[tab_outn] = '\0';
   if (tab_outn > 0) {
     /* varios: mostra a linha como estava e a lista, igual ao DOS */
-    cmd_prompt(c, prompt, (int)sizeof(prompt));
-    while (prompt[plen]) plen++;
-    for (i = 0; i < plen && i < CMD_COLS - 1; i++) shown[i] = prompt[i];
-    for (i = 0; i < c->inlen && plen + i < CMD_COLS - 1; i++) shown[plen + i] = c->in[i];
-    shown[plen + i] = '\0';
-    cmd_push(c, shown);
+    cmd_push_typed(c, c->in, c->inlen);
     {
       struct cmd_con* saved = cons_cap;
       cons_cap = c;
@@ -5445,42 +5449,53 @@ struct cmd_geo {
   int prompt_row; /* linha da tela com o prompt */
   int maxc;       /* colunas que cabem */
   int plen;       /* tamanho do prompt */
-  int off;        /* primeiro caractere de in[] mostrado */
+  int pr;         /* linhas da tela que o prompt + linha digitada ocupam */
+  int poff;       /* primeira dessas linhas mostrada (linha maior que a janela) */
   int vis;        /* linhas que cabem */
 };
 
 static void cmd_geom(struct wm_win* w, struct cmd_con* c, int title_h, int scale,
                      struct cmd_geo* g) {
   int ch = (vga_bios_font_ok ? FONT_H : 8) * scale;
-  int vis, room;
+  int vis, tot, cr, inl, cur;
   g->ih = ch;
   g->y0 = w->y + title_h;
   g->x0 = w->x + 6;
   vis = (w->h - title_h) / ch;
   if (vis < 1) vis = 1;
   g->vis = vis;
-  /* Nasce no topo. Desce com o texto. So fica no rodape quando a janela enche.
-   * Rolado (view > 0), o prompt fica abaixo da janela (prompt_row >= vis). */
-  if (c->n + 1 <= vis) {
-    c->view = 0;
-    g->start = 0;
-    g->prompt_row = c->n;
-  } else {
-    int maxv = c->n - (vis - 1);
-    if (c->view > maxv) c->view = maxv;
-    if (c->view < 0) c->view = 0;
-    g->start = c->n - (vis - 1) - c->view;
-    g->prompt_row = vis - 1 + c->view;
-  }
   g->cell = FONT_W * scale;
   g->maxc = g->cell > 0 ? (w->w - 12) / g->cell : 40;
   if (g->maxc < 8) g->maxc = 8;
   if (g->maxc > CMD_COLS - 1) g->maxc = CMD_COLS - 1;
   g->plen = cmd_plen_of(c);
-  room = g->maxc - g->plen;
-  if (room < 1) room = 1;
-  g->off = c->inlen > room ? c->inlen - room : 0;
-  if (c->cur < g->off) g->off = c->cur;
+  /* Prompt + linha digitada quebram na largura da janela, como no DOS. O
+   * cursor no fim de uma linha cheia ja fica no comeco da de baixo. */
+  inl = c->busy ? 0 : c->inlen;
+  cur = c->busy ? 0 : (c->cur < inl ? c->cur : inl);
+  tot = (g->plen + inl) / g->maxc + 1;
+  cr = (g->plen + cur) / g->maxc;
+  g->poff = 0;
+  g->pr = tot;
+  if (tot > vis) {
+    g->pr = vis;
+    g->poff = cr - (vis - 1);
+    if (g->poff < 0) g->poff = 0;
+    if (g->poff > tot - vis) g->poff = tot - vis;
+  }
+  /* Nasce no topo. Desce com o texto. So fica no rodape quando a janela enche.
+   * Rolado (view > 0), o prompt fica abaixo da janela (prompt_row >= vis). */
+  if (c->n + g->pr <= vis) {
+    c->view = 0;
+    g->start = 0;
+    g->prompt_row = c->n;
+  } else {
+    int maxv = c->n + g->pr - vis;
+    if (c->view > maxv) c->view = maxv;
+    if (c->view < 0) c->view = 0;
+    g->start = c->n + g->pr - vis - c->view;
+    g->prompt_row = vis - g->pr + c->view;
+  }
 }
 
 /* Rola o texto do Command: dz > 0 desce (para o prompt), < 0 sobe. */
@@ -5530,7 +5545,7 @@ static int dbl_click(int win, int x, int y) {
 
 /* Duplo clique no Command: marca a palavra da linha r sob a coluna k. */
 static void cmd_word(struct cmd_con* c, int r, int k) {
-  char row[CMD_COLS + 48 + CMD_IN];
+  char row[CMD_TXT];
   int len = cmd_row_text(c, r, row, (int)sizeof(row));
   int a, b;
   if (!word_at(row, len, k, &a, &b)) return;
@@ -5553,8 +5568,11 @@ static void cmd_hit(struct wm_win* w, struct cmd_con* c, int title_h, int scale,
   k = (mx - g.x0 + g.cell / 2) / (g.cell > 0 ? g.cell : 1);
   if (k < 0) k = 0;
   if (li >= g.prompt_row) {
+    int sub = g.poff + li - g.prompt_row;
+    if (sub > g.poff + g.pr - 1) sub = g.poff + g.pr - 1;
+    if (k > g.maxc) k = g.maxc;
     *r = c->n;
-    if (k > g.plen) k += g.off;
+    k += sub * g.maxc;
     if (k > g.plen + c->inlen) k = g.plen + c->inlen;
   } else {
     *r = g.start + li;
@@ -5644,7 +5662,7 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
                      uint32_t col_white, uint32_t col_black) {
   struct cmd_con* c = (struct cmd_con*)w->st;
   struct cmd_geo g;
-  char row[CMD_COLS + 48];
+  char row[CMD_TXT];
   int r0 = 0, c0 = 0, r1 = 0, c1 = 0;
   int has;
   int li, k, last;
@@ -5660,16 +5678,17 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
     int s = ca_slot(c, 0);
     attr = s >= 0 ? CA.attr[s] : 0;   /* cores ANSI das linhas (ca_put) */
   }
-  last = c->busy ? g.prompt_row - 1 : g.prompt_row;
+  last = c->busy ? g.prompt_row - 1 : g.prompt_row + g.pr - 1;
   if (last > g.vis - 1) last = g.vis - 1;
   for (li = 0; li <= last; li++) {
-    int r = li == g.prompt_row ? c->n : g.start + li;
+    int r = li >= g.prompt_row ? c->n : g.start + li;
+    /* o prompt + linha digitada ocupa g.pr linhas; base = 1o caractere desta */
+    int base = li >= g.prompt_row ? (g.poff + li - g.prompt_row) * g.maxc : 0;
     int len, py = g.y0 + li * g.ih;
-    if (r > c->n || (r == c->n && li != g.prompt_row)) break;
+    if (r > c->n || (r == c->n && li < g.prompt_row)) break;
     len = cmd_row_text(c, r, row, (int)sizeof(row));
     for (k = 0; k < g.maxc; k++) {
-      /* na linha do prompt, a parte de in[] antes de off nao aparece */
-      int src = (r == c->n && k >= g.plen) ? k + g.off : k;
+      int src = base + k;
       int on = has && (r > r0 || (r == r0 && src >= c0)) && (r < r1 || (r == r1 && src < c1));
       int px = g.x0 + k * g.cell;
       char chr = src < len ? row[src] : ' ';
@@ -5685,8 +5704,8 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
       if (on) draw_char_scaled(px, py, chr, col_black, col_white, scale);
       else draw_char_scaled(px, py, chr, fg, bg, scale);
     }
-    if (r == c->n && focus) {
-      int px = g.x0 + (g.plen + c->cur - g.off) * g.cell;
+    if (r == c->n && focus && (g.plen + c->cur) / g.maxc == g.poff + li - g.prompt_row) {
+      int px = g.x0 + (g.plen + c->cur) % g.maxc * g.cell;
       fill_rect(px, py, g.cell > 0 ? g.cell : FONT_W, g.ih > 2 ? g.ih - 2 : g.ih, col_white);
       if (c->cur < c->inlen)
         draw_char_scaled(px, py, c->in[c->cur], col_black, col_white, scale);
@@ -11512,6 +11531,62 @@ int win_shot_api(int x, int y, int w, int h, void* rgba) {
   return 0;
 }
 
+/* Alt+PrtSc: so a janela em foco (a de cima entre wins[focus] e
+ * gwins[gui_focus], com titulo e moldura) vira
+ * D:\TEMP\printscreenwindow-AAAAMMDD-HHMMSS.png e vai para a area de
+ * transferencia, como o Ctrl+Shift+S. Sem janela em foco: a tela inteira,
+ * como o PrtSc. */
+static void prtsc_janela(struct wm_win* wins, int focus) {
+  int x = 0, y = 0, w = 0, h = 0, z = -1, px, py, r;
+  uint8_t* rgba;
+  uint8_t* d;
+  if (wins && focus >= 0 && focus < WM_MAX && wins[focus].used && !wins[focus].min &&
+      !run_hidden(&wins[focus])) {
+    x = wins[focus].x;
+    y = wins[focus].y;
+    w = wins[focus].w;
+    h = wins[focus].h;
+    z = wins[focus].z;
+  }
+  if (gwins && gui_focus >= 0 && gui_focus < GUI_MAX) {
+    struct gui_win* g = &gwins[gui_focus];
+    if (g->open && !g->min && !g->panel && g->z > z) {
+      x = g->ox;
+      y = g->oy;
+      w = g->cw;
+      h = g->title_h + g->ch;
+      z = g->z;
+    }
+  }
+  /* so o pedaco na tela (a janela pode estar arrastada para fora) */
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > (int)gfx_w) w = (int)gfx_w - x;
+  if (y + h > (int)gfx_h) h = (int)gfx_h - y;
+  if (z < 0 || w < 1 || h < 1) {
+    prtscr_save(0, 0);
+    return;
+  }
+  rgba = (uint8_t*)umalloc_owned((uint32_t)w * (uint32_t)h * 4u, 0);
+  if (!rgba) {
+    serial_puts("[prtscr] Alt+PrtSc: sem memoria\n");
+    return;
+  }
+  d = rgba;
+  for (py = y; py < y + h; py++)
+    for (px = x; px < x + w; px++) {
+      uint32_t c = at_rgb(px, py);
+      d[0] = (uint8_t)(c >> 16);
+      d[1] = (uint8_t)(c >> 8);
+      d[2] = (uint8_t)c;
+      d[3] = 255;
+      d += 4;
+    }
+  r = prtscr_area_as(rgba, w, h, "printscreenwindow-", 0, 0);
+  ufree(rgba);
+  if (r < 0) serial_puts("[prtscr] Alt+PrtSc falhou\n");
+}
+
 /* O laco do WIN poe a janela na frente (ele tem o foco das janelas internas). */
 int win_activate_api(int id) {
   at_act = id;
@@ -15264,12 +15339,41 @@ static int win_wm_run_u(void) {
         win_session_free(wins);
         return 0;
       }
-      /* PrintScreen (E0 2A E0 37; Alt+PrtSc manda 54): a tela inteira vai para
-       * Z:\SAVE\SCREENSHOT em PNG. Nenhuma janela recebe a tecla. */
+      /* PrintScreen (E0 2A E0 37): a tela inteira vai para
+       * Z:\SAVE\SCREENSHOT em PNG. Alt+PrtSc (o teclado manda 54; alguns
+       * mandam E0 37 com o Alt apertado): so a janela em foco, em
+       * D:\TEMP\printscreenwindow-*.png e na area de transferencia
+       * (prtsc_janela). Nenhuma janela recebe a tecla. */
       if (!(sc & 0x80) && ((kbd_e0 && sc == 0x37) || sc == 0x54)) {
+        int alt = sc == 0x54 || at_held;
         kbd_e0 = 0;
         shift_on = 0;   /* o E0 2A da sequencia e um Shift falso */
-        prtscr_save(0, 0);
+        if (alt) prtsc_janela(wins, focus);
+        else prtscr_save(0, 0);
+        continue;
+      }
+      /* Ctrl+Shift+S: recorte. O RECORTE.EXE (\SODOS) congela a tela, o
+       * usuario marca um retangulo com o rato e o pedaco vai para
+       * D:\TEMP\printscreenpartial-*.png e para a area de transferencia
+       * (k_clip_area). Nenhuma janela recebe a tecla. */
+      if (!(sc & 0x80) && sc == 0x1F && !kbd_e0 && shift_on && kbd_ctrl_down()) {
+        static uint32_t rec_t;
+        char exe[DESK_PATH];
+        uint32_t now = (uint32_t)irq_ticks();
+        if (gui_raise_title("Recorte")) {
+          need_draw = 1;
+        } else if (rec_t && now - rec_t < 2000u) {
+          /* aberto ha pouco, o painel ainda nao apareceu */
+        } else if (desk_find("D:\\SODOS\\RECORTE.EXE", exe, (int)sizeof(exe))) {
+          rec_t = now | 1u;
+          autostart_launch = 1;   /* nao conta como abertura do usuario */
+          wm_exec(wins, &focus, big, exe);
+          autostart_launch = 0;
+          need_draw = 1;
+        } else {
+          serial_puts("[visual] Ctrl+Shift+S: sem D:\\SODOS\\RECORTE.EXE\n");
+          app_status_set("sem D:\\SODOS\\RECORTE.EXE");
+        }
         continue;
       }
       /* Alt+Tab: troca de janela. O WINTAB.EXE mostra a pilha enquanto o Alt

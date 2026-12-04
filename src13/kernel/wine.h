@@ -74,6 +74,10 @@ int wine_reset_if_idle(void);
 /* KILL WINE (shell/cmd_kill.c): pids dos EXEs do Windows rodando (todas as
  * copias); quantos gravou em out. */
 int wine_pids(uint32_t* out, int max);
+/* TOP e KILL WINE: o EXE do Windows de cada pid (mod_exec grava o nome na
+ * entrada; wine_pid_list devolve pids e nomes, "" se nao veio). */
+void wine_pid_name(uint32_t pid, const char* path);
+int wine_pid_list(uint32_t* pids, char (*names)[32], int max);
 /* KILL WINE, depois de encerrar os EXEs: solta o WINE.DLL e a memoria
  * compartilhada e le o WINE.DLL do disco de novo (com SET WINE ligado).
  * -1 se ainda ha EXE do Windows rodando (nada feito). */
@@ -94,10 +98,12 @@ extern volatile uint8_t* wine_kuser;
 void wine_tick(uint64_t ticks_ms);
 
 /* EXE do Windows sem relocacoes (base fixa, tipicamente 0x400000): a imagem
- * tem de ficar nesse endereco. A RAM de WINE_LOW_START a WINE_LOW_END so tem
- * a tela em memoria do WIN, que sai dali enquanto houver pedido
- * (gfx_back_move, visual.c). wine_low_alloc devolve addr ou 0; o bloco e do
- * programa corrente e volta sozinho quando ele termina. */
+ * tem de ficar nesse endereco. Cada processo que pede ganha um espaco de
+ * enderecos proprio (vspace.c) em que WINE_LOW_START..WINE_LOW_END sao
+ * quadros dele: varios EXEs de base fixa rodam juntos, como no Windows. A
+ * tela em memoria do WIN sai da janela enquanto houver pedido (gfx_back_move,
+ * visual.c). wine_low_alloc devolve addr ou 0; o bloco e do programa corrente
+ * e volta sozinho quando ele termina. */
 #define WINE_LOW_START 0x00110000u
 #define WINE_LOW_END   0x009F0000u
 void* wine_low_alloc(uint32_t addr, uint32_t size);

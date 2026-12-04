@@ -16,12 +16,15 @@
  */
 #include <stdint.h>
 #include "wine.h"
+#include "isr.h"
 #include "drives.h"
 #include "env.h"
 #include "module.h"
 #include "serial.h"
 #include "mm.h"
 #include "irq.h"
+#include "kthread.h"
+#include "vspace.h"
 
 void mod_set_err(const char* a, const char* b);
 int kexp_date(void);
@@ -115,8 +118,11 @@ static void kuser_off(void) {
   }
 }
 
-/* ---------- faixa baixa para imagens de base fixa ---------- */
-#define LOW_MAX 8
+/* ---------- faixa baixa para imagens de base fixa ----------
+ * Cada processo tem a sua janela (vspace.c): dois EXEs de base 0x400000
+ * rodam juntos, cada um vendo os proprios quadros ali. Os pedidos so
+ * conflitam dentro do mesmo processo. */
+#define LOW_MAX 64
 static struct {
   uint32_t addr, size, pid;
 } low[LOW_MAX];
@@ -124,7 +130,6 @@ static int low_n;
 
 void* wine_low_alloc(uint32_t addr, uint32_t size) {
   uint32_t pid = mod_current_pid();
-  uint32_t i;
   int slot = -1, k;
   if (!pid || !size || (addr & 0xFFFu)) return 0;
   size = (size + 0xFFFu) & ~0xFFFu;
@@ -134,26 +139,35 @@ void* wine_low_alloc(uint32_t addr, uint32_t size) {
       if (slot < 0) slot = k;
       continue;
     }
-    if (addr < low[k].addr + low[k].size && low[k].addr < addr + size) return 0;   /* ocupado */
+    if (low[k].pid == pid && addr < low[k].addr + low[k].size && low[k].addr < addr + size)
+      return 0;   /* ocupado neste processo */
   }
   if (slot < 0) return 0;
+  /* a tela em memoria sai da janela: codigo do kernel que roda com o CR3 de
+   * um espaco veria a imagem do programa no lugar dela */
   if (!low_n && gfx_back_move(1) != 0) return 0;
+  if (!vs_map(pid, addr, size)) {
+    if (!low_n) gfx_back_move(0);
+    return 0;
+  }
   low[slot].addr = addr;
   low[slot].size = size;
   low[slot].pid = pid;
   low_n++;
-  for (i = 0; i < size; i++) ((uint8_t*)(uintptr_t)addr)[i] = 0;
+  kt_vm_set(pid);   /* quem carrega a imagem passa a ver o espaco (ja zerado) */
   return (void*)(uintptr_t)addr;
 }
 
 void wine_low_release_pid(uint32_t pid) {
-  int k;
+  int k, had = 0;
   if (!low_n) return;
   for (k = 0; k < LOW_MAX; k++)
     if (low[k].size && low[k].pid == pid) {
       low[k].size = 0;
       low_n--;
+      had = 1;
     }
+  if (had) vs_free(pid);
   if (!low_n) gfx_back_move(0);
 }
 
@@ -165,6 +179,7 @@ static struct {
   int busy;                            /* EXEs do Windows rodando nesta copia */
   uint32_t num;                        /* 1, 2, ... na ordem de carga desde o boot */
   char path[WINE_PATH_MAX];
+  int broken;                          /* falta num gancho chamado pelo kernel */
 } wi[WI_MAX];
 static int wi_cur = -1;                /* copia dos proximos EXEs de fora */
 static uint32_t wi_num;
@@ -176,6 +191,9 @@ static struct {
   uint32_t pid;
   int inst;
 } wp_tab[WP_MAX];
+/* EXE do Windows que cada pid roda (fbserver.exe), mesmo indice do wp_tab:
+ * TOP e KILL WINE. Fora do wp_tab para a TROCA KERNEL nao mexer nele. */
+static char wp_name[WP_MAX][32];
 
 /* Filho pedido em paralelo: sobe como tarefa nova do WIN, sem o pai na cadeia
  * do mod_exec. A copia de quem pediu fica aqui ate ele comecar (60 s). */
@@ -201,6 +219,19 @@ int wine_loaded(void) {
 
 /* REBOOT (version.c): o WINE.DLL lista na serial o que cada thread do Windows
  * esta esperando ("[wine-dump]"), para achar travamentos depois do boot. */
+/* Chamadas do kernel ao WINE.DLL rodam protegidas (kguard_call, isr.c): uma
+ * falta no DLL volta aqui, a copia fica marcada e nao e mais chamada por
+ * este caminho, e o sistema segue (CRASH.LOG de 04/12/2026). */
+static void wine_call0(uintptr_t fn) { ((void (*)(void))fn)(); }
+static void (*wine_gone_fn)(uint32_t);
+static void wine_call_gone(uintptr_t pid) { wine_gone_fn((uint32_t)pid); }
+static void wine_broken(int k, const char* what) {
+  wi[k].broken = 1;
+  serial_puts("[wine] falta no ");
+  serial_puts(what);
+  serial_puts(" desta copia do WINE.DLL: ela nao e mais chamada pelo kernel (o sistema segue)\n");
+}
+
 void wine_dump_waits(void) {
   int k;
   for (k = 0; k < WI_MAX; k++) {
@@ -211,7 +242,8 @@ void wine_dump_waits(void) {
       serial_puts("[wine-dump] este WINE.DLL nao tem o wine_dump\n");
       continue;
     }
-    fn();
+    if (wi[k].broken) continue;
+    if (kguard_call(wine_call0, (uintptr_t)fn, 0) != 0) wine_broken(k, "wine_dump");
   }
 }
 
@@ -225,7 +257,9 @@ void wine_pid_gone(uint32_t pid) {
     void (*fn)(uint32_t);
     if (!wi[k].handle || !wi[k].ops) continue;
     fn = (void (*)(uint32_t))mod_dll_sym(wi[k].handle, "wine_pid_gone");
-    if (fn) fn(pid);
+    if (!fn || wi[k].broken) continue;
+    wine_gone_fn = fn;
+    if (kguard_call(wine_call_gone, (uintptr_t)pid, 0) != 0) wine_broken(k, "wine_pid_gone");
   }
 }
 
@@ -344,6 +378,7 @@ static int pid_add(uint32_t pid, int k) {
     if (!wp_tab[i].pid) {
       wp_tab[i].pid = pid;
       wp_tab[i].inst = k;
+      wp_name[i][0] = 0;
       return 1;
     }
   return 0;
@@ -568,6 +603,35 @@ int wine_pids(uint32_t* out, int max) {
   int i, n = 0;
   for (i = 0; i < WP_MAX && n < max; i++)
     if (wp_tab[i].pid) out[n++] = wp_tab[i].pid;
+  return n;
+}
+
+/* Nome do EXE do Windows do pid: so o nome do arquivo (sem pasta). */
+void wine_pid_name(uint32_t pid, const char* path) {
+  const char* b = path;
+  const char* q;
+  int i, k;
+  if (!pid || !path) return;
+  for (q = path; *q; q++)
+    if (*q == '\\' || *q == '/' || *q == ':') b = q + 1;
+  for (i = 0; i < WP_MAX; i++)
+    if (wp_tab[i].pid == pid) {
+      for (k = 0; k < 31 && b[k] && b[k] != '"'; k++) wp_name[i][k] = b[k];
+      wp_name[i][k] = 0;
+      return;
+    }
+}
+
+/* pids dos EXEs do Windows e o nome de cada um ("" se nao veio). */
+int wine_pid_list(uint32_t* pids, char (*names)[32], int max) {
+  int i, k, n = 0;
+  for (i = 0; i < WP_MAX && n < max; i++) {
+    if (!wp_tab[i].pid) continue;
+    pids[n] = wp_tab[i].pid;
+    for (k = 0; k < 31 && wp_name[i][k]; k++) names[n][k] = wp_name[i][k];
+    names[n][k] = 0;
+    n++;
+  }
   return n;
 }
 

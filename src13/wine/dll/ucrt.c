@@ -514,6 +514,45 @@ static WCDECL int u_sopen(const char* path, int flags, int share, ...) {
   k_free(w);
   return r;
 }
+/* _sopen_s/_sopen_dispatch: o descritor sai em *fd e o retorno e o errno.
+ * O fbclient.dll (FlameRobin) usa o _sopen_dispatch ao conectar. */
+static int sopen_out(int* fd, int r) {
+  if (fd) *fd = r;
+  return r < 0 ? (get_errno() ? get_errno() : U_EACCES) : 0;
+}
+static WCDECL int u_wsopen_dispatch(const wchar16* path, int flags, int share, int pm, int* fd, int secure) {
+  (void)secure;
+  if (fd) *fd = -1;
+  if (!path || !fd) {
+    set_errno(U_EINVAL);
+    return U_EINVAL;
+  }
+  return sopen_out(fd, open_common(path, flags, share, pm));
+}
+static WCDECL int u_sopen_dispatch(const char* path, int flags, int share, int pm, int* fd, int secure) {
+  wchar16* w;
+  int r;
+  (void)secure;
+  if (fd) *fd = -1;
+  if (!path || !fd) {
+    set_errno(U_EINVAL);
+    return U_EINVAL;
+  }
+  w = to16(path);
+  if (!w) {
+    set_errno(U_ENOMEM);
+    return U_ENOMEM;
+  }
+  r = open_common(w, flags, share, pm);
+  k_free(w);
+  return sopen_out(fd, r);
+}
+static WCDECL int u_sopen_s(int* fd, const char* path, int flags, int share, int pm) {
+  return u_sopen_dispatch(path, flags, share, pm, fd, 1);
+}
+static WCDECL int u_wsopen_s(int* fd, const wchar16* path, int flags, int share, int pm) {
+  return u_wsopen_dispatch(path, flags, share, pm, fd, 1);
+}
 static WCDECL int u_wcreat(const wchar16* path, int pm) { return open_common(path, O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0, pm); }
 static WCDECL int u_open_osfhandle(intptr_t h, int flags) { return fd_new((HANDLE)h, flags); }
 static WCDECL intptr_t u_get_osfhandle(int fd) {
@@ -1961,6 +2000,71 @@ static WCDECL int u_putenv_s(const char* n, const char* v) {
   return r;
 }
 
+/* getenv_s/_dupenv_s: variavel ausente = texto vazio e 0 (como o ucrt) */
+typedef DWORD(WINAPI* getenva_fn)(const char*, char*, DWORD);
+static WCDECL int u_getenv_s(size_t* req, char* buf, size_t n, const char* name) {
+  CACHE(f, "GetEnvironmentVariableA", getenva_fn);
+  char small[512];
+  DWORD len;
+  if (req) *req = 0;
+  if (!name || (!buf && n)) return U_EINVAL;
+  if (buf && n) buf[0] = 0;
+  if (!f) return 0;
+  len = f(name, small, sizeof(small));
+  if (!len) return 0;
+  if (len >= sizeof(small)) return U_EINVAL; /* longo demais aqui */
+  if (req) *req = len + 1;
+  if (len + 1 > n) return 34; /* ERANGE */
+  memcpy(buf, small, len + 1);
+  return 0;
+}
+static WCDECL int u_wgetenv_s(size_t* req, wchar16* buf, size_t n, const wchar16* name) {
+  CACHE(f, "GetEnvironmentVariableW", getenv_fn);
+  wchar16 small[512];
+  DWORD len;
+  if (req) *req = 0;
+  if (!name || (!buf && n)) return U_EINVAL;
+  if (buf && n) buf[0] = 0;
+  if (!f) return 0;
+  len = f(name, small, 512);
+  if (!len) return 0;
+  if (len >= 512) return U_EINVAL;
+  if (req) *req = len + 1;
+  if (len + 1 > n) return 34;
+  memcpy(buf, small, (len + 1) * 2);
+  return 0;
+}
+static WCDECL int u_dupenv_s(char** out, size_t* outlen, const char* name) {
+  size_t req = 0;
+  char* d;
+  if (out) *out = 0;
+  if (outlen) *outlen = 0;
+  if (!out || !name) return U_EINVAL;
+  u_getenv_s(&req, 0, 0, name);
+  if (!req) return 0;
+  d = (char*)umalloc(req);
+  if (!d) return 12; /* ENOMEM */
+  u_getenv_s(&req, d, req, name);
+  *out = d;
+  if (outlen) *outlen = req;
+  return 0;
+}
+static WCDECL int u_wdupenv_s(wchar16** out, size_t* outlen, const wchar16* name) {
+  size_t req = 0;
+  wchar16* d;
+  if (out) *out = 0;
+  if (outlen) *outlen = 0;
+  if (!out || !name) return U_EINVAL;
+  u_wgetenv_s(&req, 0, 0, name);
+  if (!req) return 0;
+  d = (wchar16*)umalloc(req * 2);
+  if (!d) return 12;
+  u_wgetenv_s(&req, d, req, name);
+  *out = d;
+  if (outlen) *outlen = req;
+  return 0;
+}
+
 /* ---------- processos ---------- */
 static int arg_needs_quote(const wchar16* a) {
   if (!*a) return 1;
@@ -3260,7 +3364,8 @@ const struct wine_sym ucrt_syms[] = {
     N("fprintf", u_fprintf), N("vfprintf", u_vfprintf), N("__stdio_common_vswprintf_s", u_vswprintf_s),
     N("__stdio_common_vsnwprintf_s", u_vsnwprintf_s), N("__stdio_common_vsscanf", u_vsscanf), N("sscanf", u_sscanf),
     /* fd */
-    N("_open", u_open), N("_wopen", u_wopen), N("_sopen", u_sopen), N("_wsopen", u_wopen), N("_wcreat", u_wcreat),
+    N("_open", u_open), N("_wopen", u_wopen), N("_sopen", u_sopen), N("_wsopen", u_wopen), N("_sopen_s", u_sopen_s), N("_wsopen_s", u_wsopen_s),
+    N("_sopen_dispatch", u_sopen_dispatch), N("_wsopen_dispatch", u_wsopen_dispatch),N("_wcreat", u_wcreat),
     N("_close", u_close), N("_read", u_read), N("_write", u_write), N("_lseek", u_lseek), N("_lseeki64", u_lseeki64),
     N("_tell", u_telli64), N("_telli64", u_telli64), N("_dup", u_dup), N("_dup2", u_dup2), N("_commit", u_commit),
     N("_chsize", u_chsize), N("_chsize_s", u_chsize_s), N("_locking", u_locking), N("_isatty", u_isatty),
@@ -3280,6 +3385,7 @@ const struct wine_sym ucrt_syms[] = {
     N("_wfindnext64", u_wfindnext64), N("_findclose", u_findclose),
     /* ambiente / processo / runtime */
     N("_wgetenv", u_wgetenv), N("_putenv", u_putenv), N("_wputenv", u_wputenv), N("_putenv_s", u_putenv_s),
+    N("getenv_s", u_getenv_s), N("_wgetenv_s", u_wgetenv_s), N("_dupenv_s", u_dupenv_s), N("_wdupenv_s", u_wdupenv_s),
     N("_wputenv_s", u_wputenv_s), N("_wspawnv", u_wspawnv), N("_wspawnve", u_wspawnve), N("_wspawnvp", u_wspawnvp),
     N("_wspawnvpe", u_wspawnvpe), N("_spawnvp", u_spawnvp), N("_wexecv", u_wexecv), N("_wexecve", u_wexecve),
     N("_cwait", u_cwait), N("system", u_system), N("_wsystem", u_wsystem), N("_getpid", u_getpid),

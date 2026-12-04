@@ -13,6 +13,7 @@
 #include <string.h>
 #include "wine_int.h"
 #include "gui_int.h"
+#include "../../c_compiler/gui/menu.h"
 
 #define E_FAIL_ 0x80004005L
 #define E_NOTIMPL_ 0x80004001L
@@ -695,9 +696,14 @@ static WINAPI BOOL SetMenu(HANDLE h, HANDLE menu) {
   }
   if (x) x->menu = menu;
   wunlock();
+  if (x) win_menu_changed(win_of(h));
   return x != 0;
 }
-static WINAPI BOOL DrawMenuBar(HANDLE h) { return win_of(h) != 0; }
+static WINAPI BOOL DrawMenuBar(HANDLE h) {
+  struct wwin* w = win_of(h);
+  if (w) win_menu_changed(w);
+  return w != 0;
+}
 static WINAPI HANDLE GetSystemMenu(HANDLE h, BOOL revert) {
   /* um por processo: a memoria do menu e de quem o criou */
   static struct wmenu* sys;
@@ -710,13 +716,322 @@ static WINAPI HANDLE GetSystemMenu(HANDLE h, BOOL revert) {
   }
   return (HANDLE)sys;
 }
-static WINAPI BOOL TrackPopupMenu(HANDLE m, DWORD fl, int x, int y, int r, HANDLE h, const void* rc) {
-  (void)m; (void)fl; (void)x; (void)y; (void)r; (void)h; (void)rc;
-  return 0; /* menu fechado sem escolha */
+/* ---------- barra de menus e menus suspensos ----------
+ * O desenho, a geometria e o teclado/rato do menu sao os do NOTEPAD.EXE, no
+ * modulo comum c_compiler/gui/menu.c. Aqui: os itens vem do struct wmenu, o
+ * desenho vai para o canvas da tela (user.c chama menubar_paint e
+ * menupop_paint no compose_on) e a escolha volta como WM_COMMAND. */
+#define WM_INITMENU_ 0x0116
+#define WM_INITMENUPOPUP_ 0x0117
+#define WM_ENTERMENULOOP_ 0x0211
+#define WM_EXITMENULOOP_ 0x0212
+#define TPM_RETURNCMD_ 0x0100
+#define TPM_NONOTIFY_ 0x0080
+#define TPM_CENTERALIGN_ 0x0004
+#define TPM_RIGHTALIGN_ 0x0008
+#define TPM_VCENTERALIGN_ 0x0010
+#define TPM_BOTTOMALIGN_ 0x0020
+
+struct wmenu_ui {
+  struct mn_state st;
+  struct wwin* owner; /* recebe WM_INITMENUPOPUP e WM_COMMAND */
+  struct wwin* root;  /* tela onde o menu esta aberto */
+  int track;          /* TrackPopupMenu esperando */
+  DWORD track_flags;
+  DWORD result;
+  int done;
+};
+static struct wmenu_ui* mui(struct wgui* g, int make) {
+  if (!g) return 0;
+  if (!g->menu_ui && make) g->menu_ui = wzalloc(sizeof(struct wmenu_ui));
+  return (struct wmenu_ui*)g->menu_ui;
 }
-static WINAPI BOOL TrackPopupMenuEx(HANDLE m, DWORD fl, int x, int y, HANDLE h, const void* tpm) {
-  (void)m; (void)fl; (void)x; (void)y; (void)h; (void)tpm;
+
+static DWORD mn_bgr(unsigned rgb) { return ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF); }
+static void mg_fill(void* c, int x, int y, int w, int h, unsigned rgb) {
+  if (c && w > 0 && h > 0) surf_fill((struct surf*)c, x, y, x + w, y + h, mn_bgr(rgb));
+}
+static int mg_tw(void* c, const mn_wch* s, int n) {
+  (void)c;
+  return text_width((const wchar16*)s, n);
+}
+static void mg_text(void* c, int x, int y, const mn_wch* s, int n, unsigned rgb) {
+  if (c) text_draw((struct surf*)c, 0, x, y, (const wchar16*)s, n, mn_bgr(rgb), 0);
+}
+static void mn_gfx_of(struct mn_gfx* g, struct surf* cv) {
+  g->ctx = cv;
+  g->fill = mg_fill;
+  g->text_w = mg_tw;
+  g->text = mg_text;
+  g->line_h = text_height();
+}
+
+static int ms_items(void* ctx, void* menu, struct mn_item* out, int max) {
+  struct wmenu* m = menu_of((HANDLE)menu);
+  int i, n = 0;
+  (void)ctx;
+  if (!m) return 0;
+  for (i = 0; i < m->n && n < max; i++) {
+    struct mitem* it = &m->it[i];
+    int f = 0;
+    if (it->flags & MF_SEPARATOR) f |= MN_SEP;
+    if (it->state & 3) f |= MN_DIS; /* MF_GRAYED | MF_DISABLED */
+    if (it->state & 8) f |= (it->flags & 0x200) ? MN_RADIO : MN_CHECK; /* MFT_RADIOCHECK */
+    if (it->sub) f |= MN_SUB;
+    if (!it->text && !(f & MN_SEP)) f |= MN_NOTEXT;
+    out[n].text = (const mn_wch*)it->text;
+    out[n].flags = f;
+    n++;
+  }
+  return n;
+}
+static void* ms_sub(void* ctx, void* menu, int i) {
+  struct wmenu* m = menu_of((HANDLE)menu);
+  (void)ctx;
+  return m && i >= 0 && i < m->n ? (void*)m->it[i].sub : 0;
+}
+static void ms_opening(void* ctx, void* menu, int index) {
+  struct wmenu_ui* u = (struct wmenu_ui*)ctx;
+  /* o programa habilita/marca os itens (e as vezes os cria) agora */
+  if (u && u->owner && !(u->track && (u->track_flags & TPM_NONOTIFY_)))
+    wsend(u->owner, WM_INITMENUPOPUP_, (uintptr_t)menu, index & 0xFFFF);
+}
+static void mn_src_of(struct mn_src* s, struct wmenu_ui* u) {
+  s->ctx = u;
+  s->items = ms_items;
+  s->sub = ms_sub;
+  s->opening = ms_opening;
+}
+static void mn_pal_now(struct mn_pal* p) {
+  k_ui_theme_t t;
+  memset(&t, 0, sizeof(t));
+  k_ui_theme(0, &t);
+  mn_pal_theme(p, &t);
+}
+
+int menubar_h(struct wwin* w) {
+  struct wmenu* m;
+  struct mn_gfx g;
+  if (!w || w->parent || (w->style & WS_CHILD)) return 0;
+  m = menu_of(GetMenu((HANDLE)w));
+  if (!m || !m->n) return 0;
+  mn_gfx_of(&g, 0);
+  return mn_bar_h(&g);
+}
+
+void menubar_paint(struct wgui* gu, struct surf* cv, struct wwin* w) {
+  struct wmenu_ui* u = mui(gu, 0);
+  HANDLE m = GetMenu((HANDLE)w);
+  struct mn_gfx g;
+  struct mn_src s;
+  struct mn_pal p;
+  if (!menu_of(m)) return;
+  { /* RASTRO TEMPORARIO */
+    static int once;
+    struct wmenu* mm = menu_of(m);
+    int i;
+    if (once++ < 2) {
+      wlogx("MENUDBG barra itens ", (uint64_t)mm->n);
+      for (i = 0; i < mm->n && i < 12; i++) {
+        char t8[64];
+        int k = mm->it[i].text ? wutf16_to_8(mm->it[i].text, -1, t8, 63) : 0;
+        t8[k] = 0;
+        wlogx("MENUDBG flags ", ((uint64_t)mm->it[i].flags << 32) | mm->it[i].state);
+        wlogx("MENUDBG data ", (uint64_t)mm->it[i].data);
+        wlog("MENUDBG texto ", t8);
+      }
+    }
+  }
+  mn_gfx_of(&g, cv);
+  mn_src_of(&s, u);
+  mn_pal_now(&p);
+  mn_bar_draw(&g, &p, &s, (void*)m, w->cx, w->cy - w->mb, w->s.w, u && u->owner == w ? &u->st : 0);
+}
+
+void menupop_paint(struct wgui* gu, struct surf* cv, struct wwin* root) {
+  struct wmenu_ui* u = mui(gu, 0);
+  struct mn_gfx g;
+  struct mn_src s;
+  struct mn_pal p;
+  if (!u || !u->st.n || u->root != root) return;
+  mn_gfx_of(&g, cv);
+  mn_src_of(&s, u);
+  mn_pal_now(&p);
+  mn_draw(&u->st, &g, &p, &s);
+}
+
+/* fim do menu: WM_COMMAND (ou o retorno do TrackPopupMenu) */
+static void mn_finish(struct wgui* gu, struct wmenu_ui* u, int r) {
+  typedef BOOL(WINAPI * post_fn)(HANDLE, DWORD, uintptr_t, intptr_t);
+  post_fn post = (post_fn)builtin_lookup("PostMessageW");
+  DWORD id = 0;
+  struct wwin* owner = u->owner;
+  if (r == MN_CHOSEN) {
+    struct wmenu* m = menu_of((HANDLE)u->st.chosen_menu);
+    if (m && u->st.chosen >= 0 && u->st.chosen < m->n) id = m->it[u->st.chosen].id;
+    if (id == 0xFFFFFFFFu) id = 0;
+  }
+  if (r != MN_CHOSEN && r != MN_CLOSED) return;
+  if (owner && !u->track) wsend(owner, WM_EXITMENULOOP_, 0, 0);
+  if (u->track) {
+    u->result = id;
+    u->done = 1;
+    if (id && !(u->track_flags & TPM_RETURNCMD_) && post && owner) post((HANDLE)owner, WM_COMMAND, id & 0xFFFF, 0);
+    if (post && owner) post((HANDLE)owner, 0, 0, 0); /* WM_NULL: acorda o laco do TrackPopupMenu */
+  } else if (id && post && owner) {
+    post((HANDLE)owner, WM_COMMAND, id & 0xFFFF, 0);
+  }
+  win_canvas_redraw(gu);
+}
+static void mn_after(struct wgui* gu, struct wmenu_ui* u, int r) {
+  if (r != MN_NONE) win_canvas_redraw(gu);
+  mn_finish(gu, u, r);
+}
+
+/* barra: abre o menu do item clicado (ou o 1o, com F10) */
+static int bar_start(struct wgui* gu, struct wwin* root, struct wwin* w, struct surf* cv, int x, int y, int key) {
+  struct wmenu_ui* u = mui(gu, 1);
+  HANDLE m = GetMenu((HANDLE)w);
+  struct mn_gfx g;
+  struct mn_src s;
+  int r;
+  if (!u || !menu_of(m)) return 0;
+  u->owner = w;
+  u->root = root;
+  u->track = 0;
+  mn_gfx_of(&g, cv);
+  mn_src_of(&s, u);
+  wsend(w, WM_ENTERMENULOOP_, 0, 0);
+  wsend(w, WM_INITMENU_, (uintptr_t)m, 0);
+  if (key) {
+    struct mn_item it[MN_MAXIT];
+    int n = ms_items(0, (void*)m, it, MN_MAXIT), i;
+    for (i = 0; i < n && !((it[i].flags & MN_SUB) && !(it[i].flags & MN_DIS)); i++) {
+    }
+    r = i < n ? mn_bar_open(&u->st, &g, &s, (void*)m, w->cx, w->cy - w->mb, w->s.w, i, 1, cv->w, cv->h) : MN_NONE;
+  } else {
+    r = mn_bar_down(&u->st, &g, &s, (void*)m, w->cx, w->cy - w->mb, w->s.w, x, y, cv->w, cv->h);
+  }
+  if (r == MN_NONE && !u->st.n) wsend(w, WM_EXITMENULOOP_, 0, 0);
+  mn_after(gu, u, r);
+  return 1;
+}
+
+int menu_mouse(struct wgui* gu, struct wwin* root, struct wwin* barwin, DWORD m, int x, int y, struct surf* cv) {
+  struct wmenu_ui* u = mui(gu, 0);
+  if (u && u->st.n) {
+    struct mn_gfx g;
+    struct mn_src s;
+    int ev;
+    if (u->owner && u->owner->destroyed) {
+      mn_close(&u->st);
+      mn_after(gu, u, MN_CLOSED);
+      return 0;
+    }
+    if (m == WM_MOUSEMOVE) ev = MN_MOVE;
+    else if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) ev = MN_DOWN;
+    else if (m == WM_LBUTTONUP || m == WM_RBUTTONUP) ev = MN_UP;
+    else return 1;
+    if (root != u->root) { /* clique em outra janela do WIN: fecha */
+      if (ev == MN_DOWN) {
+        mn_close(&u->st);
+        mn_after(gu, u, MN_CLOSED);
+      }
+      return 1;
+    }
+    mn_gfx_of(&g, cv);
+    mn_src_of(&s, u);
+    mn_after(gu, u, mn_mouse(&u->st, &g, &s, ev, x, y));
+    return 1;
+  }
+  if (barwin && barwin->mb) {
+    if (m == WM_LBUTTONDOWN) bar_start(gu, root, barwin, cv, x, y, 0);
+    return 1;
+  }
   return 0;
+}
+
+int menu_key(struct wgui* gu, struct wwin* root, struct wwin* active, int code, struct surf* cv) {
+  struct wmenu_ui* u = mui(gu, 0);
+  if (u && u->st.n) {
+    struct mn_gfx g;
+    struct mn_src s;
+    mn_gfx_of(&g, cv);
+    mn_src_of(&s, u);
+    mn_after(gu, u, mn_key(&u->st, &g, &s, code == 10 ? MN_K_ENTER : code));
+    return 1;
+  }
+  if (code == 0x11A && active && active->mb && active->enabled) /* F10: abre a barra */
+    return bar_start(gu, root, active, cv, 0, 0, 1);
+  return 0;
+}
+
+static WINAPI BOOL TrackPopupMenuEx(HANDLE hm, DWORD fl, int x, int y, HANDLE h, const void* tpm) {
+  typedef BOOL(WINAPI * get_fn)(struct msg*, HANDLE, DWORD, DWORD);
+  typedef BOOL(WINAPI * tr_fn)(const struct msg*);
+  typedef intptr_t(WINAPI * disp_fn)(const struct msg*);
+  typedef void(WINAPI * quit_fn)(int);
+  struct wgui* gu = gui_get();
+  struct wwin* w = win_of(h);
+  struct wmenu* m = menu_of(hm);
+  struct wmenu_ui* u = mui(gu, 1);
+  get_fn get = (get_fn)builtin_lookup("GetMessageW");
+  tr_fn tr = (tr_fn)builtin_lookup("TranslateMessage");
+  disp_fn disp = (disp_fn)builtin_lookup("DispatchMessageW");
+  quit_fn quit = (quit_fn)builtin_lookup("PostQuitMessage");
+  struct wwin* root = 0;
+  struct surf* cv;
+  struct mn_gfx g;
+  struct mn_src s;
+  (void)tpm;
+  if (!w || !m || !u || !get || !disp) return 0;
+  if (u->st.n) { /* outro menu aberto: fecha */
+    mn_close(&u->st);
+    mn_finish(gu, u, MN_CLOSED);
+  }
+  cv = win_screen(w, &root);
+  if (!cv) return 0;
+  u->owner = w;
+  u->root = root;
+  u->track = 1;
+  u->track_flags = fl;
+  u->result = 0;
+  u->done = 0;
+  mn_gfx_of(&g, cv);
+  mn_src_of(&s, u);
+  if (!(fl & TPM_NONOTIFY_)) wsend(w, WM_INITMENU_, (uintptr_t)hm, 0);
+  mn_popup(&u->st, &g, &s, (void*)hm, x, y, cv->w, cv->h);
+  if (u->st.n && (fl & (TPM_RIGHTALIGN_ | TPM_CENTERALIGN_ | TPM_BOTTOMALIGN_ | TPM_VCENTERALIGN_))) {
+    struct mn_level* L = &u->st.lv[0];
+    if (fl & TPM_RIGHTALIGN_) L->x = x - L->w;
+    else if (fl & TPM_CENTERALIGN_) L->x = x - L->w / 2;
+    if (fl & TPM_BOTTOMALIGN_) L->y = y - L->h;
+    else if (fl & TPM_VCENTERALIGN_) L->y = y - L->h / 2;
+    if (L->x < 0) L->x = 0;
+    if (L->y < 0) L->y = 0;
+  }
+  win_canvas_redraw(gu);
+  /* laco modal, como o do Windows: as mensagens do programa continuam
+   * (pintura, timers); o rato e o teclado vao para o menu (menu_mouse) */
+  while (!u->done && u->st.n) {
+    struct msg msg;
+    BOOL r = get(&msg, 0, 0, 0);
+    if (r <= 0) {
+      if (r == 0 && quit) quit((int)msg.wparam); /* o WM_QUIT volta para o laco do programa */
+      mn_close(&u->st);
+      break;
+    }
+    if (tr) tr(&msg);
+    disp(&msg);
+  }
+  u->track = 0;
+  win_canvas_redraw(gu);
+  return (fl & TPM_RETURNCMD_) ? (BOOL)u->result : u->result != 0;
+}
+static WINAPI BOOL TrackPopupMenu(HANDLE m, DWORD fl, int x, int y, int r, HANDLE h, const void* rc) {
+  (void)r;
+  (void)rc;
+  return TrackPopupMenuEx(m, fl, x, y, h, 0);
 }
 static WINAPI HANDLE LoadAcceleratorsW(HANDLE inst, const wchar16* name) {
   struct wmod* mod = pe_from_handle(inst);
@@ -762,17 +1077,58 @@ static WINAPI BOOL UnhookWinEvent(HANDLE h) {
  * Texto vai e vem do clipboard do SODOS (k_clip_get/k_clip_set, o mesmo do
  * DOS, Command e Bloco de notas): Ctrl+V no Claude cola o que foi copiado no
  * SODOS e copiar no Claude vale fora dele. O texto do SODOS e lido como UTF-8
- * (Latin-1 se nao for UTF-8 valido). Outros formatos ficam so no processo. */
+ * (Latin-1 se nao for UTF-8 valido). Outros formatos ficam so no processo.
+ *
+ * Imagem: o Ctrl+Shift+S (RECORTE.EXE) poe um PNG e o mesmo quadro em DIB na
+ * area de transferencia do kernel (k_clip_img). Aqui ela aparece como o
+ * formato registrado "PNG" (o Chromium/Electron le este primeiro) e como
+ * CF_DIB, para colar no Claude. Kernels sem k_clip_img: so texto. */
 #define CF_TEXT_ 1
+#define CF_BITMAP_ 2
 #define CF_OEMTEXT_ 7
+#define CF_DIB_ 8
 #define CF_UNICODETEXT_ 13
 int k_clip_get(char* out, int max);
 void k_clip_set(const char* s, int n);
 static DWORD clip_fmt;
 static void* clip_data;
+static unsigned clip_data_seq;  /* k_clip_seq quando clip_data foi posto */
 static int clip_open;
 static void* clip_sodos;  /* copia entregue por GetClipboardData (liberada na proxima) */
+static void* clip_img_p;  /* imagem entregue por GetClipboardData (wheap) */
+static uint32_t clip_img_pid;
 static int is_text(DWORD f) { return f == CF_TEXT_ || f == CF_OEMTEXT_ || f == CF_UNICODETEXT_; }
+static int (*kc_img)(int, void*, int);
+static unsigned (*kc_seq)(void);
+static void kc_init(void) {
+  static int done;
+  if (done) return;
+  kc_img = (int (*)(int, void*, int))k_dl_sym(0, "k_clip_img", 0);
+  kc_seq = (unsigned (*)(void))k_dl_sym(0, "k_clip_seq", 0);
+  done = 1;
+}
+static DWORD cf_png(void) {
+  static DWORD f;
+  static const wchar16 png[] = {'P', 'N', 'G', 0};
+  if (!f) f = RegisterWindowMessageW(png);
+  return f;
+}
+/* formato de imagem do kernel para o do Windows: 0 PNG, 1 DIB, -1 nenhum */
+static int img_kind(DWORD f) {
+  if (f == CF_DIB_) return 1;
+  if (f && f == cf_png()) return 0;
+  return -1;
+}
+static int sodos_img(void) {
+  kc_init();
+  return kc_img && kc_img(0, 0, 0) > 0;
+}
+/* o que este processo pos com SetClipboardData ainda vale: nada mudou no
+ * kernel desde entao (outra copia ou um recorte troca tudo) */
+static int clip_local_ok(void) {
+  kc_init();
+  return clip_data && (!kc_seq || kc_seq() == clip_data_seq);
+}
 static int sodos_text(char* buf, int max) {
   int n = k_clip_get(buf, max);
   if (n < 0) n = 0;
@@ -863,16 +1219,38 @@ static WINAPI HANDLE SetClipboardData(DWORD fmt, HANDLE mem) {
   } else if (mem && (fmt == CF_TEXT_ || fmt == CF_OEMTEXT_)) {
     k_clip_set((const char*)mem, -1);
   }
+  kc_init();
+  clip_data_seq = kc_seq ? kc_seq() : 0;
   return mem;
 }
 static WINAPI HANDLE GetClipboardData(DWORD fmt) {
   static char buf[65536];
   int n;
   clip_trace("clip: GetClipboardData fmt ", fmt);
-  if (!is_text(fmt)) return fmt == clip_fmt ? (HANDLE)clip_data : 0;
+  if (img_kind(fmt) >= 0 && sodos_img()) {
+    int k = img_kind(fmt), sz = kc_img(k, 0, 0);
+    void* p;
+    uint32_t me = k_getpid();
+    /* a copia anterior so e solta pelo mesmo processo (a de outro ja foi
+     * com ele ou ainda esta em uso la) */
+    if (clip_img_p && clip_img_pid == me) wheap_free(clip_img_p);
+    clip_img_p = 0;
+    if (sz <= 0) return 0;
+    p = wheap_alloc((size_t)sz);
+    if (!p) return 0;
+    if (kc_img(k, p, sz) != sz) {
+      wheap_free(p);
+      return 0;
+    }
+    clip_img_p = p;
+    clip_img_pid = me;
+    wlogx(k ? "clip: GetClipboardData DIB bytes " : "clip: GetClipboardData PNG bytes ", (uint64_t)sz);
+    return p;
+  }
+  if (!is_text(fmt)) return fmt == clip_fmt && clip_local_ok() ? (HANDLE)clip_data : 0;
   n = sodos_text(buf, (int)sizeof(buf));
   clip_trace("clip: GetClipboardData texto bytes ", (uint64_t)n);
-  if (!n) return fmt == clip_fmt ? (HANDLE)clip_data : 0;
+  if (!n) return fmt == clip_fmt && clip_local_ok() ? (HANDLE)clip_data : 0;
   if (clip_sodos) k_free(clip_sodos);
   clip_sodos = 0;
   if (fmt == CF_UNICODETEXT_) {
@@ -903,23 +1281,36 @@ static WINAPI BOOL IsClipboardFormatAvailable(DWORD fmt) {
   char b[8];
   clip_trace("clip: IsClipboardFormatAvailable fmt ", fmt);
   if (is_text(fmt) && k_clip_get(b, (int)sizeof(b)) > 0) return 1;
-  return clip_data && fmt == clip_fmt;
+  if ((img_kind(fmt) >= 0 || fmt == CF_BITMAP_) && sodos_img()) return 1;
+  return clip_local_ok() && fmt == clip_fmt;
 }
 static WINAPI DWORD EnumClipboardFormats(DWORD fmt) {
   char b[8];
-  int has = k_clip_get(b, (int)sizeof(b)) > 0;
-  if (has) {
-    if (!fmt) return CF_UNICODETEXT_;
-    if (fmt == CF_UNICODETEXT_) return CF_TEXT_;
-    if (fmt == CF_TEXT_) return clip_data && !is_text(clip_fmt) ? clip_fmt : 0;
-    return 0;
+  DWORD l[6];
+  int n = 0, i;
+  if (k_clip_get(b, (int)sizeof(b)) > 0) {
+    l[n++] = CF_UNICODETEXT_;
+    l[n++] = CF_TEXT_;
   }
-  return (!fmt && clip_data) ? clip_fmt : 0;
+  if (sodos_img()) {
+    l[n++] = cf_png();
+    l[n++] = CF_DIB_;
+  }
+  if (clip_local_ok()) {
+    for (i = 0; i < n && l[i] != clip_fmt; i++) {}
+    if (i == n) l[n++] = clip_fmt;
+  }
+  if (!fmt) return n ? l[0] : 0;
+  for (i = 0; i < n - 1; i++)
+    if (l[i] == fmt) return l[i + 1];
+  return 0;
 }
 /* muda quando o texto do SODOS muda (o Chromium usa para saber se a area de
  * transferencia mudou) */
 static WINAPI DWORD GetClipboardSequenceNumber(void) {
   static char buf[65536];
+  kc_init();
+  if (kc_seq) return kc_seq() | 1u;
   int n = sodos_text(buf, (int)sizeof(buf)), i;
   DWORD hsh = 2166136261u;
   for (i = 0; i < n; i++) hsh = (hsh ^ (uint8_t)buf[i]) * 16777619u;
@@ -953,6 +1344,13 @@ static WINAPI long RegisterDragDrop(HANDLE h, void* t) {
 }
 static WINAPI long RevokeDragDrop(HANDLE h) {
   (void)h;
+  return 0;
+}
+/* Trava/destrava um objeto COM para ele nao sumir (o wxDropTarget do
+ * FlameRobin chama ao registrar o arrastar-e-soltar). Sem arrastar-e-soltar
+ * aqui nao ha o que travar: S_OK. Antes, "funcao nao implementada" (0xC0000139). */
+static WINAPI long CoLockObjectExternal(void* unk, BOOL lock, BOOL last) {
+  (void)unk; (void)lock; (void)last;
   return 0;
 }
 static WINAPI long DoDragDrop(void* a, void* b, DWORD ok, DWORD* eff) {
@@ -1497,6 +1895,54 @@ static WINAPI long DrawThemeBackground(HANDLE t, HANDLE dc, int part, int st, co
   (void)t; (void)dc; (void)part; (void)st; (void)r; (void)clip;
   return E_FAIL_;
 }
+/* O resto que o wxWidgets (FlameRobin) chama mesmo sem tema aberto: sem
+ * elas o processo caia em "funcao nao implementada: UxTheme.dll!GetThemeColor"
+ * (0xC0000139). Tudo responde "sem tema" (E_FAIL) e ele desenha no classico. */
+static WINAPI long GetThemeColor(HANDLE t, int part, int st, int prop, DWORD* c) {
+  (void)t; (void)part; (void)st; (void)prop; (void)c;
+  return E_FAIL_;
+}
+static WINAPI long GetThemeFont(HANDLE t, HANDLE dc, int part, int st, int prop, void* lf) {
+  (void)t; (void)dc; (void)part; (void)st; (void)prop; (void)lf;
+  return E_FAIL_;
+}
+static WINAPI long GetThemeInt(HANDLE t, int part, int st, int prop, int* v) {
+  (void)t; (void)part; (void)st; (void)prop; (void)v;
+  return E_FAIL_;
+}
+static WINAPI long GetThemeMargins(HANDLE t, HANDLE dc, int part, int st, int prop, const void* r, void* m) {
+  (void)t; (void)dc; (void)part; (void)st; (void)prop; (void)r; (void)m;
+  return E_FAIL_;
+}
+static WINAPI long GetThemeBackgroundContentRect(HANDLE t, HANDLE dc, int part, int st, const void* r, void* out) {
+  (void)t; (void)dc; (void)part; (void)st; (void)r; (void)out;
+  return E_FAIL_;
+}
+static WINAPI long DrawThemeText(HANDLE t, HANDLE dc, int part, int st, const wchar16* s, int n, DWORD f, DWORD f2,
+                                 const void* r) {
+  (void)t; (void)dc; (void)part; (void)st; (void)s; (void)n; (void)f; (void)f2; (void)r;
+  return E_FAIL_;
+}
+static WINAPI long DrawThemeParentBackground(HANDLE h, HANDLE dc, const void* r) {
+  (void)h; (void)dc; (void)r;
+  return E_FAIL_;
+}
+static WINAPI BOOL IsThemeBackgroundPartiallyTransparent(HANDLE t, int part, int st) {
+  (void)t; (void)part; (void)st;
+  return 0;
+}
+static WINAPI BOOL IsThemePartDefined(HANDLE t, int part, int st) {
+  (void)t; (void)part; (void)st;
+  return 0;
+}
+static WINAPI DWORD GetThemeAppProperties(void) { return 0; }
+static WINAPI DWORD GetThemeSysColor(HANDLE t, int idx) {
+  typedef DWORD(WINAPI * gsc_fn)(int);
+  static gsc_fn f;
+  (void)t;
+  if (!f) f = (gsc_fn)builtin_lookup("GetSysColor");
+  return f ? f(idx) : 0;
+}
 /* Buffered paint (Vista+): o WM_PAINT do Delphi XE+ com DoubleBuffered pinta
  * so dentro de um BeginBufferedPaint e nao tem outro caminho; com o stub (0)
  * TEdit, TPageControl e cia. ficavam vazios. Aqui o "buffer" e o proprio DC
@@ -1943,7 +2389,7 @@ const struct wine_sym uimisc_syms[] = {
     S(OpenClipboard), S(CloseClipboard), S(EmptyClipboard), S(SetClipboardData), S(GetClipboardData),
     S(IsClipboardFormatAvailable), S(EnumClipboardFormats), S(GetClipboardSequenceNumber), S(OleSetClipboard),
     S(OleGetClipboard), S(OleFlushClipboard), S(DragAcceptFiles), S(DragQueryFileW), S(DragFinish),
-    S(RegisterDragDrop), S(RevokeDragDrop), S(DoDragDrop), S(SetScrollInfo), S(GetScrollInfo), S(SetScrollPos),
+    S(RegisterDragDrop), S(RevokeDragDrop), S(DoDragDrop), S(CoLockObjectExternal), S(SetScrollInfo), S(GetScrollInfo), S(SetScrollPos),
     S(GetScrollPos), S(SetScrollRange), S(GetScrollRange), S(ShowScrollBar), S(EnableScrollBar),
     S(GetScrollBarInfo), S(ScrollWindowEx), S(ScrollWindow), S(GetWindowPlacement), S(SetWindowPlacement),
     S(ChildWindowFromPointEx), S(GetLastActivePopup), S(FlashWindow), S(FlashWindowEx),
@@ -1958,6 +2404,9 @@ const struct wine_sym uimisc_syms[] = {
     S(PropertySheetW), S(CreateStatusWindowW), S(GetOpenFileNameW), S(GetSaveFileNameW), S(ChooseFontW),
     S(ChooseColorW), S(CommDlgExtendedError), S(OpenThemeData), S(CloseThemeData), S(IsThemeActive),
     S(IsAppThemed), S(SetWindowTheme), S(GetThemePartSize), S(DrawThemeBackground), S(EnableThemeDialogTexture),
+    S(GetThemeColor), S(GetThemeFont), S(GetThemeInt), S(GetThemeMargins), S(GetThemeBackgroundContentRect),
+    S(DrawThemeText), S(DrawThemeParentBackground), S(IsThemeBackgroundPartiallyTransparent), S(IsThemePartDefined),
+    S(GetThemeAppProperties), S(GetThemeSysColor),
     S(BufferedPaintInit), S(BufferedPaintUnInit), S(BeginBufferedPaint), S(EndBufferedPaint), S(BufferedPaintSetAlpha),
     S(BufferedPaintClear), S(GetBufferedPaintBits), S(GetBufferedPaintDC), S(GetBufferedPaintTargetDC),
     S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetDesktopFolder), S(SHGetFolderLocation),
