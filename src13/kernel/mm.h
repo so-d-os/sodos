@@ -68,6 +68,8 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner);
 void* umalloc_at(uint32_t addr, uint32_t nbytes, uint32_t owner);
 void* urealloc(void* ptr, uint32_t nbytes);
 void ufree(void* ptr);
+/* Troca o dono de um bloco do umalloc (0 = kernel). 0 se nao e bloco em uso. */
+int uset_owner(void* ptr, uint32_t owner);
 uint32_t usize(void* ptr);
 /* Libera tudo que o programa 'owner' deixou alocado ao sair. */
 void ufree_owner(uint32_t owner);

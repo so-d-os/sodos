@@ -1792,6 +1792,15 @@ void* umalloc_at(uint32_t addr, uint32_t nbytes, uint32_t owner) {
 
 void ufree(void* ptr) { arena_free(&high, ptr); }
 
+/* Troca o dono de um bloco da arena alta (0 = kernel: o ufree_owner do
+ * programa nao o leva). 0 se ptr nao e um bloco em uso. */
+int uset_owner(void* ptr, uint32_t owner) {
+  struct mm_hdr* h = arena_hdr(&high, ptr);
+  if (!h) return 0;
+  h->owner = owner;
+  return 1;
+}
+
 uint32_t usize(void* ptr) {
   struct mm_hdr* h = arena_hdr(&high, ptr);
   if (!h) return 0;

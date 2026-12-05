@@ -2258,7 +2258,13 @@ void kt_release_pid(uint32_t pid) {
       serial_puts("[kt] thread nao morreu: tid=");
       put_dec((uint32_t)t->tid);
       serial_puts(may_die(t) ? "\n" : " (com trava do WINE.DLL)\n");
-      t->stack = 0;   /* o ufree_owner leva a pilha; o slot fica perdido */
+      /* A pilha fica com o kernel: antes o ufree_owner a levava com a thread
+       * ainda na tabela; a memoria ia para outro programa e, quando ela
+       * voltava a rodar, o ctx_switch desempilhava dados alheios (#GP no ret,
+       * CRASH.LOG de 05/12/2026, kernel 361). Ela continua killed e morre no
+       * proximo ponto seguro; destacada, o reap solta a pilha e o slot. */
+      if (t->stack) uset_owner(t->stack, 0);
+      t->detached = 1;
     }
   }
   serial_puts("[kt] pid ");
