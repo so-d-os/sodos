@@ -157,6 +157,7 @@ struct wdc {
   struct wgui* xgui;      /* GetDC de janela de outro processo: gui do dono */
   struct wdc* saved;      /* SaveDC: pilha de copias (a do topo primeiro) */
   int nsaved;
+  int memdc;              /* CreateCompatibleDC (o GetDC(0) e o CreateDC sao da tela) */
 };
 void dc_saved_free(struct wdc* d); /* gdi.c: solta a pilha do SaveDC */
 

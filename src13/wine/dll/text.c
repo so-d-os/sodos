@@ -158,7 +158,9 @@ const struct tfont* text_font(int lfh) {
   if (!r && tf_count < TF_MAX) {
     lh_def = wfont_height();
     px = lfh < 0 ? -lfh : (lh_def > 0 ? (lfh * UI_PX + lh_def / 2) / lh_def : lfh);
-    if (px < 6) px = 6;
+    /* abaixo de 9 px a Inter fica ilegivel (o Windows tem bitmaps feitos a
+     * mao para "Small Fonts"; titulos do DBGrid do Lucrativo pedem 7) */
+    if (px < 9) px = 9;
     if (px > 64) px = 64;
     {
       struct wfont_face* f = face_px(px);
@@ -167,7 +169,7 @@ const struct tfont* text_font(int lfh) {
         t->lfh = lfh;
         t->f = f;
         t->asc = wfont_face_ascent(f);
-        t->lh = lfh > 0 ? lfh : wfont_face_lineh(f);
+        t->lh = lfh > 0 && lfh >= wfont_face_lineh(f) ? lfh : wfont_face_lineh(f);
         if (t->lh <= t->asc) t->lh = t->asc + 1;
         __sync_synchronize();
         tf_count = tf_count + 1;

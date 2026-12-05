@@ -1222,8 +1222,23 @@ static void tb_paint(struct wwin* w) {
       cell(w, x + t->bw + 8, y, x + bw - 4, y + bh, s, fg, 0);
     } else {
       int ix = x + (bw - 2 - t->bw) / 2;
-      dc_fill(d, ix + 2, y + 5, ix + t->bw - 2, y + 4 + t->bh - 2, en ? 0xE8D3BE : 0xE6E6E6);
-      dc_frame(d, ix + 2, y + 5, ix + t->bw - 2, y + 4 + t->bh - 2, en ? 0x9C6A3A : 0xC0C0C0);
+      /* imagem da lista (TB_SETIMAGELIST; desabilitado: a lista propria ou
+       * a normal em meio-tom). Antes so um retangulo no lugar: a barra do
+       * Comercial do Lucrativo saia com 7 quadrados (05/12/26). */
+      typedef BOOL(WINAPI * ild)(HANDLE, int, HANDLE, int, int, DWORD);
+      typedef int(WINAPI * ilc)(HANDLE);
+      static ild il_draw;
+      static ilc il_count;
+      HANDLE il = !en && t->il[2] ? t->il[2] : (en && i == t->hot && t->il[1]) ? t->il[1] : t->il[0];
+      int drawn = 0;
+      if (!il_draw) il_draw = (ild)builtin_lookup("ImageList_Draw");
+      if (!il_count) il_count = (ilc)builtin_lookup("ImageList_GetImageCount");
+      if (il && il_draw && il_count && b->bitmap >= 0 && b->bitmap < il_count(il))
+        drawn = il_draw(il, b->bitmap, (HANDLE)d, ix, y + 4, !en && il == t->il[0] ? 0x4 : 0);
+      if (!drawn) {
+        dc_fill(d, ix + 2, y + 5, ix + t->bw - 2, y + 4 + t->bh - 2, en ? 0xE8D3BE : 0xE6E6E6);
+        dc_frame(d, ix + 2, y + 5, ix + t->bw - 2, y + 4 + t->bh - 2, en ? 0x9C6A3A : 0xC0C0C0);
+      }
       cell(w, x + 2, y + t->bh + 6, x + bw - 4, y + bh - 1, s, fg, DT_CENTER | DT_END_ELLIPSIS);
     }
     if (b->style & BTNS_DROPDOWN) {
@@ -1308,6 +1323,7 @@ static intptr_t tb_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     case WM_LBUTTONDOWN: {
       int i = tb_hit(t, (int)(int16_t)(lp & 0xFFFF), (int)(int16_t)((lp >> 16) & 0xFFFF));
       t->down = (i >= 0 && (t->b[i].state & TBSTATE_ENABLED)) ? i : -1;
+      if (wine_debug) wlogx("toolbar: aperta, botao<<32|estado ", (uint64_t)(uint32_t)i << 32 | (i >= 0 ? t->b[i].state : 0));
       win_invalidate(w);
       return 0;
     }
@@ -1315,6 +1331,7 @@ static intptr_t tb_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       int i = tb_hit(t, (int)(int16_t)(lp & 0xFFFF), (int)(int16_t)((lp >> 16) & 0xFFFF)), was = t->down;
       t->down = -1;
       win_invalidate(w);
+      if (wine_debug) wlogx("toolbar: solta, botao<<32|apertado ", (uint64_t)(uint32_t)i << 32 | (uint32_t)was);
       if (i >= 0 && i == was) {
         struct tbbtn* b = &t->b[i];
         if (b->style & BTNS_CHECK) b->state ^= TBSTATE_CHECKED;

@@ -212,7 +212,7 @@ kernel.elf: kernel/version.h kernel/kernel.c kernel/bootinfo.c fs/files.c execut
 	$(CC) $(CFLAGS) -c video/font8x16_data.c -o video/font8x16_data.o
 	$(CC) $(CFLAGS) -c video/fbcon.c -o video/fbcon.o
 	$(CC) $(CFLAGS) -c video/gpu.c -o video/gpu.o
-	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -c video/wfont.c -o video/wfont.o
+	$(CC) $(CFLAGS) -fno-tree-loop-distribute-patterns -DWFONT_CP850 -c video/wfont.c -o video/wfont.o
 	$(CC) $(CFLAGS) -c video/prtscr.c -o video/prtscr.o
 	$(CC) $(CFLAGS) -c kernel/serial.c -o kernel/serial.o
 	$(CC) $(CFLAGS) -c kernel/idt.c -o kernel/idt.o
@@ -700,7 +700,7 @@ debug: kernel/kernel.c kernel/bootinfo.c fs/files.c executables.c fs/fat.c fs/pa
 	$(CC) $(CFLAGS_DEBUG) -c video/font8x16_data.c -o video/font8x16_data.o
 	$(CC) $(CFLAGS_DEBUG) -c video/fbcon.c -o video/fbcon.o
 	$(CC) $(CFLAGS_DEBUG) -c video/gpu.c -o video/gpu.o
-	$(CC) $(CFLAGS_DEBUG) -fno-tree-loop-distribute-patterns -c video/wfont.c -o video/wfont.o
+	$(CC) $(CFLAGS_DEBUG) -fno-tree-loop-distribute-patterns -DWFONT_CP850 -c video/wfont.c -o video/wfont.o
 	$(CC) $(CFLAGS_DEBUG) -c kernel/serial.c -o kernel/serial.o
 	$(CC) $(CFLAGS_DEBUG) -c kernel/idt.c -o kernel/idt.o
 	$(CC) $(CFLAGS_DEBUG) -c kernel/isr.c -o kernel/isr.o

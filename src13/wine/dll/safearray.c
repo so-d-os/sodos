@@ -294,6 +294,21 @@ static WINAPI long SafeArrayPutElement(struct safearray* a, const int32_t* idx, 
   }
   return 0;
 }
+/* Ponteiro do elemento (sem copia). Faltava: o stub devolvia 0 sem tocar na
+ * saida e o Variants do Delphi, ao converter um array elemento a elemento,
+ * lia o ponteiro nulo (AV em comercial.exe+3ABDA ao gravar um servico no
+ * Lucrativo, 05/12/26). */
+static WINAPI long SafeArrayPtrOfIndex(struct safearray* a, const int32_t* idx, void** out) {
+  uint8_t* at;
+  long r;
+  if (!out) return E_INVALIDARG_;
+  *out = 0;
+  r = elem_at(a, idx, &at);
+  if (r) return r;
+  if (!a->data) return E_INVALIDARG_;
+  *out = at;
+  return 0;
+}
 static WINAPI long SafeArrayGetVartype(struct safearray* a, uint16_t* vt) {
   if (!a || !vt) return E_INVALIDARG_;
   *vt = (uint16_t)*(DWORD*)((uint8_t*)a - 4);
@@ -1044,7 +1059,7 @@ const struct wine_sym safearray_syms[] = {
     S(SafeArrayAllocDescriptorEx), S(SafeArrayAllocData), S(SafeArrayDestroyData), S(SafeArrayDestroyDescriptor), S(SafeArrayGetDim), S(SafeArrayGetElemsize),
     S(SafeArrayGetUBound), S(SafeArrayGetLBound), S(SafeArrayLock), S(SafeArrayUnlock), S(SafeArrayAccessData),
     S(SafeArrayUnaccessData), S(SafeArrayGetElement), S(SafeArrayPutElement), S(SafeArrayGetVartype),
-    S(SafeArrayCopy), S(SafeArrayRedim), {0, 0}};
+    S(SafeArrayCopy), S(SafeArrayRedim), S(SafeArrayPtrOfIndex), {0, 0}};
 
 /* ordinais do oleaut32 */
 void* safearray_ordinal(unsigned ord) {
@@ -1069,6 +1084,7 @@ void* safearray_ordinal(unsigned ord) {
     case 40: return (void*)SafeArrayRedim;
     case 41: return (void*)SafeArrayAllocDescriptorEx;
     case 77: return (void*)SafeArrayGetVartype;
+    case 148: return (void*)SafeArrayPtrOfIndex;
     case 411: return (void*)SafeArrayCreateVector;
   }
   return 0;

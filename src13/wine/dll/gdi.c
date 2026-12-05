@@ -522,8 +522,11 @@ static WINAPI int ReleaseDC(HANDLE h, HANDLE dc) {
   return 1;
 }
 static WINAPI HANDLE CreateCompatibleDC(HANDLE ref) {
+  struct wdc* d;
   (void)ref;
-  return dc_new();
+  d = (struct wdc*)dc_new();
+  if (d) d->memdc = 1;
+  return d;
 }
 static WINAPI BOOL DeleteDC(HANDLE dc) {
   struct wdc* d = dc_of(dc);
@@ -1362,10 +1365,56 @@ static WINAPI BOOL PolyPolyline(HANDLE dc, const struct point* p, const DWORD* c
   for (i = 0; p && cnt && i < n; p += cnt[i], i++) Polyline(dc, p, (int)cnt[i]);
   return 1;
 }
+/* Linha com SetROP2 que inverte (R2_NOT 6, R2_XORPEN 7, R2_NOTXORPEN 10): o
+ * grid do Delphi desenha a guia de redimensionar coluna duas vezes em XOR
+ * (a segunda apaga). Com a copia simples ficava um rastro de linhas. */
+static void dc_line_xor(struct wdc* d, int x0, int y0, int x1, int y1, DWORD c, int rop) {
+  struct surf* s = dc_surf(d);
+  struct rect clip;
+  int dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y1 - y0 : y0 - y1;
+  int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy, n = 0;
+  if (!s) return;
+  clip = dc_clip_abs(d);
+  if (rop == 6) c = 0xFFFFFF;
+  else if (rop == 10) c = ~c & 0xFFFFFF;
+  while (n++ < 10000) {
+    int px = x0 + d->ox, py = y0 + d->oy;
+    if (px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom && px >= 0 && py >= 0 &&
+        px < s->w && py < s->h) {
+      uint8_t* p = surf_row(s, py) + px * 4;
+      DWORD cur = s->rgba ? (DWORD)p[0] | (DWORD)p[1] << 8 | (DWORD)p[2] << 16
+                          : (DWORD)p[2] | (DWORD)p[1] << 8 | (DWORD)p[0] << 16;
+      put_px(s, p, (cur ^ c) & 0xFFFFFF);
+      p[3] = 255;
+    }
+    if (x0 == x1 && y0 == y1) break;
+    {
+      int e2 = 2 * err;
+      if (e2 > -dy) {
+        err -= dy;
+        x0 += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        y0 += sy;
+      }
+    }
+  }
+}
+/* Sem paleta toda cor e exata. Antes era stub (0): o DBGrid do Delphi so
+ * usa o TextRect direto quando GetNearestColor(cor) = cor; senao desenha
+ * por um bitmap a parte, que saia em branco (grades sem titulos nem dados
+ * no Lucrativo, 05/12/26). */
+static WINAPI DWORD GetNearestColor(HANDLE dc, DWORD c) {
+  (void)dc;
+  return c & 0xFFFFFF;
+}
 static WINAPI BOOL LineTo(HANDLE dc, int x, int y) {
   struct wdc* d = dc_of(dc);
   if (!d) return 0;
-  if (d->pen && !d->pen->null) dc_line(d, d->cur_x, d->cur_y, x, y, d->pen->color);
+  if (d->pen && !d->pen->null && (d->rop2 == 6 || d->rop2 == 7 || d->rop2 == 10))
+    dc_line_xor(d, d->cur_x, d->cur_y, x, y, d->pen->color, d->rop2);
+  else if (d->pen && !d->pen->null) dc_line(d, d->cur_x, d->cur_y, x, y, d->pen->color);
   d->cur_x = x;
   d->cur_y = y;
   return 1;
@@ -1374,6 +1423,22 @@ static WINAPI DWORD SetPixel(HANDLE dc, int x, int y, DWORD c) {
   struct wdc* d = dc_of(dc);
   if (d) dc_fill(d, x, y, x + 1, y + 1, c);
   return c;
+}
+/* Antes era stub (CLR_INVALID): o TBitmap do Delphi acha a cor transparente
+ * do glifo lendo o pixel de baixo a esquerda; com o invalido a mascara saia
+ * vazia e o fundo dos botoes do Lucrativo aparecia (05/12/26). */
+static WINAPI DWORD GetPixel(HANDLE dc, int x, int y) {
+  struct wdc* d = dc_of(dc);
+  struct surf* s = d ? dc_surf(d) : 0;
+  const uint8_t* p;
+  if (!s) return 0xFFFFFFFFu; /* CLR_INVALID */
+  x += d->ox;
+  y += d->oy;
+  if (x < 0 || y < 0 || x >= s->w || y >= s->h) return 0xFFFFFFFFu;
+  p = surf_row(s, y) + x * 4;
+  if (!d->win && d->bitmap && d->bitmap->mono) return p[0] + p[1] + p[2] > 381 ? 0xFFFFFF : 0;
+  return s->rgba ? (DWORD)p[0] | (DWORD)p[1] << 8 | (DWORD)p[2] << 16
+                 : (DWORD)p[2] | (DWORD)p[1] << 8 | (DWORD)p[0] << 16;
 }
 static WINAPI BOOL Ellipse(HANDLE dc, int l, int t, int r, int b) { return Rectangle(dc, l, t, r, b); }
 static WINAPI BOOL RoundRect(HANDLE dc, int l, int t, int r, int b, int w, int h) {
@@ -1455,15 +1520,95 @@ static WINAPI BOOL BitBlt(HANDLE ddc, int dx, int dy, int w, int h, HANDLE sdc, 
   if (!sd) return PatBlt(ddc, dx, dy, w, h, rop);
   return StretchBlt(ddc, dx, dy, w, h, sdc, sx, sy, w, h, rop);
 }
+/* AlphaBlend e TransparentBlt pixel a pixel (esticando pelo vizinho mais
+ * proximo). Antes as duas eram um StretchBlt simples: o fundo da cor
+ * transparente e o alfa dos bitmaps de 32 bits saiam como quadrados
+ * coloridos (glifos da barra do Comercial do Lucrativo, 05/12/26).
+ * mode 0: TransparentBlt (key = COLORREF que nao e copiada);
+ * mode 1: AlphaBlend (key = BLENDFUNCTION: alfa constante no byte 2,
+ * AC_SRC_ALPHA no byte 3; o pixel da origem ja vem pre-multiplicado). */
+static BOOL blend_blt(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE sdc, int sx, int sy, int sw, int sh,
+                      int mode, DWORD key) {
+  struct wdc* dd = dc_of(ddc);
+  struct wdc* sd = dc_of(sdc);
+  struct surf* d = dd ? dc_surf(dd) : 0;
+  struct surf* s = sd ? dc_surf(sd) : 0;
+  struct rect clip;
+  int x, y, x0, y0, sx0, sy0;
+  unsigned ca = (key >> 16) & 0xFF;
+  int src_alpha = mode == 1 && ((key >> 24) & 1);
+  if (!d || !s || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 0;
+  clip = dc_clip_abs(dd);
+  x0 = dx + dd->ox;
+  y0 = dy + dd->oy;
+  sx0 = sx + sd->ox;
+  sy0 = sy + sd->oy;
+  for (y = 0; y < dh; y++) {
+    int ty = y0 + y, ssy = sy0 + (int)((int64_t)y * sh / dh);
+    uint8_t *drow, *srow;
+    if (ty < clip.top || ty >= clip.bottom || ty < 0 || ty >= d->h || ssy < 0 || ssy >= s->h) continue;
+    drow = surf_row(d, ty);
+    srow = surf_row(s, ssy);
+    for (x = 0; x < dw; x++) {
+      int tx = x0 + x, ssx = sx0 + (int)((int64_t)x * sw / dw);
+      const uint8_t* sp;
+      uint8_t* dp;
+      unsigned r, g, b;
+      if (tx < clip.left || tx >= clip.right || tx < 0 || tx >= d->w || ssx < 0 || ssx >= s->w) continue;
+      sp = srow + ssx * 4;
+      dp = drow + tx * 4;
+      if (s->rgba) {
+        r = sp[0];
+        g = sp[1];
+        b = sp[2];
+      } else {
+        r = sp[2];
+        g = sp[1];
+        b = sp[0];
+      }
+      if (mode == 0) {
+        if ((r | g << 8 | b << 16) == (key & 0xFFFFFF)) continue;
+        put_px(d, dp, r | g << 8 | b << 16);
+        dp[3] = 255;
+      } else {
+        unsigned a = src_alpha ? sp[3] * ca / 255 : ca, dr, dg, db, inv;
+        if (!a) continue;
+        if (!src_alpha) { /* sem alfa por pixel: mistura comum */
+          r = r * ca / 255;
+          g = g * ca / 255;
+          b = b * ca / 255;
+        } else if (ca != 255) {
+          r = r * ca / 255;
+          g = g * ca / 255;
+          b = b * ca / 255;
+        }
+        if (d->rgba) {
+          dr = dp[0];
+          dg = dp[1];
+          db = dp[2];
+        } else {
+          dr = dp[2];
+          dg = dp[1];
+          db = dp[0];
+        }
+        inv = 255 - a;
+        r += dr * inv / 255;
+        g += dg * inv / 255;
+        b += db * inv / 255;
+        put_px(d, dp, (r > 255 ? 255 : r) | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b) << 16);
+        dp[3] = 255;
+      }
+    }
+  }
+  return 1;
+}
 static WINAPI BOOL AlphaBlend(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE sdc, int sx, int sy, int sw, int sh,
                               DWORD fn) {
-  (void)fn;
-  return StretchBlt(ddc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, 0xCC0020);
+  return blend_blt(ddc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, 1, fn);
 }
 static WINAPI BOOL TransparentBlt(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE sdc, int sx, int sy, int sw, int sh,
                                   DWORD key) {
-  (void)key;
-  return StretchBlt(ddc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, 0xCC0020);
+  return blend_blt(ddc, dx, dy, dw, dh, sdc, sx, sy, sw, sh, 0, key);
 }
 
 /* ImageList (uimisc.c): copia os pixels de um bitmap em B,G,R,A, de cima
@@ -1628,7 +1773,11 @@ static WINAPI HANDLE CreateCompatibleBitmap(HANDLE dc, int w, int h) {
   struct wgdi* b = obj_new(G_BITMAP);
   struct wdc* d = dc_of(dc);
   if (!b || !surf_alloc(&b->s, w, h, 0)) return 0;
-  if (d && !d->win && d->bitmap && d->bitmap->mono) b->mono = 1; /* DC de bitmap mono: sai mono */
+  /* DC de bitmap mono sai mono; DC de memoria ainda com o bitmap de estoque
+   * (1x1 monocromatico no Windows) tambem. O TBitmap do Delphi monta a mascara
+   * dos glifos assim: saia colorida, a conversao para mono nao acontecia e o
+   * fundo (cor transparente) dos botoes do Lucrativo aparecia (05/12/26). */
+  if (d && !d->win && (d->bitmap ? d->bitmap->mono : d->memdc)) b->mono = 1;
   return b;
 }
 /* CreateDIBitmap(dc, cabecalho, CBM_INIT, bits, BITMAPINFO, uso): uma DIB
@@ -1896,7 +2045,7 @@ const struct wine_sym gdi_syms[] = {
     S(FillRect), S(FrameRect), S(DrawFocusRect), S(DrawEdge), S(PatBlt), S(MoveToEx), S(LineTo), S(GetTextExtentPointW), S(RectVisible), S(PtVisible), S(SetWindowOrgEx), S(GetWindowOrgEx), S(OffsetWindowOrgEx), S(SetViewportOrgEx),
     S(GetViewportOrgEx), S(OffsetViewportOrgEx), S(SetWindowExtEx), S(SetViewportExtEx), S(GetCurrentPositionEx),
     S(SetROP2), S(GetROP2), S(GetBkColor), S(UnrealizeObject), S(GetDIBColorTable), S(SetDIBColorTable), S(Polyline),
-    S(PolylineTo), S(Polygon), S(PolyPolyline), S(CreatePenIndirect), S(ExtCreatePen), S(SetPixel),
+    S(PolylineTo), S(Polygon), S(PolyPolyline), S(CreatePenIndirect), S(ExtCreatePen), S(SetPixel), S(GetPixel), S(GetNearestColor),
     S(Ellipse), S(RoundRect), S(StretchBlt), S(BitBlt), S(AlphaBlend), S(TransparentBlt), S(CreateDIBSection),
     S(CreateCompatibleBitmap), S(CreateDIBitmap), S(CreateBitmap), S(SetDIBitsToDevice), S(StretchDIBits), S(LoadBitmapW),
     S(ExtTextOutW), S(TextOutW), S(TextOutA), S(DrawTextW), S(DrawTextExW), S(GetTextExtentPoint32W),

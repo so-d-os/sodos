@@ -1748,17 +1748,34 @@ static int il_has_alpha(const uint8_t* px, int w, int h) {
     if (px[i * 4 + 3] && px[i * 4 + 3] != 255) return 1;
   return 0;
 }
+/* Lista de 32 bits (ILC_COLOR32): como o comctl32 6, vale o alfa quando ha
+ * pixels com alfa 0 e outros com alfa (so 0 e 255 tambem: o glifo que o
+ * Delphi monta com TransparentBlt num bitmap novo fica com alfa 0 no fundo e
+ * saia como quadrado preto na barra do Lucrativo, 05/12/26). Bitmap todo 0
+ * ou todo 255 continua opaco. Nas outras listas so o alfa com meio-tom. */
+static int il_use_alpha(const struct imagelist* l, const uint8_t* px, int w, int h) {
+  size_t i, n = (size_t)w * (size_t)h;
+  int zero = 0, some = 0;
+  if (il_has_alpha(px, w, h)) return 1;
+  if ((l->flags & 0xFE) != 0x20) return 0;
+  for (i = 0; i < n && !(zero && some); i++) {
+    if (px[i * 4 + 3]) some = 1;
+    else zero = 1;
+  }
+  return zero && some;
+}
 /* bmp cortado em fatias de cx (como o comctl32): imagens a partir de at
  * (at < 0 = no fim); devolve o indice da primeira ou -1 */
 static int il_dbg_n; /* DEPURACAO IBO: tirar */
 static void il_dbg(const char* what, uint64_t a, uint64_t b) {
-  if (il_dbg_n++ >= 40) return;
+  if (il_dbg_n++ >= 120) return;
   wlogx(what, a);
   wlogx("    ", b);
 }
 static int il_add_bmp(struct imagelist* l, int at, HANDLE bmp, HANDLE mask, int use_key, DWORD key) {
   uint8_t *src = 0, *msk = 0;
   int sw, sh, mw = 0, mh = 0, k, cnt, first;
+  if (wine_debug) wlogx("IL add: lista<<32 | em<<16 | n ", (uint64_t)(uint32_t)(uintptr_t)l << 32 | ((uint32_t)at & 0xFFFF) << 16 | (uint32_t)l->n);
   if (!gdi_bitmap_bgra(bmp, &src, &sw, &sh)) { il_dbg("IL add: bitmap desconhecido, cx ", (uint64_t)l->cx, 0); return -1; }
   il_dbg("IL add: sw<<16|sh ", ((uint64_t)sw << 16) | (uint64_t)sh, ((uint64_t)(mask != 0) << 40) | ((uint64_t)use_key << 32) | key);
   if (mask && !gdi_bitmap_bgra(mask, &msk, &mw, &mh)) msk = 0;
@@ -1772,7 +1789,16 @@ static int il_add_bmp(struct imagelist* l, int at, HANDLE bmp, HANDLE mask, int 
     return -1;
   }
   for (k = 0; k < cnt; k++)
-    il_put(l, first + k, src, sw, sh, k * l->cx, 0, msk, mw, mh, use_key, key, !use_key && il_has_alpha(src, sw, sh));
+    il_put(l, first + k, src, sw, sh, k * l->cx, 0, msk, mw, mh, use_key, key, !use_key && il_use_alpha(l, src, sw, sh));
+  if (il_dbg_n < 120) { /* DEPURACAO glifos do Lucrativo: transparentes na 1a imagem, mascara branca */
+    const uint8_t* p0 = il_at(l, first);
+    uint64_t tr = 0, mw1 = 0, i2;
+    for (i2 = 0; i2 < (uint64_t)l->cx * (uint64_t)l->cy; i2++) tr += p0[i2 * 4 + 3] == 0;
+    if (msk)
+      for (i2 = 0; i2 < (uint64_t)mw * (uint64_t)mh; i2++) mw1 += msk[i2 * 4] + msk[i2 * 4 + 1] + msk[i2 * 4 + 2] > 381;
+    il_dbg("IL add: transparentes<<32|brancos na mascara ", tr << 32 | mw1,
+           (uint64_t)src[2] << 16 | (uint64_t)src[1] << 8 | src[0]); /* cor do canto (RGB) */
+  }
   if (at < 0) l->n += cnt;
   k_free(src);
   if (msk) k_free(msk);
@@ -1830,6 +1856,7 @@ static WINAPI int ImageList_AddMasked(HANDLE h, HANDLE bmp, DWORD key) {
 }
 static WINAPI BOOL ImageList_Remove(HANDLE h, int i) {
   struct imagelist* l = il_of(h);
+  if (wine_debug) wlogx("IL remove: lista<<32 | i<<16 | n ", (uint64_t)(uint32_t)(uintptr_t)h << 32 | ((uint32_t)i & 0xFFFF) << 16 | (l ? (uint32_t)l->n : 0xFFFF));
   if (!l) return 0;
   if (i < 0) l->n = 0;
   else if (i < l->n) {
@@ -1873,6 +1900,10 @@ static WINAPI BOOL ImageList_DrawEx(HANDLE h, int i, HANDLE dc, int x, int y, in
   struct imagelist* l = il_of(h);
   int w, hh;
   (void)fg;
+  if (wine_debug >= 2) {
+    wlogx("IL draw: lista<<32 | i<<16 | n ", (uint64_t)(uint32_t)(uintptr_t)h << 32 | ((uint32_t)i & 0xFFFF) << 16 | (l ? (uint32_t)l->n : 0xFFFF));
+    wlogx("    estilo<<32 | fundo ", (uint64_t)st << 32 | bg);
+  }
   if (!l || i < 0 || i >= l->n || !l->px) return 0;
   w = dx > 0 && dx < l->cx ? dx : l->cx;
   hh = dy > 0 && dy < l->cy ? dy : l->cy;
@@ -2158,6 +2189,7 @@ static WINAPI HANDLE ImageList_Copy_ok(HANDLE d, int id, HANDLE s, int is, DWORD
 }
 static WINAPI BOOL ImageList_Replace(HANDLE h, int i, HANDLE bmp, HANDLE mask) {
   struct imagelist* l = il_of(h);
+  if (wine_debug) wlogx("IL replace: lista<<32 | i<<16 | n ", (uint64_t)(uint32_t)(uintptr_t)h << 32 | (uint32_t)i << 16 | (l ? (uint32_t)l->n : 0xFFFF));
   if (!l || i < 0 || i >= l->n) return 0;
   il_add_bmp(l, i, bmp, mask, 0, 0);
   return 1;
@@ -2401,10 +2433,6 @@ static WINAPI int ExcludeClipRect(HANDLE dc, int l, int t, int r, int b) {
 static WINAPI int IntersectClipRect(HANDLE dc, int l, int t, int r, int b) {
   (void)dc; (void)l; (void)t; (void)r; (void)b;
   return 2;
-}
-static WINAPI DWORD GetPixel(HANDLE dc, int x, int y) {
-  (void)dc; (void)x; (void)y;
-  return 0xFFFFFFFFu; /* CLR_INVALID */
 }
 static WINAPI BOOL GradientFill(HANDLE dc, void* v, DWORD nv, void* m, DWORD nm, DWORD mode) {
   (void)dc; (void)v; (void)nv; (void)m; (void)nm; (void)mode;
@@ -2736,7 +2764,7 @@ const struct wine_sym uimisc_syms[] = {
     S(BufferedPaintClear), S(GetBufferedPaintBits), S(GetBufferedPaintDC), S(GetBufferedPaintTargetDC),
     S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetFolderLocation),
     S(SHGetStockIconInfo), S(SHRestricted), S(AssocQueryStringW), S(StrCmpLogicalW), S(QISearch), S(GetMapMode),
-    S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GetPixel), S(GradientFill),
+    S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GradientFill),
     S(GdipAddPathArc), S(GdipAddPathLine), S(GdipBitmapGetPixel), S(GdipBitmapSetPixel), S(GdipCloneBrush),
     S(GdipClosePathFigure), S(GdipCreateBitmapFromFile), S(GdipCreateBitmapFromHBITMAP), S(GdipCreateFromHDC),
     S(GdipCreatePath), S(GdipCreatePen1), S(GdipCreateSolidFill), S(GdipDeleteBrush), S(GdipDeleteGraphics),

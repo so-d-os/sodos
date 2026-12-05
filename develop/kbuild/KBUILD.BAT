@@ -30,7 +30,7 @@ echo [12/106] video/fbcon.c
 echo [13/106] video/gpu.c
 ..\develop\kbuild\CC.EXE -m64 -mno-sse -std=c99 -Ic_compiler\include -I. -Ikernel -Ifs -Inet -Ivideo -Ic_compiler -c video\gpu.c -o ..\develop\kbuild\OUT\video_gpu.o
 echo [14/106] video/wfont.c
-..\develop\kbuild\CC.EXE -m64 -mno-sse -std=c99 -Ic_compiler\include -I. -Ikernel -Ifs -Inet -Ivideo -Ic_compiler -c video\wfont.c -o ..\develop\kbuild\OUT\video_wfont.o
+..\develop\kbuild\CC.EXE -m64 -mno-sse -std=c99 -Ic_compiler\include -I. -Ikernel -Ifs -Inet -Ivideo -Ic_compiler -DWFONT_CP850 -c video\wfont.c -o ..\develop\kbuild\OUT\video_wfont.o
 echo [15/106] video/prtscr.c
 ..\develop\kbuild\CC.EXE -m64 -mno-sse -std=c99 -Ic_compiler\include -I. -Ikernel -Ifs -Inet -Ivideo -Ic_compiler -c video\prtscr.c -o ..\develop\kbuild\OUT\video_prtscr.o
 echo [16/106] kernel/serial.c
