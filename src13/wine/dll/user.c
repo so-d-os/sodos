@@ -249,7 +249,7 @@ struct wndclassexw {
 };
 static uint16_t atom_seq = 0xC100;
 static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, int extra, HANDLE inst,
-                               const wchar16* menu) {
+                               const wchar16* menu, uint32_t style) {
   struct wgui* g = gui_get();
   struct wclass* c;
   if (!g || !name) return 0;
@@ -260,6 +260,7 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   c->bg = gdi_of(bg);
   c->bg_sys = (uintptr_t)bg <= 31 ? (uintptr_t)bg : 0;
   c->extra = extra;
+  c->style = style;
   c->kind = CK_APP;
   c->menu_inst = inst; /* lpszMenuName: o menu das janelas de topo da classe */
   c->menu_name = (uintptr_t)menu < 0x10000 ? (wchar16*)menu : wcs_dup(menu);
@@ -281,7 +282,7 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   return c->atom;
 }
 static WINAPI uint16_t RegisterClassExW(const struct wndclassexw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style);
 }
 struct wndclassw {
   uint32_t style;
@@ -292,7 +293,7 @@ struct wndclassw {
   const wchar16* name;
 };
 static WINAPI uint16_t RegisterClassW(const struct wndclassw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style);
 }
 static WINAPI BOOL UnregisterClassW(const wchar16* name, HANDLE inst) {
   (void)name;
@@ -313,6 +314,9 @@ static WINAPI BOOL GetClassInfoExW(HANDLE inst, const wchar16* name, struct wndc
   out->name = name;
   out->wnd_extra = c->extra;
   out->bg = c->bg ? (HANDLE)c->bg : (HANDLE)c->bg_sys;
+  /* controles embutidos: CS_DBLCLKS | CS_GLOBALCLASS, como no Windows (o
+   * Delphi copia o estilo no CreateSubClass) */
+  out->style = c->kind != CK_APP && !c->sub ? 0x4008u : c->style;
   return 1;
 }
 static WINAPI BOOL GetClassInfoW(HANDLE inst, const wchar16* name, void* out) {
@@ -2181,8 +2185,13 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
     static uint64_t last_ms;
     static int lx, ly;
     uint64_t now = wnow_ms();
+    /* duplo clique: controle embutido, ou classe do programa com CS_DBLCLKS
+     * (o TListView do Delphi e subclasse: o DblClick das acoes do IBOConsole
+     * nunca chegava) */
     if (target == last && now - last_ms < 500 && x - lx < 5 && lx - x < 5 && y - ly < 5 && ly - y < 5 &&
-        target->cls && target->cls->kind != CK_APP && !target->cls->sub && target->cls->kind != CK_DIALOG) {
+        target->cls &&
+        ((target->cls->kind != CK_APP && !target->cls->sub && target->cls->kind != CK_DIALOG) ||
+         (target->cls->style & 0x0008u /* CS_DBLCLKS */))) {
       m = WM_LBUTTONDBLCLK;
       last = 0;
     } else {

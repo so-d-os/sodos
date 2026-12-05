@@ -786,6 +786,381 @@ static WINAPI void PathRemoveExtensionW(wchar16* p) {
   wchar16* e = PathFindExtensionW(p);
   if (e && *e) *e = 0;
 }
+/* ---------- SHLWAPI: caminhos (05/12/26: o Installer.exe do Zoom usa a
+ * familia Path*A e caia em "funcao nao implementada: PathAppendA") ---------- */
+#define WPMAX 260
+static size_t wl16(const wchar16* s) { size_t n = 0; while (s && s[n]) n++; return n; }
+static int wsep(wchar16 c) { return c == '\\' || c == '/'; }
+static int wabs(const wchar16* p) { return p && (wsep(p[0]) || (p[0] && p[1] == ':')); }
+static WINAPI BOOL PathAppendW(wchar16* path, const wchar16* more) {
+  size_t n, m;
+  if (!path || !more) return 0;
+  while (wsep(*more)) more++;
+  n = wl16(path);
+  m = wl16(more);
+  if (n && !wsep(path[n - 1]) && m) {
+    if (n + 1 >= WPMAX) return 0;
+    path[n++] = '\\';
+  }
+  if (n + m >= WPMAX) return 0;
+  memcpy(path + n, more, (m + 1) * sizeof(wchar16));
+  return 1;
+}
+static WINAPI wchar16* PathCombineW(wchar16* dst, const wchar16* dir, const wchar16* file) {
+  wchar16 t[WPMAX];
+  if (!dst || (!dir && !file)) return 0;
+  t[0] = 0;
+  if (file && wabs(file)) {
+    size_t m = wl16(file);
+    if (m >= WPMAX) return 0;
+    memcpy(t, file, (m + 1) * sizeof(wchar16));
+  } else {
+    size_t n = wl16(dir);
+    if (n >= WPMAX) return 0;
+    if (dir) memcpy(t, dir, (n + 1) * sizeof(wchar16));
+    if (file && *file && !PathAppendW(t, file)) return 0;
+  }
+  memcpy(dst, t, (wl16(t) + 1) * sizeof(wchar16));
+  return dst;
+}
+typedef DWORD(WINAPI* gfa_fn)(const wchar16*);
+static DWORD wattrs(const wchar16* p) {
+  gfa_fn f = (gfa_fn)builtin_lookup("GetFileAttributesW");
+  return f && p ? f(p) : 0xFFFFFFFFu;
+}
+static WINAPI BOOL PathFileExistsW(const wchar16* p) { return wattrs(p) != 0xFFFFFFFFu; }
+static WINAPI BOOL PathIsDirectoryW(const wchar16* p) {
+  DWORD a = wattrs(p);
+  return a != 0xFFFFFFFFu && (a & 0x10) ? 0x10 : 0;
+}
+static WINAPI BOOL PathRemoveFileSpecW(wchar16* p) {
+  wchar16* cut = 0;
+  wchar16* s = p;
+  if (!p || !*p) return 0;
+  if (s[0] && s[1] == ':') s += 2;
+  for (wchar16* q = s; *q; q++)
+    if (wsep(*q)) cut = q;
+  if (!cut) {
+    if (s != p && *s) { *s = 0; return 1; } /* "C:x" -> "C:" */
+    if (*p && s == p) { *p = 0; return 1; }
+    return 0;
+  }
+  if (cut == s) cut[1] = 0; /* raiz: "C:\" fica */
+  else *cut = 0;
+  return 1;
+}
+static WINAPI wchar16* PathAddBackslashW(wchar16* p) {
+  size_t n = wl16(p);
+  if (!p) return 0;
+  if (n && !wsep(p[n - 1])) {
+    if (n + 1 >= WPMAX) return 0;
+    p[n++] = '\\';
+    p[n] = 0;
+  }
+  return p + n;
+}
+static WINAPI wchar16* PathRemoveBackslashW(wchar16* p) {
+  size_t n = wl16(p);
+  if (!p) return 0;
+  if (n > 1 && wsep(p[n - 1]) && !(n == 3 && p[1] == ':')) p[--n] = 0;
+  return p + (n ? n - 1 : 0);
+}
+static WINAPI void PathStripPathW(wchar16* p) {
+  wchar16* f = PathFindFileNameW(p);
+  if (f && f != p) memmove(p, f, (wl16(f) + 1) * sizeof(wchar16));
+}
+static WINAPI BOOL PathIsRelativeW(const wchar16* p) { return p && !wabs(p); }
+static WINAPI BOOL PathIsRootW(const wchar16* p) {
+  if (!p) return 0;
+  if (wsep(p[0]) && !p[1]) return 1;
+  return p[0] && p[1] == ':' && wsep(p[2]) && !p[3];
+}
+static WINAPI BOOL PathIsUNCW(const wchar16* p) { return p && wsep(p[0]) && wsep(p[1]); }
+static WINAPI void PathUnquoteSpacesW(wchar16* p) {
+  size_t n = wl16(p);
+  if (n >= 2 && p[0] == '"' && p[n - 1] == '"') {
+    memmove(p, p + 1, (n - 2) * sizeof(wchar16));
+    p[n - 2] = 0;
+  }
+}
+static WINAPI BOOL PathQuoteSpacesW(wchar16* p) {
+  size_t n = wl16(p), i;
+  int sp = 0;
+  for (i = 0; i < n; i++)
+    if (p[i] == ' ') sp = 1;
+  if (!sp || n + 3 > WPMAX) return 0;
+  memmove(p + 1, p, n * sizeof(wchar16));
+  p[0] = '"';
+  p[n + 1] = '"';
+  p[n + 2] = 0;
+  return 1;
+}
+static WINAPI BOOL PathRenameExtensionW(wchar16* p, const wchar16* ext) {
+  wchar16* e = PathFindExtensionW(p);
+  size_t m = wl16(ext);
+  if (!e || (size_t)(e - p) + m >= WPMAX) return 0;
+  memcpy(e, ext, (m + 1) * sizeof(wchar16));
+  return 1;
+}
+static WINAPI wchar16* PathGetArgsW(const wchar16* p) {
+  int q = 0;
+  if (!p) return 0;
+  for (; *p; p++) {
+    if (*p == '"') q = !q;
+    else if (*p == ' ' && !q) return (wchar16*)(p + 1);
+  }
+  return (wchar16*)p;
+}
+static WINAPI BOOL PathCanonicalizeW(wchar16* dst, const wchar16* src) {
+  size_t m = wl16(src);
+  if (!dst || !src || m >= WPMAX) return 0;
+  memmove(dst, src, (m + 1) * sizeof(wchar16));
+  return 1;
+}
+/* versoes A: convertem e chamam as W (buffers de MAX_PATH, como no Windows) */
+static wchar16* pa_in(const char* s, wchar16* buf) {
+  if (!s) return 0;
+  int n = wutf8_to_16(s, -1, buf, WPMAX - 1);
+  buf[n > 0 ? (n < WPMAX ? n : WPMAX - 1) : 0] = 0;
+  return buf;
+}
+static void pa_out(const wchar16* w, char* s) {
+  int n = wutf16_to_8(w, (int)wl16(w), s, WPMAX - 1);
+  s[n > 0 ? n : 0] = 0;
+}
+static WINAPI BOOL PathAppendA(char* path, const char* more) {
+  wchar16 a[WPMAX], b[WPMAX];
+  BOOL r;
+  if (!path || !more) return 0;
+  r = PathAppendW(pa_in(path, a), pa_in(more, b));
+  if (r) pa_out(a, path);
+  return r;
+}
+static WINAPI char* PathCombineA(char* dst, const char* dir, const char* file) {
+  wchar16 a[WPMAX], b[WPMAX], o[WPMAX];
+  if (!dst || !PathCombineW(o, dir ? pa_in(dir, a) : 0, file ? pa_in(file, b) : 0)) return 0;
+  pa_out(o, dst);
+  return dst;
+}
+static WINAPI BOOL PathFileExistsA(const char* p) { wchar16 a[WPMAX]; return p && PathFileExistsW(pa_in(p, a)); }
+static WINAPI BOOL PathIsDirectoryA(const char* p) { wchar16 a[WPMAX]; return p ? PathIsDirectoryW(pa_in(p, a)) : 0; }
+static WINAPI BOOL PathRemoveFileSpecA(char* p) {
+  wchar16 a[WPMAX];
+  BOOL r;
+  if (!p) return 0;
+  r = PathRemoveFileSpecW(pa_in(p, a));
+  pa_out(a, p);
+  return r;
+}
+static WINAPI char* PathAddBackslashA(char* p) {
+  size_t n = p ? strlen(p) : 0;
+  if (!p) return 0;
+  if (n && p[n - 1] != '\\' && p[n - 1] != '/') {
+    if (n + 1 >= WPMAX) return 0;
+    p[n++] = '\\';
+    p[n] = 0;
+  }
+  return p + n;
+}
+static WINAPI char* PathRemoveBackslashA(char* p) {
+  size_t n = p ? strlen(p) : 0;
+  if (!p) return 0;
+  if (n > 1 && (p[n - 1] == '\\' || p[n - 1] == '/') && !(n == 3 && p[1] == ':')) p[--n] = 0;
+  return p + (n ? n - 1 : 0);
+}
+static WINAPI char* PathFindFileNameA(const char* p) {
+  const char* b = p;
+  if (!p) return 0;
+  for (; *p; p++)
+    if ((*p == '\\' || *p == '/' || *p == ':') && p[1]) b = p + 1;
+  return (char*)b;
+}
+static WINAPI char* PathFindExtensionA(const char* p) {
+  const char* dot = 0;
+  if (!p) return 0;
+  for (; *p; p++) {
+    if (*p == '.') dot = p;
+    else if (*p == '\\' || *p == '/' || *p == ' ') dot = 0;
+  }
+  return (char*)(dot ? dot : p);
+}
+static WINAPI void PathStripPathA(char* p) {
+  char* f = PathFindFileNameA(p);
+  if (f && f != p) memmove(p, f, strlen(f) + 1);
+}
+static WINAPI BOOL PathIsRelativeA(const char* p) {
+  return p && !(p[0] == '\\' || p[0] == '/' || (p[0] && p[1] == ':'));
+}
+static WINAPI void PathUnquoteSpacesA(char* p) {
+  size_t n = p ? strlen(p) : 0;
+  if (n >= 2 && p[0] == '"' && p[n - 1] == '"') {
+    memmove(p, p + 1, n - 2);
+    p[n - 2] = 0;
+  }
+}
+static WINAPI BOOL PathRenameExtensionA(char* p, const char* ext) {
+  char* e = PathFindExtensionA(p);
+  if (!e || (size_t)(e - p) + strlen(ext) >= WPMAX) return 0;
+  strcpy(e, ext);
+  return 1;
+}
+static WINAPI void PathRemoveExtensionA(char* p) {
+  char* e = PathFindExtensionA(p);
+  if (e && *e) *e = 0;
+}
+
+static wchar16 wlow(wchar16 c) { return c >= 'A' && c <= 'Z' ? (wchar16)(c + 32) : c; }
+static char alow(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+static WINAPI BOOL PathIsURLW(const wchar16* p) {
+  const wchar16* s = p;
+  if (!p) return 0;
+  while ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '+' ||
+         *s == '-' || *s == '.')
+    s++;
+  return *s == ':' && s - p > 1; /* "http:", "file:"; "C:" nao */
+}
+static WINAPI BOOL PathIsPrefixW(const wchar16* pre, const wchar16* path) {
+  size_t n = wl16(pre), i;
+  if (!pre || !path || !n) return 0;
+  for (i = 0; i < n; i++)
+    if (wlow(pre[i]) != wlow(path[i]) && !(wsep(pre[i]) && wsep(path[i]))) return 0;
+  return !path[n] || wsep(path[n]) || wsep(pre[n - 1]);
+}
+static WINAPI BOOL PathIsNetworkPathW(const wchar16* p) { return PathIsUNCW(p); }
+static WINAPI char* StrStrIA(const char* s, const char* f) {
+  size_t n;
+  if (!s || !f) return 0;
+  n = strlen(f);
+  for (; *s; s++) {
+    size_t i = 0;
+    while (i < n && alow(s[i]) == alow(f[i])) i++;
+    if (i == n) return (char*)s;
+  }
+  return n ? 0 : (char*)s;
+}
+static WINAPI int StrCmpNIW(const wchar16* a, const wchar16* b, int n) {
+  int i;
+  for (i = 0; i < n; i++) {
+    wchar16 x = wlow(a[i]), y = wlow(b[i]);
+    if (x != y) return x < y ? -1 : 1;
+    if (!x) break;
+  }
+  return 0;
+}
+static int hexv(wchar16 c) {
+  return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+/* UrlUnescapeW: %xx -> caractere (bytes UTF-8 juntados de novo) */
+static WINAPI long UrlUnescapeW(wchar16* url, wchar16* out, DWORD* outlen, DWORD fl) {
+  char b[2048];
+  wchar16 t[2048];
+  size_t n = 0, i;
+  int m;
+  if (!url) return (long)0x80070057;
+  for (i = 0; url[i] && n < sizeof(b) - 1; i++) {
+    if (url[i] == '%' && hexv(url[i + 1]) >= 0 && hexv(url[i + 2]) >= 0) {
+      b[n++] = (char)(hexv(url[i + 1]) * 16 + hexv(url[i + 2]));
+      i += 2;
+    } else if (url[i] < 0x80) {
+      b[n++] = (char)url[i];
+    } else {
+      wchar16 one[2] = {url[i], 0};
+      n += (size_t)wutf16_to_8(one, 1, b + n, (int)(sizeof(b) - 1 - n));
+    }
+  }
+  b[n] = 0;
+  m = wutf8_to_16(b, -1, t, 2047);
+  t[m > 0 ? m : 0] = 0;
+  if (fl & 0x00100000u) { /* URL_UNESCAPE_INPLACE */
+    memcpy(url, t, (wl16(t) + 1) * sizeof(wchar16));
+    return 0;
+  }
+  if (!out || !outlen || *outlen <= wl16(t)) {
+    if (outlen) *outlen = (DWORD)wl16(t) + 1;
+    return (long)0x80004003; /* E_POINTER */
+  }
+  memcpy(out, t, (wl16(t) + 1) * sizeof(wchar16));
+  *outlen = (DWORD)wl16(t);
+  return 0;
+}
+static WINAPI DWORD ExpandEnvironmentStringsA(const char* src, char* dst, DWORD n) {
+  typedef DWORD(WINAPI * fn)(const wchar16*, wchar16*, DWORD);
+  fn f = (fn)builtin_lookup("ExpandEnvironmentStringsW");
+  wchar16* s = src ? wdup8to16(src) : 0;
+  wchar16 t[4096];
+  DWORD r = 0;
+  if (f && s) r = f(s, t, 4096);
+  if (s) k_free(s);
+  if (!r || r > 4096) return 0;
+  {
+    char o[8192];
+    int m = wutf16_to_8(t, (int)wl16(t), o, (int)sizeof(o) - 1);
+    o[m > 0 ? m : 0] = 0;
+    if (dst && n > (DWORD)strlen(o)) strcpy(dst, o);
+    return (DWORD)strlen(o) + 1;
+  }
+}
+static WINAPI unsigned GetPrivateProfileIntA(const char* sec, const char* key, int def, const char* file) {
+  typedef unsigned(WINAPI * fn)(const wchar16*, const wchar16*, int, const wchar16*);
+  fn f = (fn)builtin_lookup("GetPrivateProfileIntW");
+  wchar16* a = sec ? wdup8to16(sec) : 0;
+  wchar16* b = key ? wdup8to16(key) : 0;
+  wchar16* c = file ? wdup8to16(file) : 0;
+  unsigned r = f ? f(a, b, def, c) : (unsigned)def;
+  if (a) k_free(a);
+  if (b) k_free(b);
+  if (c) k_free(c);
+  return r;
+}
+static WINAPI long RegCreateKeyA(HANDLE k, const char* sub, HANDLE* out) {
+  typedef long(WINAPI * fn)(HANDLE, const char*, DWORD, char*, DWORD, DWORD, void*, HANDLE*, DWORD*);
+  fn f = (fn)builtin_lookup("RegCreateKeyExA");
+  return f ? f(k, sub ? sub : "", 0, 0, 0, 0xF003F, 0, out, 0) : 2;
+}
+static WINAPI DWORD GetProcessImageFileNameW(HANDLE proc, wchar16* buf, DWORD n) {
+  typedef BOOL(WINAPI * fn)(HANDLE, DWORD, wchar16*, DWORD*);
+  fn f = (fn)builtin_lookup("QueryFullProcessImageNameW");
+  DWORD len = n;
+  return f && f(proc, 0, buf, &len) ? len : 0;
+}
+static WINAPI DWORD K32GetModuleFileNameExW(HANDLE proc, HANDLE mod, wchar16* buf, DWORD n) {
+  typedef DWORD(WINAPI * fn)(HANDLE, HANDLE, wchar16*, DWORD);
+  fn f = (fn)builtin_lookup("GetModuleFileNameExW");
+  return f ? f(proc, mod, buf, n) : 0;
+}
+static WINAPI BOOL IsBadStringPtrW(const wchar16* p, uintptr_t n) {
+  (void)n;
+  return p == 0;
+}
+static WINAPI long CoInitializeSecurity(void* sd, long n, void* auth, void* r, DWORD a, DWORD i, void* l, DWORD c,
+                                        void* r3) {
+  (void)sd; (void)n; (void)auth; (void)r; (void)a; (void)i; (void)l; (void)c; (void)r3;
+  return 0; /* S_OK */
+}
+/* SCS_64BIT_BINARY (6) ou SCS_32BIT_BINARY (0) pelo cabecalho PE */
+static WINAPI BOOL GetBinaryTypeA(const char* path, DWORD* type) {
+  char p[300];
+  uint8_t h[0x200];
+  uint32_t pe;
+  if (!path || !type) return 0;
+  wpath(path, p, (int)sizeof(p));
+  if (k_fread(p, 0, (char*)h, (int)sizeof(h)) < 0x100 || h[0] != 'M' || h[1] != 'Z') return 0;
+  pe = h[0x3c] | h[0x3d] << 8;
+  if (pe + 6 > sizeof(h) || h[pe] != 'P' || h[pe + 1] != 'E') return 0;
+  *type = (h[pe + 4] | h[pe + 5] << 8) == 0x8664 ? 6 : 0;
+  return 1;
+}
+static WINAPI DWORD QueryDosDeviceW(const wchar16* name, wchar16* out, DWORD n) {
+  static const char dev[] = "\\Device\\HarddiskVolume";
+  DWORD i, k = 0;
+  if (!name || !name[0] || name[1] != ':' || !out || n < sizeof(dev) + 3) return 0;
+  for (i = 0; dev[i]; i++) out[k++] = (wchar16)dev[i];
+  out[k++] = (wchar16)('1' + (wlow(name[0]) - 'a') % 9);
+  out[k++] = 0;
+  out[k++] = 0;
+  return k;
+}
+
 static int spec_match(const wchar16* s, const wchar16* m) {
   for (; *m; m++, s++) {
     wchar16 a = *s, b = *m;
@@ -1522,7 +1897,6 @@ static WINAPI BOOL EvtRender(HANDLE c, HANDLE f, DWORD fl, DWORD n, void* b, DWO
   return 0;
 }
 static WINAPI BOOL EvtClose(HANDLE h) { (void)h; return 1; }
-static WINAPI void* WTHelperProvDataFromStateData(HANDLE s) { (void)s; return 0; }
 static WINAPI void* WTHelperGetProvSignerFromChain(void* p, DWORD i, BOOL c, DWORD j) {
   (void)p; (void)i; (void)c; (void)j;
   return 0;
@@ -1558,7 +1932,7 @@ const struct wine_sym fill_syms[] = {
     S(NCryptFreeObject), S(GetPwrCapabilities), S(PowerGetActiveScheme), S(PowerReadACValueIndex),
     S(PowerReadDCValueIndex), S(PropVariantToBSTR), S(VariantToBoolean), S(VariantToPropVariant),
     S(SHGetKnownFolderItem), S(AssocCreate), S(CLSIDFromProgID), S(CoIncrementMTAUsage), S(GetGUIThreadInfo),
-    S(VkKeyScanExW), S(EvtQuery), S(EvtNext), S(EvtRender), S(EvtClose), S(WTHelperProvDataFromStateData),
+    S(VkKeyScanExW), S(EvtQuery), S(EvtNext), S(EvtRender), S(EvtClose),
     S(WTHelperGetProvSignerFromChain), S(WTHelperGetProvCertFromChain),
     S(InterlockedPushEntrySList), S(InterlockedPopEntrySList), S(InterlockedFlushSList), S(QueryDepthSList),
     S(InterlockedPushListSListEx), {"RtlInterlockedPushEntrySList", (void*)InterlockedPushEntrySList},
@@ -1592,7 +1966,17 @@ const struct wine_sym fill_syms[] = {
     S(PropVariantClear), S(PropVariantCopy), S(CoRegisterInitializeSpy), S(CoRevokeInitializeSpy),
     S(RoGetAgileReference), S(SetCurrentProcessExplicitAppUserModelID), S(GetCurrentProcessExplicitAppUserModelID),
     S(SHGetPropertyStoreForWindow), S(PathFindFileNameW), S(PathFindExtensionW), S(PathRemoveExtensionW),
-    S(PathMatchSpecW), S(IsOS), S(CreateEnvironmentBlock), S(DestroyEnvironmentBlock),
+    S(PathMatchSpecW), S(IsOS),
+    S(PathAppendW), S(PathCombineW), S(PathFileExistsW), S(PathIsDirectoryW), S(PathRemoveFileSpecW),
+    S(PathAddBackslashW), S(PathRemoveBackslashW), S(PathStripPathW), S(PathIsRelativeW), S(PathIsRootW),
+    S(PathIsUNCW), S(PathUnquoteSpacesW), S(PathQuoteSpacesW), S(PathRenameExtensionW), S(PathGetArgsW),
+    S(PathCanonicalizeW), S(PathAppendA), S(PathCombineA), S(PathFileExistsA), S(PathIsDirectoryA),
+    S(PathRemoveFileSpecA), S(PathAddBackslashA), S(PathRemoveBackslashA), S(PathFindFileNameA),
+    S(PathFindExtensionA), S(PathStripPathA), S(PathIsRelativeA), S(PathUnquoteSpacesA),
+    S(PathRenameExtensionA), S(PathRemoveExtensionA), S(PathIsURLW), S(PathIsPrefixW), S(PathIsNetworkPathW),
+    S(StrStrIA), S(StrCmpNIW), S(UrlUnescapeW), S(ExpandEnvironmentStringsA), S(GetPrivateProfileIntA),
+    S(RegCreateKeyA), S(GetProcessImageFileNameW), {"K32GetProcessImageFileNameW", (void*)GetProcessImageFileNameW},
+    S(K32GetModuleFileNameExW), S(IsBadStringPtrW), S(CoInitializeSecurity), S(GetBinaryTypeA), S(QueryDosDeviceW), S(CreateEnvironmentBlock), S(DestroyEnvironmentBlock),
     S(CreateDXGIFactory), S(CreateDXGIFactory1), S(CreateDXGIFactory2), S(DXGIGetDebugInterface1),
     S(D3D11CreateDevice), S(DCompositionCreateDevice), S(DCompositionCreateDevice2), S(DCompositionCreateDevice3),
     S(DCompositionCreateSurfaceHandle), S(ReadProcessMemory), S(WriteProcessMemory), S(AccessibleObjectFromWindow), S(AccessibleChildren),

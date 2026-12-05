@@ -628,6 +628,10 @@ static WINAPI DWORD CertGetNameStringW(const struct cert_ctx* c, DWORD type, DWO
   }
   if (!name_attr(name->pb, name->cb, which, out, (int)sizeof(out)) && type != 3)
     name_attr(name->pb, name->cb, 10, out, (int)sizeof(out));
+  if (wine_debug) {
+    wlog("  CertGetNameString devolve ", out);
+    wlogx("  buffer (caracteres) ", n);
+  }
   return put16(out, buf, n);
 }
 /* "CN=..., O=..., L=..., S=..., C=..." */
@@ -654,19 +658,145 @@ static WINAPI DWORD CertNameToStrW(DWORD enc, const struct blob* name, DWORD typ
   return put16(out, buf, n);
 }
 
-/* WinVerifyTrust: so "confia" com o opt-in, e avisa. */
+/* O assinante declarado de um arquivo (sem conferir): so com WINE_NOVERIFY. */
+static struct cert_ctx* signer_of_file(const char* path, struct wobj** st_out) {
+  uint64_t size = 0;
+  void* tofree = 0;
+  const uint8_t* data = wfile_map(path, &size, &tofree);
+  uint8_t* p7;
+  size_t p7len = 0;
+  struct wobj* store;
+  struct sigmsg* sm;
+  if (!data) return 0;
+  p7 = find_pkcs7(data, size, &p7len);
+  if (tofree) k_free(tofree);
+  store = wobj_new(OBJ_MISC);
+  sm = (struct sigmsg*)wzalloc(sizeof(*sm));
+  if (!p7 || !store || !sm) return 0;
+  /* store, sm e p7 ficam: o certificado aponta para dentro deles */
+  if (!pkcs7_load(p7, p7len, store, wh_new(store), sm)) return 0;
+  if (st_out) *st_out = store;
+  return sm->signer;
+}
+
+/* WTD_STATEACTION_VERIFY: o programa pega o assinante pelos WTHelper* (o
+ * instalador do Zoom confere o nome assim, 05/12/26). Estruturas do Windows
+ * x64: CRYPT_PROVIDER_DATA (pasSigners em 128), CRYPT_PROVIDER_SGNR
+ * (pasCertChain em 16, 64 bytes) e CRYPT_PROVIDER_CERT (pCert em 8, 88). */
+#define WVT_CHAIN 6
+struct wvt_state {
+  uint8_t data[256];             /* CRYPT_PROVIDER_DATA */
+  uint8_t sgnr[64];              /* CRYPT_PROVIDER_SGNR */
+  uint8_t cert[WVT_CHAIN][88];   /* CRYPT_PROVIDER_CERT: assinante, intermediarias, raiz */
+};
+static int blob_eq(const struct blob* a, const struct blob* b) {
+  return a->cb == b->cb && a->cb && memcmp(a->pb, b->pb, a->cb) == 0;
+}
+/* Cadeia com os certificados que vieram na propria assinatura: o emissor de
+ * cada um e quem tem o subject igual ao issuer dele (como o Windows monta,
+ * sem a loja de raizes; o instalador do Zoom confere o nome da raiz). */
+static int chain_build(struct cert_ctx* leaf, struct wobj* store, struct cert_ctx** out) {
+  int n = 0;
+  struct cert_ctx* c = leaf;
+  while (c && n < WVT_CHAIN) {
+    struct cert_ctx* up;
+    out[n++] = c;
+    if (blob_eq(&c->info->issuer, &c->info->subject)) break; /* auto-assinado */
+    for (up = store ? (struct cert_ctx*)store->p1 : 0; up; up = up->next)
+      if (up != c && blob_eq(&up->info->subject, &c->info->issuer)) break;
+    c = up;
+  }
+  return n;
+}
+static void* wvt_state_new(const void* wtd, struct cert_ctx** chain, int n) {
+  struct wvt_state* s = (struct wvt_state*)wzalloc(sizeof(*s));
+  void* p;
+  int i;
+  if (!s) return 0;
+  *(DWORD*)(s->data + 0) = 240;
+  *(const void**)(s->data + 8) = wtd;
+  *(DWORD*)(s->data + 120) = 1;               /* csSigners */
+  p = s->sgnr;
+  memcpy(s->data + 128, &p, sizeof(p));       /* pasSigners */
+  *(DWORD*)(s->sgnr + 0) = 64;
+  *(DWORD*)(s->sgnr + 12) = (DWORD)n;         /* csCertChain */
+  p = s->cert;
+  memcpy(s->sgnr + 16, &p, sizeof(p));        /* pasCertChain */
+  for (i = 0; i < n; i++) {
+    *(DWORD*)(s->cert[i] + 0) = 88;
+    memcpy(s->cert[i] + 8, &chain[i], sizeof(chain[i])); /* pCert */
+    if (i == n - 1 && n > 1) *(DWORD*)(s->cert[i] + 20) = 1; /* fTrustedRoot */
+    if (blob_eq(&chain[i]->info->issuer, &chain[i]->info->subject)) *(DWORD*)(s->cert[i] + 24) = 1; /* fSelfSigned */
+  }
+  return s;
+}
+
 static WINAPI long WinVerifyTrust(HANDLE w, const void* action, void* data) {
-  (void)w; (void)action; (void)data;
+  (void)w; (void)action;
   if (wine_noverify()) {
+    /* WINTRUST_DATA x64: dwUnionChoice 32, pFile 40, dwStateAction 48,
+     * hWVTStateData 56; WINTRUST_FILE_INFO: pcwszFilePath 8 */
+    uint8_t* wtd = (uint8_t*)data;
+    DWORD act = wtd ? *(DWORD*)(wtd + 48) : 0;
+    if (wtd && act == 2) { /* WTD_STATEACTION_CLOSE */
+      void* st = *(void**)(wtd + 56);
+      if (st) k_free(st);
+      *(void**)(wtd + 56) = 0;
+      return 0;
+    }
     wlog("AVISO: WinVerifyTrust respondeu OK SEM conferir a assinatura (WINE_NOVERIFY=1)", 0);
+    if (wtd && *(DWORD*)(wtd + 32) == 1 && *(void**)(wtd + 40)) { /* WTD_CHOICE_FILE */
+      const wchar16* fp = *(const wchar16**)(*(uint8_t**)(wtd + 40) + 8);
+      if (fp) {
+        char path[300];
+        struct cert_ctx* c;
+        struct wobj* store = 0;
+        struct cert_ctx* chain[WVT_CHAIN];
+        int nch;
+        wpath16(fp, path, (int)sizeof(path));
+        c = signer_of_file(path, &store);
+        if (!c) {
+          wlog("WinVerifyTrust: arquivo sem assinatura: ", path);
+          return (long)0x800B0100; /* TRUST_E_NOSIGNATURE */
+        }
+        {
+          char cn[128];
+          cn[0] = 0;
+          name_attr(c->info->subject.pb, c->info->subject.cb, 3, cn, (int)sizeof(cn));
+          wlog("  WinVerifyTrust: arquivo ", path);
+          wlog("  WinVerifyTrust: assinante declarado ", cn);
+          wlogx("  WinVerifyTrust: acao ", act);
+        }
+        nch = chain_build(c, store, chain);
+        {
+          char cn[128];
+          cn[0] = 0;
+          name_attr(chain[nch - 1]->info->subject.pb, chain[nch - 1]->info->subject.cb, 3, cn, (int)sizeof(cn));
+          wlogx("  WinVerifyTrust: certificados na cadeia ", nch);
+          wlog("  WinVerifyTrust: topo da cadeia ", cn);
+        }
+        if (act == 1) *(void**)(wtd + 56) = wvt_state_new(data, chain, nch); /* WTD_STATEACTION_VERIFY */
+      }
+    }
     return 0;
   }
   wlog("WinVerifyTrust: assinatura nao conferida (sem Authenticode no SODOS; SET WINE_NOVERIFY=1 aceita)", 0);
   return (long)0x800B0100; /* TRUST_E_NOSIGNATURE */
 }
 static WINAPI long WinVerifyTrustEx(HANDLE w, const void* action, void* data) { return WinVerifyTrust(w, action, data); }
+static WINAPI void* WTHelperProvDataFromStateData(HANDLE s) { return (void*)s; }
+static WINAPI void* WTHelperGetProvSignerFromChain(void* prov, DWORD idx, BOOL counter, DWORD cidx) {
+  (void)cidx;
+  if (!prov || counter || idx >= *(DWORD*)((uint8_t*)prov + 120)) return 0;
+  return *(uint8_t**)((uint8_t*)prov + 128) + 64 * idx;
+}
+static WINAPI void* WTHelperGetProvCertFromChain(void* sgnr, DWORD idx) {
+  if (!sgnr || idx >= *(DWORD*)((uint8_t*)sgnr + 12)) return 0;
+  return *(uint8_t**)((uint8_t*)sgnr + 16) + 88 * idx;
+}
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym sig_syms[] = {S(CryptQueryObject), S(CryptMsgGetParam), S(CryptMsgClose),
                                     S(CertFindCertificateInStore), S(CertGetNameStringW), S(CertNameToStrW),
-                                    S(WinVerifyTrust), S(WinVerifyTrustEx), {0, 0}};
+                                    S(WinVerifyTrust), S(WinVerifyTrustEx), S(WTHelperProvDataFromStateData),
+                                    S(WTHelperGetProvSignerFromChain), S(WTHelperGetProvCertFromChain), {0, 0}};

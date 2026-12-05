@@ -1268,9 +1268,53 @@ static WINAPI BOOL StretchBlt(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE
   struct surf* d = dd ? dc_surf(dd) : 0;
   struct surf* s = sd ? dc_surf(sd) : 0;
   struct rect clip;
-  (void)rop;
+  int smono, dmono;
   if (!d || !s) return 0;
   clip = dc_clip_abs(dd);
+  smono = !sd->win && sd->bitmap && sd->bitmap->mono;
+  dmono = !dd->win && dd->bitmap && dd->bitmap->mono;
+  /* Operacao de raster (ROP3) e cor <-> mono, como o Windows. Antes toda
+   * copia era SRCCOPY e sem conversao: a mascara do TBitmap do Delphi
+   * (BitBlt colorido -> mono com o fundo = cor transparente) saia colorida e
+   * os icones da barra do IBOConsole ficavam com o fundo roxo. So sem esticar. */
+  if ((rop != 0xCC0020 || smono != dmono) && dw == sw && dh == sh && dw > 0 && dh > 0) {
+    unsigned idx = (rop >> 16) & 0xFF;
+    DWORD pc = dd->brush && !dd->brush->null ? dd->brush->color : 0;
+    DWORD sbk = sd->bk_color, dbk = dd->bk_color, dtx = dd->text_color;
+    int x, y, x0 = dx + dd->ox, y0 = dy + dd->oy, sx0 = sx + sd->ox, sy0 = sy + sd->oy;
+    for (y = 0; y < dh; y++) {
+      int ty = y0 + y, ssy = sy0 + y;
+      uint8_t *drow, *srow;
+      if (ty < clip.top || ty >= clip.bottom || ty < 0 || ty >= d->h || ssy < 0 || ssy >= s->h) continue;
+      drow = surf_row(d, ty);
+      srow = surf_row(s, ssy);
+      for (x = 0; x < dw; x++) {
+        int tx = x0 + x, ssx = sx0 + x, c;
+        uint8_t* dp;
+        const uint8_t* sp;
+        DWORD sc, dc_, res = 0;
+        if (tx < clip.left || tx >= clip.right || tx < 0 || tx >= d->w || ssx < 0 || ssx >= s->w) continue;
+        dp = drow + tx * 4;
+        sp = srow + ssx * 4;
+        sc = s->rgba ? (DWORD)sp[0] | (DWORD)sp[1] << 8 | (DWORD)sp[2] << 16
+                     : (DWORD)sp[2] | (DWORD)sp[1] << 8 | (DWORD)sp[0] << 16;
+        dc_ = d->rgba ? (DWORD)dp[0] | (DWORD)dp[1] << 8 | (DWORD)dp[2] << 16
+                      : (DWORD)dp[2] | (DWORD)dp[1] << 8 | (DWORD)dp[0] << 16;
+        if (smono && !dmono) /* bit 1 (branco) -> cor de fundo do destino; 0 -> cor do texto */
+          sc = (sp[0] + sp[1] + sp[2] > 381) ? dbk : dtx;
+        else if (!smono && dmono) /* a cor de fundo da origem vira branco; o resto, preto */
+          sc = (sc & 0xFFFFFF) == (sbk & 0xFFFFFF) ? 0xFFFFFF : 0;
+        for (c = 0; c < 8; c++)
+          if ((idx >> c) & 1)
+            res |= ((c & 4) ? pc : ~pc) & ((c & 2) ? sc : ~sc) & ((c & 1) ? dc_ : ~dc_);
+        res &= 0xFFFFFF;
+        if (dmono) res = ((res & 0xFF) + ((res >> 8) & 0xFF) + ((res >> 16) & 0xFF) > 381) ? 0xFFFFFF : 0;
+        put_px(d, dp, res);
+        dp[3] = 255;
+      }
+    }
+    return 1;
+  }
   surf_blit(d, dx + dd->ox, dy + dd->oy, dw, dh, s, sx + sd->ox, sy + sd->oy, sw, sh, &clip);
   return 1;
 }
@@ -1461,8 +1505,9 @@ static WINAPI HANDLE CreateDIBSection(HANDLE dc, const uint8_t* bmi, DWORD usage
 }
 static WINAPI HANDLE CreateCompatibleBitmap(HANDLE dc, int w, int h) {
   struct wgdi* b = obj_new(G_BITMAP);
-  (void)dc;
+  struct wdc* d = dc_of(dc);
   if (!b || !surf_alloc(&b->s, w, h, 0)) return 0;
+  if (d && !d->win && d->bitmap && d->bitmap->mono) b->mono = 1; /* DC de bitmap mono: sai mono */
   return b;
 }
 /* CreateDIBitmap(dc, cabecalho, CBM_INIT, bits, BITMAPINFO, uso): uma DIB
@@ -1503,9 +1548,21 @@ static WINAPI HANDLE CreateDIBitmap(HANDLE dc, const uint8_t* bih, DWORD init, c
 }
 static WINAPI HANDLE CreateBitmap(int w, int h, DWORD planes, DWORD bpp, const void* bits) {
   struct wgdi* b = obj_new(G_BITMAP);
-  (void)planes;
   if (!b || !surf_alloc(&b->s, w, h, 0)) return 0;
   if (bits && bpp == 32) memcpy(b->s.px, bits, (size_t)w * (size_t)h * 4u);
+  if (bpp == 1 && planes == 1) { /* monocromatico: linhas de 16 bits, bit 1 = branco */
+    int x, y;
+    b->mono = 1;
+    for (y = 0; y < b->s.h; y++) {
+      const uint8_t* row = bits ? (const uint8_t*)bits + (size_t)y * (size_t)(((w + 15) / 16) * 2) : 0;
+      for (x = 0; x < b->s.w; x++) {
+        uint8_t v = row && ((row[x >> 3] >> (7 - (x & 7))) & 1) ? 255 : 0;
+        uint8_t* p = b->s.px + ((size_t)y * (size_t)b->s.w + (size_t)x) * 4u;
+        p[0] = p[1] = p[2] = v;
+        p[3] = 255;
+      }
+    }
+  }
   return b;
 }
 static WINAPI int SetDIBitsToDevice(HANDLE dc, int dx, int dy, DWORD w, DWORD h, int sx, int sy, DWORD start,

@@ -149,7 +149,7 @@ kernel/ap_blob.o: kernel/ap_blob.asm kernel/ap_tramp.bin
 	$(AS) -f elf64 kernel/ap_blob.asm -o $@
 
 # Comandos do shell (pasta shell/)
-SHELL_CMD_C = shell/cmd_help.c shell/cmd_keyb.c shell/cmd_more.c shell/cmd_echo.c shell/cmd_ls.c shell/cmd_clear.c shell/cmd_cls.c shell/cmd_history.c shell/cmd_type.c shell/cmd_find.c shell/cmd_tail.c shell/cmd_pause.c shell/cmd_load.c shell/cmd_edit.c shell/cmd_asm.c shell/cmd_free.c shell/cmd_smp.c shell/cmd_visual.c shell/cmd_mouse.c shell/cmd_usb.c shell/cmd_audio.c shell/cmd_mic.c shell/cmd_win.c shell/cmd_ping.c shell/cmd_dlls.c shell/cmd_net.c shell/cmd_api.c shell/cmd_kill.c shell/cmd_limpa.c shell/cmd_ctrl.c
+SHELL_CMD_C = shell/cmd_help.c shell/cmd_keyb.c shell/cmd_more.c shell/cmd_echo.c shell/cmd_ls.c shell/cmd_clear.c shell/cmd_cls.c shell/cmd_history.c shell/cmd_type.c shell/cmd_find.c shell/cmd_tail.c shell/cmd_pause.c shell/cmd_load.c shell/cmd_edit.c shell/cmd_asm.c shell/cmd_free.c shell/cmd_smp.c shell/cmd_visual.c shell/cmd_mouse.c shell/cmd_usb.c shell/cmd_audio.c shell/cmd_mic.c shell/cmd_win.c shell/cmd_ping.c shell/cmd_dlls.c shell/cmd_net.c shell/cmd_api.c shell/cmd_kill.c shell/cmd_limpa.c shell/cmd_ctrl.c shell/cmd_date.c
 SHELL_CMD_O = $(SHELL_CMD_C:.c=.o)
 
 # Comandos de discos (pasta disks/)

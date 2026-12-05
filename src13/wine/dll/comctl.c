@@ -150,6 +150,8 @@ struct lv {
   int top, focus, mark;
   DWORD exstyle, bk, fg;
   HANDLE il[3];
+  int ansi;  /* mae ANSI: LVN_GETDISPINFOA (o TListView do Delphi 7 so responde esse) */
+  int asked; /* ja perguntou o WM_NOTIFYFORMAT */
 };
 #define LVS_OWNERDATA 0x1000
 #define LVS_NOCOLUMNHEADER 0x4000
@@ -163,6 +165,7 @@ struct lv {
 #define LVN_ITEMCHANGED (-101)
 #define LVN_COLUMNCLICK (-108)
 #define LVN_GETDISPINFOW (-177)
+#define LVN_GETDISPINFOA (-150)
 #define LVN_KEYDOWN (-155)
 #define LVN_ITEMACTIVATE (-114)
 #define NM_CLICK (-2)
@@ -289,9 +292,26 @@ static const wchar16* lv_text(struct wwin* w, struct lv* l, int i, int sub, wcha
     di.item.mask = LVIF_TEXT;
     di.item.item = i;
     di.item.sub = sub;
+    di.item.param = lv_owner(w) ? 0 : l->rows[i].param;
+    if (l->ansi) {
+      /* Delphi 7: TListView guarda o Caption e responde so o LVN_GETDISPINFOA.
+       * Com o W os itens saiam em branco (acoes do IBOConsole). */
+      char a[262];
+      a[0] = 0;
+      di.item.text = (wchar16*)a;
+      di.item.cch = (int)sizeof(a);
+      notify(w, &di.h, LVN_GETDISPINFOA);
+      if ((uintptr_t)di.item.text >= 0x10000 && (intptr_t)di.item.text != -1) {
+        wchar16* c = wdup8to16((const char*)di.item.text);
+        if (c) {
+          copy_out(c, buf, n);
+          k_free(c);
+        }
+      }
+      return buf;
+    }
     di.item.text = buf;
     di.item.cch = n;
-    di.item.param = lv_owner(w) ? 0 : l->rows[i].param;
     notify(w, &di.h, LVN_GETDISPINFOW);
     t = di.item.text;
     if ((intptr_t)t == -1 || (uintptr_t)t < 0x10000) t = buf;
@@ -337,7 +357,7 @@ static int lv_image(struct wwin* w, struct lv* l, int i) {
     di.item.mask = LVIF_IMAGE;
     di.item.item = i;
     di.item.param = lv_owner(w) ? 0 : l->rows[i].param;
-    notify(w, &di.h, LVN_GETDISPINFOW);
+    notify(w, &di.h, l->ansi ? LVN_GETDISPINFOA : LVN_GETDISPINFOW);
     img = di.item.image;
   }
   return img;
@@ -654,9 +674,15 @@ static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
 static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct lv* l = lv_of(w);
   if (!l) return wDefWindowProcW(w, m, wp_, lp);
+  if (!l->asked && w->parent) {
+    l->asked = 1;
+    if (wsend(w->parent, 0x0055 /* WM_NOTIFYFORMAT */, (uintptr_t)w, 3 /* NF_QUERY */) == 1 /* NFR_ANSI */)
+      l->ansi = 1;
+  }
   switch (m) {
     case 0x1007: case 0x1006: case 0x1005: case 0x102E: case 0x102D:
     case 0x101B: case 0x101A: case 0x1019:
+      l->ansi = 1; /* quem manda LVM_*A responde as notificacoes em ANSI */
       return lv_ansi(w, m, wp_, lp);
     case WM_PAINT: lv_paint(w); return 0;
     case WM_ERASEBKGND: return 1;

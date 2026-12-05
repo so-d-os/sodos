@@ -2588,7 +2588,8 @@ static void ps2_enable_keyboard_port(void) {
 }
 
 /* Seta do Windows: B = contorno preto, W = miolo branco, espaco = transparente.
- * A ponta (canto superior esquerdo) e o hotspot e pode encostar na borda. */
+ * A ponta (canto superior esquerdo) e o hotspot e pode encostar na borda.
+ * O rabinho (linhas de baixo) e torto de proposito: nao "conserte". */
 #define CUR_W 11
 #define CUR_H 17
 #define CUR_SCALE_MAX 2
@@ -6712,6 +6713,19 @@ static struct gui_task* gtasks;
  * nova aqui mudava o lugar das outras e o TROCA KERNEL recusava a troca. */
 extern int* gui_owner;
 #define GOWN(g) (gui_owner ? gui_owner[g] : 0)
+/* Quadro mostrado de cada janela canvas. O programa pinta em gui.pix e o
+ * gui_present copia para ca; o WIN so copia daqui para a tela. Sem isto o WIN
+ * redesenhava (mouse, relogio, outro programa) com o programa no meio do
+ * quadro: o gui_fill do fundo ja feito e os botoes, listas e imagens ainda
+ * nao, e a janela piscava (VIDEOCFG, TEMAS, MENUCFG...). Sem memoria para a
+ * copia (pix 0), ou antes do primeiro present, vale o gui.pix como antes.
+ * Fica no kexports.c, como o gui_owner (TROCA KERNEL). */
+struct gui_front {
+  uint32_t* pix;
+  int cw, ch;
+};
+extern struct gui_front* gui_front;
+static void gui_front_free(int g);
 static int gui_ix;
 static int gui_allowed;
 static int gui_painting;
@@ -7033,6 +7047,10 @@ static int gui_ensure(void) {
     gui_owner = (int*)kmalloc((uint32_t)sizeof(int) * GUI_MAX);
     if (gui_owner) gui_zero(gui_owner, (uint32_t)sizeof(int) * GUI_MAX);
   }
+  if (!gui_front) {
+    gui_front = (struct gui_front*)kmalloc((uint32_t)sizeof(struct gui_front) * GUI_MAX);
+    if (gui_front) gui_zero(gui_front, (uint32_t)sizeof(struct gui_front) * GUI_MAX);
+  }
   if (!gtasks) {
     gtasks = (struct gui_task*)task_mem(sizeof(struct gui_task) * TASK_MAX);
     if (gtasks) gui_zero(gtasks, (uint32_t)sizeof(struct gui_task) * TASK_MAX);
@@ -7312,6 +7330,7 @@ void gui_close(void) {
   if (kt_in_thread()) return;   /* task_cur e do mundo, nao da thread */
   if (gui_owner) gui_owner[gui_ix] = 0;
   if (!host_on) sched_set_idle(0);
+  gui_front_free(gui_ix);
   if (gui.pix) ufree(gui.pix);
   gui.pix = 0;
   gui.open = 0;
@@ -7393,7 +7412,10 @@ void gui_pixels(int x, int y, int w, int h, const void* rgba, int stride) {
  * atras da janela (a tela inteira) aparece em preto e branco. */
 int gui_transp_set(int on) {
   if (!gui_ok() || kt_in_thread()) return -1;
-  gui.transp = (on & 1) ? 1 : 0;
+  /* transp 2 = vidro (bit 4): atras dos pixels meio transparentes o WIN
+   * borra o que esta embaixo antes de misturar (lateral do Explorer nos temas
+   * Glasses). Fica no mesmo int: o struct gui_win nao muda. */
+  gui.transp = (on & 1) ? ((on & 4) ? 2 : 1) : 0;
   gui.cinza = (on & 2) ? 1 : 0;
   if (gui.pix)
     fill32(gui.pix, gui.transp ? 0xFF000000u : 0u, (uint32_t)gui.cw * (uint32_t)gui.ch);
@@ -7450,11 +7472,116 @@ void gui_text(int x, int y, const char* s, int n, uint32_t fg, uint32_t bg, int 
   }
 }
 
+/* Copia do quadro mostrado (struct gui_front, acima). */
+static void gui_front_free(int g) {
+  if (!gui_front || g < 0 || g >= GUI_MAX) return;
+  if (gui_front[g].pix) ufree(gui_front[g].pix);
+  gui_front[g].pix = 0;
+  gui_front[g].cw = gui_front[g].ch = 0;
+}
+
+/* gui_present: o quadro que o programa acabou de pintar vira o mostrado. */
+static void gui_front_save(void) {
+  struct gui_front* f;
+  uint32_t n;
+  if (!gui_front || gui_ix < 0 || gui_ix >= GUI_MAX || !gui.pix) return;
+  if (gui.cw < 1 || gui.ch < 1) return;
+  f = &gui_front[gui_ix];
+  n = (uint32_t)gui.cw * (uint32_t)gui.ch;
+  if (!f->pix || f->cw != gui.cw || f->ch != gui.ch) {
+    gui_front_free(gui_ix);
+    f->pix = (uint32_t*)umalloc_owned(n * 4u, 0);
+    if (!f->pix) return;   /* sem memoria: o WIN usa o gui.pix, como antes */
+    f->cw = gui.cw;
+    f->ch = gui.ch;
+  }
+  {
+    uint32_t* s = gui.pix;
+    uint32_t* d = f->pix;
+    __asm__ volatile ("rep movsl" : "+S"(s), "+D"(d), "+c"(n) : : "memory");
+  }
+}
+
+/* O que o WIN copia para a tela: o quadro mostrado, se ele tem o tamanho
+ * atual da janela (logo depois de mudar o tamanho, o gui.pix novo). */
+static uint32_t* gui_shown_pix(struct gui_win* w) {
+  int g;
+  if (!gui_front || !gwins) return w->pix;
+  g = (int)(w - gwins);
+  if (g < 0 || g >= GUI_MAX) return w->pix;
+  if (gui_front[g].pix && gui_front[g].cw == w->cw && gui_front[g].ch == w->ch)
+    return gui_front[g].pix;
+  return w->pix;
+}
+
+/* Vidro fosco (k_gui_transp bit 4): copia o que esta na tela atras dos pixels
+ * meio transparentes da janela (o retangulo que os contem) e borra (caixa de
+ * raio GV_R, duas vezes: quase gaussiano). gui_blit_win mistura a janela com
+ * isso em vez da tela. Coordenadas gv_* no conteudo da janela. */
+#define GV_R 14
+static uint32_t* gv_a;
+static uint32_t* gv_b;
+static uint32_t gv_cap;
+static int gv_n, gv_x0, gv_y0, gv_w, gv_h;
+
+static void gv_blur(const uint32_t* pix, int cw, int left, int top, int x0, int x1, int y0, int y1) {
+  int bx0 = x1, bx1 = x0, by0 = y1, by1 = y0, x, y, k;
+  uint32_t need;
+  for (y = y0; y < y1; y++) {
+    const uint32_t* r = pix + y * cw;
+    int seen = 0;
+    for (x = x0; x < x1; x++) {
+      uint32_t t = r[x] >> 24;
+      if (t && t < 255u) {
+        if (x < bx0) bx0 = x;
+        seen = 1;
+        break;
+      }
+    }
+    if (!seen) continue;
+    for (x = x1 - 1; x >= bx0; x--) {
+      uint32_t t = r[x] >> 24;
+      if (t && t < 255u) {
+        if (x + 1 > bx1) bx1 = x + 1;
+        break;
+      }
+    }
+    if (y < by0) by0 = y;
+    by1 = y + 1;
+  }
+  if (bx0 >= bx1 || by0 >= by1) return;
+  gv_x0 = bx0;
+  gv_y0 = by0;
+  gv_w = bx1 - bx0;
+  gv_h = by1 - by0;
+  need = (uint32_t)gv_w * (uint32_t)gv_h;
+  if (need > gv_cap) {
+    if (gv_a) kfree(gv_a);
+    if (gv_b) kfree(gv_b);
+    gv_a = (uint32_t*)kmalloc(need * 4u);
+    gv_b = (uint32_t*)kmalloc(need * 4u);
+    gv_cap = gv_a && gv_b ? need : 0;
+    if (!gv_cap) return;
+  }
+  for (y = 0; y < gv_h; y++) {
+    volatile uint32_t* row = (volatile uint32_t*)gfx_at(left + gv_x0, top + gv_y0 + y);
+    uint32_t* d = gv_a + y * gv_w;
+    for (x = 0; x < gv_w; x++) d[x] = row[x] & 0xFFFFFFu;
+  }
+  for (k = 0; k < 2; k++) {
+    pg_box(gv_a, gv_b, gv_w, 1, gv_h, gv_w, GV_R);   /* na linha */
+    pg_box(gv_b, gv_a, gv_h, gv_w, gv_w, 1, GV_R);   /* na coluna */
+  }
+  gv_n = 1;
+}
+
 static void gui_blit_win(struct gui_win* w) {
   int y, x0, x1, y0, y1;
   int top = w->oy + w->title_h;
   int left = w->ox;
+  uint32_t* shown;
   if (!w->pix || w->cw < 1 || w->ch < 1) return;
+  shown = gui_shown_pix(w);
   /* A janela pode estar meio fora da tela (arrastada): so copia o pedaco
    * do buffer que cai dentro do quadro. */
   x0 = left < 0 ? -left : 0;
@@ -7462,10 +7589,13 @@ static void gui_blit_win(struct gui_win* w) {
   y0 = top < 0 ? -top : 0;
   y1 = top + w->ch > (int)gfx_h ? (int)gfx_h - top : w->ch;
   if (x0 >= x1 || y0 >= y1) return;
+  gv_n = 0;
+  if (w->transp == 2 && gfx_bochs) gv_blur(shown, w->cw, left, top, x0, x1, y0, y1);
   for (y = y0; y < y1; y++) {
-    uint32_t* src = w->pix + y * w->cw;
+    uint32_t* src = shown + y * w->cw;
     if (w->transp && gfx_bochs) {
-      /* transparente: pula o invisivel, mistura o meio-termo com o quadro */
+      /* transparente: pula o invisivel, mistura o meio-termo com o quadro
+       * (vidro: com o fundo borrado por gv_blur) */
       volatile uint32_t* dst = (volatile uint32_t*)gfx_at(left + x0, y + top);
       int x;
       for (x = x0; x < x1; x++, dst++) {
@@ -7478,6 +7608,8 @@ static void gui_blit_win(struct gui_win* w) {
         a = 255u - t;
         a += a >> 7;                         /* 0..256 */
         d = *dst;
+        if (gv_n && y >= gv_y0 && y < gv_y0 + gv_h && x >= gv_x0 && x < gv_x0 + gv_w)
+          d = gv_a[(y - gv_y0) * gv_w + (x - gv_x0)];
         *dst = ((((s & 0xFF00FFu) * a + (d & 0xFF00FFu) * (256u - a)) >> 8) & 0xFF00FFu) |
                ((((s & 0x00FF00u) * a + (d & 0x00FF00u) * (256u - a)) >> 8) & 0x00FF00u);
       }
@@ -7563,12 +7695,14 @@ void gui_present(void) {
   if (kt_in_thread()) {
     if (!host_on || !gui_ok()) return;
     if (gui.min) return;   /* minimizada: nada a mostrar ate restaurar */
+    gui_front_save();
     win_api_dirty |= 2;
     if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
     return;
   }
   if (host_on && task_cur >= 0) {
     if (gui.min) return;   /* minimizada: nada a mostrar ate restaurar */
+    gui_front_save();
     /* 2 = so o conteudo desta janela mudou; qualquer outro "= 1" vence */
     win_api_dirty |= 2;
     if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
@@ -10851,6 +10985,21 @@ static void desk_activate(struct wm_win* wins, int* focus, int big, int i) {
     char tgt[DESK_PATH];
     char exe[DESK_PATH];
     if (desk_lnk_target(desk_items[i].path, tgt, (int)sizeof(tgt))) {
+      /* atalho para uma pasta (a Lixeira: D:\USER\DEFAULT\Trash\): abre no
+       * Explorer, como uma pasta do desktop */
+      int tl = 0;
+      char lst[8];
+      while (tgt[tl]) tl++;
+      if (tl > 3 && tgt[tl - 1] != '\\' && tl < (int)sizeof(tgt) - 1 && file_size(tgt) < 0) {
+        tgt[tl++] = '\\';
+        tgt[tl] = 0;
+      }
+      if (tl > 3 && tgt[tl - 1] == '\\' && file_list(tgt, lst, (int)sizeof(lst)) >= 0 &&
+          wm_open_folder(wins, focus, big, tgt)) {
+        desk_kbd = 0;
+        return;
+      }
+      if (tl > 3 && tgt[tl - 1] == '\\') tgt[--tl] = 0;
       if (!desk_find(tgt, exe, (int)sizeof(exe)))
         wm_copy_str(exe, (int)sizeof(exe), tgt);
       wm_exec(wins, focus, big, exe);

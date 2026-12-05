@@ -226,6 +226,209 @@ static WINAPI BOOL CryptGenRandom(HANDLE prov, DWORD n, uint8_t* buf) {
   return 1;
 }
 
+/* ---------- CryptCreateHash/HashData/GetHashParam: MD5, SHA-1, SHA-256 ----------
+ * 05/12/26: o instalador do Zoom confere o pacote com o CryptoAPI; sem isto
+ * os stubs devolviam 0 (falha). Incremental: arquivos grandes nao acumulam. */
+#define CALG_MD5 0x8003u
+#define CALG_SHA1 0x8004u
+#define CALG_SHA_256 0x800Cu
+struct whash {
+  uint32_t magic, alg;
+  uint64_t len;
+  uint32_t st[8];
+  uint8_t buf[64];
+  unsigned nbuf;
+  uint8_t out[32];
+  int done;
+};
+#define WHASH_MAGIC 0x48534148u
+static uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+static uint32_t ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static void md5_block(uint32_t* s, const uint8_t* p) {
+  static const uint32_t K[64] = {
+      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+      0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+      0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+      0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+      0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+      0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+  static const int R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9,
+                            14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                            4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+  uint32_t m[16], a = s[0], b = s[1], c = s[2], d = s[3];
+  int i;
+  for (i = 0; i < 16; i++) m[i] = p[i * 4] | p[i * 4 + 1] << 8 | p[i * 4 + 2] << 16 | (uint32_t)p[i * 4 + 3] << 24;
+  for (i = 0; i < 64; i++) {
+    uint32_t f;
+    int g;
+    if (i < 16) { f = (b & c) | (~b & d); g = i; }
+    else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+    else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+    else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+    f += a + K[i] + m[g];
+    a = d; d = c; c = b;
+    b += rol32(f, R[i]);
+  }
+  s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+}
+static void sha1_block(uint32_t* s, const uint8_t* p) {
+  uint32_t w[80], a = s[0], b = s[1], c = s[2], d = s[3], e = s[4];
+  int i;
+  for (i = 0; i < 16; i++) w[i] = (uint32_t)p[i * 4] << 24 | p[i * 4 + 1] << 16 | p[i * 4 + 2] << 8 | p[i * 4 + 3];
+  for (; i < 80; i++) w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+  for (i = 0; i < 80; i++) {
+    uint32_t f, k, t;
+    if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+    else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+    else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+    else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+    t = rol32(a, 5) + f + e + k + w[i];
+    e = d; d = c; c = rol32(b, 30); b = a; a = t;
+  }
+  s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e;
+}
+static void sha256_block(uint32_t* s, const uint8_t* p) {
+  static const uint32_t K[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t w[64], v[8];
+  int i;
+  for (i = 0; i < 16; i++) w[i] = (uint32_t)p[i * 4] << 24 | p[i * 4 + 1] << 16 | p[i * 4 + 2] << 8 | p[i * 4 + 3];
+  for (; i < 64; i++) {
+    uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  for (i = 0; i < 8; i++) v[i] = s[i];
+  for (i = 0; i < 64; i++) {
+    uint32_t S1 = ror32(v[4], 6) ^ ror32(v[4], 11) ^ ror32(v[4], 25);
+    uint32_t ch = (v[4] & v[5]) ^ (~v[4] & v[6]);
+    uint32_t t1 = v[7] + S1 + ch + K[i] + w[i];
+    uint32_t S0 = ror32(v[0], 2) ^ ror32(v[0], 13) ^ ror32(v[0], 22);
+    uint32_t mj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+    uint32_t t2 = S0 + mj;
+    v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1;
+    v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + t2;
+  }
+  for (i = 0; i < 8; i++) s[i] += v[i];
+}
+static unsigned hash_size(uint32_t alg) { return alg == CALG_MD5 ? 16 : alg == CALG_SHA1 ? 20 : 32; }
+static void hash_block(struct whash* h, const uint8_t* p) {
+  if (h->alg == CALG_MD5) md5_block(h->st, p);
+  else if (h->alg == CALG_SHA1) sha1_block(h->st, p);
+  else sha256_block(h->st, p);
+}
+static void hash_feed(struct whash* h, const uint8_t* p, size_t n) {
+  h->len += n;
+  while (n) {
+    unsigned k = 64 - h->nbuf;
+    if (k > n) k = (unsigned)n;
+    memcpy(h->buf + h->nbuf, p, k);
+    h->nbuf += k;
+    p += k;
+    n -= k;
+    if (h->nbuf == 64) {
+      hash_block(h, h->buf);
+      h->nbuf = 0;
+    }
+  }
+}
+static void hash_finish(struct whash* h) {
+  uint64_t bits = h->len * 8;
+  uint8_t pad = 0x80, z = 0, lb[8];
+  unsigned i, words = h->alg == CALG_MD5 ? 4 : h->alg == CALG_SHA1 ? 5 : 8;
+  if (h->done) return;
+  hash_feed(h, &pad, 1);
+  while (h->nbuf != 56) hash_feed(h, &z, 1);
+  for (i = 0; i < 8; i++) lb[i] = h->alg == CALG_MD5 ? (uint8_t)(bits >> (8 * i)) : (uint8_t)(bits >> (56 - 8 * i));
+  hash_feed(h, lb, 8);
+  for (i = 0; i < words; i++) {
+    uint32_t x = h->st[i];
+    if (h->alg == CALG_MD5) {
+      h->out[i * 4] = (uint8_t)x; h->out[i * 4 + 1] = (uint8_t)(x >> 8);
+      h->out[i * 4 + 2] = (uint8_t)(x >> 16); h->out[i * 4 + 3] = (uint8_t)(x >> 24);
+    } else {
+      h->out[i * 4] = (uint8_t)(x >> 24); h->out[i * 4 + 1] = (uint8_t)(x >> 16);
+      h->out[i * 4 + 2] = (uint8_t)(x >> 8); h->out[i * 4 + 3] = (uint8_t)x;
+    }
+  }
+  h->done = 1;
+}
+static WINAPI BOOL CryptCreateHash(HANDLE prov, DWORD alg, HANDLE key, DWORD fl, HANDLE* out) {
+  static const uint32_t md5i[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+  static const uint32_t sha1i[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+  static const uint32_t s256i[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  struct whash* h;
+  (void)prov; (void)key; (void)fl;
+  if (!out || (alg != CALG_MD5 && alg != CALG_SHA1 && alg != CALG_SHA_256)) {
+    wlogx("CryptCreateHash: algoritmo nao suportado ", alg);
+    wset_lasterr(0x80090008u); /* NTE_BAD_ALGID */
+    return 0;
+  }
+  h = (struct whash*)wzalloc(sizeof(*h));
+  if (!h) return 0;
+  h->magic = WHASH_MAGIC;
+  h->alg = alg;
+  memcpy(h->st, alg == CALG_MD5 ? md5i : alg == CALG_SHA1 ? sha1i : s256i,
+         (alg == CALG_MD5 ? 4 : alg == CALG_SHA1 ? 5 : 8) * sizeof(uint32_t));
+  *out = (HANDLE)h;
+  return 1;
+}
+static struct whash* hash_of(HANDLE x) {
+  struct whash* h = (struct whash*)x;
+  return h && h->magic == WHASH_MAGIC ? h : 0;
+}
+static WINAPI BOOL CryptHashData(HANDLE x, const uint8_t* p, DWORD n, DWORD fl) {
+  struct whash* h = hash_of(x);
+  (void)fl;
+  if (!h || h->done) return 0;
+  if (n) hash_feed(h, p, n);
+  return 1;
+}
+static WINAPI BOOL CryptGetHashParam(HANDLE x, DWORD param, uint8_t* data, DWORD* len, DWORD fl) {
+  struct whash* h = hash_of(x);
+  unsigned sz;
+  (void)fl;
+  if (!h || !len) return 0;
+  sz = hash_size(h->alg);
+  if (param == 1 || param == 4) { /* HP_ALGID, HP_HASHSIZE */
+    DWORD v = param == 1 ? h->alg : sz;
+    if (data && *len >= 4) memcpy(data, &v, 4);
+    *len = 4;
+    return 1;
+  }
+  if (param != 2) return 0; /* HP_HASHVAL */
+  if (!data) {
+    *len = sz;
+    return 1;
+  }
+  if (*len < sz) {
+    *len = sz;
+    wset_lasterr(234); /* ERROR_MORE_DATA */
+    return 0;
+  }
+  hash_finish(h);
+  memcpy(data, h->out, sz);
+  *len = sz;
+  return 1;
+}
+static WINAPI BOOL CryptDestroyHash(HANDLE x) {
+  struct whash* h = hash_of(x);
+  if (!h) return 0;
+  h->magic = 0;
+  k_free(h);
+  return 1;
+}
+
 /* ---------- DPAPI (CryptProtectData) ----------
  * O Chromium guarda a chave dos cookies e senhas (os_crypt / safeStorage)
  * protegida pela DPAPI. O SODOS nao tem conta de usuario nem chave mestra:
@@ -294,5 +497,5 @@ const struct wine_sym crypt_syms[] = {
     S(CertOpenStore), S(CertOpenSystemStoreW), S(CertCloseStore), S(CertAddCertificateContextToStore),
     S(CertEnumCertificatesInStore), S(CertGetCertificateChain), S(CertFreeCertificateChain),
     S(CertVerifyCertificateChainPolicy), S(CryptAcquireContextW), S(CryptReleaseContext),
-    S(CryptGenRandom),
+    S(CryptGenRandom), S(CryptCreateHash), S(CryptHashData), S(CryptGetHashParam), S(CryptDestroyHash),
     {0, 0}};

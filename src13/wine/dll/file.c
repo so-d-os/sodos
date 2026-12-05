@@ -21,6 +21,59 @@
 uint64_t wfiletime_now(void);
 
 /* ---------- caminhos ---------- */
+/* SET WINEAPPDISK=Zoom;Outro (padrao "Zoom"): pastas de ROAMING/LOCAL do
+ * WINEAPPDATA (Z:, ramdisk) que ficam no disco, em /d/WINE/USERS/SODOS/APPDATA.
+ * 05/12/26: o Zoom instala em %APPDATA%\Zoom (~500 MB); no Z: ele sumia a
+ * cada boot e enchia o perfil do Claude (WINEAPPSAVE parava de salvar). */
+static int ci_prefix(const char* s, const char* p, int n) {
+  int i;
+  for (i = 0; i < n; i++) {
+    char a = s[i], b = p[i];
+    if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+    if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+    if (a == '/') a = '\\';
+    if (b == '/') b = '\\';
+    if (a != b) return 0;
+  }
+  return 1;
+}
+static void appdata_disk(char* out, int max) {
+  char ad[96], list[128], t[600];
+  const char* rest;
+  const char* f;
+  int n, fl, k;
+  if ((out[0] | 32) != 'z') return; /* rapido: so o ramdisk */
+  n = k_getenv("WINEAPPDATA", ad, (int)sizeof(ad));
+  if (n <= 0 || n >= (int)sizeof(ad)) return;
+  ad[n] = 0;
+  while (n > 0 && ad[n - 1] == '\\') ad[--n] = 0;
+  if (!ci_prefix(out, ad, n) || out[n] != '\\') return;
+  rest = out + n + 1;
+  if (ci_prefix(rest, "ROAMING\\\\", 8)) f = rest + 8;
+  else if (ci_prefix(rest, "LOCAL\\\\", 6)) f = rest + 6;
+  else return;
+  for (fl = 0; f[fl] && f[fl] != '\\'; fl++) {
+  }
+  k = k_getenv("WINEAPPDISK", list, (int)sizeof(list));
+  if (k <= 0 || k >= (int)sizeof(list)) strcpy(list, "Zoom");
+  else list[k] = 0;
+  {
+    const char* l = list;
+    int hit = 0;
+    while (*l && !hit) {
+      int ln = 0;
+      while (l[ln] && l[ln] != ';') ln++;
+      if (ln == fl && ci_prefix(f, l, fl)) hit = 1;
+      l += ln + (l[ln] == ';');
+    }
+    if (!hit) return;
+  }
+  if ((int)(strlen(rest) + 32) >= max || strlen(rest) + 32 >= sizeof(t)) return;
+  strcpy(t, "D:\\WINE\\USERS\\SODOS\\APPDATA\\");
+  strcat(t, rest);
+  strcpy(out, t);
+}
+
 char* wpath(const char* in, char* out, int max) {
   int i = 0, o = 0, raw;
   if (!in) in = "";
@@ -64,6 +117,7 @@ char* wpath(const char* in, char* out, int max) {
    * guarda o banco como "localhost:c:\Lucrativo\dados\..." e o servidor do
    * Firebird abre esse caminho. */
   if (o >= 2 && (out[0] | 32) == 'c' && out[1] == ':' && !(k_drive_mask() & 4u)) out[0] = 'D';
+  appdata_disk(out, max);
   return out;
 }
 

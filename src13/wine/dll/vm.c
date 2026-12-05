@@ -283,7 +283,11 @@ void* WINAPI wVirtualAlloc(void* addr, size_t n, DWORD type, DWORD prot) {
      * arena abaixo de 4 GB acabava com o PartitionAlloc/V8 de 4 processos
      * do Chromium. Reserva sem commit grande: so enderecos. */
     r = vm_reserve_virt(0, n, type, prot);
-    if (!r) r = vm_reserve(n, VM_PRIVATE, (type & MEM_COMMIT) != 0);
+    /* RAM de verdade so para o que cabe e vai ser usado: uma reserva grande
+     * sem commit (a GigaCage de 16 GB do PartitionAlloc) segurava 16 GB de
+     * RAM para um processo que usa 50 MB (05/12/26, com a tabela do vmem
+     * cheia). Melhor falhar com o log do kernel. */
+    if (!r && ((type & MEM_COMMIT) || n < ((size_t)1 << 30))) r = vm_reserve(n, VM_PRIVATE, (type & MEM_COMMIT) != 0);
     if (!r) r = vm_reserve_virt(0, n, type, prot); /* nao cabe na RAM de uma vez */
     if (!r) {
       vm_oom_log("VirtualAlloc: sem memoria para ", n);

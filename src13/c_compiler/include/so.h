@@ -551,6 +551,10 @@ int k_winmenu(int op, int arg);
  * inteira, menos a barra de tarefas) aparece em preto e branco, a cada
  * quadro; a janela fica colorida. Kernels antes do build 74 ignoram o bit. */
 #define K_TRANSP_CINZA 2
+/* on = 5 (bit 4, vidro fosco): o que esta atras dos pixels meio
+ * transparentes aparece borrado (lateral do Explorer nos temas Glasses).
+ * Kernels antes de 2026-12-05 tratam como 1 (so mistura, sem borrar). */
+#define K_TRANSP_VIDRO 4
 int k_gui_transp(int on);
 /* Janela do programa: op 1 amplia, 0 restaura, 2 troca (como o botao ao lado
  * do X); op < 0 so consulta. Devolve 1 ampliada, 0 nao, -1 sem janela. O WIN

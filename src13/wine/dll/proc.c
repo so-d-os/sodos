@@ -1280,6 +1280,51 @@ struct process_info {
   HANDLE process, thread;
   DWORD pid, tid;
 };
+/* Programa com caminho relativo (".\Installer.exe", "bin\x.exe"): o Windows
+ * resolve pela pasta atual do PAI (nao pelo lpCurrentDirectory). O SFX do
+ * 7-Zip (instalador do Zoom, 05/12/26) faz SetCurrentDirectory na pasta que
+ * extraiu e roda ".\Installer.exe"; aqui o caminho seguia relativo e dava
+ * "o programa nao existe" (erro 2). Troca o argv[0] da linha pelo caminho
+ * inteiro; nome sem barra fica como antes (busca no PATH). */
+static void abs_program(char* line, size_t max) {
+  struct wproc* p = wp();
+  char* body = line[0] == '\1' && strchr(line + 1, '\1') ? strchr(line + 1, '\1') + 1 : line;
+  char* t = body;
+  char tok[300], full[600], np[600];
+  const char* rest;
+  size_t k, i;
+  int q = 0;
+  while (*t == ' ' || *t == '\t') t++;
+  if (*t == '"') {
+    q = 1;
+    t++;
+  }
+  for (k = 0; t[k] && (q ? t[k] != '"' : (t[k] != ' ' && t[k] != '\t')); k++) {
+  }
+  if (k == 0 || k >= sizeof(tok)) return;
+  memcpy(tok, t, k);
+  tok[k] = 0;
+  rest = t + k + (q && t[k] == '"' ? 1 : 0);
+  if (strchr(tok, ':') || tok[0] == '\\' || tok[0] == '/' || !p->cwd[0]) return; /* ja absoluto */
+  if (!strchr(tok, '\\') && !strchr(tok, '/')) return;                         /* so o nome: PATH */
+  i = (tok[0] == '.' && (tok[1] == '\\' || tok[1] == '/')) ? 2 : 0;
+  snprintf(full, sizeof(full), "%s%s%s", p->cwd, p->cwd[strlen(p->cwd) - 1] == '\\' ? "" : "\\", tok + i);
+  wpath(full, np, (int)sizeof(np));
+  {
+    size_t pre = (size_t)(body - line), need = pre + strlen(np) + 3 + strlen(rest) + 1;
+    char* tail;
+    if (need > max) return;
+    tail = (char*)k_malloc((unsigned)strlen(rest) + 1);
+    if (!tail) return;
+    strcpy(tail, rest);
+    body[0] = 0;
+    append_quoted(line, max, np);
+    strncat(line, tail, max - strlen(line) - 1);
+    k_free(tail);
+  }
+  if (wine_debug) wlog("CreateProcess: caminho relativo pela pasta atual: ", np);
+}
+
 static WINAPI BOOL CreateProcessW(const wchar16* app, wchar16* cmd, void* pa, void* ta, BOOL inh, DWORD fl,
                                   void* env, const wchar16* dir, void* si, struct process_info* pi) {
   /* ate 32 K, o limite do Windows (o renderer do Chromium passa de 1 K e os
@@ -1352,6 +1397,7 @@ static WINAPI BOOL CreateProcessW(const wchar16* app, wchar16* cmd, void* pa, vo
   }
   k_free(a);
   k_free(c);
+  if (line[0]) abs_program(line, LINE_MAX_);
   {
     char* envs = 0;
     char* dirs = 0;

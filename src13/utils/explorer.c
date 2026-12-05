@@ -2,24 +2,37 @@
  * do NOTEPAD.EXE (utils/winui.c: fonte TrueType suavizada e as cores do tema
  * do sistema, claro ou escuro, trocando na hora).
  *
- * Janela no estilo do Explorador de Arquivos do Windows 10:
- *   - barra de cima: Voltar / Avancar / Acima / Atualizar, o endereco (clique
- *     marca tudo, Enter vai) e a caixa Pesquisar (filtro da lista)
- *   - barra de comandos: Nova pasta, Novo arquivo, Abrir, Renomear, Excluir
- *   - painel da esquerda: Acesso rapido (Area de Trabalho...) e as unidades
+ * Layout de 2026-12-05 (modelo do usuario):
+ *   - painel da esquerda inteiro: Locais (Inicio, Area de Trabalho,
+ *     Downloads, Documentos, Imagens, Lixeira, Sistema) e Unidades; nos temas
+ *     Glasses ele e vidro fosco (k_gui_transp com K_TRANSP_VIDRO)
+ *   - em cima: Voltar / Avancar, o caminho em trilha (D: > USER > ...;
+ *     clique numa parte vai, no vazio edita o endereco) e a lupa (abre a
+ *     caixa Pesquisar; digitar tambem)
+ *   - o nome da pasta grande e os botoes Nova pasta, Copiar, Colar,
+ *     Renomear, Excluir e Icones / Lista
+ *   - a lista num cartao redondo (lista com colunas ou icones grandes); sem a
+ *     linha "..": Backspace sobe
  *   - lista com Nome / Data de modificacao / Tipo / Tamanho; clique no
  *     cabecalho ordena (de novo inverte); duplo clique (ou Enter) abre pasta,
  *     executavel ou o programa associado (LINKEXT; texto no NOTEPAD.EXE)
- *   - botao direito num item: Abrir / Criar atalho (.EXE) / Renomear /
- *     Excluir / Copiar caminho; num espaco vazio: Nova pasta / Novo arquivo /
- *     Atualizar
+ *   - botao direito num item: Abrir / Criar atalho (.EXE) / Recortar /
+ *     Copiar / Colar dentro (pasta) / Renomear / Excluir / Copiar caminho;
+ *     num espaco vazio: Nova pasta / Novo arquivo / Colar / Selecionar tudo /
+ *     Atualizar / Abrir a Lixeira
  *   - F2 renomeia o marcado (so o nome fica marcado: a extensao continua),
- *     F5 atualiza, Del exclui (com confirmacao)
+ *     F5 atualiza; Ctrl+A marca tudo (Shift+setas marcam um trecho);
+ *     Ctrl+C / Ctrl+X / Ctrl+V copiam, recortam e colam (a lista fica em
+ *     USER\DEFAULT\CLIPARQ.TXT: cola em outra janela do Explorer tambem)
+ *   - Del manda para a Lixeira (com confirmacao): X:\USER\DEFAULT\Trash da
+ *     mesma unidade, no mesmo caminho do original (D:\A\B -> ...\Trash\A\B,
+ *     a pasta com tudo dentro); dentro da Lixeira, ou com Shift+Del, apaga
+ *     de vez. Trash e CLIPARQ.TXT nao aparecem na lista de USER\DEFAULT
+ *     (a Lixeira abre pelo painel ou pelo menu)
  *   - a caixa Pesquisar tem o foco: digitar filtra a lista (pedaco do nome,
  *     ou curinga * e ?) e marca o melhor nome; Enter abre o marcado, o nome
  *     exato ou um caminho (.., ..\X, SUB\Y, D:\X); Backspace com a caixa
  *     vazia sobe uma pasta; Esc limpa (vazia: fecha); Tab vai ao endereco
- *   - linha ".." no topo da lista (fora da raiz) sobe uma pasta
  *
  * Dialogos do sistema (um argumento so, campos separados por |; quem chama
  * espera o arquivo de resposta, como o WINE no Escolher pasta):
@@ -57,6 +70,13 @@ static int g_hn;
 static int g_hpos;
 
 static int g_sel;
+/* Marcados (Ctrl+A, Shift+setas): por indice em g_ent. Com algum marcado,
+ * Copiar/Recortar/Excluir valem para eles; sem nenhum, para o g_sel. */
+static unsigned char g_mark[MAXENT];
+static int g_nmark;
+static int g_kmods;         /* modificadores da tecla em curso (GUI_MOD_*) */
+static int g_cols = 1;      /* modo icones: colunas da grade (lista: 1) */
+static int g_search_open;   /* lupa clicada: a caixa Pesquisar aparece */
 static int g_top;
 static int g_sort = 0;      /* 0 nome, 1 tamanho, 2 data, 3 tipo */
 static int g_rev;           /* 1 = ordem invertida (clique de novo no cabecalho) */
@@ -506,9 +526,13 @@ static int real_count(void) {
 static void rebuild_view(int pick) {
   int old = (g_sel >= 0 && g_sel < g_nv) ? g_vis[g_sel] : -2;
   int i, best = -1, best_sc = 0;
+  if (pick) {   /* o filtro mudou: as marcas escondidas nao valem mais */
+    memset(g_mark, 0, sizeof(g_mark));
+    g_nmark = 0;
+  }
   g_nv = 0;
-  /* ".." fora da raiz, quando nao ha filtro */
-  if ((int)strlen(g_path) > 3 && g_fkind == 0) g_vis[g_nv++] = -1;
+  /* sem a linha ".." desde o layout de 2026-12-05: sobe pela trilha do
+   * caminho, por Voltar ou por Backspace */
   for (i = 0; i < g_n; i++) {
     const char* nm = g_ent[g_idx[i]].name;
     int sc = 1;
@@ -586,8 +610,24 @@ static void load_dir(const char* p) {
         g_ent[k++] = g_ent[i];
     g_n = k;
   }
+  {
+    /* "ocultos" do Explorer em X:\USER\DEFAULT\: a Lixeira (Trash, aberta
+     * pelo painel ou pelo menu) e a lista do Copiar (CLIPARQ.TXT). O FAT do
+     * SODOS nao tem atributo de oculto para marcar. */
+    char u[24];
+    snprintf(u, sizeof(u), "%c:\\USER\\DEFAULT\\", p[0]);
+    if (ci_cmp(p, u) == 0) {
+      int k = 0;
+      for (i = 0; i < g_n; i++)
+        if (ci_cmp(g_ent[i].name, "Trash") != 0 && ci_cmp(g_ent[i].name, "CLIPARQ.TXT") != 0)
+          g_ent[k++] = g_ent[i];
+      g_n = k;
+    }
+  }
   for (i = 0; i < g_n; i++) g_idx[i] = i;
   sort_entries();
+  memset(g_mark, 0, sizeof(g_mark));
+  g_nmark = 0;
   g_sel = -1;
   g_top = 0;
   g_confirm_del = 0;
@@ -849,36 +889,6 @@ static void make_dir(void) {
     }
   }
   set_status("nao foi possivel criar a pasta");
-}
-
-static void delete_sel(void) {
-  struct k_direntl* e = sel_ent();
-  char full[PATHMAX];
-  int rc;
-  if (!e) {
-    set_status("nada selecionado");
-    return;
-  }
-  if (e->dir) {
-    copy_str(full, g_path, PATHMAX);
-    cat_str(full, e->name, PATHMAX);
-    rc = k_rmdir(full);
-  } else {
-    if (!g_confirm_del) {
-      g_confirm_del = 1;
-      set_status("clique em Excluir de novo para confirmar");
-      return;
-    }
-    copy_str(full, g_path, PATHMAX);
-    cat_str(full, e->name, PATHMAX);
-    rc = k_fdelete(full);
-  }
-  g_confirm_del = 0;
-  if (rc == 0) set_status("excluido");
-  else if (rc == -2) set_status("pasta nao esta vazia");
-  else if (rc == -3) set_status("e uma pasta");
-  else set_status("nao foi possivel excluir");
-  load_dir(g_path);
 }
 
 /* ------------------------------------------------------------- atalhos */
@@ -1155,6 +1165,432 @@ static int dnd_transfer(const char* src, int isdir, const char* dst, int desk) {
   return 1;
 }
 
+/* ------------------------------------------------------------- marcas */
+static void marks_clear(void) {
+  memset(g_mark, 0, sizeof(g_mark));
+  g_nmark = 0;
+}
+
+static void mark_set(int row, int on) {
+  int i;
+  if (row < 0 || row >= g_nv || g_vis[row] < 0) return;
+  i = g_vis[row];
+  if (!g_mark[i] == !on) return;
+  g_mark[i] = (unsigned char)(on ? 1 : 0);
+  g_nmark += on ? 1 : -1;
+}
+
+static int row_marked(int row) {
+  return row >= 0 && row < g_nv && g_vis[row] >= 0 && g_mark[g_vis[row]];
+}
+
+/* Ctrl+A: marca tudo o que a lista mostra (com filtro, so o filtrado) */
+static void mark_all(void) {
+  int i;
+  char b[80];
+  marks_clear();
+  for (i = 0; i < g_nv; i++) mark_set(i, 1);
+  if (g_sel < 0 || is_up_row(g_sel))
+    for (i = 0; i < g_nv; i++)
+      if (g_vis[i] >= 0) {
+        g_sel = i;
+        break;
+      }
+  snprintf(b, sizeof(b), "%d item(ns) marcado(s)", g_nmark);
+  set_status(b);
+}
+
+/* Itens das operacoes (indices em g_ent): os marcados visiveis ou, sem
+ * nenhum, o marcado pelo cursor. */
+static int targets(int* out, int max) {
+  int i, n = 0;
+  if (g_nmark > 0) {
+    for (i = 0; i < g_nv && n < max; i++)
+      if (row_marked(i)) out[n++] = g_vis[i];
+    if (n) return n;
+  }
+  if (sel_ent() && g_sel >= 0 && g_vis[g_sel] >= 0 && max > 0) out[n++] = g_vis[g_sel];
+  return n;
+}
+
+static int has_targets(void) {
+  int t[1];
+  return targets(t, 1) > 0;
+}
+
+/* --------------------------------------------------------- lixeira */
+/* X:\USER\DEFAULT\Trash (sem \ no fim), na mesma unidade do item: mover para
+ * ela e so trocar de pasta. O item vai para Trash\<caminho original>, com as
+ * pastas de cima recriadas (D:\A\B\X.TXT -> D:\USER\DEFAULT\Trash\A\B\X.TXT). */
+static void trash_root(char drive, char* out, int max) {
+  snprintf(out, (size_t)max, "%c:\\USER\\DEFAULT\\Trash", up_c((unsigned char)drive));
+}
+
+/* cria a pasta p (sem \ no fim) e as de cima; 0 = existe */
+static int mkdir_p(const char* p) {
+  char t[PATHMAX];
+  int i, l;
+  copy_str(t, p, PATHMAX);
+  l = (int)strlen(t);
+  if (l > 3 && t[l - 1] == '\\') t[--l] = 0;
+  for (i = 3; i <= l; i++) {
+    if (t[i] == '\\' || t[i] == 0) {
+      char c = t[i];
+      t[i] = 0;
+      if (!dir_exists(t)) k_mkdir(t);
+      t[i] = c;
+    }
+  }
+  return dir_exists(t) ? 0 : -1;
+}
+
+static int path_taken(const char* p) {
+  return k_fsize(p) >= 0 || dir_exists(p);
+}
+
+/* dir (com \ no fim) + um nome livre a partir de name: "X.TXT", depois
+ * "X<sfx>.TXT" (se sfx), "X<sfx> (2).TXT"... A extensao fica no fim. */
+static int uniq_path(const char* dir, const char* name, int isdir, const char* sfx, char* out) {
+  char base[256], ext[64];
+  int i, dot = -1, k;
+  copy_str(base, name, (int)sizeof(base));
+  ext[0] = 0;
+  if (!isdir) {
+    for (i = 1; base[i]; i++)
+      if (base[i] == '.') dot = i;
+    if (dot > 0 && (int)strlen(base + dot) < (int)sizeof(ext)) {
+      copy_str(ext, base + dot, (int)sizeof(ext));
+      base[dot] = 0;
+    }
+  }
+  for (k = 0; k < 1000; k++) {
+    char nm[300];
+    if (k == 0 && !sfx[0]) copy_str(nm, name, (int)sizeof(nm));
+    else if (k == 0) snprintf(nm, sizeof(nm), "%s%s%s", base, sfx, ext);
+    else snprintf(nm, sizeof(nm), "%s%s (%d)%s", base, sfx, k + 1, ext);
+    if ((int)strlen(dir) + (int)strlen(nm) >= PATHMAX) return -1;
+    copy_str(out, dir, PATHMAX);
+    cat_str(out, nm, PATHMAX);
+    if (!path_taken(out)) return 0;
+  }
+  return -1;
+}
+
+/* move src (sem \ no fim) para to; se a unidade nao move (FAT32.DLL, outra
+ * unidade), copia e apaga o original so se a copia deu certo */
+static int move_item(const char* src, int isdir, const char* to) {
+  int rc = same_drive(src, to) ? k_frename(src, to) : -5;
+  if (rc != 0) {
+    rc = isdir ? copy_tree(src, to, 0) : copy_file(src, to);
+    if (rc == 0) rc = isdir ? del_tree(src, 0) : (k_fdelete(src) >= 0 ? 0 : -8);
+  }
+  return rc;
+}
+
+/* 1 = dentro da Lixeira (a propria pasta Trash, sem \ no fim, nao conta;
+ * "...\Trash\" aberta conta) */
+static int in_trash(const char* full) {
+  char r[PATHMAX];
+  trash_root(full[0], r, PATHMAX);
+  return path_inside(full, r) && strlen(full) > strlen(r);
+}
+
+static void places_init(void);
+static void render_now(void);
+
+/* 0 ok; <0 erro */
+static int trash_move(const char* src, int isdir) {
+  char root[PATHMAX], dst[PATHMAX], dir[PATHMAX];
+  const char* name = base_name(src);
+  int had, rc;
+  if ((int)strlen(src) <= 3 || src[1] != ':') return -20;
+  trash_root(src[0], root, PATHMAX);
+  if (path_inside(root, src)) return -21;   /* a pasta tem a lixeira dentro */
+  had = dir_exists(root);
+  if ((int)(strlen(root) + 1 + strlen(src + 3)) >= PATHMAX) return -23;
+  /* pasta de destino: Trash\ + o caminho de cima do item */
+  snprintf(dir, sizeof(dir), "%s\\%s", root, src + 3);
+  dir[strlen(root) + 1 + (name - (src + 3))] = 0;   /* corta o nome: fica com \ no fim */
+  if (mkdir_p(dir) != 0) return -22;
+  if (uniq_path(dir, name, isdir, "", dst) != 0) return -23;
+  rc = move_item(src, isdir, dst);
+  if (rc == 0 && !had) places_init();   /* a Lixeira aparece no painel */
+  return rc;
+}
+
+/* ------------------------------------------------------ copiar / colar */
+/* A lista do Copiar/Recortar fica num arquivo (as outras janelas do
+ * Explorer colam tambem): "COPY" ou "CUT" e um caminho por linha, pasta com
+ * \ no fim. A area de transferencia de texto recebe os caminhos (UTF-8);
+ * se ela mudou depois (copiaram um texto), a lista nao vale mais. */
+static char g_clipf[PATHMAX];
+static unsigned g_clip_ms;
+static int g_clip_n = -1;           /* itens colaveis (cache, -1 = reler) */
+
+static const char* clip_file(void) {
+  if (!g_clipf[0]) {
+    char d[PATHMAX];
+    if (desktop_dir(d, PATHMAX) == 0) {
+      path_parent(d);   /* ...\USER\DEFAULT\ */
+      copy_str(g_clipf, d, PATHMAX);
+    } else
+      copy_str(g_clipf, "D:\\", PATHMAX);
+    cat_str(g_clipf, "CLIPARQ.TXT", PATHMAX);
+  }
+  return g_clipf;
+}
+
+/* le a lista; devolve malloc (ou 0) com o texto, *cut = 1 Recortar */
+static char* clip_read(int* cut) {
+  int sz = k_fsize(clip_file()), n;
+  char* b;
+  *cut = 0;
+  if (sz <= 0 || sz > 256 * 1024) return 0;
+  b = (char*)malloc((size_t)sz + 1);
+  if (!b) return 0;
+  n = k_fload(clip_file(), b, sz + 1);
+  if (n <= 0) {
+    free(b);
+    return 0;
+  }
+  b[n < sz ? n : sz] = 0;
+  if (strncmp(b, "CUT", 3) == 0) *cut = 1;
+  else if (strncmp(b, "COPY", 4) != 0) {
+    free(b);
+    return 0;
+  }
+  /* a area de transferencia ainda tem os caminhos que pusemos? */
+  {
+    static char t[4100];
+    char first[PATHMAX], u[PATHMAX * 2];
+    const char* p = strchr(b, '\n');
+    int k = 0, l, tl = k_clip_get(t, (int)sizeof(t) - 1);
+    if (tl < 0) tl = 0;
+    t[tl] = 0;
+    if (!p) {
+      free(b);
+      return 0;
+    }
+    p++;
+    while (p[k] && p[k] != '\r' && p[k] != '\n' && k < PATHMAX - 1) {
+      first[k] = p[k];
+      k++;
+    }
+    first[k] = 0;
+    l = (int)strlen(first);
+    if (l > 3 && first[l - 1] == '\\') first[l - 1] = 0;
+    cp_to_u8(first, u, (int)sizeof(u));
+    if (strncmp(t, u, strlen(u)) != 0) {
+      free(b);
+      return 0;
+    }
+  }
+  return b;
+}
+
+static int clip_count(void) {
+  unsigned now = k_ms();
+  if (g_clip_n < 0 || now - g_clip_ms > 1500) {
+    int cut, n = 0;
+    char* b = clip_read(&cut);
+    if (b) {
+      char* p;
+      for (p = strchr(b, '\n'); p; p = strchr(p + 1, '\n'))
+        if (p[1] && p[1] != '\r' && p[1] != '\n') n++;
+      free(b);
+    }
+    g_clip_n = n;
+    g_clip_ms = now;
+  }
+  return g_clip_n;
+}
+
+/* Ctrl+C (cut 0) / Ctrl+X (cut 1) */
+static void clip_files(int cut) {
+  static int t[MAXENT];
+  int n = targets(t, MAXENT), i, o = 0, uo = 0;
+  char* b;
+  char* u;
+  char st[120];
+  if (!n) {
+    set_status("nada selecionado");
+    return;
+  }
+  b = (char*)malloc((size_t)n * (PATHMAX + 2) + 8);
+  u = (char*)malloc((size_t)n * (PATHMAX * 2 + 2) + 8);
+  if (!b || !u) {
+    if (b) free(b);
+    if (u) free(u);
+    set_status("sem memoria");
+    return;
+  }
+  o += sprintf(b + o, "%s\r\n", cut ? "CUT" : "COPY");
+  for (i = 0; i < n; i++) {
+    struct k_direntl* e = &g_ent[t[i]];
+    char full[PATHMAX];
+    copy_str(full, g_path, PATHMAX);
+    cat_str(full, e->name, PATHMAX);
+    o += sprintf(b + o, "%s%s\r\n", full, e->dir ? "\\" : "");
+    if (i) {
+      u[uo++] = '\r';
+      u[uo++] = '\n';
+    }
+    cp_to_u8(full, u + uo, PATHMAX * 2);
+    uo += (int)strlen(u + uo);
+  }
+  u[uo] = 0;
+  if (k_fsave(clip_file(), b, o) < 0) {
+    set_status("nao foi possivel gravar a lista (CLIPARQ.TXT)");
+  } else {
+    k_clip_set(u, uo);
+    g_clip_n = n;
+    g_clip_ms = k_ms();
+    if (n == 1)
+      snprintf(st, sizeof(st), "%s %s: Ctrl+V cola", g_ent[t[0]].name, cut ? "recortado" : "copiado");
+    else
+      snprintf(st, sizeof(st), "%d itens %s: Ctrl+V cola", n, cut ? "recortados" : "copiados");
+    set_status(st);
+  }
+  free(b);
+  free(u);
+}
+
+/* Ctrl+V: cola na pasta dst (com \ no fim). Copiar: na mesma pasta vira
+ * "X - Copia.TXT"; Recortar: move (outra unidade: copia e apaga). */
+static void paste_into(const char* dst) {
+  int cut, ok = 0, bad = 0, n = 0;
+  char* b = clip_read(&cut);
+  char* p;
+  char last[256], st[300];
+  last[0] = 0;
+  st[0] = 0;
+  if (!b) {
+    set_status("nada para colar (copie com Ctrl+C ou Ctrl+X)");
+    return;
+  }
+  set_status(cut ? "movendo..." : "copiando...");
+  render_now();
+  p = strchr(b, '\n');
+  while (p) {
+    char src[PATHMAX], to[PATHMAX];
+    const char* name;
+    int k = 0, l, isdir = 0, rc;
+    p++;
+    while (p[k] && p[k] != '\r' && p[k] != '\n' && k < PATHMAX - 1) {
+      src[k] = p[k];
+      k++;
+    }
+    src[k] = 0;
+    p = strchr(p, '\n');
+    l = (int)strlen(src);
+    if (!l) continue;
+    if (l > 3 && src[l - 1] == '\\') {
+      isdir = 1;
+      src[--l] = 0;
+    }
+    n++;
+    name = base_name(src);
+    if (!path_taken(src)) {
+      snprintf(st, sizeof(st), "nao existe mais: %s", src);
+      bad++;
+      continue;
+    }
+    if (isdir && path_inside(dst, src)) {
+      snprintf(st, sizeof(st), "nao da para colar %s dentro dela mesma", name);
+      bad++;
+      continue;
+    }
+    {
+      char from_dir[PATHMAX];
+      copy_str(from_dir, src, PATHMAX);
+      from_dir[name - src] = 0;
+      if (cut && ci_cmp(from_dir, dst) == 0) {
+        ok++;   /* recortar e colar na mesma pasta: nada a fazer */
+        copy_str(last, name, (int)sizeof(last));
+        continue;
+      }
+      if (uniq_path(dst, name, isdir, ci_cmp(from_dir, dst) == 0 ? " - Copia" : "", to) != 0) {
+        snprintf(st, sizeof(st), "sem nome livre para %s", name);
+        bad++;
+        continue;
+      }
+      /* com o mesmo nome em outra pasta, o Windows pergunta: aqui vira
+       * "X (2).TXT", nada e substituido */
+    }
+    rc = cut ? move_item(src, isdir, to) : isdir ? copy_tree(src, to, 0) : copy_file(src, to);
+    if (rc != 0) {
+      snprintf(st, sizeof(st), "nao foi possivel %s %s (erro %d)", cut ? "mover" : "copiar", name, rc);
+      bad++;
+      continue;
+    }
+    ok++;
+    copy_str(last, base_name(to), (int)sizeof(last));
+  }
+  free(b);
+  if (cut && !bad) {
+    k_fdelete(clip_file());   /* recortado ja foi: nao cola de novo */
+    g_clip_n = 0;
+  }
+  load_dir(g_path);   /* recortar daqui para uma subpasta tambem muda a lista */
+  if (last[0] && ci_cmp(dst, g_path) == 0) select_name(last);
+  if (!bad) {
+    if (ok == 1) snprintf(st, sizeof(st), "%s %s", last, cut ? "movido" : "colado");
+    else snprintf(st, sizeof(st), "%d itens %s", ok, cut ? "movidos" : "colados");
+  } else if (n > 1) {
+    char t2[300];
+    snprintf(t2, sizeof(t2), "%d de %d colados; %s", ok, n, st);
+    copy_str(st, t2, (int)sizeof(st));
+  }
+  set_status(st);
+}
+
+/* Excluir: os itens vao para a Lixeira (USER\DEFAULT\Trash da unidade);
+ * dentro da Lixeira, ou com Shift+Del, apagam de vez. */
+static int g_del_perm;
+
+static void delete_sel(void) {
+  static int t[MAXENT];
+  int n = targets(t, MAXENT), i, ok = 0, bad = 0, rc = 0;
+  char st[300];
+  if (!n) {
+    set_status("nada selecionado");
+    return;
+  }
+  st[0] = 0;
+  for (i = 0; i < n; i++) {
+    struct k_direntl* e = &g_ent[t[i]];
+    char full[PATHMAX];
+    copy_str(full, g_path, PATHMAX);
+    cat_str(full, e->name, PATHMAX);
+    if (g_del_perm || in_trash(full))
+      rc = e->dir ? del_tree(full, 0) : (k_fdelete(full) >= 0 ? 0 : -8);
+    else
+      rc = trash_move(full, e->dir);
+    if (rc == 0) ok++;
+    else {
+      bad++;
+      if (rc == -21) snprintf(st, sizeof(st), "%s tem a Lixeira dentro: use Shift+Del", e->name);
+      else if (rc == -22) snprintf(st, sizeof(st), "nao consegui criar a Lixeira em %c:", full[0]);
+      else snprintf(st, sizeof(st), "nao foi possivel excluir %s (erro %d)", e->name, rc);
+    }
+  }
+  set_status(st);
+  load_dir(g_path);
+  if (!bad) {
+    if (g_del_perm || in_trash(g_path))
+      snprintf(st, sizeof(st), "%d item(ns) apagado(s) de vez", ok);
+    else
+      snprintf(st, sizeof(st), "%d item(ns) movido(s) para a Lixeira", ok);
+  } else if (n > 1) {
+    char t2[300];
+    snprintf(t2, sizeof(t2), "%d de %d excluidos; %s", ok, n, st);
+    copy_str(st, t2, (int)sizeof(st));
+  }
+  g_del_perm = 0;
+  g_confirm_del = 0;
+  set_status(st);
+}
+
 
 /* ------------------------------------------------------ barra Nome / teclas */
 /* Enter com um caminho (barra Nome ou endereco): pasta vai; arquivo abre na
@@ -1230,14 +1666,27 @@ static void list_key(int k, int rows) {
   int page = rows > 1 ? rows - 1 : 1;
   int cur = g_sel >= 0 ? g_sel : -1;
   if (!g_nv) return;
-  if (k == GUI_KEY_UP) cur = cur < 0 ? g_top : cur - 1;
-  else if (k == GUI_KEY_DOWN) cur = cur < 0 ? g_top : cur + 1;
+  if (k == GUI_KEY_UP) cur = cur < 0 ? g_top : cur - g_cols;
+  else if (k == GUI_KEY_DOWN) cur = cur < 0 ? g_top : cur + g_cols;
+  else if (k == GUI_KEY_LEFT) cur = cur < 0 ? g_top : cur - 1;
+  else if (k == GUI_KEY_RIGHT) cur = cur < 0 ? g_top : cur + 1;
   else if (k == GUI_KEY_PGUP) cur = (cur < 0 ? g_top : cur) - page;
   else if (k == GUI_KEY_PGDN) cur = (cur < 0 ? g_top : cur) + page;
   else if (k == GUI_KEY_HOME) cur = 0;
   else if (k == GUI_KEY_END) cur = g_nv - 1;
   if (cur < 0) cur = 0;
   if (cur > g_nv - 1) cur = g_nv - 1;
+  if (g_kmods & GUI_MOD_SHIFT) {
+    /* Shift: marca do item de antes ate o novo */
+    int a = g_sel >= 0 ? g_sel : cur, b = cur, i;
+    if (a > b) {
+      int t = a;
+      a = b;
+      b = t;
+    }
+    for (i = a; i <= b; i++) mark_set(i, 1);
+  } else
+    marks_clear();
   g_sel = cur;
   g_follow = 1;
   g_confirm_del = 0;
@@ -1251,6 +1700,10 @@ static int name_key(int k, int rows) {
     return 0;
   }
   if (k == 27) {
+    if (empty && g_search_open) {   /* fecha a caixa Pesquisar (fica a lupa) */
+      g_search_open = 0;
+      return 0;
+    }
     if (empty) return 1;
     name_set("");
     return 0;
@@ -1261,7 +1714,8 @@ static int name_key(int k, int rows) {
     return 0;
   }
   if (k == GUI_KEY_UP || k == GUI_KEY_DOWN || k == GUI_KEY_PGUP || k == GUI_KEY_PGDN ||
-      (empty && (k == GUI_KEY_HOME || k == GUI_KEY_END))) {
+      (empty && (k == GUI_KEY_HOME || k == GUI_KEY_END)) ||
+      (empty && g_cols > 1 && (k == GUI_KEY_LEFT || k == GUI_KEY_RIGHT))) {
     list_key(k, rows);
     return 0;
   }
@@ -1270,7 +1724,8 @@ static int name_key(int k, int rows) {
     return 0;
   }
   if (empty && k == GUI_KEY_DEL) {
-    if (sel_ent()) ask_delete();
+    g_del_perm = (g_kmods & GUI_MOD_SHIFT) != 0;   /* Shift+Del: apaga de vez */
+    if (has_targets()) ask_delete();
     return 0;
   }
   if (k == GUI_KEY_F1 + 1) { /* F2: renomear */
@@ -1593,6 +2048,12 @@ static void focus_set(int f) {
 #define CM_NEWDIR 6
 #define CM_NEWFILE 7
 #define CM_REF 8
+#define CM_CUT 9
+#define CM_CPY 10
+#define CM_PASTE 11      /* na pasta aberta */
+#define CM_PASTE_IN 12   /* dentro da pasta clicada */
+#define CM_ALL 13
+#define CM_TRASH 14
 #define ID_FLT0 100
 #define ID_X0 200
 static int mn_kind;
@@ -1600,7 +2061,7 @@ static struct mi mn_items[14];
 static int mn_x, mn_y, mn_hot = -1;
 
 static int mi_enabled(int id) {
-  (void)id;
+  if (id == CM_PASTE || id == CM_PASTE_IN) return clip_count() > 0;
   return 1;
 }
 static int mi_checked(int id) {
@@ -1622,10 +2083,24 @@ static void mn_add(int* n, const char* t, const char* k, int id) {
 static void ctx_open_at(int x, int y, int on_item) {
   struct k_direntl* e = on_item ? sel_ent() : 0;
   int n = 0;
+  int many = g_nmark > 1;
   mn_items[0].t = 0;
-  if (e) {
+  if (e && !g_pick) {
+    if (!many) {
+      mn_add(&n, "Abrir", "Enter", CM_OPEN);
+      if (!e->dir && is_exe(e->name)) mn_add(&n, "Criar atalho na \xc3\x81rea de Trabalho", "", CM_LINK);
+      mn_add(&n, "-", 0, 0);
+    }
+    mn_add(&n, "Recortar", "Ctrl+X", CM_CUT);
+    mn_add(&n, "Copiar", "Ctrl+C", CM_CPY);
+    if (e->dir && !many) mn_add(&n, "Colar dentro", "", CM_PASTE_IN);
+    mn_add(&n, "-", 0, 0);
+    if (!many) mn_add(&n, "Renomear", "F2", CM_REN);
+    mn_add(&n, "Excluir", "Del", CM_DEL);
+    mn_add(&n, "-", 0, 0);
+    mn_add(&n, "Copiar caminho", "", CM_COPY);
+  } else if (e) {   /* dialogos Abrir/Salvar/Selecionar pasta */
     mn_add(&n, "Abrir", "Enter", CM_OPEN);
-    if (!e->dir && is_exe(e->name)) mn_add(&n, "Criar atalho na \xc3\x81rea de Trabalho", "", CM_LINK);
     mn_add(&n, "-", 0, 0);
     mn_add(&n, "Renomear", "F2", CM_REN);
     mn_add(&n, "Excluir", "Del", CM_DEL);
@@ -1635,8 +2110,14 @@ static void ctx_open_at(int x, int y, int on_item) {
     mn_add(&n, "Nova pasta", "", CM_NEWDIR);
     if (g_pick != PK_DIR) mn_add(&n, "Novo arquivo", "", CM_NEWFILE);
     mn_add(&n, "-", 0, 0);
+    if (!g_pick) {
+      mn_add(&n, "Colar", "Ctrl+V", CM_PASTE);
+      mn_add(&n, "Selecionar tudo", "Ctrl+A", CM_ALL);
+      mn_add(&n, "-", 0, 0);
+    }
     mn_add(&n, "Atualizar", "F5", CM_REF);
     mn_add(&n, "Copiar caminho da pasta", "", CM_COPY);
+    if (!g_pick) mn_add(&n, "Abrir a Lixeira", "", CM_TRASH);
   }
   mn_kind = MN_CTX;
   mn_x = x;
@@ -1674,15 +2155,24 @@ static void dk_open(int kind, const char* title, const char* msg) {
 }
 
 static void ask_delete(void) {
-  struct k_direntl* e = sel_ent();
+  static int t[MAXENT];
+  int n = targets(t, MAXENT);
+  int perm = g_del_perm || in_trash(g_path);
   char m[400], nm[300];
-  if (!e) return;
+  struct k_direntl* e;
+  if (!n) return;
+  e = &g_ent[t[0]];
   cp_to_u8(e->name, nm, (int)sizeof(nm));
-  if (e->dir)
-    snprintf(m, sizeof(m), "Tem certeza de que deseja excluir a pasta \"%s\"?\n(s\xc3\xb3 pastas vazias)", nm);
+  if (n > 1)
+    snprintf(m, sizeof(m), perm ? "Tem certeza de que deseja apagar de vez estes %d itens?\n(n\xc3\xa3o d\xc3\xa1 para desfazer)"
+                                : "Tem certeza de que deseja mover estes %d itens para a Lixeira?", n);
+  else if (perm)
+    snprintf(m, sizeof(m), "Tem certeza de que deseja apagar de vez %s \"%s\"?\n(n\xc3\xa3o d\xc3\xa1 para desfazer)",
+             e->dir ? "a pasta" : "o arquivo", nm);
   else
-    snprintf(m, sizeof(m), "Tem certeza de que deseja excluir o arquivo \"%s\"?", nm);
-  dk_open(DK_DEL, e->dir ? "Excluir pasta" : "Excluir arquivo", m);
+    snprintf(m, sizeof(m), "Tem certeza de que deseja mover %s \"%s\" para a Lixeira?",
+             e->dir ? "a pasta" : "o arquivo", nm);
+  dk_open(DK_DEL, perm ? "Excluir permanentemente" : n > 1 ? "Excluir itens" : e->dir ? "Excluir pasta" : "Excluir arquivo", m);
 }
 
 /* ------------------------------------------------------------- respostas */
@@ -1819,8 +2309,35 @@ static void cmd_run(int id) {
       if (sel_ent()) start_rename();
       break;
     case CM_DEL:
-      if (sel_ent()) ask_delete();
+      g_del_perm = 0;
+      if (has_targets()) ask_delete();
       break;
+    case CM_CUT: clip_files(1); break;
+    case CM_CPY: clip_files(0); break;
+    case CM_PASTE: paste_into(g_path); break;
+    case CM_PASTE_IN: {
+      struct k_direntl* e = sel_ent();
+      char d[PATHMAX];
+      if (!e || !e->dir) break;
+      copy_str(d, g_path, PATHMAX);
+      cat_str(d, e->name, PATHMAX);
+      cat_str(d, "\\", PATHMAX);
+      paste_into(d);
+      break;
+    }
+    case CM_ALL: mark_all(); break;
+    case CM_TRASH: {
+      char r[PATHMAX];
+      trash_root(g_path[0] ? g_path[0] : 'D', r, PATHMAX);
+      if (mkdir_p(r) != 0) {
+        set_status("nao consegui criar a Lixeira");
+        break;
+      }
+      places_init();
+      cat_str(r, "\\", PATHMAX);
+      go(r, 1);
+      break;
+    }
     case CM_COPY: {
       char p[PATHMAX], u[PATHMAX * 2];
       struct k_direntl* e = sel_ent();
@@ -1848,17 +2365,45 @@ static void cmd_run(int id) {
 }
 
 /* ------------------------------------------------------------- lugares */
-#define NPL 16
+#define NPL 20
 static char pl_lab[NPL][48];
 static char pl_path[NPL][PATHMAX];
-static int pl_kind[NPL];   /* 0 cabecalho, 1 area de trabalho, 2 pasta, 3 unidade */
+static int pl_kind[NPL];   /* 0 cabecalho, 1 lugar, 3 unidade */
+static int pl_ico[NPL];    /* IC_*: icone de linha */
 static int npl;
 
-static void pl_add(const char* lab, const char* path, int kind) {
+/* icones de linha (painel da esquerda, emblema das pastas) */
+#define IC_HOME 1
+#define IC_DESK 2
+#define IC_DOWN 3
+#define IC_DOC 4
+#define IC_IMG 5
+#define IC_TRASH 6
+#define IC_GEAR 7
+#define IC_DRIVE 8
+#define IC_FOLDER 9
+#define IC_USB 10
+#define IC_MEM 11
+#define IC_NOTE 12
+#define IC_PLAY 13
+#define IC_COPY 14
+#define IC_PASTE 15
+#define IC_REN 16
+#define IC_DEL 17
+#define IC_NEWDIR 18
+#define IC_GRID 19
+#define IC_LIST 20
+#define IC_BACK 21
+#define IC_FWD 22
+#define IC_SEARCH 23
+#define IC_CODE 24
+
+static void pl_add(const char* lab, const char* path, int kind, int ico) {
   if (npl >= NPL) return;
   scopy(pl_lab[npl], lab, 48);
   copy_str(pl_path[npl], path, PATHMAX);
   pl_kind[npl] = kind;
+  pl_ico[npl] = ico;
   npl++;
 }
 
@@ -1867,186 +2412,779 @@ static void places_init(void) {
   char d[PATHMAX];
   int L;
   npl = 0;
-  pl_add("Acesso r\xc3\xa1pido", "", 0);
+  pl_add("Locais", "", 0, 0);
   if (desktop_dir(d, PATHMAX) == 0) {
     /* as pastas do usuario do sistema, ao lado da Area de Trabalho
      * (D:\USER\DEFAULT\...): as mesmas do Firefox e dos programas do
      * Windows (o WINE.DLL aponta Downloads, Documentos e Imagens para ca) */
     static const char* const up[3] = {"DOWNLOADS\\", "DOCUMENTS\\", "IMAGES\\"};
     static const char* const upl[3] = {"Downloads", "Documentos", "Imagens"};
+    static const int upi[3] = {IC_DOWN, IC_DOC, IC_IMG};
     char u[PATHMAX];
     int i;
-    pl_add("\xc3\x81rea de Trabalho", d, 1);
     copy_str(u, d, PATHMAX);
     path_parent(u); /* ...\USER\DEFAULT\ */
+    pl_add("In\xc3\xad" "cio", u, 1, IC_HOME);
+    pl_add("\xc3\x81rea de Trabalho", d, 1, IC_DESK);
     for (i = 0; i < 3; i++) {
       char p[PATHMAX];
       copy_str(p, u, PATHMAX);
       cat_str(p, up[i], PATHMAX);
-      if (dir_exists(p)) pl_add(upl[i], p, 2);
+      if (dir_exists(p)) pl_add(upl[i], p, 1, upi[i]);
     }
-    pl_add("Usu\xc3\xa1rio", u, 2);
+    if (!g_pick) {
+      char t[PATHMAX];
+      copy_str(t, u, PATHMAX);
+      cat_str(t, "Trash\\", PATHMAX);
+      /* a Lixeira existe sempre (o atalho Lixeira.LNK do desktop abre ela) */
+      if (!dir_exists(t)) mkdir_p(t);
+      if (dir_exists(t)) pl_add("Lixeira", t, 1, IC_TRASH);
+    }
   }
   if (g_pick == PK_DIR) {
     static const char* const pk[2] = {"D:\\REPO\\", "D:\\SRC\\"};
     static const char* const pkl[2] = {"Reposit\xc3\xb3rios", "Fontes (SRC)"};
     int i;
     for (i = 0; i < 2; i++)
-      if (dir_exists(pk[i])) pl_add(pkl[i], pk[i], 2);
+      if (dir_exists(pk[i])) pl_add(pkl[i], pk[i], 1, IC_CODE);
   } else {
-    if (dir_exists("D:\\SODOS\\")) pl_add("Sistema (SODOS)", "D:\\SODOS\\", 2);
+    if (dir_exists("D:\\SODOS\\")) pl_add("Sistema", "D:\\SODOS\\", 1, IC_GEAR);
   }
-  pl_add("Este computador", "", 0);
+  pl_add("Unidades", "", 0, 0);
   for (L = 0; L < 26 && npl < NPL; L++) {
     char lab[48], p[4];
     if (!(mask & (1u << L)) || L < 2) continue;
-    if (L == 'U' - 'A') snprintf(lab, sizeof(lab), "Pendrive (%c:)", 'A' + L);
-    else if (L == 'Z' - 'A') snprintf(lab, sizeof(lab), "Mem\xc3\xb3ria (%c:)", 'A' + L);
-    else snprintf(lab, sizeof(lab), "Disco local (%c:)", 'A' + L);
+    if (L == 'U' - 'A') snprintf(lab, sizeof(lab), "%c:  Pendrive", 'A' + L);
+    else if (L == 'Z' - 'A') snprintf(lab, sizeof(lab), "%c:  Mem\xc3\xb3ria", 'A' + L);
+    else snprintf(lab, sizeof(lab), "%c:  Disco local", 'A' + L);
     p[0] = (char)('A' + L);
     p[1] = ':';
     p[2] = '\\';
     p[3] = 0;
-    pl_add(lab, p, 3);
+    pl_add(lab, p, 3, L == 'U' - 'A' ? IC_USB : L == 'Z' - 'A' ? IC_MEM : IC_DRIVE);
   }
 }
 
 /* ------------------------------------------------------------- desenho */
+/* Layout (2026-12-05, pedido do usuario): painel da esquerda inteiro (Locais,
+ * Unidades) e, a direita, Voltar/Avancar + o caminho em trilha + a lupa; o
+ * nome da pasta grande com Nova pasta, Copiar, Colar, Renomear, Excluir e
+ * Lista/Icones; a lista num cartao redondo; a barra de status embaixo.
+ * Temas Glasses: o painel da esquerda e vidro fosco (k_gui_transp com
+ * K_TRANSP_VIDRO: o WIN borra o que esta atras da janela). */
 static int top_h, cmd_h, nav_w, bot_h, stat_h, row_h, head_h;
-static int lx, ly, lw, lh;          /* lista (com o cabecalho) */
-static int g_rows = 10;
+static int lx, ly, lw, lh;          /* cartao da lista (com o cabecalho) */
+static int cx0, cw0;                /* area da direita */
+static int g_rows = 10;             /* lista: linhas visiveis; icones: itens visiveis */
+static int tile_w, tile_h;
+static int g_view;                  /* 0 lista, 1 icones */
 static int sb_drag, sb_off;
 static int col_date_x, col_type_x, col_size_x;   /* 0 = coluna escondida */
 
+static struct font f_bold, f_big, f_bigl;  /* negrito; titulo negrito e fino */
+static int g_glass;                 /* tema Glasses: painel de vidro */
+static unsigned side_bg, side_hot, side_sel, side_line;
+#define GLASS_A_BG 185              /* opacidade (0..255) do painel de vidro */
+#define GLASS_A_HOT 205
+#define GLASS_A_SEL 220
+
+#define H_CRUMB 21
+#define H_VIEW 22
+#define H_SBTN 23
+
+/* fontes a mais: negrito do tamanho da interface e o titulo (1,45x) */
+static void fonts_extra(int px) {
+  static const char* const bd[] = {"INTERBD.TTF", "DEJAVUBD.TTF", "MONTSBD.TTF"};
+  static const char* const rg[] = {"INTER.TTF", "NOTOSANS.TTF", "DEJAVU.TTF"};
+  int i, n, big = px * 145 / 100;
+  unsigned char* d;
+  for (i = 0; i < 3 && !f_bold.ok; i++)
+    if ((d = font_file(bd[i], &n)) != 0) {
+      if (font_build(&f_bold, d, n, px) == 0) font_build(&f_big, d, n, big);
+      free(d);
+    }
+  for (i = 0; i < 3 && !f_bigl.ok; i++)
+    if ((d = font_file(rg[i], &n)) != 0) {
+      font_build(&f_bigl, d, n, big);
+      free(d);
+    }
+  if (!f_bold.ok) f_bold = f_ui;
+  if (!f_big.ok) f_big = f_bold;
+  if (!f_bigl.ok) f_bigl = f_big;
+}
+
+/* tema: o painel de vidro so nos Glasses (e so muda quando o tema muda) */
+static void glass_sync(void) {
+  k_ui_theme_t t;
+  int g;
+  memset(&t, 0, sizeof(t));
+  k_ui_theme(0, &t);
+  g = !g_pick && t.name[0] && (strncmp(t.name, "GLASSES", 7) == 0 || strncmp(t.name, "glasses", 7) == 0);
+  if (g != g_glass) {
+    g_glass = g;
+    k_gui_transp(g ? 1 | K_TRANSP_VIDRO : 0);
+  }
+  {
+    unsigned acc = P.focus;
+    if (g_glass) {
+      side_bg = P.dark ? 0x16202A : 0xEEF3F7;
+      side_hot = P.dark ? 0x26323E : 0xFFFFFF;
+      side_sel = mixc(side_bg, acc, P.dark ? 120 : 90);
+    } else {
+      side_bg = P.dark ? mixc(P.bar_bg, 0x000000, 40) : mixc(P.bar_bg, 0x000000, 12);
+      side_hot = mixc(side_bg, acc, P.dark ? 35 : 25);
+      side_sel = mixc(side_bg, acc, P.dark ? 80 : 55);
+    }
+    side_line = mixc(side_bg, P.text, P.dark ? 30 : 25);
+    /* as cores do vidro sao achadas pela cor exata (glass_mark): nao podem
+     * coincidir */
+    if (side_hot == side_bg) side_hot ^= 0x000001;
+    if (side_sel == side_bg || side_sel == side_hot) side_sel ^= 0x000002;
+  }
+}
+
+/* Painel de vidro: os pixels do fundo, do realce e da selecao do painel
+ * ficam meio transparentes (o WIN borra o que esta atras); texto e icones
+ * continuam opacos. */
+static void glass_mark(int x0, int y0, int w, int h) {
+  unsigned pb = px_of(side_bg) & 0xFFFFFFu, ph = px_of(side_hot) & 0xFFFFFFu,
+           ps = px_of(side_sel) & 0xFFFFFFu;
+  int x, y;
+  if (!g_glass) return;
+  for (y = y0; y < y0 + h && y < fbh; y++) {
+    unsigned* r = fb + y * fbw;
+    for (x = x0; x < x0 + w && x < fbw; x++) {
+      unsigned c = r[x] & 0xFFFFFFu;
+      if (c == pb) r[x] = c | ((unsigned)GLASS_A_BG << 24);
+      else if (c == ph) r[x] = c | ((unsigned)GLASS_A_HOT << 24);
+      else if (c == ps) r[x] = c | ((unsigned)GLASS_A_SEL << 24);
+    }
+  }
+}
+
+/* ---- primitivas suavizadas */
+static void bpx(int x, int y, unsigned rgb, int a) {
+  unsigned *p, s, r, g, b, na;
+  if (a <= 0 || x < clx0 || y < cly0 || x >= clx1 || y >= cly1) return;
+  p = fb + y * fbw + x;
+  if (a >= 255) {
+    *p = px_of(rgb);
+    return;
+  }
+  s = *p;
+  na = 255u - (unsigned)a;
+  r = (((rgb >> 16) & 255u) * (unsigned)a + (s & 255u) * na) / 255u;
+  g = (((rgb >> 8) & 255u) * (unsigned)a + ((s >> 8) & 255u) * na) / 255u;
+  b = ((rgb & 255u) * (unsigned)a + ((s >> 16) & 255u) * na) / 255u;
+  *p = 0xFF000000u | (b << 16) | (g << 8) | r;
+}
+
+static int isq(int v) {
+  int r = 0, b = 1 << 30;
+  if (v <= 0) return 0;
+  while (b > v) b >>= 2;
+  while (b) {
+    if (v >= r + b) {
+      v -= r + b;
+      r = (r >> 1) + b;
+    } else
+      r >>= 1;
+    b >>= 2;
+  }
+  return r;
+}
+
+/* cobertura (0..255) do pixel (xx, yy) do canto de raio r (centro em r, r) */
+static int corner_cov(int xx, int yy, int r) {
+  int i, j, n = 0, c = r * 8, rr = r * 8 * r * 8;
+  for (j = 0; j < 4; j++)
+    for (i = 0; i < 4; i++) {
+      int sx = xx * 8 + 1 + 2 * i - c, sy = yy * 8 + 1 + 2 * j - c;
+      if (sx * sx + sy * sy <= rr) n++;
+    }
+  return n * 255 / 16;
+}
+
+/* retangulo de cantos redondos (suavizados) */
+static void rrect(int x, int y, int w, int h, int r, unsigned rgb) {
+  int yy, xx;
+  if (w <= 0 || h <= 0) return;
+  if (r * 2 > h) r = h / 2;
+  if (r * 2 > w) r = w / 2;
+  if (r <= 0) {
+    fill(x, y, w, h, rgb);
+    return;
+  }
+  fill(x, y + r, w, h - 2 * r, rgb);
+  for (yy = 0; yy < r; yy++) {
+    fill(x + r, y + yy, w - 2 * r, 1, rgb);
+    fill(x + r, y + h - 1 - yy, w - 2 * r, 1, rgb);
+    for (xx = 0; xx < r; xx++) {
+      int a = corner_cov(xx, yy, r);
+      if (!a) continue;
+      bpx(x + xx, y + yy, rgb, a);
+      bpx(x + w - 1 - xx, y + yy, rgb, a);
+      bpx(x + xx, y + h - 1 - yy, rgb, a);
+      bpx(x + w - 1 - xx, y + h - 1 - yy, rgb, a);
+    }
+  }
+}
+
+/* com borda de 1 px */
+static void rrect2(int x, int y, int w, int h, int r, unsigned border, unsigned in) {
+  rrect(x, y, w, h, r, border);
+  rrect(x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 0, in);
+}
+
+/* segmento suavizado; pontas e espessura t em 1/16 px */
+static void aline(int x0, int y0, int x1, int y1, int t, unsigned c) {
+  int bx0 = (x0 < x1 ? x0 : x1) - t, bx1 = (x0 > x1 ? x0 : x1) + t;
+  int by0 = (y0 < y1 ? y0 : y1) - t, by1 = (y0 > y1 ? y0 : y1) + t;
+  long long dx = x1 - x0, dy = y1 - y0, L2 = dx * dx + dy * dy;
+  int px, py;
+  for (py = by0 >> 4; py <= (by1 >> 4); py++)
+    for (px = bx0 >> 4; px <= (bx1 >> 4); px++) {
+      long long qx = px * 16 + 8 - x0, qy = py * 16 + 8 - y0, tt = 0, ex, ey;
+      int d, cov;
+      if (L2 > 0) {
+        tt = qx * dx + qy * dy;
+        if (tt < 0) tt = 0;
+        if (tt > L2) tt = L2;
+      }
+      ex = qx - (L2 > 0 ? dx * tt / L2 : 0);
+      ey = qy - (L2 > 0 ? dy * tt / L2 : 0);
+      d = isq((int)(ex * ex + ey * ey));
+      cov = (t / 2 + 8 - d) * 255 / 16;
+      if (cov > 255) cov = 255;
+      if (cov > 0) bpx(px, py, c, cov);
+    }
+}
+
+/* circulo (anel) suavizado: centro e raio em 1/16 px */
+static void aring(int cx, int cy, int r, int t, unsigned c) {
+  int px, py;
+  for (py = (cy - r - t) >> 4; py <= (cy + r + t) >> 4; py++)
+    for (px = (cx - r - t) >> 4; px <= (cx + r + t) >> 4; px++) {
+      int qx = px * 16 + 8 - cx, qy = py * 16 + 8 - cy, d = isq(qx * qx + qy * qy) - r, cov;
+      if (d < 0) d = -d;
+      cov = (t / 2 + 8 - d) * 255 / 16;
+      if (cov > 255) cov = 255;
+      if (cov > 0) bpx(px, py, c, cov);
+    }
+}
+
+static void adisc(int cx, int cy, int r, unsigned c) {
+  int px, py;
+  for (py = (cy - r - 16) >> 4; py <= (cy + r + 16) >> 4; py++)
+    for (px = (cx - r - 16) >> 4; px <= (cx + r + 16) >> 4; px++) {
+      int qx = px * 16 + 8 - cx, qy = py * 16 + 8 - cy, d = isq(qx * qx + qy * qy), cov;
+      cov = (r + 8 - d) * 255 / 16;
+      if (cov > 255) cov = 255;
+      if (cov > 0) bpx(px, py, c, cov);
+    }
+}
+
+/* Icones de linha numa grade 16x16 (pontos em meias unidades: 3 = 1,5) */
+static int ic_x, ic_y, ic_s, ic_t;
+static unsigned ic_c;
+#define IX(v) (ic_x * 16 + (v) * ic_s / 2)
+#define IY(v) (ic_y * 16 + (v) * ic_s / 2)
+static void ic_poly(const signed char* p, int n, int closed) {
+  int i;
+  for (i = 0; i + 1 < n; i++) aline(IX(p[2 * i]), IY(p[2 * i + 1]), IX(p[2 * i + 2]), IY(p[2 * i + 3]), ic_t, ic_c);
+  if (closed && n > 2) aline(IX(p[2 * n - 2]), IY(p[2 * n - 1]), IX(p[0]), IY(p[1]), ic_t, ic_c);
+}
+#define POLY(closed, ...)                                     \
+  do {                                                        \
+    static const signed char pp_[] = {__VA_ARGS__};           \
+    ic_poly(pp_, (int)(sizeof(pp_) / 2), closed);             \
+  } while (0)
+
+static void line_icon(int kind, int x, int y, int s, unsigned c) {
+  ic_x = x;
+  ic_y = y;
+  ic_s = s;
+  ic_c = c;
+  ic_t = s * 3 / 2 > 16 ? s * 3 / 2 : 16;   /* 1,5 px num icone de 16 */
+  switch (kind) {
+    case IC_HOME:
+      POLY(0, 3, 16, 16, 4, 29, 16);
+      POLY(0, 7, 13, 7, 28, 25, 28, 25, 13);
+      POLY(0, 13, 28, 13, 20, 19, 20, 19, 28);
+      break;
+    case IC_DESK:
+      POLY(1, 3, 5, 29, 5, 29, 22, 3, 22);
+      POLY(0, 16, 22, 16, 27);
+      POLY(0, 10, 28, 22, 28);
+      break;
+    case IC_DOWN:
+      POLY(0, 16, 4, 16, 20);
+      POLY(0, 9, 13, 16, 20, 23, 13);
+      POLY(0, 4, 22, 4, 28, 28, 28, 28, 22);
+      break;
+    case IC_DOC:
+      POLY(1, 7, 3, 20, 3, 25, 8, 25, 29, 7, 29);
+      POLY(0, 20, 3, 20, 8, 25, 8);
+      POLY(0, 11, 15, 21, 15);
+      POLY(0, 11, 20, 21, 20);
+      POLY(0, 11, 25, 18, 25);
+      break;
+    case IC_IMG:
+      POLY(1, 3, 5, 29, 5, 29, 27, 3, 27);
+      POLY(0, 6, 24, 13, 15, 18, 21, 21, 18, 26, 24);
+      aring(IX(21), IY(11), ic_s * 5 / 4, ic_t, c);
+      break;
+    case IC_TRASH:
+      POLY(0, 4, 8, 28, 8);
+      POLY(0, 12, 8, 12, 4, 20, 4, 20, 8);
+      POLY(0, 7, 8, 9, 29, 23, 29, 25, 8);
+      POLY(0, 13, 13, 13, 24);
+      POLY(0, 19, 13, 19, 24);
+      break;
+    case IC_GEAR: {
+      int k;
+      static const signed char tx[8][4] = {{16, 2, 16, 6}, {26, 6, 23, 9}, {30, 16, 26, 16}, {26, 26, 23, 23},
+                                            {16, 30, 16, 26}, {6, 26, 9, 23}, {2, 16, 6, 16}, {6, 6, 9, 9}};
+      aring(IX(16), IY(16), ic_s * 9 / 2, ic_t, c);
+      aring(IX(16), IY(16), ic_s * 3 / 2, ic_t, c);
+      for (k = 0; k < 8; k++) aline(IX(tx[k][0]), IY(tx[k][1]), IX(tx[k][2]), IY(tx[k][3]), ic_t + 8, c);
+      break;
+    }
+    case IC_DRIVE:
+      POLY(1, 3, 10, 29, 10, 29, 22, 3, 22);
+      POLY(0, 7, 16, 16, 16);
+      adisc(IX(23), IY(16), ic_s, c);
+      break;
+    case IC_USB:
+      POLY(1, 11, 3, 21, 3, 21, 11, 11, 11);
+      POLY(1, 8, 11, 24, 11, 24, 29, 8, 29);
+      break;
+    case IC_MEM:
+      POLY(1, 7, 7, 25, 7, 25, 25, 7, 25);
+      POLY(0, 12, 3, 12, 7);
+      POLY(0, 20, 3, 20, 7);
+      POLY(0, 12, 25, 12, 29);
+      POLY(0, 20, 25, 20, 29);
+      POLY(0, 3, 12, 7, 12);
+      POLY(0, 3, 20, 7, 20);
+      POLY(0, 25, 12, 29, 12);
+      POLY(0, 25, 20, 29, 20);
+      break;
+    case IC_FOLDER:
+    case IC_CODE:
+      POLY(1, 3, 6, 12, 6, 15, 9, 29, 9, 29, 27, 3, 27);
+      if (kind == IC_CODE) {
+        POLY(0, 13, 14, 10, 18, 13, 22);
+        POLY(0, 19, 14, 22, 18, 19, 22);
+      }
+      break;
+    case IC_NOTE:
+      POLY(0, 13, 24, 13, 5, 26, 3, 26, 21);
+      adisc(IX(10), IY(24), ic_s * 3 / 2, c);
+      adisc(IX(23), IY(21), ic_s * 3 / 2, c);
+      break;
+    case IC_PLAY:
+      POLY(1, 10, 6, 26, 16, 10, 26);
+      break;
+    case IC_COPY:
+      POLY(1, 10, 3, 27, 3, 27, 22, 10, 22);
+      POLY(0, 6, 9, 5, 9, 5, 29, 21, 29, 21, 27);
+      break;
+    case IC_PASTE:
+      POLY(1, 6, 6, 26, 6, 26, 29, 6, 29);
+      POLY(1, 11, 3, 21, 3, 21, 9, 11, 9);
+      break;
+    case IC_REN:
+      POLY(1, 3, 9, 29, 9, 29, 23, 3, 23);
+      POLY(0, 10, 13, 10, 19);
+      POLY(0, 8, 13, 12, 13);
+      POLY(0, 8, 19, 12, 19);
+      break;
+    case IC_DEL:
+      POLY(0, 4, 8, 28, 8);
+      POLY(0, 12, 8, 12, 4, 20, 4, 20, 8);
+      POLY(0, 7, 8, 9, 29, 23, 29, 25, 8);
+      break;
+    case IC_NEWDIR:
+      POLY(0, 15, 27, 3, 27, 3, 6, 12, 6, 15, 9, 29, 9, 29, 15);
+      POLY(0, 24, 18, 24, 30);
+      POLY(0, 18, 24, 30, 24);
+      break;
+    case IC_GRID:
+      POLY(1, 4, 4, 14, 4, 14, 14, 4, 14);
+      POLY(1, 18, 4, 28, 4, 28, 14, 18, 14);
+      POLY(1, 4, 18, 14, 18, 14, 28, 4, 28);
+      POLY(1, 18, 18, 28, 18, 28, 28, 18, 28);
+      break;
+    case IC_LIST:
+      POLY(0, 10, 7, 28, 7);
+      POLY(0, 10, 16, 28, 16);
+      POLY(0, 10, 25, 28, 25);
+      adisc(IX(5), IY(7), ic_s, c);
+      adisc(IX(5), IY(16), ic_s, c);
+      adisc(IX(5), IY(25), ic_s, c);
+      break;
+    case IC_BACK:
+    case IC_FWD:
+      if (kind == IC_BACK) {
+        POLY(0, 28, 16, 5, 16);
+        POLY(0, 14, 7, 5, 16, 14, 25);
+      } else {
+        POLY(0, 4, 16, 27, 16);
+        POLY(0, 18, 7, 27, 16, 18, 25);
+      }
+      break;
+    case IC_SEARCH:
+      aring(IX(14), IY(14), ic_s * 9 / 2, ic_t, c);
+      POLY(0, 21, 21, 28, 28);
+      break;
+  }
+}
+
+/* ---- icones coloridos das pastas e arquivos */
+static int up_eq(const char* a, const char* b) { return ci_cmp(a, b) == 0; }
+
+/* pasta conhecida: cor e emblema */
+static void folder_style(const char* nm, unsigned* dark, unsigned* light, int* emb) {
+  *dark = 0xE3A33A;
+  *light = 0xFFC94D;
+  *emb = 0;
+  if (up_eq(nm, "DOCUMENTS") || up_eq(nm, "DOCUMENTOS") || up_eq(nm, "DOCS")) {
+    *dark = 0x2D7FE0;
+    *light = 0x4FA6FF;
+    *emb = IC_DOC;
+  } else if (up_eq(nm, "DOWNLOADS")) {
+    *dark = 0x0E9C8C;
+    *light = 0x2ED3BE;
+    *emb = IC_DOWN;
+  } else if (up_eq(nm, "IMAGES") || up_eq(nm, "IMAGENS") || up_eq(nm, "PICTURES") || up_eq(nm, "WALLPAPERS") ||
+             up_eq(nm, "FOTOS")) {
+    *dark = 0xE07A1A;
+    *light = 0xFFA43B;
+    *emb = IC_IMG;
+  } else if (up_eq(nm, "MUSIC") || up_eq(nm, "MUSICA") || up_eq(nm, "M\x9aSICA")) {
+    *dark = 0x1E88E5;
+    *light = 0x5DB2F5;
+    *emb = IC_NOTE;
+  } else if (up_eq(nm, "VIDEOS") || up_eq(nm, "V\xa1" "DEOS")) {
+    *dark = 0x7C4DDB;
+    *light = 0xA585F7;
+    *emb = IC_PLAY;
+  } else if (up_eq(nm, "DESKTOP")) {
+    *dark = 0x2D7FE0;
+    *light = 0x4FA6FF;
+    *emb = IC_DESK;
+  } else if (up_eq(nm, "TRASH")) {
+    *dark = 0x6B7785;
+    *light = 0x95A2B0;
+    *emb = IC_TRASH;
+  }
+}
+
+static void icon_folder(int x, int y, int s, const char* nm) {
+  unsigned dk, lt;
+  int emb, r = s / 8 > 1 ? s / 8 : 1;
+  folder_style(nm, &dk, &lt, &emb);
+  rrect(x + s / 16, y + s * 3 / 16, s * 6 / 16, s * 4 / 16, r, dk);
+  rrect(x + s / 16, y + s * 4 / 16, s * 14 / 16, s * 10 / 16, r, dk);
+  rrect(x + s / 16, y + s * 6 / 16, s * 14 / 16, s * 9 / 16, r, lt);
+  if (emb && s >= 18) {
+    int es = s * 7 / 16;
+    line_icon(emb, x + s / 2 - es / 2, y + s * 6 / 16 + (s * 9 / 16 - es) / 2, es, 0xFFFFFF);
+  }
+}
+
+/* arquivo: folha branca com linhas, ou um quadrado colorido pelo tipo */
+static void icon_file(int x, int y, int s, const char* name) {
+  const char* e = name_ext(name);
+  unsigned tile = 0;
+  int emb = IC_DOC;
+  if (!ci_cmp(e, "PDF")) tile = 0xE5383B;
+  else if (!ci_cmp(e, "PNG") || !ci_cmp(e, "JPG") || !ci_cmp(e, "GIF") || !ci_cmp(e, "BMP") ||
+           !ci_cmp(e, "JPEG") || !ci_cmp(e, "ICO") || !ci_cmp(e, "WEBP") || !ci_cmp(e, "THM")) {
+    tile = 0xA35BF0;
+    emb = IC_IMG;
+  } else if (!ci_cmp(e, "MP4") || !ci_cmp(e, "AVI") || !ci_cmp(e, "MKV") || !ci_cmp(e, "MOV")) {
+    tile = 0xE24C7A;
+    emb = IC_PLAY;
+  } else if (!ci_cmp(e, "MP3") || !ci_cmp(e, "WAV") || !ci_cmp(e, "OGG") || !ci_cmp(e, "FLAC")) {
+    tile = 0x1E88E5;
+    emb = IC_NOTE;
+  } else if (!ci_cmp(e, "EXE") || !ci_cmp(e, "BAT") || !ci_cmp(e, "DLL") || !ci_cmp(e, "COM")) {
+    tile = 0x2D7FE0;
+    emb = IC_GEAR;
+  } else if (!ci_cmp(e, "LNK")) {
+    tile = 0x2D7FE0;
+    emb = IC_FWD;
+  } else if (!ci_cmp(e, "ZIP") || !ci_cmp(e, "RAR") || !ci_cmp(e, "7Z") || !ci_cmp(e, "TGZ") || !ci_cmp(e, "GZ")) {
+    tile = 0xD9961E;
+    emb = IC_MEM;
+  } else if (!ci_cmp(e, "C") || !ci_cmp(e, "H") || !ci_cmp(e, "JS") || !ci_cmp(e, "PY") || !ci_cmp(e, "SH") ||
+             !ci_cmp(e, "ASM") || !ci_cmp(e, "CPP") || !ci_cmp(e, "HTML") || !ci_cmp(e, "CSS")) {
+    tile = 0x3C9A5F;
+    emb = IC_CODE;
+  }
+  if (tile) {
+    int es = s * 10 / 16;
+    rrect(x + s / 16, y + s / 16, s * 14 / 16, s * 14 / 16, s / 5, tile);
+    line_icon(emb, x + (s - es) / 2, y + (s - es) / 2, es, 0xFFFFFF);
+    return;
+  }
+  {
+    /* folha com a ponta dobrada e linhas */
+    int px = x + s * 3 / 16, pw = s * 10 / 16, f = s * 4 / 16, k;
+    unsigned paper = 0xF4F6F8, edge = 0xA9B3BE, ln = 0x8A96A3;
+    rrect2(px, y + s / 16, pw, s * 14 / 16, s / 10, edge, paper);
+    fill(px + pw - f, y + s / 16, f, f, P.dark ? P.list_bg : P.list_bg);
+    for (k = 0; k < f; k++) {
+      fill(px + pw - f, y + s / 16 + k, k + 1, 1, 0xDCE2E8);
+      bpx(px + pw - f + k, y + s / 16 + k, edge, 255);
+    }
+    for (k = 0; k < 3; k++)
+      fill(px + s * 2 / 16, y + s * (7 + 2 * k) / 16, pw - s * 4 / 16 - (k == 2 ? s * 2 / 16 : 0), s >= 32 ? 2 : 1, ln);
+  }
+}
+
+/* nome mostrado de pastas do sistema; nome 8.3 todo em maiusculas vira
+ * "Default" (so no titulo) */
+static const char* nice_name(const char* nm) {
+  static char cap[64];
+  int i, lower = 0;
+  if (up_eq(nm, "DESKTOP")) return "\xc3\x81rea de Trabalho";
+  if (up_eq(nm, "DOCUMENTS")) return "Documentos";
+  if (up_eq(nm, "IMAGES")) return "Imagens";
+  if (up_eq(nm, "TRASH")) return "Lixeira";
+  if (up_eq(nm, "DOWNLOADS")) return "Downloads";
+  for (i = 0; nm[i]; i++)
+    if ((nm[i] >= 'a' && nm[i] <= 'z') || (unsigned char)nm[i] >= 0x80) lower = 1;
+  if (lower || i < 2 || i >= (int)sizeof(cap)) return 0;
+  for (i = 0; nm[i]; i++) cap[i] = (char)(i && nm[i] >= 'A' && nm[i] <= 'Z' ? nm[i] + 32 : nm[i]);
+  cap[i] = 0;
+  return cap;
+}
+
 static void ui_geometry(void) {
-  top_h = f_ui.h + 26;
-  cmd_h = f_ui.h + 18;
-  row_h = f_ui.h + 10;
-  head_h = f_ui.h + 12;
-  stat_h = f_ui.h + 10;
-  nav_w = fbw >= 900 ? 210 : fbw >= 640 ? 180 : 0;
+  int bh = f_ui.h + 16;
+  row_h = f_ui.h + 16;
+  stat_h = f_ui.h + 14;
+  nav_w = fbw >= 900 ? 236 : fbw >= 640 ? 196 : 0;
   /* dialogos: /PICK uma linha (Pasta + botoes); /OPEN /SAVE duas */
   bot_h = g_pick == PK_DIR ? (f_ui.h + 14) + 24 : g_pick ? 2 * (f_ui.h + 14) + 36 : 0;
-  lx = nav_w;
+  cx0 = nav_w + 16;
+  cw0 = fbw - cx0 - 16;
+  top_h = 12 + bh;
+  cmd_h = (f_big.h > bh ? f_big.h : bh) + 22;
+  lx = cx0;
   ly = top_h + cmd_h;
-  lw = fbw - nav_w;
-  lh = fbh - ly - bot_h - stat_h;
-  if (lh < head_h + row_h) lh = head_h + row_h;
-  g_rows = (lh - head_h - 2) / row_h;
-  if (g_rows < 1) g_rows = 1;
+  lw = cw0;
+  lh = fbh - ly - bot_h - stat_h - 12;
+  if (g_view == 1) {
+    head_h = 10;
+    tile_w = 116;
+    tile_h = 56 + 2 * f_ui.h + 18;
+    g_cols = (lw - 20 - 14) / tile_w;
+    if (g_cols < 1) g_cols = 1;
+    if (lh < head_h + tile_h) lh = head_h + tile_h;
+    g_rows = ((lh - head_h - 8) / tile_h) * g_cols;
+    if (g_rows < g_cols) g_rows = g_cols;
+  } else {
+    head_h = f_ui.h + 18;
+    g_cols = 1;
+    if (lh < head_h + row_h) lh = head_h + row_h;
+    g_rows = (lh - head_h - 8) / row_h;
+    if (g_rows < 1) g_rows = 1;
+  }
 }
+
+/* botao quadrado redondo com icone de linha */
+static void sq_btn(int x, int y, int b, int ic, int en, int on, int id, int arg) {
+  int h = en && hover(x, y, b, b);
+  unsigned bg = on ? mixc(P.field_bg, P.focus, P.dark ? 90 : 60) : h ? P.btn_hot : P.field_bg;
+  rrect2(x, y, b, b, 7, on ? P.focus : P.list_b, bg);
+  line_icon(ic, x + (b - 16) / 2, y + (b - 16) / 2, 16, en ? P.text : P.dis);
+  if (en) hr_add(x, y, b, b, id, arg);
+}
+
+/* caminho em trilha: D: > USER > DEFAULT > DESKTOP */
+#define NCRUMB 24
+static char crumb_path[NCRUMB][PATHMAX];
 
 static void draw_top(void) {
-  int x = 8, y = 6, b = top_h - 12, sw, ax, aw;
-  struct {
-    int id, en, dir;
-  } nb[4];
-  int i;
-  nb[0].id = H_BACK;
-  nb[0].en = g_hpos > 0;
-  nb[0].dir = 0;
-  nb[1].id = H_FWD;
-  nb[1].en = g_hpos < g_hn - 1;
-  nb[1].dir = 1;
-  nb[2].id = H_UP;
-  nb[2].en = (int)strlen(g_path) > 3;
-  nb[2].dir = 2;
-  nb[3].id = H_REF;
-  nb[3].en = 1;
-  nb[3].dir = 3;
-  fill(0, 0, fbw, top_h, P.bar_bg);
-  for (i = 0; i < 4; i++) {
-    unsigned c = nb[i].en ? P.text : P.dis;
-    if (nb[i].en && hover(x, y, b, b)) fill(x, y, b, b, P.mb_hot);
-    if (nb[i].dir == 3) ico_refresh(x + b / 2, y + b / 2, c);
-    else ico_arrow(x + b / 2, y + b / 2, nb[i].dir, c);
-    if (nb[i].en) hr_add(x, y, b, b, nb[i].id, 0);
-    x += b + 4;
-  }
-  sw = fbw >= 760 ? 230 : 150;
-  ax = x + 6;
-  aw = fbw - ax - sw - 18;
+  int b = f_ui.h + 16, y = 12, x = cx0, ax, aw, sw;
+  sq_btn(x, y, b, IC_BACK, g_hpos > 0, 0, H_BACK, 0);
+  x += b + 6;
+  sq_btn(x, y, b, IC_FWD, g_hpos < g_hn - 1, 0, H_FWD, 0);
+  x += b + 10;
+  /* pesquisa: so a lupa; aberta (clique, ou ja digitaram) vira a caixa */
+  sw = (g_search_open || g_name.len) ? (cw0 >= 700 ? 260 : 180) : b;
+  ax = x;
+  aw = cx0 + cw0 - sw - 8 - ax;
   if (aw < 120) aw = 120;
-  /* endereco: pasta e setinha como o "Este computador > Disco > pasta" */
-  {
-    int foc = g_focus == FOC_PATH;
-    edit_draw(&g_edit, ax, y, aw, b, foc, 0, -1);
+  if (g_focus == FOC_PATH) {
+    edit_draw(&g_edit, ax, y, aw, b, 1, 0, -1);
     hr_add(ax, y, aw, b, H_ADDR, 0);
-  }
-  {
-    int sx = ax + aw + 10, foc = g_focus == FOC_NAME;
-    char hint[300], u[260];
-    const char* base = g_path;
-    int k, l = (int)strlen(g_path);
-    for (k = 0; k < l - 1; k++)
-      if (g_path[k] == '\\') base = g_path + k + 1;
-    cp_to_u8(base, u, (int)sizeof(u));
-    l = (int)strlen(u);
-    if (l && u[l - 1] == '\\') u[l - 1] = 0;
-    if (!u[0] || u[1] == ':') snprintf(hint, sizeof(hint), "Pesquisar");
-    else snprintf(hint, sizeof(hint), "Pesquisar em %s", u);
-    edit_draw(&g_name, sx, y, sw, b, foc, hint, -1);
-    /* lupa */
-    if (!g_name.len) {
-      int cx = sx + sw - 16, cy = y + b / 2 - 2, xx, yy;
-      for (yy = -5; yy <= 5; yy++)
-        for (xx = -5; xx <= 5; xx++) {
-          int d = xx * xx + yy * yy;
-          if (d >= 12 && d <= 25) fill(cx + xx, cy + yy, 1, 1, P.dim);
+  } else {
+    char seg[NCRUMB][128];
+    int segw[NCRUMB], n = 0, i, k, l = (int)strlen(g_path), st = 0, first, cx, tot = 0, chev = 18;
+    rrect2(ax, y, aw, b, 8, hover(ax, y, aw, b) ? P.focus : P.list_b, P.field_bg);
+    hr_add(ax, y, aw, b, H_ADDR, 0);
+    /* partes */
+    for (i = 0; i <= l && n < NCRUMB; i++) {
+      if (g_path[i] == '\\' || !g_path[i]) {
+        char t[PATHMAX];
+        int m = i - st;
+        if (m > 0) {
+          if (m > (int)sizeof(t) - 1) m = (int)sizeof(t) - 1;
+          memcpy(t, g_path + st, (size_t)m);
+          t[m] = 0;
+          cp_to_u8(t, seg[n], (int)sizeof(seg[n]));
+          copy_str(crumb_path[n], g_path, PATHMAX);
+          crumb_path[n][i < l ? i + 1 : l] = 0;
+          if (n == 0) cat_str(crumb_path[n], "", PATHMAX);
+          segw[n] = text_w(&f_ui, seg[n]) + 14;
+          tot += segw[n] + (n ? chev : 0);
+          n++;
         }
-      for (k = 0; k < 4; k++) fill(cx + 4 + k, cy + 4 + k, 2, 2, P.dim);
-    }
-    hr_add(sx, y, sw, b, H_SEARCH, 0);
-  }
-  fill(0, top_h - 1, fbw, 1, P.bar_line);
-}
-
-static void draw_cmdbar(void) {
-  static const char* const lab[5] = {"Nova pasta", "Novo arquivo", "Abrir", "Renomear", "Excluir"};
-  static const int ids[5] = {CM_NEWDIR, CM_NEWFILE, CM_OPEN, CM_REN, CM_DEL};
-  int x = 8, y = top_h + 4, h = cmd_h - 8, i;
-  int has = sel_ent() != 0;
-  fill(0, top_h, fbw, cmd_h, P.bar_bg);
-  for (i = 0; i < 5; i++) {
-    int en = i < 2 || (i == 2 && (has || is_up_row(g_sel))) || (i >= 3 && has);
-    int w = text_w(&f_ui, lab[i]) + 34;
-    unsigned c = en ? P.text : P.dis;
-    if (g_pick == PK_DIR && i == 1) continue;
-    if (g_pick && i >= 3) continue;
-    if (en && hover(x, y, w, h)) fill(x, y, w, h, P.mb_hot);
-    /* icone pequeno */
-    if (i == 0) ico_folder(x + 6, y + h / 2 - 7, 16);
-    else if (i == 1) ico_file(x + 6, y + h / 2 - 8, 16, "a.txt");
-    else if (i == 2) ico_arrow(x + 14, y + h / 2, 1, c);
-    else if (i == 3) {
-      fill(x + 7, y + h / 2 - 5, 14, 10, P.field_bg);
-      frame(x + 7, y + h / 2 - 5, 14, 10, c);
-      fill(x + 10, y + h / 2 - 2, 1, 5, c);
-    } else {
-      int k;
-      for (k = 0; k < 9; k++) {
-        fill(x + 9 + k, y + h / 2 - 4 + k, 2, 1, en ? 0xD04A4A : P.dis);
-        fill(x + 17 - k, y + h / 2 - 4 + k, 2, 1, en ? 0xD04A4A : P.dis);
+        st = i + 1;
       }
     }
-    text_draw(&f_ui, x + 28, y + (h - f_ui.h) / 2, lab[i], c);
-    if (en) hr_add(x, y, w, h, H_CMD, ids[i]);
-    x += w + 4;
+    /* nao cabe: tira do comeco (fica "...") */
+    first = 0;
+    while (first < n - 1 && tot + 30 > aw - 12) {
+      tot -= segw[first] + chev;
+      first++;
+    }
+    cx = ax + 6;
+    clip_to(ax + 1, y + 1, aw - 2, b - 2);
+    if (first > 0) {
+      text_draw(&f_ui, cx + 4, y + (b - f_ui.h) / 2, "...", P.dim);
+      cx += 26;
+    }
+    for (k = first; k < n; k++) {
+      int on = hover(cx, y + 4, segw[k], b - 8), last = k == n - 1;
+      if (k > first || first > 0) {
+        int mx = cx + 7, my = y + b / 2;
+        aline(mx * 16, (my - 4) * 16, (mx + 4) * 16, my * 16, 22, P.dim);
+        aline((mx + 4) * 16, my * 16, mx * 16, (my + 4) * 16, 22, P.dim);
+        cx += chev;
+      }
+      if (on) rrect(cx, y + 4, segw[k], b - 8, 5, P.list_hot);
+      text_draw(last ? &f_ui : &f_ui, cx + 7, y + (b - f_ui.h) / 2, seg[k], last ? P.text : P.text);
+      hr_add(cx, y + 4, segw[k], b - 8, H_CRUMB, k);
+      cx += segw[k];
+    }
+    clip_all();
   }
-  fill(0, top_h + cmd_h - 1, fbw, 1, P.bar_line);
+  /* lupa / caixa Pesquisar */
+  {
+    int sx = cx0 + cw0 - sw;
+    if (sw == b && g_focus != FOC_PATH && !g_name.len && !g_search_open) {
+      sq_btn(sx, y, b, IC_SEARCH, 1, 0, H_SBTN, 0);
+    } else {
+      char hint[300], u[260];
+      const char* base = g_path;
+      int k2, l2 = (int)strlen(g_path);
+      for (k2 = 0; k2 < l2 - 1; k2++)
+        if (g_path[k2] == '\\') base = g_path + k2 + 1;
+      cp_to_u8(base, u, (int)sizeof(u));
+      l2 = (int)strlen(u);
+      if (l2 && u[l2 - 1] == '\\') u[l2 - 1] = 0;
+      if (!u[0] || u[1] == ':') snprintf(hint, sizeof(hint), "Pesquisar");
+      else snprintf(hint, sizeof(hint), "Pesquisar em %s", u);
+      edit_draw(&g_name, sx, y, sw, b, g_focus == FOC_NAME, hint, -1);
+      if (!g_name.len) line_icon(IC_SEARCH, sx + sw - 24, y + (b - 16) / 2, 16, P.dim);
+      hr_add(sx, y, sw, b, H_SEARCH, 0);
+    }
+  }
+}
+
+/* titulo (nome da pasta) e os botoes de comando */
+static void draw_cmdbar(void) {
+  static const char* const lab[5] = {"Nova pasta", "Copiar", "Colar", "Renomear", "Excluir"};
+  static const int ids[5] = {CM_NEWDIR, CM_CPY, CM_PASTE, CM_REN, CM_DEL};
+  static const int ics[5] = {IC_NEWDIR, IC_COPY, IC_PASTE, IC_REN, IC_DEL};
+  int b = f_ui.h + 16, y = top_h + 12, i, has = sel_ent() != 0, many = has_targets();
+  int bx, labels, wsum = 0, tw;
+  char name[260], par[260];
+  /* nome grande e a pasta de cima, fina */
+  {
+    char t[PATHMAX];
+    int l = (int)strlen(g_path), s, e2;
+    name[0] = par[0] = 0;
+    e2 = l;
+    if (e2 > 3 && g_path[e2 - 1] == '\\') e2--;
+    s = e2;
+    while (s > 0 && g_path[s - 1] != '\\') s--;
+    if (e2 <= 3) {
+      snprintf(name, sizeof(name), "%c:", g_path[0]);
+      snprintf(par, sizeof(par), "%s", g_path[0] == 'U' ? "Pendrive" : g_path[0] == 'Z' ? "Mem\xc3\xb3ria" : "Disco local");
+    } else {
+      int ps, pe;
+      memcpy(t, g_path + s, (size_t)(e2 - s));
+      t[e2 - s] = 0;
+      if (nice_name(t)) scopy(name, nice_name(t), (int)sizeof(name));
+      else cp_to_u8(t, name, (int)sizeof(name));
+      pe = s - 1;
+      ps = pe;
+      while (ps > 0 && g_path[ps - 1] != '\\') ps--;
+      if (pe > ps && pe - ps < (int)sizeof(t)) {
+        memcpy(t, g_path + ps, (size_t)(pe - ps));
+        t[pe - ps] = 0;
+        if (pe - ps == 2 && t[1] == ':') par[0] = 0;
+        else if (nice_name(t)) scopy(par, nice_name(t), (int)sizeof(par));
+        else cp_to_u8(t, par, (int)sizeof(par));
+      }
+    }
+  }
+  /* botoes da direita: com rotulo se couber, senao so o icone */
+  for (i = 0; i < 5; i++) wsum += text_w(&f_ui, lab[i]) + 44 + 6;
+  wsum += 12 + 2 * b + 4;
+  labels = cw0 - wsum > 260;
+  bx = cx0 + cw0;
+  /* Lista / Icones */
+  if (!g_pick) {
+    bx -= b;
+    sq_btn(bx, y, b, IC_LIST, 1, g_view == 0, H_VIEW, 0);
+    bx -= b + 4;
+    sq_btn(bx, y, b, IC_GRID, 1, g_view == 1, H_VIEW, 1);
+    bx -= 12;
+  }
+  for (i = 4; i >= 0; i--) {
+    int en = i == 0 || (i == 1 && many) || (i == 2 && !g_pick && clip_count() > 0) ||
+             (i == 3 && has && g_nmark <= 1) || (i == 4 && many);
+    int w = labels || i == 0 ? text_w(&f_ui, lab[i]) + 44 : b;
+    int hv = en && hover(bx - w, y, w, b);
+    unsigned c = en ? P.text : P.dis;
+    if (g_pick && i > 0) continue;
+    if (!labels && i == 0 && cw0 < 520) w = b;
+    bx -= w;
+    rrect2(bx, y, w, b, 7, hv ? P.focus : P.list_b, hv ? P.btn_hot : P.field_bg);
+    line_icon(ics[i], bx + (w == b ? (b - 16) / 2 : 12), y + (b - 16) / 2, 16, i == 4 && en ? 0xD9534F : c);
+    if (w != b) text_draw(&f_ui, bx + 36, y + (b - f_ui.h) / 2, lab[i], c);
+    if (en) hr_add(bx, y, w, b, H_CMD, ids[i]);
+    bx -= 6;
+  }
+  /* o titulo ocupa o que sobra */
+  {
+    int ty = y + (b - f_big.h) / 2, room = bx - cx0 - 10;
+    clip_to(cx0, top_h, room > 0 ? room : 0, cmd_h);
+    tw = text_draw(&f_big, cx0 + 2, ty, name, P.text);
+    if (par[0]) text_draw(&f_bigl, cx0 + 2 + tw + 10, ty, par, P.dim);
+    clip_all();
+  }
 }
 
 static void draw_nav(void) {
-  int i, y = ly + 6, ih = f_ui.h + 10;
+  int i, y = 16, ih = f_ui.h + 14, x = 12, w = nav_w - 24, hgt = fbh - stat_h - bot_h;
   if (!nav_w) return;
-  fill(0, ly, nav_w, fbh - ly - bot_h - stat_h, P.ed_bg);
-  fill(nav_w - 1, ly, 1, fbh - ly - bot_h - stat_h, P.bar_line);
-  clip_to(0, ly, nav_w - 1, fbh - ly - bot_h - stat_h);
+  fill(0, 0, nav_w, hgt, side_bg);
+  fill(nav_w - 1, 0, 1, hgt, side_line);
+  clip_to(0, 0, nav_w - 1, hgt);
   for (i = 0; i < npl; i++) {
     int on = 0;
     if (pl_kind[i] == 0) {
-      if (i) y += 6;
-      text_draw(&f_ui, 12, y + (ih - f_ui.h) / 2, pl_lab[i], P.dim);
+      if (i) y += 12;
+      text_draw(&f_bold, x + 8, y + (ih - f_bold.h) / 2, pl_lab[i], P.text);
       y += ih;
       continue;
     }
@@ -2064,126 +3202,206 @@ static void draw_nav(void) {
         on = best;
       }
     }
-    if (on) fill(4, y, nav_w - 9, ih, P.list_sel);
-    else if (hover(4, y, nav_w - 9, ih)) fill(4, y, nav_w - 9, ih, P.list_hot);
-    if (pl_kind[i] == 1) ico_desktop(20, y + ih / 2 - 7, 16);
-    else if (pl_kind[i] == 3) ico_drive(20, y + ih / 2 - 8, 16, pl_path[i][0]);
-    else ico_folder(20, y + ih / 2 - 7, 16);
-    text_fit(&f_ui, 44, y + (ih - f_ui.h) / 2, pl_lab[i], nav_w - 52, P.text);
-    hr_add(4, y, nav_w - 9, ih, H_PLACE, i);
-    y += ih;
+    if (on) rrect(x, y, w, ih, 8, side_sel);
+    else if (hover(x, y, w, ih)) rrect(x, y, w, ih, 8, side_hot);
+    line_icon(pl_ico[i], x + 12, y + (ih - 16) / 2, 16, P.text);
+    text_fit(&f_ui, x + 40, y + (ih - f_ui.h) / 2, pl_lab[i], w - 48, P.text);
+    hr_add(x, y, w, ih, H_PLACE, i);
+    y += ih + 2;
   }
   clip_all();
+  glass_mark(0, 0, nav_w, hgt);
+}
+
+/* nome em ate duas linhas, centrado (modo icones) */
+static void name2(int x, int y, int w, const char* cp, unsigned c, int bold) {
+  const struct font* f = bold ? &f_bold : &f_ui;
+  char u[600], a[300];
+  int n, cut = 0, i;
+  cp_to_u8(cp, u, (int)sizeof(u));
+  if (text_w(f, u) <= w) {
+    text_draw(f, x + (w - text_w(f, u)) / 2, y, u, c);
+    return;
+  }
+  n = (int)strlen(u);
+  for (i = 1; i <= n && i < (int)sizeof(a); i++) {
+    if (i < n && ((unsigned char)u[i] & 0xC0) == 0x80) continue;
+    memcpy(a, u, (size_t)i);
+    a[i] = 0;
+    if (text_w(f, a) > w) break;
+    cut = i;
+  }
+  if (cut <= 0) cut = 1;
+  /* quebra num espaco ou antes da extensao, se houver na linha */
+  for (i = cut; i > 2; i--)
+    if (u[i] == ' ' || u[i] == '.') {
+      if (text_w(f, u + i + (u[i] == ' ')) <= w) cut = i;
+      break;
+    }
+  memcpy(a, u, (size_t)cut);
+  a[cut] = 0;
+  text_draw(f, x + (w - text_w(f, a)) / 2, y, a, c);
+  if (u[cut] == ' ') cut++;
+  if (text_w(f, u + cut) <= w) text_draw(f, x + (w - text_w(f, u + cut)) / 2, y + f->h, u + cut, c);
+  else text_fit(f, x, y + f->h, u + cut, w, c);
+}
+
+static void draw_scrollbar(int x, int y, int w, int h, int total, int vis, int top) {
+  int sbw = 12, tx = x + w - sbw - 2, tl, tp, hv;
+  if (total <= vis) return;
+  tl = h * vis / total;
+  if (tl < 28) tl = 28;
+  tp = (h - tl) * top / (total - vis);
+  hv = sb_drag || hover(tx, y, sbw, h);
+  rrect(tx + (hv ? 3 : 5), y + tp + 2, hv ? 6 : 4, tl - 4, 3, sb_drag ? P.sb_drag : hv ? P.sb_hot : P.sb_thumb);
+  hr_add(tx, y, sbw, h, H_SB, 0);
 }
 
 static void draw_list(void) {
-  int x = lx, y = ly, w = lw, h = lh, i, sbw = 14, iw;
-  int col_name_w;
+  int x = lx, y = ly, w = lw, h = lh, i, iw, col_name_w, rx, rw;
   static const char* const hn[4] = {"Nome", "Data de modifica\xc3\xa7\xc3\xa3o", "Tipo", "Tamanho"};
   static const int sortk[4] = {0, 2, 3, 1};
-  fill(x, y, w, h, P.ed_bg);
-  iw = w - (g_nv > g_rows ? sbw : 0);
+  rrect2(x, y, w, h, 12, P.list_b, P.list_bg);
+  if (g_view == 1) {
+    /* icones */
+    int gy = y + head_h, gh = h - head_h - 6, n = g_rows, gx0;
+    int tot_rows = (g_nv + g_cols - 1) / g_cols;
+    gx0 = x + 10 + (w - 20 - 14 - g_cols * tile_w) / 2;
+    hr_add(x, gy, w, gh, H_LIST, 0);
+    clip_to(x + 2, gy, w - 4, gh);
+    for (i = 0; i < n + g_cols && g_top + i < g_nv; i++) {
+      int idx = g_top + i, tx = gx0 + (i % g_cols) * tile_w, ty = gy + (i / g_cols) * tile_h;
+      int sel = idx == g_sel || row_marked(idx), is = 56;
+      struct k_direntl* e = row_ent(idx);
+      if (idx == g_drop_row) {
+        rrect(tx + 4, ty + 2, tile_w - 8, tile_h - 4, 10, P.list_sel);
+      } else if (sel)
+        rrect(tx + 4, ty + 2, tile_w - 8, tile_h - 4, 10, P.list_sel);
+      else if (!g_drag_on && hover(tx + 4, ty + 2, tile_w - 8, tile_h - 4))
+        rrect(tx + 4, ty + 2, tile_w - 8, tile_h - 4, 10, P.list_hot);
+      if (e->dir) icon_folder(tx + (tile_w - is) / 2, ty + 8, is, e->name);
+      else icon_file(tx + (tile_w - is) / 2, ty + 8, is, e->name);
+      if (idx == g_ren) {
+        g_ren_x = tx + 4;
+        g_ren_y = ty + 8 + is + 4;
+        g_ren_w = tile_w - 8;
+        g_ren_h = f_ui.h + 8;
+      } else
+        name2(tx + 8, ty + 8 + is + 6, tile_w - 16, e->name, P.text, sel);
+      hr_add(tx + 4, ty + 2, tile_w - 8, tile_h - 4, H_ROW, idx);
+    }
+    clip_all();
+    if (g_nv == 0)
+      text_draw(&f_ui, x + 24, gy + 16,
+                g_fkind ? "Nenhum item corresponde \xc3\xa0 pesquisa." : "Esta pasta est\xc3\xa1 vazia.", P.dim);
+    if (g_ren >= 0 && g_ren >= g_top && g_ren < g_top + n)
+      {
+        edit_draw(&g_ren_edit, g_ren_x, g_ren_y, g_ren_w, g_ren_h, 1, 0, g_ren_ext > 0 ? g_ren_ext : -1);
+        hr_add(g_ren_x, g_ren_y, g_ren_w, g_ren_h, H_ROW, g_ren);
+      }
+    draw_scrollbar(x, gy, w, gh, tot_rows * g_cols, n, g_top);
+    return;
+  }
+  iw = w - 14;
   /* colunas: tamanho na direita; tipo e data somem em janela estreita */
-  col_size_x = x + iw - 96;
-  col_type_x = iw >= 620 ? col_size_x - 170 : 0;
-  col_date_x = iw >= 470 ? (col_type_x ? col_type_x : col_size_x) - 178 : 0;
-  col_name_w = (col_date_x ? col_date_x : col_type_x ? col_type_x : col_size_x) - (x + 34) - 8;
+  col_size_x = x + iw - 100;
+  col_type_x = iw >= 640 ? col_size_x - 160 : 0;
+  col_date_x = iw >= 480 ? (col_type_x ? col_type_x : col_size_x) - 190 : 0;
+  col_name_w = (col_date_x ? col_date_x : col_type_x ? col_type_x : col_size_x) - (x + 52) - 10;
   /* cabecalho */
   {
-    int cx[5], k;
-    cx[0] = x + 8;
+    int cx[5], k, hy = y + 4, hh = head_h - 6;
+    cx[0] = x + 24;
     cx[1] = col_date_x;
     cx[2] = col_type_x;
     cx[3] = col_size_x;
     for (k = 0; k < 4; k++) {
-      int x0 = cx[k], x1 = x + iw, j;
+      int x0 = cx[k], x1 = x + iw, j, tx;
+      const char* t = hn[k];
       if (!x0) continue;
       for (j = k + 1; j < 4; j++)
         if (cx[j]) {
           x1 = cx[j];
           break;
         }
-      if (hover(x0 - 6, y, x1 - x0, head_h)) fill(x0 - 6, y, x1 - x0, head_h, P.list_hot);
-      if (k) fill(x0 - 7, y + 4, 1, head_h - 8, P.list_b);
-      text_draw(&f_ui, x0 + (k == 0 ? 26 : 0), y + (head_h - f_ui.h) / 2, hn[k], P.head);
+      if (hover(x0 - 8, hy, x1 - x0, hh)) rrect(x0 - 8, hy + 3, x1 - x0 - 6, hh - 6, 6, P.list_hot);
+      if (k) fill(x0 - 12, hy + 8, 1, hh - 16, P.list_b);
+      tx = k == 3 ? x + iw - 14 - text_w(&f_ui, t) - 14 : x0;
+      text_draw(&f_ui, tx, hy + (hh - f_ui.h) / 2, t, P.head);
       if (g_sort == sortk[k]) {
         int asc = sortk[k] == 0 || sortk[k] == 3 ? !g_rev : g_rev;
-        int mx = x0 + (k == 0 ? 26 : 0) + text_w(&f_ui, hn[k]) / 2;
-        if (asc) draw_tri_up(mx - 4, y + 1, 4, P.dim);
-        else draw_tri_down(mx - 4, y + 1, 4, P.dim);
+        int mx = tx + text_w(&f_ui, t) + 8, my = hy + hh / 2;
+        if (asc) {
+          aline(mx * 16, (my + 2) * 16, (mx + 4) * 16, (my - 2) * 16, 20, P.dim);
+          aline((mx + 4) * 16, (my - 2) * 16, (mx + 8) * 16, (my + 2) * 16, 20, P.dim);
+        } else {
+          aline(mx * 16, (my - 2) * 16, (mx + 4) * 16, (my + 2) * 16, 20, P.dim);
+          aline((mx + 4) * 16, (my + 2) * 16, (mx + 8) * 16, (my - 2) * 16, 20, P.dim);
+        }
       }
-      hr_add(x0 - 6, y, x1 - x0, head_h, H_HEAD, sortk[k]);
+      hr_add(x0 - 8, hy, x1 - x0, hh, H_HEAD, sortk[k]);
     }
-    fill(x, y + head_h - 1, w, 1, P.list_b);
   }
   y += head_h;
-  h -= head_h;
-  hr_add(x, y, iw, h, H_LIST, 0);
+  h -= head_h + 6;
+  rx = x + 10;
+  rw = iw - 10 - (g_nv > g_rows ? 4 : 0);
+  hr_add(x, y, w, h, H_LIST, 0);
   if (g_top > g_nv - g_rows) g_top = g_nv - g_rows;
   if (g_top < 0) g_top = 0;
-  clip_to(x, y, iw, h);
+  clip_to(x + 2, y, w - 4, h);
   for (i = 0; i < g_rows + 1 && g_top + i < g_nv; i++) {
-    int idx = g_top + i, iy = y + 1 + i * row_h, sel = idx == g_sel, ty = iy + (row_h - f_ui.h) / 2;
+    int idx = g_top + i, iy = y + i * row_h, sel = idx == g_sel || row_marked(idx), ty = iy + (row_h - f_ui.h) / 2;
     struct k_direntl* e = row_ent(idx);
     char b[120];
     if (idx == g_drop_row) {
-      /* pasta que recebe o item arrastado */
-      fill(x + 2, iy, iw - 4, row_h, P.list_sel);
-      frame(x + 2, iy, iw - 4, row_h, P.focus);
+      rrect2(rx, iy + 1, rw, row_h - 2, 8, P.focus, P.list_sel);
     } else if (sel) {
-      fill(x + 2, iy, iw - 4, row_h, P.list_sel);
-      if (P.dark == 0) frame(x + 2, iy, iw - 4, row_h, mixc(P.list_sel, P.focus, 70));
-    } else if (!g_drag_on && hover(x + 2, iy, iw - 4, row_h))
-      fill(x + 2, iy, iw - 4, row_h, P.list_hot);
-    if (e->dir) ico_folder(x + 10, iy + row_h / 2 - 7, 16);
-    else ico_file(x + 10, iy + row_h / 2 - 8, 16, e->name);
+      rrect(rx, iy + 1, rw, row_h - 2, 8, P.list_sel);
+    } else if (!g_drag_on && hover(rx, iy + 1, rw, row_h - 2))
+      rrect(rx, iy + 1, rw, row_h - 2, 8, P.list_hot);
+    if (e->dir) icon_folder(x + 20, iy + (row_h - 22) / 2, 22, e->name);
+    else icon_file(x + 20, iy + (row_h - 22) / 2, 22, e->name);
     if (g_vis[idx] < 0) {
-      int tw = text_draw(&f_ui, x + 34, ty, "..", P.text);
-      text_draw(&f_ui, x + 34 + tw + 12, ty, "(pasta acima)", P.dim);
+      int tw = text_draw(&f_ui, x + 52, ty, "..", P.text);
+      text_draw(&f_ui, x + 52 + tw + 12, ty, "(pasta acima)", P.dim);
     } else if (idx == g_ren) {
-      g_ren_x = x + 30;
-      g_ren_y = iy + 1;
+      g_ren_x = x + 48;
+      g_ren_y = iy + 2;
       g_ren_w = col_name_w + 6;
-      g_ren_h = row_h - 2;
+      g_ren_h = row_h - 4;
       if (g_ren_w < 140) g_ren_w = 140;
-    } else
-      cp_text(x + 34, ty, e->name, col_name_w, P.text);
+    } else {
+      char u[600];
+      cp_to_u8(e->name, u, (int)sizeof(u));
+      text_fit(sel ? &f_bold : &f_ui, x + 52, ty, u, col_name_w, P.text);
+    }
     if (g_vis[idx] >= 0) {
       if (col_date_x && e->date) {
         fmt_date(e->date, e->time, b, (int)sizeof(b));
         text_draw(&f_ui, col_date_x, ty, b, P.dim);
       }
       if (col_type_x) {
-        type_of(e, b, (int)sizeof(b));
-        text_fit(&f_ui, col_type_x, ty, b, 164, P.dim);
+        if (e->dir) scopy(b, "Pasta", (int)sizeof(b));
+        else type_of(e, b, (int)sizeof(b));
+        text_fit(&f_ui, col_type_x, ty, b, 150, P.dim);
       }
-      if (!e->dir) {
-        size_kb(e->size, b, (int)sizeof(b));
-        text_draw(&f_ui, x + iw - 14 - text_w(&f_ui, b), ty, b, P.dim);
-      }
+      if (!e->dir) size_kb(e->size, b, (int)sizeof(b));
+      else scopy(b, "\xe2\x80\x94", (int)sizeof(b));
+      text_draw(&f_ui, x + iw - 14 - text_w(&f_ui, b), ty, b, P.dim);
     }
-    hr_add(x + 2, iy, iw - 4, row_h, H_ROW, idx);
+    hr_add(rx, iy + 1, rw, row_h - 2, H_ROW, idx);
   }
   clip_all();
-  if (g_nv == 0 || (g_nv == 1 && g_vis[0] < 0))
-    text_draw(&f_ui, x + 34, y + row_h + 8,
+  if (g_nv == 0)
+    text_draw(&f_ui, x + 52, y + 12,
               g_fkind ? "Nenhum item corresponde \xc3\xa0 pesquisa." : "Esta pasta est\xc3\xa1 vazia.", P.dim);
   /* campo de renomear por cima da linha */
   if (g_ren >= 0 && g_ren >= g_top && g_ren < g_top + g_rows) {
-    edit_draw(&g_ren_edit, g_ren_x, g_ren_y, g_ren_w, g_ren_h, 1, 0,
-              g_ren_ext > 0 ? g_ren_ext : -1);
+    edit_draw(&g_ren_edit, g_ren_x, g_ren_y, g_ren_w, g_ren_h, 1, 0, g_ren_ext > 0 ? g_ren_ext : -1);
     hr_add(g_ren_x, g_ren_y, g_ren_w, g_ren_h, H_ROW, g_ren);
   }
-  /* barra de rolagem */
-  if (g_nv > g_rows) {
-    int tx = x + w - sbw, tl = h * g_rows / g_nv, tp;
-    if (tl < 24) tl = 24;
-    tp = (h - tl) * g_top / (g_nv - g_rows);
-    fill(tx, y, sbw, h, P.sb_track);
-    fill(tx + 3, y + tp + 2, sbw - 6, tl - 4,
-         sb_drag ? P.sb_drag : hover(tx, y + tp, sbw, tl) ? P.sb_hot : P.sb_thumb);
-    hr_add(tx, y, sbw, h, H_SB, 0);
-  }
+  draw_scrollbar(x, y, w, h, g_nv, g_rows, g_top);
 }
 
 /* parte de baixo dos dialogos: Nome, filtro, extra, botoes */
@@ -2247,16 +3465,25 @@ static void draw_status(void) {
   }
   if (nd + nf == 1) snprintf(b, sizeof(b), "1 item");
   else snprintf(b, sizeof(b), "%d itens", nd + nf);
-  w = text_draw(&f_ui, 12, y + (stat_h - f_ui.h) / 2, b, P.text);
+  w = 4 + text_draw(&f_ui, 16, y + (stat_h - f_ui.h) / 2, b, P.text);
   {
     struct k_direntl* e = sel_ent();
-    if (e) {
+    if (g_nmark > 1) {
+      unsigned tot = 0;
+      char s[64];
+      for (i = 0; i < g_nv; i++)
+        if (row_marked(i) && !g_ent[g_vis[i]].dir) tot += g_ent[g_vis[i]].size;
+      size_kb(tot, s, (int)sizeof(s));
+      snprintf(b, sizeof(b), "%d selecionados  %s", g_nmark, s);
+      fill(12 + w + 12, y + 5, 1, stat_h - 10, P.stat_line);
+      w += 24 + text_draw(&f_ui, 12 + w + 24, y + (stat_h - f_ui.h) / 2, b, P.text);
+    } else if (e) {
       char s[64];
       if (!e->dir) {
         size_kb(e->size, s, (int)sizeof(s));
-        snprintf(b, sizeof(b), "1 item selecionado  %s", s);
+        snprintf(b, sizeof(b), "1 selecionado  %s", s);
       } else
-        snprintf(b, sizeof(b), "1 item selecionado");
+        snprintf(b, sizeof(b), "1 selecionado");
       fill(12 + w + 12, y + 5, 1, stat_h - 10, P.stat_line);
       w += 24 + text_draw(&f_ui, 12 + w + 24, y + (stat_h - f_ui.h) / 2, b, P.text);
     }
@@ -2345,11 +3572,11 @@ static void render(void) {
   nhr = 0;
   clip_all();
   ui_geometry();
-  fill(0, 0, fbw, fbh, P.ed_bg);
+  fill(0, 0, fbw, fbh, P.bar_bg);
   draw_top();
   draw_cmdbar();
-  draw_nav();
   draw_list();
+  draw_nav();
   draw_bottom();
   draw_status();
   if (mn_kind) {
@@ -2359,6 +3586,14 @@ static void render(void) {
   }
   draw_dialog();
   clip_all();
+}
+
+/* mostra o status ja (antes de uma copia demorada) */
+static void render_now(void) {
+  if (!fb) return;
+  render();
+  gui_pixels(0, 0, fbw, fbh, fb, fbw * 4);
+  gui_present();
 }
 
 static int fb_alloc(void) {
@@ -2479,14 +3714,35 @@ static int pick_args(int argc, char** argv, char* init, int imax) {
 static unsigned last_ms;
 static int last_row = -1;
 
-static void scroll_to_sel(void) {
-  if (g_follow && g_sel >= 0) {
-    if (g_sel < g_top) g_top = g_sel;
-    if (g_sel >= g_top + g_rows) g_top = g_sel - g_rows + 1;
+/* g_top dentro dos limites (icones: no comeco de uma linha) */
+static void top_clamp(void) {
+  if (g_cols > 1) {
+    int vr = g_rows / g_cols, tr = (g_nv + g_cols - 1) / g_cols - vr;
+    if (tr < 0) tr = 0;
+    g_top = g_top / g_cols;
+    if (g_top > tr) g_top = tr;
+    if (g_top < 0) g_top = 0;
+    g_top *= g_cols;
+    return;
   }
-  g_follow = 0;
   if (g_top > g_nv - g_rows) g_top = g_nv - g_rows;
   if (g_top < 0) g_top = 0;
+}
+
+static void scroll_to_sel(void) {
+  if (g_follow && g_sel >= 0) {
+    if (g_cols > 1) {
+      int vr = g_rows / g_cols, tr = g_top / g_cols, sr = g_sel / g_cols;
+      if (sr < tr) tr = sr;
+      if (sr >= tr + vr) tr = sr - vr + 1;
+      g_top = tr * g_cols;
+    } else {
+      if (g_sel < g_top) g_top = g_sel;
+      if (g_sel >= g_top + g_rows) g_top = g_sel - g_rows + 1;
+    }
+  }
+  g_follow = 0;
+  top_clamp();
 }
 
 /* ------------------------------------------------------ arrastar: eventos */
@@ -2645,8 +3901,10 @@ static void dk_answer(int yes) {
     if (yes) {
       g_confirm_del = 1;
       delete_sel();
-    } else
+    } else {
+      g_del_perm = 0;
       set_status("exclusao cancelada");
+    }
   } else if (kind == DK_OVER) {
     if (yes) {
       pick_answer_file(g_target);
@@ -2685,10 +3943,13 @@ static void on_down(int x, int y, int button) {
   }
   if (button == 2) {
     if (id == H_ROW) {
+      /* sobre um dos marcados: o menu vale para todos */
+      if (!row_marked(arg)) marks_clear();
       g_sel = arg;
       g_confirm_del = 0;
       ctx_open_at(x, y, !is_up_row(arg));
     } else if (id == H_LIST) {
+      marks_clear();
       g_sel = -1;
       ctx_open_at(x, y, 0);
     }
@@ -2734,6 +3995,17 @@ static void on_down(int x, int y, int button) {
       break;
     }
     case H_CMD: cmd_run(arg); break;
+    case H_CRUMB:
+      if (arg >= 0 && arg < NCRUMB && crumb_path[arg][0]) go(crumb_path[arg], 1);
+      break;
+    case H_VIEW:
+      g_view = arg;
+      g_follow = 1;
+      break;
+    case H_SBTN:
+      g_search_open = 1;
+      focus_set(FOC_NAME);
+      break;
     case H_PLACE:
       if (pl_path[arg][0]) go(pl_path[arg], 1);
       break;
@@ -2752,6 +4024,7 @@ static void on_down(int x, int y, int button) {
       last_row = arg;
       last_ms = now;
       g_sel = arg;
+      marks_clear();
       g_confirm_del = 0;
       if (g_pick >= PK_OPEN) {
         struct k_direntl* e = sel_ent();
@@ -2770,6 +4043,7 @@ static void on_down(int x, int y, int button) {
       break;
     }
     case H_LIST:
+      marks_clear();
       g_sel = -1;
       break;
     case H_SB: {
@@ -2841,6 +4115,7 @@ static void menu_key(int k) {
 
 /* tecla; 1 = fechar a janela */
 static int on_key(int k, int mods) {
+  g_kmods = mods;
   if (g_drag_on && k == 27) {
     drag_cancel();
     return 0;
@@ -2860,6 +4135,14 @@ static int on_key(int k, int mods) {
     else if (k == 27) {
       cancel_rename();
       set_status("renomear cancelado");
+    } else if (k == 22) {
+      static char t[512];
+      char c[512];
+      int n = k_clip_get(t, (int)sizeof(t) - 1), i;
+      if (n < 0) n = 0;
+      t[n] = 0;
+      u8_to_cp(t, c, (int)sizeof(c));
+      for (i = 0; c[i] && c[i] != '\r' && c[i] != '\n'; i++) ren_key((unsigned char)c[i]);
     } else
       ren_key(k);
     return 0;
@@ -2872,6 +4155,35 @@ static int on_key(int k, int mods) {
     load_dir(g_path);
     set_status("lista atualizada");
     return 0;
+  }
+  /* Ctrl+letra chega como 1..26 (Ctrl+A = 1) */
+  if (k == 22) {   /* Ctrl+V: arquivos copiados, senao o texto na caixa */
+    gui_edit_t* ed = g_focus == FOC_PATH ? &g_edit : g_focus == FOC_FNAME ? &g_fname : &g_name;
+    if (g_focus == FOC_NAME && !g_pick && clip_count() > 0) {
+      paste_into(g_path);
+      return 0;
+    }
+    {
+      static char t[1024];
+      char c[1024];
+      int n = k_clip_get(t, (int)sizeof(t) - 1), i;
+      if (n < 0) n = 0;
+      t[n] = 0;
+      u8_to_cp(t, c, (int)sizeof(c));
+      for (i = 0; c[i] && c[i] != '\r' && c[i] != '\n'; i++) gui_edit_key(ed, (unsigned char)c[i]);
+      if (ed == &g_name) name_changed();
+    }
+    return 0;
+  }
+  if (g_focus == FOC_NAME && !g_pick) {
+    if (k == 1) {   /* Ctrl+A */
+      mark_all();
+      return 0;
+    }
+    if (k == 3 || k == 24) {   /* Ctrl+C, Ctrl+X */
+      clip_files(k == 24);
+      return 0;
+    }
   }
   if (g_focus == FOC_PATH) {
     if (k == '\r' || k == '\n') {
@@ -2915,7 +4227,6 @@ static int on_key(int k, int mods) {
     pick_answer(1);
     return 1;
   }
-  (void)mods;
   return name_key(k, g_rows);
 }
 
@@ -2964,10 +4275,15 @@ int main(int argc, char** argv) {
   }
   k_hov = (int (*)(int))k_dl_sym(0, "k_gui_hover", 0);
   if (k_hov) k_hov(1);
+  /* Ctrl+V chega como 22 (sem isso o WIN digita o texto da area de
+   * transferencia): o Explorer cola arquivos, ou o texto na caixa */
+  k_gui_clip(1);
   k_dnd = (int (*)(int, char*, int))k_dl_sym(0, "k_gui_dnd", 0);
   k_win_size(&scr_w, &scr_h);
   pal_sync();
   ui_font_init(scr_h >= 1000 ? 16 : scr_h >= 700 ? 15 : 13);
+  fonts_extra(scr_h >= 1000 ? 16 : scr_h >= 700 ? 15 : 13);
+  glass_sync();
   if (!fb_alloc()) {
     pick_answer(0);
     gui_close();
@@ -3052,7 +4368,10 @@ int main(int argc, char** argv) {
     }
     t = wait_ev(&ev, 600);
     if (t < 0) break;
-    if (pal_sync()) need = 1;
+    if (pal_sync()) {
+      glass_sync();
+      need = 1;
+    }
     if (t == GUI_EV_NONE) {
       /* mandou um item para outra janela: ela move, depois esta rele */
       if (g_reload_n > 0 && --g_reload_n == 0 && !g_drag_on && g_ren < 0) {
@@ -3090,7 +4409,10 @@ int main(int argc, char** argv) {
         g_my = ev.y;
         on_down(ev.x, ev.y, ev.key);
       } else if (ev.type == GUI_EV_WHEEL) {
-        if (!mn_kind && !dk) g_top = clampi(g_top + ev.key * 3, 0, g_nv - g_rows > 0 ? g_nv - g_rows : 0);
+        if (!mn_kind && !dk) {
+          g_top += ev.key * (g_cols > 1 ? g_cols : 3);
+          top_clamp();
+        }
       } else if (ev.type == GUI_EV_KEY) {
         if (on_key(ev.key, ev.x)) run = 0;
       }

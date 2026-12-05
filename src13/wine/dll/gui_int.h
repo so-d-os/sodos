@@ -97,7 +97,12 @@ struct msg {
   intptr_t lparam;
   DWORD time;
   struct point pt;
-  DWORD priv;
+#ifndef __i386__
+  DWORD priv; /* lPrivate: o x64 tem 48 bytes de qualquer jeito */
+#endif
+  /* No i386 o MSG tem 28 bytes (o Windows nao grava lPrivate). Com ele eram
+   * 32: o PeekMessage apagava a palavra depois do TMsg do Delphi, que no
+   * TApplication.ProcessMessages e o Self (IBOConsole: AV em [0+0xDA]). */
 };
 
 /* ---------- superficies e GDI ---------- */
@@ -127,6 +132,7 @@ struct wgdi {
   int isdib;        /* CreateDIBSection: GetObject devolve DIBSECTION */
   struct dibsh* dsh; /* DIB de 1/4/8/16/24 bits: os bits do programa (gdi.c) */
   int rl, rt, rr, rb; /* regiao (so retangulo: o que o Chromium/Skia usa) */
+  int mono;         /* bitmap de 1 bit (CreateBitmap): o BitBlt converte cor <-> mono como o Windows */
 };
 
 struct wwin;
@@ -174,6 +180,7 @@ struct wclass {
   int sub;                /* registrada pelo programa com o wndproc de um controle
                            * embutido (subclasse: TButton do Delphi sobre Button);
                            * kind e o do controle, mas o proc e do programa */
+  uint32_t style;         /* CS_*: CS_DBLCLKS decide o WM_LBUTTONDBLCLK */
 };
 
 #define WEXTRA 128

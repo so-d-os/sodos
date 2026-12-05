@@ -2213,6 +2213,73 @@ static void* thunk_for(unsigned i) {
 int rtc_date(void) { return k_date(); }
 int rtc_time(void) { return k_time(); }
 
+/* Acertar o RTC (comandos DATE e TIME, shell/cmd_date.c). Respeita o formato
+ * que o RTC ja usa (BCD ou binario, 12 ou 24 h, registrador 0x0B) e liga o
+ * bit SET enquanto grava, para o relogio nao virar no meio. */
+static void cmos_out(int reg, int v) {
+  shell_outb(0x70, (uint8_t)reg);
+  shell_outb(0x71, (uint8_t)v);
+}
+static int bcd_out(int v, int binary) { return binary ? v : (v / 10) * 16 + v % 10; }
+
+static int rtc_write(const int* regs, const int* vals, int n) {
+  uint64_t fl;
+  int b, binary, i, guard = 0;
+  __asm__ volatile ("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+  while ((cmos_in(0x0A) & 0x80) && guard++ < 100000) {}
+  b = cmos_in(0x0B);
+  binary = b & 0x04;
+  cmos_out(0x0B, b | 0x80);
+  for (i = 0; i < n; i++) {
+    int v = vals[i];
+    if (regs[i] == 0x04 && !(b & 0x02)) {   /* hora em 12 h */
+      int pm = v >= 12;
+      v %= 12;
+      if (v == 0) v = 12;
+      cmos_out(0x04, bcd_out(v, binary) | (pm ? 0x80 : 0));
+      continue;
+    }
+    cmos_out(regs[i], bcd_out(v, binary));
+  }
+  cmos_out(0x0B, b & ~0x80);
+  if (fl & 0x200) __asm__ volatile ("sti" ::: "memory");
+  return 0;
+}
+
+/* 0 ok; -1 fora da faixa. Dia da semana: 1 = domingo. */
+int rtc_set_date(int y, int m, int d) {
+  static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  int regs[5] = {0x09, 0x08, 0x07, 0x06, 0x32};
+  int vals[5], n = 4, yy, cent;
+  if (y < 1900 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) return -1;
+  yy = m < 3 ? y - 1 : y;
+  vals[0] = y % 100;
+  vals[1] = m;
+  vals[2] = d;
+  vals[3] = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7 + 1;
+  /* O seculo (0x32) so e gravado se o RTC ja guarda um seculo valido nele:
+   * em algumas placas esse registrador e de outra coisa. */
+  cent = cmos_in(0x32);
+  if (!(cmos_in(0x0B) & 0x04)) cent = bcd_byte(cent);
+  if (cent >= 19 && cent <= 22) {
+    vals[4] = y / 100;
+    n = 5;
+  } else if (y / 100 != 20) {
+    return -1;
+  }
+  return rtc_write(regs, vals, n);
+}
+
+int rtc_set_time(int h, int m, int s) {
+  int regs[3] = {0x04, 0x02, 0x00};
+  int vals[3];
+  if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return -1;
+  vals[0] = h;
+  vals[1] = m;
+  vals[2] = s;
+  return rtc_write(regs, vals, 3);
+}
+
 void* kexport_find(const char* name) {
   unsigned i;
   for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
@@ -2233,3 +2300,9 @@ void* kexport_find(const char* name) {
 /* Dona de cada janela a mais (k_gui_win_open), ver visual.c. No fim do
  * arquivo para nao mudar o lugar das outras variaveis (TROCA KERNEL). */
 int* gui_owner;
+
+/* Quadro mostrado de cada janela canvas (gui_front em visual.c): o WIN
+ * copia este, e nao o buffer em que o programa ainda esta pintando. No fim
+ * do arquivo pelo mesmo motivo do gui_owner. */
+struct gui_front;
+struct gui_front* gui_front;

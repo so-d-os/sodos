@@ -90,6 +90,18 @@ static void exc_report(const char* what, const struct exc_record* rec, const uin
     wlog("  modulo ", m->name);
     wlogx("  rva ", eip - (uint32_t)(uintptr_t)m->base);
   }
+  /* SET WINEDUMP=1: a imagem do modulo como esta na memoria (EXE compactado
+   * com UPX ja aberto) vai para D:\TEMP\WINEDUMP.BIN na primeira excecao;
+   * objdump -b binary -m i386 --adjust-vma=<base> desmonta */
+  {
+    static int dumped;
+    char v[8];
+    if (m && !dumped && k_getenv("WINEDUMP", v, (int)sizeof(v)) > 0 && v[0] == '1') {
+      dumped = 1;
+      if (k_fsave("D:\\TEMP\\WINEDUMP.BIN", (const char*)m->base, (int)m->size) >= 0)
+        wlogx("  imagem gravada em D:\\TEMP\\WINEDUMP.BIN, base ", (uint32_t)(uintptr_t)m->base);
+    }
+  }
   wlogx("  esp ", C32(ctx, CTX_ESP));
   wlogx("  ebp ", C32(ctx, CTX_EBP));
   wlogx("  eax ", C32(ctx, CTX_EAX));

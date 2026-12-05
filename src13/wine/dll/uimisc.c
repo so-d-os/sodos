@@ -1705,10 +1705,17 @@ static int il_has_alpha(const uint8_t* px, int w, int h) {
 }
 /* bmp cortado em fatias de cx (como o comctl32): imagens a partir de at
  * (at < 0 = no fim); devolve o indice da primeira ou -1 */
+static int il_dbg_n; /* DEPURACAO IBO: tirar */
+static void il_dbg(const char* what, uint64_t a, uint64_t b) {
+  if (il_dbg_n++ >= 40) return;
+  wlogx(what, a);
+  wlogx("    ", b);
+}
 static int il_add_bmp(struct imagelist* l, int at, HANDLE bmp, HANDLE mask, int use_key, DWORD key) {
   uint8_t *src = 0, *msk = 0;
   int sw, sh, mw = 0, mh = 0, k, cnt, first;
-  if (!gdi_bitmap_bgra(bmp, &src, &sw, &sh)) return -1;
+  if (!gdi_bitmap_bgra(bmp, &src, &sw, &sh)) { il_dbg("IL add: bitmap desconhecido, cx ", (uint64_t)l->cx, 0); return -1; }
+  il_dbg("IL add: sw<<16|sh ", ((uint64_t)sw << 16) | (uint64_t)sh, ((uint64_t)(mask != 0) << 40) | ((uint64_t)use_key << 32) | key);
   if (mask && !gdi_bitmap_bgra(mask, &msk, &mw, &mh)) msk = 0;
   if (use_key && key == IL_CLR_DEFAULT) /* CLR_DEFAULT: a cor do canto de cima, a esquerda */
     key = (DWORD)src[2] | (DWORD)src[1] << 8 | (DWORD)src[0] << 16;
@@ -1981,6 +1988,7 @@ static WINAPI HANDLE ImageList_Read(void* stm) {
   }
   flags = *(const uint16_t*)(hd + 18);
   cnt = *(const uint16_t*)(hd + 4);
+  il_dbg("IL read: flags<<16|cnt ", ((uint64_t)flags << 16) | cnt, *(const uint32_t*)(hd + 14));
   bmp = is_read_bmp(stm, &ok);
   if (ok && (flags & 1)) msk = is_read_bmp(stm, &ok);
   if (!ok) {

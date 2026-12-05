@@ -216,6 +216,8 @@ int cmd_killall(int argc, char** argv);
  * 2 o WIN ja encerrou as tarefas. kernel_boot_programs (kernel.c): o fim do
  * boot (AUTOEXEC.BAT e HTTPD.EXE), no boot e de novo no LIMPA. */
 int cmd_limpa(int argc, char** argv);
+int cmd_date(int argc, char** argv);    /* shell/cmd_date.c: DATE e TIME */
+int cmd_time(int argc, char** argv);
 int limpa_pending(void);
 void limpa_win_closing(void);
 void limpa_boot_entry(void);

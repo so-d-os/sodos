@@ -349,8 +349,14 @@ int wh_close(HANDLE h) {
  * fim o outro lado espera (EOF/ERROR_BROKEN_PIPE): um filho que herdou a ponta
  * de escrita do stdout do pai (o Bun herda tudo) segurava o pipe aberto depois
  * de sair, e o pai nunca via o fim da saida (o ripgrep do Claude Code dava
- * "timed out after 20 seconds" em todo Glob/Grep). Os outros tipos ficam como
- * estavam (arquivos, secoes e eventos tem regras proprias no fim). */
+ * "timed out after 20 seconds" em todo Glob/Grep).
+ * E as secoes: a memoria delas nao tem dono (map.c) e so saia no
+ * wine_reset_if_idle, com todo EXE do Windows fechado. O NetworkService do
+ * Claude caindo a cada 30 s deixava as dele para tras (05/12/26: 1 GB em
+ * "WINE (secoes)", 19 GB a menos em 6 h). As vistas do processo seguram a
+ * propria referencia por 10 s (grave_reap), e nenhuma thread espera numa
+ * secao. Eventos, arquivos e threads ficam: as threads do processo ainda
+ * rodam aqui (o kernel so as encerra depois do k_exit). */
 void wh_proc_exit_pipes(void) {
   struct wproc* p = wp();
   int i, n = 0;
@@ -362,7 +368,7 @@ void wh_proc_exit_pipes(void) {
      * KILL_ON_JOB_CLOSE encerra os processos dele (o Node/libuv poe cada
      * filho num Job assim e nunca fecha o handle; o claude.exe do Claude
      * Code ficava rodando depois de fechar o Claude Desktop) */
-    if (o && (o->type == OBJ_PIPE || o->type == OBJ_JOB)) p->handles[i] = 0;
+    if (o && (o->type == OBJ_PIPE || o->type == OBJ_JOB || o->type == OBJ_SECTION)) p->handles[i] = 0;
     else o = 0;
     wunlock();
     if (o) {
@@ -370,7 +376,7 @@ void wh_proc_exit_pipes(void) {
       n++;
     }
   }
-  if (n && wine_debug) wlogx("fim do processo: pipes fechados ", (uint64_t)n);
+  if (n && wine_debug) wlogx("fim do processo: pipes, jobs e secoes fechados ", (uint64_t)n);
 }
 
 /* Solta uma referencia; a ultima fecha o objeto. */

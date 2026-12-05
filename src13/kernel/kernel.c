@@ -2306,6 +2306,8 @@ void shell_register_all(void) {
   register_builtin("set", cmd_set);
   register_builtin("ver", cmd_ver);
   register_builtin("relogio", cmd_relogio);
+  register_builtin("date", cmd_date);
+  register_builtin("time", cmd_time);
   register_builtin("command", cmd_command);
   register_builtin("prtsc", cmd_prtsc);
   register_builtin("tecla", cmd_tecla);
