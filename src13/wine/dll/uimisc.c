@@ -286,7 +286,14 @@ struct wmenu {
   struct mitem* it;
   struct wmenu* live_next; /* lista dos menus vivos (menu_free desliga quem aponta) */
 };
-static struct wmenu* menu_live;
+/* A lista e do processo (struct wgui): o WINE.DLL e um so para todos os
+ * EXEs da mesma copia, e com a lista global um processo encerrado por kill
+ * deixava os menus dele la; o seguinte percorria memoria ja solta e caia
+ * no menu_free ao abrir (IBOConsole, 05/12/2026). */
+static struct wmenu** menu_head(void) {
+  struct wgui* g = gui_get();
+  return g ? (struct wmenu**)&g->menu_live : 0;
+}
 static volatile int menu_lk;
 static void menu_lock(void) {
   while (__sync_lock_test_and_set(&menu_lk, 1)) k_thread_yield();
@@ -321,11 +328,14 @@ static struct wmenu* menu_of(HANDLE h) {
 static struct wmenu* menu_new(void) {
   struct wmenu* m = (struct wmenu*)wzalloc(sizeof(*m));
   if (m) {
+    struct wmenu** head = menu_head();
     m->magic = MENU_MAGIC;
-    menu_lock();
-    m->live_next = menu_live;
-    menu_live = m;
-    menu_unlock();
+    if (head) {
+      menu_lock();
+      m->live_next = *head;
+      *head = m;
+      menu_unlock();
+    }
   }
   return m;
 }
@@ -383,20 +393,23 @@ static struct mitem* menu_item(struct wmenu* m, DWORD what, int bypos, struct wm
  * fechar: "Access violation ... at 8CE940A6", 05/12/2026). No Windows os
  * menus sao handles conferidos e isso nao quebra. */
 static void menu_free(struct wmenu* m) {
-  struct wmenu **pp, *o;
+  struct wmenu **pp, *o, **head;
   int i;
   if (!m || m->magic != MENU_MAGIC) return;
   m->magic = 0;
-  menu_lock();
-  for (pp = &menu_live; *pp; pp = &(*pp)->live_next)
-    if (*pp == m) {
-      *pp = m->live_next;
-      break;
-    }
-  for (o = menu_live; o; o = o->live_next)
-    for (i = 0; i < o->n; i++)
-      if (o->it[i].sub == m) o->it[i].sub = 0;
-  menu_unlock();
+  head = menu_head();
+  if (head) {
+    menu_lock();
+    for (pp = head; *pp; pp = &(*pp)->live_next)
+      if (*pp == m) {
+        *pp = m->live_next;
+        break;
+      }
+    for (o = *head; o; o = o->live_next)
+      for (i = 0; i < o->n; i++)
+        if (o->it[i].sub == m) o->it[i].sub = 0;
+    menu_unlock();
+  }
   for (i = 0; i < m->n; i++) {
     struct wmenu* sub = m->it[i].sub;
     m->it[i].sub = 0;

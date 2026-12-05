@@ -779,6 +779,15 @@ static int win_is_dialog(const struct wwin* w) {
   if (w->cls->kind == CK_DIALOG) return 1;
   return w->cls->kind == CK_APP && w->owner && (!(w->style & WS_THICKFRAME_) || (w->exstyle & 1u));
 }
+/* Formulario secundario do Delphi (dono = TApplication, com WS_THICKFRAME:
+ * bsSizeable), como o "Table - CADASTRO" do IBOConsole. Ia desenhado dentro
+ * da principal, centrado, com a moldura do WINE; agora ganha janela do WIN
+ * propria como os dialogos, no tamanho dele e redimensionavel. A principal
+ * do Delphi tambem casa aqui, mas e a canvas_main e o xtra_sync a pula. */
+static int win_is_form(const struct wwin* w) {
+  return !w->parent && !win_popup((struct wwin*)w) && (w->style & WS_CAPTION) == WS_CAPTION && w->cls &&
+         w->cls->kind == CK_APP && w->owner;
+}
 /* O que a janela do WIN nao tem (GUI_EST_* do so.h), pelos WS_* do Windows:
  * sem WS_MAXIMIZEBOX nao maximiza, sem WS_MINIMIZEBOX nao minimiza, sem
  * WS_THICKFRAME nao muda de tamanho. */
@@ -795,7 +804,7 @@ static int win_estilo(const struct wwin* w) {
  * dentro da principal com a moldura do WINE). */
 static int wants_xtra(struct wwin* w) {
   if (!w->parent && !w->owner && !win_popup(w) && w->cls && w->cls->kind == CK_APP) return 1;
-  return xw.open_ex && win_is_dialog(w);
+  return xw.open_ex && (win_is_dialog(w) || win_is_form(w));
 }
 
 static void xtra_close(struct wgui* g, struct wxtra* x) {
@@ -825,7 +834,7 @@ static void xtra_open(struct wgui* g, struct wwin* w) {
   if (!x) return;
   req_title_of(g, w);
   g->req_w = g->req_h = g->req_estilo = 0; /* 0: o tamanho padrao do WIN */
-  if (xw.open_ex && win_is_dialog(w)) {
+  if (xw.open_ex && (win_is_dialog(w) || win_is_form(w))) {
     g->req_w = w->s.w;
     g->req_h = w->s.h + w->mb;
     g->req_estilo = win_estilo(w);

@@ -319,6 +319,7 @@ struct wgui {
   struct wwin* cur_root; /* janela a mais do ultimo clique/tecla (0 = a principal) */
   int req_id;
   void* menu_ui;         /* menu aberto (uimisc.c, c_compiler/gui/menu.c) */
+  void* menu_live;       /* menus vivos deste processo (uimisc.c menu_free) */
 };
 
 struct wgui* gui_get(void);
