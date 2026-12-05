@@ -849,6 +849,17 @@ struct wmod* pe_load(const char* name, int is_exe) {
     if (!cached) img_file_free(file, fsz);
     return 0;
   }
+#ifdef __i386__
+  /* EXE de 32 bits sem LARGEADDRESSAWARE: no Windows tudo dele fica abaixo de
+   * 2 GB (heaps bem embaixo). Daqui em diante o kernel da a este processo
+   * blocos abaixo de 1 GB / 2 GB quando houver (kernel 363+). O IBObjects do
+   * IBOConsole somava ponteiros 0xB... como Integer e dava "Integer
+   * overflow" ao abrir os dados de uma tabela. */
+  if (is_exe && !(pi.chars & 0x20)) {
+    int (*mem_low)(int) = (int (*)(int))k_dl_sym(0, "k_mem_low", 0);
+    if (mem_low && mem_low(1)) wlog("memoria abaixo de 2 GB (EXE sem LARGEADDRESSAWARE): ", path);
+  }
+#endif
   {
     uint32_t rrva, rsz;
     dir_of(&pi, DIR_BASERELOC, &rrva, &rsz);

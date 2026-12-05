@@ -70,6 +70,9 @@ void* urealloc(void* ptr, uint32_t nbytes);
 void ufree(void* ptr);
 /* Troca o dono de um bloco do umalloc (0 = kernel). 0 se nao e bloco em uso. */
 int uset_owner(void* ptr, uint32_t owner);
+/* Dono que prefere blocos abaixo de 1 GB / 2 GB (programas Windows de 32
+ * bits, ver mm.c). on = 0 desliga. 1 = feito. */
+int um_low_pref(uint32_t owner, int on);
 uint32_t usize(void* ptr);
 /* Libera tudo que o programa 'owner' deixou alocado ao sair. */
 void ufree_owner(uint32_t owner);

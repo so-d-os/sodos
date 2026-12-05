@@ -112,6 +112,9 @@ void* k_malloc(unsigned n);
 /* Kernel novo: endereco multiplo de align (potencia de 2). Programas que devem
  * rodar em kernel antigo procuram com k_dl_sym(0, "k_malloc_aligned", 0). */
 void* k_malloc_aligned(unsigned n, unsigned align);
+/* Kernel 363+: o processo prefere k_malloc abaixo de 1 GB / 2 GB (WINE32 para
+ * EXE sem LARGEADDRESSAWARE). on = 0 desliga. Procure com k_dl_sym. */
+int k_mem_low(int on);
 /* Kernel novo: excecoes da CPU do programa (#DE #UD #GP #PF #MF #AC #XM) vao
  * para entry em vez da tela de EXCEPTION. So para a libc (sigaction, x64):
  * procure com k_dl_sym(0, "k_fault_entry", 0). entry 0 desliga. */

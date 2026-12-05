@@ -1354,6 +1354,86 @@ static struct mm_hdr* find_fit(struct arena* a, uint32_t need) {
   return 0;
 }
 
+/* ---------- memoria baixa para programas Windows de 32 bits ----------
+ * O Windows da a um EXE de 32 bits sem LARGEADDRESSAWARE enderecos abaixo de
+ * 2 GB, e os heaps ficam bem embaixo. Programas Delphi com {$Q+} somam
+ * ponteiros como Integer: o IBObjects do IBOConsole fazia A + B - C com dois
+ * ponteiros 0xB... e dava "Integer overflow" ao abrir os dados de uma tabela
+ * (05/12/2026). A arena alta comeca em ~160 MB, mas o find_fit devolve o
+ * primeiro da lista, em qualquer lugar. Para o dono marcado (k_mem_low, do
+ * WINE32) cada pedido tenta abaixo de 1 GB, depois de 2 GB e so entao em
+ * qualquer lugar. fail[] lembra o menor pedido que nao coube em cada faixa
+ * ate o proximo free abaixo de 2 GB (low_epoch), para nao andar as listas
+ * inteiras a cada malloc com a faixa cheia. */
+#define LOWPREF_MAX 16
+static struct {
+  uint32_t owner, epoch, fail[2];
+} lowpref[LOWPREF_MAX];
+static uint32_t low_epoch = 1;
+static const uint32_t low_tier[2] = {0x40000000u, 0x80000000u};
+
+static int lowpref_of(uint32_t owner) {
+  int i;
+  if (!owner) return -1;
+  for (i = 0; i < LOWPREF_MAX; i++)
+    if (lowpref[i].owner == owner) return i;
+  return -1;
+}
+
+/* on = 1 liga para o dono, 0 desliga. 1 = feito. */
+int um_low_pref(uint32_t owner, int on) {
+  int i = lowpref_of(owner);
+  if (!owner) return 0;
+  if (!on) {
+    if (i >= 0) lowpref[i].owner = 0;
+    return 1;
+  }
+  if (i >= 0) return 1;
+  for (i = 0; i < LOWPREF_MAX; i++)
+    if (!lowpref[i].owner) {
+      lowpref[i].owner = owner;
+      lowpref[i].epoch = 0;
+      return 1;
+    }
+  return 0;
+}
+
+static int fl_check_from(struct arena* a, uint32_t need);
+
+/* primeiro livre que cabe inteiro abaixo de lim */
+static struct mm_hdr* fit_below(struct arena* a, uint32_t need, uint32_t lim) {
+  int b;
+  for (b = bin_of(need); b < MM_NBIN; b++) {
+    uint32_t x;
+    for (x = a->bin[b]; x; x = fb(x)->next)
+      if (blk_at(x)->size >= need && x + need <= lim && x + need > x) return blk_at(x);
+  }
+  return 0;
+}
+
+/* h = o que o find_fit achou; troca por um mais baixo se o dono pede */
+static struct mm_hdr* low_pick(struct arena* a, struct mm_hdr* h, uint32_t need, uint32_t owner) {
+  int k = lowpref_of(owner), t, checked = 0;
+  if (k < 0) return h;
+  if (lowpref[k].epoch != low_epoch) {
+    lowpref[k].epoch = low_epoch;
+    lowpref[k].fail[0] = lowpref[k].fail[1] = 0xFFFFFFFFu;
+  }
+  for (t = 0; t < 2; t++) {
+    struct mm_hdr* l;
+    if ((uint32_t)h + need <= low_tier[t]) return h;
+    if (need >= lowpref[k].fail[t]) continue;
+    if (!checked) {
+      checked = 1;
+      if (!fl_check_from(a, need)) return h; /* listas refeitas: h continua livre */
+    }
+    l = fit_below(a, need, low_tier[t]);
+    if (l) return l;
+    lowpref[k].fail[t] = need;
+  }
+  return h;
+}
+
 static void* arena_alloc(struct arena* a, uint32_t nbytes, uint32_t owner) {
   struct mm_hdr* h;
   uint32_t need;
@@ -1362,6 +1442,7 @@ static void* arena_alloc(struct arena* a, uint32_t nbytes, uint32_t owner) {
   if (!need) return 0;
   h = find_fit(a, need);
   if (!h) return 0;
+  if (a == &high) h = low_pick(a, h, need, owner);
   fl_remove(a, h);
   h->free = 0;
   h->owner = owner;
@@ -1384,6 +1465,7 @@ static struct mm_hdr* arena_hdr(const struct arena* a, void* ptr) {
 static void arena_free(struct arena* a, void* ptr) {
   struct mm_hdr* h = arena_hdr(a, ptr);
   if (!h) return;
+  if (a == &high && (uint32_t)h < low_tier[1]) low_epoch++; /* faixa baixa ganhou espaco */
   coalesce(a, h);
   fl_conserta(a);
 }
@@ -1714,12 +1796,15 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
   struct arena* a = &high;
   uint32_t need;
   const uint32_t hs = (uint32_t)sizeof(struct mm_hdr);
-  int b;
+  int b, t;
   if (align <= MM_ALIGN) return umalloc_owned(nbytes, owner);
   if (!a->ready || nbytes == 0 || (align & (align - 1u))) return 0;
   need = blk_need(nbytes);
   if (!need) return 0;
   if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
+  /* dono com memoria baixa (k_mem_low): abaixo de 1 GB, de 2 GB, qualquer */
+  for (t = lowpref_of(owner) >= 0 ? 0 : 2; t < 3; t++) {
+  uint32_t lim = t < 2 ? low_tier[t] : 0xFFFFFFFFu;
   for (b = bin_of(need); b < MM_NBIN; b++) {
     uint32_t x;
     for (x = a->bin[b]; x; x = fb(x)->next) {
@@ -1728,11 +1813,12 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
       uint32_t end = start + h->size;
       uint32_t p;
       struct mm_hdr* n;
-      if (h->size < need) continue;
+      if (h->size < need || start >= lim) continue;
       p = (start + hs + align - 1u) & ~(align - 1u);
       /* A folga da frente precisa caber como bloco livre valido. */
       if (p - hs != start && p - hs - start < MM_MIN_BLK) p += align;
       if (!(p > start && p - hs >= start && p - hs <= end && end - (p - hs) >= need)) continue;
+      if (t < 2 && (uint64_t)(p - hs) + need > lim) continue;
       fl_remove(a, h);
       n = blk_at(p - hs);
       if ((uint32_t)n != start) {
@@ -1747,6 +1833,7 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
       fl_conserta(a);
       return (uint8_t*)n + hs;
     }
+  }
   }
   return 0;
 }
@@ -1844,6 +1931,8 @@ void ufree_owner(uint32_t owner) {
   struct mm_hdr* h;
   int any = 0;
   if (!high.ready || owner == 0) return;
+  um_low_pref(owner, 0); /* o pid pode voltar em outro programa */
+  low_epoch++;
   h = blk_at(high.start);
   while (range_ok(&high, h)) {
     if (!h->free && h->owner == owner) {

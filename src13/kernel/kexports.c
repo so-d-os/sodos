@@ -754,6 +754,9 @@ void kx_puts(const char* s) { k_puts(s); }
 static uint32_t exp_owner(void) { return kt_in_thread() ? kt_cur_pid() : um_owner(); }
 static void* k_malloc(uint32_t n) { return umalloc_owned(n, exp_owner()); }
 static void* k_malloc_aligned(uint32_t n, uint32_t align) { return umalloc_aligned_owned(n, align, exp_owner()); }
+/* O processo passa a receber k_malloc abaixo de 1 GB (ou 2 GB) quando houver:
+ * o WINE32 liga para EXE sem LARGEADDRESSAWARE (mm.c um_low_pref). */
+static int k_mem_low(int on) { return um_low_pref(exp_owner(), on); }
 static void k_free(void* p) { ufree(p); }
 /* Memoria sem dono (do kernel): sobrevive ao processo que pediu. Para o que
  * dois processos dividem (pipes do WINE.DLL); quem pediu tem de soltar. */
@@ -1954,6 +1957,7 @@ static const struct kexp table[] = {
   EXP(k_exe_drive),
   EXP(k_malloc),
   EXP(k_malloc_aligned),
+  EXP(k_mem_low),
   EXP(k_hmalloc),
   EXP(k_hfree),
   EXP(k_hmalloc_shared),
