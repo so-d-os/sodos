@@ -1,0 +1,76 @@
+CHKDISK - verifica um volume FAT e lista o que esta faltando ou errado
+
+Programa escrito para o SODOS (nao e port). So LE o disco: nada e gravado.
+A correcao ainda nao existe; o /F so mostra o que seria corrigido e como.
+
+  CHKDISK                  verifica o D: (particao SODOSHD do SSD 0)
+  CHKDISK D:               o mesmo
+  CHKDISK NVME d p         particao p do SSD NVMe d (os numeros do GPTLS)
+  CHKDISK arquivo          imagem de disco: volume FAT solto ou com tabela
+                           (MBR ou GPT; pega a primeira particao FAT)
+  CHKDISK arquivo /P n     imagem com tabela: a particao n
+
+  /V       le tambem todos os clusters em uso (acha setores que nao leem)
+  /T       mostra todas as linhas de cada problema (sem /T, 20 de cada)
+  /L arq   grava o relatorio tambem no arquivo arq
+  /X arq   exporta as estruturas do volume (area reservada, FATs, raiz e
+           clusters das pastas) para arq, para conferir com o fsck.fat do
+           Linux. So grava em arq (use o Z:, nao o disco verificado).
+  /F       correcao: AINDA NAO EXISTE. Lista o que seria feito para cada
+           tipo de problema encontrado. Nada e gravado.
+
+Saida (ERRORLEVEL): 0 sem problemas, 1 so avisos, 2 erros, 3 nao verificou.
+
+O que e verificado
+  Boot     assinatura, BPB (setores, clusters, FATs, raiz), tipo FAT12/16/32
+           pela contagem de clusters, volume maior que a particao, FAT
+           pequena demais para os clusters.
+  FAT32    copia do boot (setor 6) igual ao boot, FSInfo (assinaturas,
+           numero de livres, proximo livre), versao, cluster da raiz.
+  FAT      FAT[0] = byte de midia, bits de volume sujo / erro de disco,
+           copias iguais (pula se o espelhamento da FAT32 esta desligado),
+           entradas que apontam para fora do disco. Se a FAT ativa nao le,
+           usa a outra copia.
+  Pastas   todas, a partir da raiz: "." e ".." (existem e apontam certo),
+           nomes 8.3 invalidos ou com minusculas, nomes longos quebrados
+           (pedaco orfao, fora de ordem, soma que nao confere, incompleto),
+           nomes repetidos, rotulo fora da raiz, atributos invalidos,
+           pasta com tamanho, mais de 64 niveis.
+  Cadeias  de cada arquivo e pasta: primeiro cluster fora do disco, cadeia
+           em laco, cluster de dois arquivos (cruzado), cadeia que passa por
+           cluster livre ou ruim, tamanho maior que a cadeia (faltam dados)
+           ou cadeia maior que o tamanho.
+  Perdidos clusters em uso na FAT que nenhum arquivo usa, agrupados em
+           cadeias (e os que ficaram em ciclos sem comeco).
+  /V       le cada cluster em uso; os que nao leem sao listados.
+Clusters cruzados (e os ilegiveis do /V) ganham uma lista no fim dizendo
+de quem e cada um: o primeiro dono e o arquivo que cruzou nele.
+
+Conferir com o fsck.fat na VM do WSL
+  O SSD do D: nunca vai para a VM como disco (o kernel recusa), entao a
+  VM confere uma copia: o CHKDISK exporta as estruturas e o XIMG.PY
+  remonta uma imagem esparsa do volume (o resto fica em zero).
+    No SODOS:  command CHKDISK.EXE /L D:\TEMP\D.TXT /X Z:\TEMP\D.X
+    Na VM:     apt-get install dosfstools    (uma vez)
+               python3 XIMG.PY /z/TEMP/D.X /tmp/d.img fsck
+  O fsck.fat -n nao grava, e grava so na copia se gravasse. Nao use -t
+  nem -V: os dados dos arquivos nao vao na copia. Nas imagens de teste o
+  fsck.fat da a mesma saida na copia e na imagem inteira. O D: de 21 GB
+  da ~200 MB de exportacao; a imagem ocupa o mesmo na VM.
+
+Cuidados
+  - O D: esta em uso enquanto e verificado: o que o sistema grava nessa
+    hora pode aparecer como problema. Rode duas vezes; o que se repete e
+    real.
+  - Rode pelo prompt ou por "command CHKDISK /L arq" no WIN. Pela API
+    (sodos ...) a verificacao do D: inteiro para o desktop ate terminar.
+  - Imagens: ate 2 GB (o fseek da LIBC e de 32 bits).
+  - Outras letras (Z:, U:, montadas) nao tem leitura de setores exportada
+    pelo kernel; use CHKDISK NVME d p ou uma imagem.
+  - Memoria: a FAT inteira + 4 bytes por cluster. O D: de 21 GB com
+    clusters de 16 KB usa ~11 MB.
+
+Compilar
+  No SODOS:  cd \develop\chkdisk  e  build  (ou  make  com o MAKE.EXE)
+
+Licenca: a mesma do SODOS.

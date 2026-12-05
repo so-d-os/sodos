@@ -30,7 +30,7 @@ copia  src13/cmd/xcopy/BUILD.BAT  D:\SRC\CMD\XCOPY\
 copia  src13/cmd/xcopy/MAKEFILE   D:\SRC\CMD\XCOPY\
 
 # Ferramentas de develop/ (fora do src13): D:\DEVELOP\<FERRAMENTA>. O MAKE.EXE
-# o CURL.EXE, o PCILS.EXE, o GPTLS.EXE, o SPART.EXE, o GUARDIAN.EXE e o RECVID.EXE vao para a raiz do D: com os outros .EXE.
+# o CURL.EXE, o PCILS.EXE, o GPTLS.EXE, o SPART.EXE, o GUARDIAN.EXE, o CHKDISK.EXE e o RECVID.EXE vao para a raiz do D: com os outros .EXE.
 copia  develop/make/*.c        D:\DEVELOP\MAKE\
 copia  develop/make/*.h        D:\DEVELOP\MAKE\
 copia  develop/make/BUILD.BAT  D:\DEVELOP\MAKE\
@@ -50,6 +50,12 @@ copia  develop/guardian/GUARDIAN.C D:\DEVELOP\GUARDIAN\
 copia  develop/guardian/BUILD.BAT  D:\DEVELOP\GUARDIAN\
 copia  develop/guardian/MAKEFILE   D:\DEVELOP\GUARDIAN\
 copia  develop/guardian/LEIA.TXT   D:\DEVELOP\GUARDIAN\
+copia  develop/chkdisk/*.C       D:\DEVELOP\CHKDISK\
+copia  develop/chkdisk/CHKDISK.H D:\DEVELOP\CHKDISK\
+copia  develop/chkdisk/BUILD.BAT D:\DEVELOP\CHKDISK\
+copia  develop/chkdisk/MAKEFILE  D:\DEVELOP\CHKDISK\
+copia  develop/chkdisk/LEIA.TXT  D:\DEVELOP\CHKDISK\
+copia  develop/chkdisk/XIMG.PY   D:\DEVELOP\CHKDISK\
 copia  develop/SPART/*.C       D:\DEVELOP\SPART\
 copia  develop/SPART/SPART.H   D:\DEVELOP\SPART\
 copia  develop/SPART/BUILD.BAT D:\DEVELOP\SPART\
