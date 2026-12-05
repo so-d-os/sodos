@@ -1584,10 +1584,13 @@ static void to_screen(struct wwin* w, int* x, int* y) {
  * Antes devolvia so o cliente, e o Delphi, que le Width pelo GetWindowRect e
  * grava pelo SetWindowPos, encolhia o formulario 16x39 a cada SetBounds (o
  * "Register Server" do IBOConsole abria cortado, 240x247 em vez de 318x376).
- * Sem dona (a principal do Chromium) fica como estava. */
+ * Sem dona (a principal do Chromium) fica como estava. Em camada
+ * (WS_EX_LAYERED) tambem: o CreateWindow e o SetWindowPos descontam a moldura
+ * de qualquer janela com titulo, e o form do Delphi com AlphaBlend=True (login
+ * do Lucrativo, 05/12/26) encolhia 16x39 a cada SetBounds, de 574x430 a 478x235. */
 static int win_nc_std(const struct wwin* w) {
   return !w->parent && w->owner && w->cls && w->cls->kind == CK_APP && (w->style & WS_CAPTION) == WS_CAPTION &&
-         !(w->exstyle & WS_EX_LAYERED) && w->w + 16 > 80 + 16 && w->h + 39 > 60 + 39;
+         w->w + 16 > 80 + 16 && w->h + 39 > 60 + 39;
 }
 static WINAPI BOOL GetWindowRect(HANDLE h, struct rect* r) {
   struct wwin* w = win_of(h);

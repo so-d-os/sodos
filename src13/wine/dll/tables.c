@@ -31,7 +31,9 @@ static const char* const known[] = {
     /* Media Foundation da webcam (mf.c): o Chrome so usa a camera se estas carregam */
     "mf", "mfplat", "mfreadwrite", "mfcaptureengine",
     /* IE embutido (mshtml.c): o wxWebView liga recursos do IE pelo urlmon */
-    "urlmon", 0};
+    "urlmon",
+    /* wininet (misc.c): falha como sem rede; stubs davam lixo no InternetReadFile */
+    "wininet", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 static const struct wine_sym* const tables[] = {

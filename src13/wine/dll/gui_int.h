@@ -126,6 +126,7 @@ struct wgdi {
   int stock;
   int bold;         /* fonte */
   int height;       /* fonte: altura pedida (px) */
+  int cell;         /* fonte: lfHeight > 0 (altura da celula, nao do em) */
   wchar16 face[32]; /* fonte: lfFaceName pedido (o GetObject devolve; o Chromium le o system-ui por ai) */
   struct surf s;    /* bitmap */
   void* sec;        /* DIB sobre secao: referencia (map.c), solta no DeleteObject */
@@ -385,6 +386,17 @@ int text_draw(struct surf* s, const struct rect* clip, int x, int y, const wchar
 /* Texto com quebra de linha dentro de r; DT_* do Windows. Devolve a altura. */
 int text_box(struct surf* s, const struct rect* clip, const struct rect* r, const wchar16* str, int n, DWORD color,
              int bold, DWORD fmt);
+/* Fonte de um lfHeight do programa (0 ou sem espaco: a da interface, F = 0)
+ * e as mesmas funcoes com ela. */
+struct tfont;
+const struct tfont* text_font(int lfh);
+int text_height_f(const struct tfont* F);
+int text_ascent_f(const struct tfont* F);
+int text_width_f(const struct tfont* F, const wchar16* s, int n);
+int text_draw_f(const struct tfont* F, struct surf* s, const struct rect* clip, int x, int y, const wchar16* str,
+                int n, DWORD color, int bold);
+int text_box_f(const struct tfont* F, struct surf* s, const struct rect* clip, const struct rect* r,
+               const wchar16* str, int n, DWORD color, int bold, DWORD fmt);
 
 #define MAKELONG_(a, b) ((intptr_t)(((DWORD)(a) & 0xFFFF) | (((DWORD)(b) & 0xFFFF) << 16)))
 /* comctl.c */

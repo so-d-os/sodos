@@ -642,6 +642,7 @@ static WINAPI HANDLE CreateFontIndirectW(const int32_t* lf) {
   struct wgdi* f = obj_new(G_FONT);
   if (f) {
     f->height = lf[0] < 0 ? -lf[0] : lf[0];
+    f->cell = lf[0] > 0;
     f->bold = lf[4] >= 600;
     font_face_set(f, (const wchar16*)((const uint8_t*)lf + 28)); /* lfFaceName */
   }
@@ -653,6 +654,7 @@ static WINAPI HANDLE CreateFontW(int h, int w, int e, int o, int wt, DWORD i, DW
   (void)w; (void)e; (void)o; (void)i; (void)u; (void)so; (void)cs; (void)op; (void)cp; (void)q; (void)pf;
   if (f) {
     f->height = h < 0 ? -h : h;
+    f->cell = h > 0;
     f->bold = wt >= 600;
     font_face_set(f, face);
   }
@@ -768,7 +770,7 @@ static WINAPI int GetObjectW(HANDLE h, int n, void* out) {
   }
   if (o->kind == G_FONT && out && n >= 92) {
     memset(out, 0, (size_t)n);
-    ((int32_t*)out)[0] = -(o->height ? o->height : 12);
+    ((int32_t*)out)[0] = o->cell ? o->height : -(o->height ? o->height : 12);
     ((int32_t*)out)[4] = o->bold ? 700 : 400;
     ((uint8_t*)out)[23] = 1; /* DEFAULT_CHARSET */
     memcpy((uint8_t*)out + 28, o->face, sizeof(o->face)); /* lfFaceName (gfx::win::GetSystemFont) */
@@ -1728,6 +1730,13 @@ static WINAPI HANDLE LoadBitmapW(HANDLE inst, const wchar16* name) {
 
 /* ---------- texto ---------- */
 static int font_bold(struct wdc* d) { return d->font && d->font->bold; }
+/* fonte criada pelo programa (CreateFont): mede e desenha no tamanho dela;
+ * as de estoque (altura 0) ficam na da interface */
+static const struct tfont* dc_tfont(struct wdc* d) {
+  struct wgdi* f = d ? d->font : 0;
+  if (!f || f->stock || !f->height) return 0;
+  return text_font(f->cell ? f->height : -f->height);
+}
 
 static WINAPI BOOL ExtTextOutW(HANDLE dc, int x, int y, DWORD opt, const struct rect* r, const wchar16* s, DWORD n,
                                const int* dx) {
@@ -1735,13 +1744,15 @@ static WINAPI BOOL ExtTextOutW(HANDLE dc, int x, int y, DWORD opt, const struct 
   struct surf* su;
   struct rect clip;
   int w;
+  const struct tfont* F;
   (void)dx;
   if (!d || !(su = dc_surf(d))) return 0;
   if (r && (opt & 2)) dc_fill(d, r->left, r->top, r->right, r->bottom, d->bk_color); /* ETO_OPAQUE */
   if (!s || !n) return 1;
-  w = text_width(s, (int)n);
+  F = dc_tfont(d);
+  w = text_width_f(F, s, (int)n);
   if (d->align & 6) x -= (d->align & 2) ? w : w / 2; /* TA_RIGHT / TA_CENTER */
-  if (d->bk_mode == 2 && !(opt & 2)) dc_fill(d, x, y, x + w, y + text_height(), d->bk_color);
+  if (d->bk_mode == 2 && !(opt & 2)) dc_fill(d, x, y, x + w, y + text_height_f(F), d->bk_color);
   clip = dc_clip_abs(d);
   if (r && (opt & 4)) { /* ETO_CLIPPED */
     struct rect c2 = {r->left + d->ox, r->top + d->oy, r->right + d->ox, r->bottom + d->oy};
@@ -1750,7 +1761,7 @@ static WINAPI BOOL ExtTextOutW(HANDLE dc, int x, int y, DWORD opt, const struct 
     if (c2.right < clip.right) clip.right = c2.right;
     if (c2.bottom < clip.bottom) clip.bottom = c2.bottom;
   }
-  text_draw(su, &clip, x + d->ox, y + d->oy, s, (int)n, d->text_color, font_bold(d));
+  text_draw_f(F, su, &clip, x + d->ox, y + d->oy, s, (int)n, d->text_color, font_bold(d));
   return 1;
 }
 static WINAPI BOOL TextOutW(HANDLE dc, int x, int y, const wchar16* s, int n) {
@@ -1774,15 +1785,15 @@ static WINAPI int DrawTextW(HANDLE dc, const wchar16* s, int n, struct rect* r, 
   rr.bottom = r->bottom + d->oy;
   if (fmt & DT_CALCRECT) {
     int len = n < 0 ? (int)wstrlen16(s) : n;
-    h = text_box(0, 0, &rr, s, n, 0, 0, fmt);
-    if (fmt & DT_SINGLELINE || !(fmt & DT_WORDBREAK)) r->right = r->left + text_width(s, len);
+    h = text_box_f(dc_tfont(d), 0, 0, &rr, s, n, 0, 0, fmt);
+    if (fmt & DT_SINGLELINE || !(fmt & DT_WORDBREAK)) r->right = r->left + text_width_f(dc_tfont(d), s, len);
     r->bottom = r->top + h;
     return h;
   }
   if (!su) return 0;
   clip = dc_clip_abs(d);
   if (d->bk_mode == 2) dc_fill(d, r->left, r->top, r->right, r->bottom, d->bk_color);
-  return text_box(su, &clip, &rr, s, n, d->text_color, font_bold(d), fmt);
+  return text_box_f(dc_tfont(d), su, &clip, &rr, s, n, d->text_color, font_bold(d), fmt);
 }
 static WINAPI int DrawTextExW(HANDLE dc, wchar16* s, int n, struct rect* r, DWORD fmt, void* p) {
   (void)p;
@@ -1792,9 +1803,9 @@ struct size {
   int32_t cx, cy;
 };
 static WINAPI BOOL GetTextExtentPoint32W(HANDLE dc, const wchar16* s, int n, struct size* sz) {
-  (void)dc;
-  sz->cx = text_width(s, n);
-  sz->cy = text_height();
+  const struct tfont* F = dc_tfont(dc_of(dc));
+  sz->cx = text_width_f(F, s, n);
+  sz->cy = text_height_f(F);
   return 1;
 }
 /* GetTextExtentPoint (sem 32): o mesmo calculo */
@@ -1822,27 +1833,32 @@ static WINAPI BOOL PtVisible(HANDLE dc, int x, int y) {
 static WINAPI BOOL GetTextExtentExPointW(HANDLE dc, const wchar16* s, int n, int max, int* fit, int* dx,
                                          struct size* sz) {
   int i, w = 0;
-  (void)dc;
+  const struct tfont* F = dc_tfont(dc_of(dc));
   for (i = 0; i < n; i++) {
-    int cw = text_width(s + i, 1);
+    int cw = text_width_f(F, s + i, 1);
     if (fit && w + cw > max && *fit == 0) *fit = i;
     w += cw;
     if (dx) dx[i] = w;
   }
   if (fit && (*fit == 0 || w <= max)) *fit = w <= max ? n : *fit;
   sz->cx = w;
-  sz->cy = text_height();
+  sz->cy = text_height_f(F);
   return 1;
 }
 static WINAPI BOOL GetTextMetricsW(HANDLE dc, int32_t* tm) {
-  (void)dc;
+  const struct tfont* F = dc_tfont(dc_of(dc));
   memset(tm, 0, 60);
-  tm[0] = text_height();          /* tmHeight */
-  tm[1] = text_ascent();          /* tmAscent */
-  tm[2] = text_height() - text_ascent(); /* tmDescent */
-  tm[5] = 6;                      /* tmAveCharWidth */
-  tm[6] = 12;                     /* tmMaxCharWidth */
-  tm[7] = 400;                    /* tmWeight */
+  tm[0] = text_height_f(F);          /* tmHeight */
+  tm[1] = text_ascent_f(F);          /* tmAscent */
+  tm[2] = text_height_f(F) - text_ascent_f(F); /* tmDescent */
+  tm[5] = 6;                         /* tmAveCharWidth */
+  tm[6] = 12;                        /* tmMaxCharWidth */
+  if (F) {
+    static const wchar16 x[] = {'x'}, mw[] = {'W'};
+    tm[5] = text_width_f(F, x, 1);
+    tm[6] = text_width_f(F, mw, 1);
+  }
+  tm[7] = 400;                       /* tmWeight */
   return 1;
 }
 static WINAPI int GetTextFaceW(HANDLE dc, int n, wchar16* buf) {

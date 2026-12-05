@@ -46,8 +46,21 @@ struct variant {
   };
 };
 static WINAPI void VariantInit(struct variant* v) { memset(v, 0, sizeof(*v)); }
+/* VT_ARRAY sem VT_BYREF: o VARIANT e dono do SAFEARRAY, como no Windows (o
+ * Clear destroi, o Copy duplica). Antes o Copy so copiava o ponteiro e o
+ * Clear nao soltava nada: o delta do TClientDataSet (MIDAS, OleVariant de
+ * bytes) ficava dividido entre duas variaveis, uma delas reaproveitava o
+ * array e a outra lia lixo: "Mismatch in datapacket" e E_UNEXPECTED ao gravar
+ * a senha no login do Lucrativo (05/12/26). */
+#define VT_ARRAY_ 0x2000u
+#define VT_BYREF_ 0x4000u
+static void* sa_fn(const char* name) { return builtin_lookup(name); }
 static WINAPI long VariantClear(struct variant* v) {
   if (v->vt == 8) SysFreeString((wchar16*)(uintptr_t)v->val); /* VT_BSTR */
+  if ((v->vt & (VT_ARRAY_ | VT_BYREF_)) == VT_ARRAY_ && v->val) {
+    long(WINAPI * destroy)(void*) = (long(WINAPI*)(void*))sa_fn("SafeArrayDestroy");
+    if (destroy) destroy((void*)(uintptr_t)v->val);
+  }
   memset(v, 0, sizeof(*v));
   return 0;
 }
@@ -60,14 +73,51 @@ static WINAPI long VariantCopy(struct variant* d, const struct variant* s) {
     d->val = (uint64_t)(uintptr_t)bstr_alloc(b, SysStringByteLen(b));
     if (!d->val) return (long)0x8007000E;
   }
+  if ((s->vt & (VT_ARRAY_ | VT_BYREF_)) == VT_ARRAY_ && s->val) {
+    long(WINAPI * copy)(void*, void**) = (long(WINAPI*)(void*, void**))sa_fn("SafeArrayCopy");
+    void* c = 0;
+    long r = copy ? copy((void*)(uintptr_t)s->val, &c) : (long)0x80004001;
+    if (r) {
+      memset(d, 0, sizeof(*d));
+      return r;
+    }
+    d->val = (uint64_t)(uintptr_t)c;
+  }
   return 0;
+}
+
+/* VT_BYREF: copia o valor apontado (o VARIANT de destino fica sem BYREF) */
+static WINAPI long VariantCopyInd(struct variant* d, const struct variant* s) {
+  struct variant t;
+  uint16_t base;
+  const void* p;
+  if (!s || !d) return (long)0x80070057;
+  if (!(s->vt & VT_BYREF_)) return VariantCopy(d, s);
+  base = s->vt & (uint16_t)~VT_BYREF_;
+  p = (const void*)(uintptr_t)s->val;
+  if (!p) return (long)0x80070057;
+  if (base == 12) return VariantCopyInd(d, (const struct variant*)p); /* VT_VARIANT|VT_BYREF */
+  memset(&t, 0, sizeof(t));
+  t.vt = base;
+  if (base & VT_ARRAY_) t.val = (uint64_t)(uintptr_t)*(void* const*)p;
+  else
+    switch (base) {
+      case 16: case 17: memcpy(&t.val, p, 1); break;
+      case 2: case 18: case 11: memcpy(&t.val, p, 2); break;
+      case 3: case 19: case 4: case 22: case 23: case 10: memcpy(&t.val, p, 4); break;
+      case 5: case 6: case 7: case 20: case 21: memcpy(&t.val, p, 8); break;
+      case 8: case 9: case 13: t.val = (uint64_t)(uintptr_t)*(void* const*)p; break;
+      default: return (long)0x80020008; /* DISP_E_BADVARTYPE */
+    }
+  if (d == s) memset(d, 0, sizeof(*d));
+  return VariantCopy(d, &t); /* BSTR e array: duplicados */
 }
 
 static const struct {
   uint16_t ord;
   void* fn;
 } oleaut_ord[] = {{2, SysAllocString},   {4, SysAllocStringLen},      {5, SysReAllocStringLen}, {6, SysFreeString},
-                  {7, SysStringLen},     {8, VariantInit},            {9, VariantClear},        {10, VariantCopy},
+                  {7, SysStringLen},     {8, VariantInit},            {9, VariantClear},        {10, VariantCopy}, {11, VariantCopyInd},
                   {149, SysStringByteLen}, {150, SysAllocStringByteLen}};
 static WINAPI long IUnknown_QueryService(void* unk, const void* sid, const void* iid, void** out);
 static const struct {
@@ -499,7 +549,7 @@ const struct wine_sym compat_syms[] = {
     S(BackupSeek), S(ExitWindowsEx), S(SetSuspendState), S(LsaOpenPolicy), S(LsaClose), S(LsaAddAccountRights),
     S(ConvertStringSidToSidW), S(GetSecurityDescriptorLength), S(IUnknown_QueryService),
     S(SysAllocStringLen), S(SysAllocString), S(SysAllocStringByteLen), S(SysFreeString), S(SysStringLen),
-    S(SysStringByteLen), S(SysReAllocStringLen), S(VariantInit), S(VariantClear), S(VariantCopy),
+    S(SysStringByteLen), S(SysReAllocStringLen), S(VariantInit), S(VariantClear), S(VariantCopy), S(VariantCopyInd),
     {"wcscmp", (void*)ms_wcscmp}, {"wcsstr", (void*)ms_wcsstr}, {"wcschr", (void*)ms_wcschr},
     {"wcscpy", (void*)ms_wcscpy}, {"wcscat", (void*)ms_wcscat}, {"wcsncmp", (void*)ms_wcsncmp},
     S(__dllonexit), S(_beginthreadex), S(_endthreadex), S(_get_osfhandle), S(_CxxThrowException),

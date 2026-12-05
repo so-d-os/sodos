@@ -405,6 +405,112 @@ static WINAPI BOOL WinHttpDetectAutoProxyConfigUrl(DWORD fl, wchar16** url) {
   return 0;
 }
 
+/* ---------- wininet: sem HTTP, mas falhando como o Windows sem rede ----------
+ * Sem a DLL os imports viravam stubs que devolvem 0 sem tocar nos ponteiros.
+ * O Lucrativo (evolutiva.exe, 05/12/26) baixa o update\suporte.txt com
+ * "repeat InternetReadFile(h, buf, n, lidos); Write(buf, lidos) until
+ * lidos = 0": "lidos" ficava com lixo da pilha e o laco gravava lixo ate o
+ * arquivo chegar a 2 GB, segurando a trava do disco do sistema inteiro
+ * ("Analisando registro..." de minutos). Aqui a sessao abre, a conexao
+ * falha (ERROR_INTERNET_CANNOT_CONNECT) e leitura devolve 0 bytes. */
+#define INET_ERR 12029u /* ERROR_INTERNET_CANNOT_CONNECT */
+static WINAPI HANDLE InternetOpenW(const wchar16* agent, DWORD type, const wchar16* proxy, const wchar16* bypass,
+                                   DWORD fl) {
+  return WinHttpOpen(agent, type, proxy, bypass, fl);
+}
+static WINAPI HANDLE InternetOpenA(const char* agent, DWORD type, const char* proxy, const char* bypass, DWORD fl) {
+  (void)agent; (void)proxy; (void)bypass;
+  return WinHttpOpen(0, type, 0, 0, fl);
+}
+static WINAPI HANDLE InternetOpenUrlW(HANDLE s, const wchar16* url, const wchar16* hdr, DWORD hl, DWORD fl,
+                                      uintptr_t ctx) {
+  char* u = url ? wdup16to8(url) : 0;
+  (void)s; (void)hdr; (void)hl; (void)fl; (void)ctx;
+  wlog("wininet: sem HTTP, conexao recusada: ", u);
+  k_free(u);
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI HANDLE InternetOpenUrlA(HANDLE s, const char* url, const char* hdr, DWORD hl, DWORD fl, uintptr_t ctx) {
+  (void)s; (void)hdr; (void)hl; (void)fl; (void)ctx;
+  wlog("wininet: sem HTTP, conexao recusada: ", url);
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI HANDLE InternetConnectW(HANDLE s, const wchar16* host, uint16_t port, const wchar16* user,
+                                      const wchar16* pass, DWORD svc, DWORD fl, uintptr_t ctx) {
+  (void)s; (void)host; (void)port; (void)user; (void)pass; (void)svc; (void)fl; (void)ctx;
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI HANDLE InternetConnectA(HANDLE s, const char* host, uint16_t port, const char* user, const char* pass,
+                                      DWORD svc, DWORD fl, uintptr_t ctx) {
+  (void)s; (void)host; (void)port; (void)user; (void)pass; (void)svc; (void)fl; (void)ctx;
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI BOOL InternetReadFile(HANDLE h, void* buf, DWORD n, DWORD* got) {
+  (void)h; (void)buf; (void)n;
+  if (got) *got = 0;
+  wset_lasterr(6); /* ERROR_INVALID_HANDLE: nenhuma conexao abre */
+  return 0;
+}
+static WINAPI BOOL InternetQueryDataAvailable(HANDLE h, DWORD* n, DWORD fl, uintptr_t ctx) {
+  (void)h; (void)fl; (void)ctx;
+  if (n) *n = 0;
+  wset_lasterr(6);
+  return 0;
+}
+static WINAPI BOOL InternetCloseHandle(HANDLE h) {
+  if (h) wh_close(h);
+  return 1;
+}
+static WINAPI BOOL InternetGetConnectedState(DWORD* fl, DWORD res) {
+  (void)res;
+  if (fl) *fl = 0x20; /* INTERNET_CONNECTION_OFFLINE */
+  return 0;
+}
+static WINAPI BOOL InternetCheckConnectionW(const wchar16* url, DWORD fl, DWORD res) {
+  (void)url; (void)fl; (void)res;
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI BOOL InternetCheckConnectionA(const char* url, DWORD fl, DWORD res) {
+  (void)url; (void)fl; (void)res;
+  wset_lasterr(INET_ERR);
+  return 0;
+}
+static WINAPI DWORD InternetAttemptConnect(DWORD res) {
+  (void)res;
+  return INET_ERR;
+}
+static WINAPI BOOL InternetSetOptionW(HANDLE h, DWORD opt, void* buf, DWORD n) {
+  (void)h; (void)opt; (void)buf; (void)n;
+  return 1;
+}
+static WINAPI BOOL InternetSetOptionA(HANDLE h, DWORD opt, void* buf, DWORD n) {
+  (void)h; (void)opt; (void)buf; (void)n;
+  return 1;
+}
+static WINAPI BOOL InternetQueryOptionW(HANDLE h, DWORD opt, void* buf, DWORD* n) {
+  (void)h; (void)opt; (void)buf;
+  if (n) *n = 0;
+  wset_lasterr(12018); /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */
+  return 0;
+}
+static WINAPI BOOL InternetQueryOptionA(HANDLE h, DWORD opt, void* buf, DWORD* n) {
+  return InternetQueryOptionW(h, opt, buf, n);
+}
+static WINAPI BOOL HttpQueryInfoW(HANDLE h, DWORD lvl, void* buf, DWORD* n, DWORD* idx) {
+  (void)h; (void)lvl; (void)buf; (void)idx;
+  if (n) *n = 0;
+  wset_lasterr(6);
+  return 0;
+}
+static WINAPI BOOL HttpQueryInfoA(HANDLE h, DWORD lvl, void* buf, DWORD* n, DWORD* idx) {
+  return HttpQueryInfoW(h, lvl, buf, n, idx);
+}
+
 /* ---------- userenv / psapi / secur32 ---------- */
 static WINAPI BOOL GetProfilesDirectoryW(wchar16* buf, DWORD* n) {
   DWORD len = put16(wine_dir("USERS"), buf, *n);
@@ -1041,7 +1147,12 @@ const struct wine_sym misc_syms[] = {
     S(DhcpCApiInitialize), S(DhcpRequestParams), S(CoInternetCreateSecurityManager),
     S(NtQuerySystemInformation), S(RtlNtStatusToDosErrorNoTeb), S(WinHttpOpen),
     S(WinHttpCloseHandle), S(WinHttpGetIEProxyConfigForCurrentUser), S(WinHttpGetProxyForUrl),
-    S(WinHttpDetectAutoProxyConfigUrl), S(GetProfilesDirectoryW), S(GetUserNameExW),
+    S(WinHttpDetectAutoProxyConfigUrl), S(InternetOpenW), S(InternetOpenA), S(InternetOpenUrlW),
+    S(InternetOpenUrlA), S(InternetConnectW), S(InternetConnectA), S(InternetReadFile),
+    S(InternetQueryDataAvailable), S(InternetCloseHandle), S(InternetGetConnectedState),
+    S(InternetCheckConnectionW), S(InternetCheckConnectionA), S(InternetAttemptConnect),
+    S(InternetSetOptionW), S(InternetSetOptionA), S(InternetQueryOptionW), S(InternetQueryOptionA),
+    S(HttpQueryInfoW), S(HttpQueryInfoA), S(GetProfilesDirectoryW), S(GetUserNameExW),
     S(RegisterGPNotification), S(UnregisterGPNotification), S(EnterCriticalPolicySection),
     S(LeaveCriticalPolicySection), S(GetProfileType),
     S(GetModuleFileNameExW), S(GetProcessMemoryInfo), S(GetFileVersionInfoSizeW),

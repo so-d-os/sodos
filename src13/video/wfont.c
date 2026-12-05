@@ -396,10 +396,16 @@ static int floor_div(long long a, int b) {
 }
 
 /* ---- tabela pronta ---- */
-static struct wfont_glyph G[NGLYPH];
-static uint8_t* pool;
-static wfont_free_fn pool_free;
-static int f_px, f_asc, f_desc, f_ready;
+/* Uma face = um tamanho pronto. O WIN usa so a padrao (wfont_build); o
+ * WINE.DLL guarda varias, uma por tamanho de fonte pedido pelos programas. */
+struct wfont_face {
+  struct wfont_glyph G[NGLYPH];
+  uint8_t* pool;
+  wfont_free_fn pool_free;
+  int px, asc, desc, lh, ready;
+};
+static struct wfont_face def_face;
+unsigned wfont_face_size(void) { return (unsigned)sizeof(struct wfont_face); }
 
 #ifdef WFONT_CP1252
 /* NOTEPAD.EXE: 0x80..0x9F sao as letras extras do Windows-1252 (aspas
@@ -412,9 +418,9 @@ static const uint16_t cp1252_hi[32] = {
 };
 #endif
 
-/* Desenha o glifo do codigo c em G[c - FIRST]; mascara em *dst (avanca). */
-static int rasterize(int c, int px, uint8_t** dst, uint8_t* dst_end) {
-  struct wfont_glyph* gl = &G[c - FIRST];
+/* Desenha o glifo do codigo c em F->G[c - FIRST]; mascara em *dst (avanca). */
+static int rasterize(struct wfont_face* F, int c, int px, uint8_t** dst, uint8_t* dst_end) {
+  struct wfont_glyph* gl = &F->G[c - FIRST];
 #ifdef WFONT_CP1252
   int g = glyph_id(c >= 0x80 && c < 0xA0 ? cp1252_hi[c - 0x80] : c);
 #else
@@ -513,17 +519,21 @@ static int rasterize(int c, int px, uint8_t** dst, uint8_t* dst_end) {
   return 1;
 }
 
-void wfont_drop(void) {
-  if (pool && pool_free) pool_free(pool);
-  pool = 0;
-  f_ready = 0;
+void wfont_face_drop(struct wfont_face* F) {
+  if (!F) return;
+  if (F->pool && F->pool_free) F->pool_free(F->pool);
+  F->pool = 0;
+  F->ready = 0;
 }
+void wfont_drop(void) { wfont_face_drop(&def_face); }
 
-int wfont_build(const uint8_t* ttf, int len, int px, wfont_alloc_fn alloc, wfont_free_fn release) {
+int wfont_face_build(struct wfont_face* F, const uint8_t* ttf, int len, int px, wfont_alloc_fn alloc,
+                     wfont_free_fn release) {
   uint32_t cap;
   uint8_t *p, *end;
   int c, ok = 1;
-  wfont_drop();
+  if (!F) return -1;
+  wfont_face_drop(F);
   if (!ttf || len < 12 || !alloc || !release || px < 6 || px > 64) return -1;
   tf = ttf;
   tflen = len;
@@ -531,43 +541,52 @@ int wfont_build(const uint8_t* ttf, int len, int px, wfont_alloc_fn alloc, wfont
   W = (struct work*)alloc((uint32_t)sizeof(struct work));
   if (!W) return -3;
   cap = (uint32_t)NGLYPH * (uint32_t)(px + 6) * (uint32_t)(px * 2 + 6);
-  pool = (uint8_t*)alloc(cap);
-  if (!pool) {
+  F->pool = (uint8_t*)alloc(cap);
+  if (!F->pool) {
     release(W);
     W = 0;
     return -3;
   }
-  pool_free = release;
-  p = pool;
-  end = pool + cap;
-  for (c = FIRST; c <= LAST && ok; c++) ok = rasterize(c, px, &p, end);
+  F->pool_free = release;
+  p = F->pool;
+  end = F->pool + cap;
+  for (c = FIRST; c <= LAST && ok; c++) ok = rasterize(F, c, px, &p, end);
   release(W);
   W = 0;
   tf = 0;
-  if (!ok || !G['?' - FIRST].a) {
-    wfont_drop();
+  if (!ok || !F->G['?' - FIRST].a) {
+    wfont_face_drop(F);
     return -4;
   }
-  f_px = px;
-  f_asc = (int)(((long long)t_asc * px + t_upem - 1) / t_upem);
-  f_desc = (int)(((long long)(t_desc < 0 ? -t_desc : t_desc) * px + t_upem - 1) / t_upem);
-  f_ready = 1;
+  F->px = px;
+  F->asc = (int)(((long long)t_asc * px + t_upem - 1) / t_upem);
+  F->desc = (int)(((long long)(t_desc < 0 ? -t_desc : t_desc) * px + t_upem - 1) / t_upem);
+  F->lh = (int)(((long long)(t_asc + (t_desc < 0 ? -t_desc : t_desc)) * px + t_upem / 2) / t_upem);
+  F->ready = 1;
   return 0;
 }
-
-int wfont_ready(void) { return f_ready; }
-int wfont_px(void) { return f_ready ? f_px : 0; }
-int wfont_ascent(void) { return f_ready ? f_asc : 0; }
-int wfont_height(void) { return f_ready ? f_asc + f_desc : 0; }
-
-const struct wfont_glyph* wfont_glyph(unsigned char c) {
-  if (c < FIRST || c > LAST) c = '?';
-  return &G[c - FIRST];
+int wfont_build(const uint8_t* ttf, int len, int px, wfont_alloc_fn alloc, wfont_free_fn release) {
+  return wfont_face_build(&def_face, ttf, len, px, alloc, release);
 }
+
+int wfont_face_ascent(const struct wfont_face* F) { return F && F->ready ? F->asc : 0; }
+int wfont_face_height(const struct wfont_face* F) { return F && F->ready ? F->asc + F->desc : 0; }
+int wfont_face_lineh(const struct wfont_face* F) { return F && F->ready ? F->lh : 0; }
+const struct wfont_glyph* wfont_face_glyph(const struct wfont_face* F, unsigned char c) {
+  if (c < FIRST || c > LAST) c = '?';
+  return &F->G[c - FIRST];
+}
+
+int wfont_ready(void) { return def_face.ready; }
+int wfont_px(void) { return def_face.ready ? def_face.px : 0; }
+int wfont_ascent(void) { return wfont_face_ascent(&def_face); }
+int wfont_height(void) { return wfont_face_height(&def_face); }
+
+const struct wfont_glyph* wfont_glyph(unsigned char c) { return wfont_face_glyph(&def_face, c); }
 
 int wfont_width(const char* s) {
   int pen = 0;
-  if (!f_ready || !s) return 0;
+  if (!def_face.ready || !s) return 0;
   while (*s) pen += wfont_glyph((unsigned char)*s++)->adv;
   return (pen + FIX / 2) / FIX;
 }

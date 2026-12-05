@@ -33,4 +33,18 @@ struct wfont_glyph {
 /* Glifo do caractere c ('?' para o que nao ha). */
 const struct wfont_glyph* wfont_glyph(unsigned char c);
 
+/* Faces avulsas (WINE.DLL: um tamanho por fonte pedida). A memoria da face
+ * (wfont_face_size bytes, zerada) e de quem chama; as mesmas regras do
+ * wfont_build. A montagem usa estado global: uma por vez. */
+struct wfont_face;
+unsigned wfont_face_size(void);
+int wfont_face_build(struct wfont_face* f, const uint8_t* ttf, int len, int px, wfont_alloc_fn alloc,
+                     wfont_free_fn release);
+void wfont_face_drop(struct wfont_face* f);
+int wfont_face_ascent(const struct wfont_face* f);
+int wfont_face_height(const struct wfont_face* f);
+/* (subida + descida) * px / upem arredondado: o tmHeight do Windows */
+int wfont_face_lineh(const struct wfont_face* f);
+const struct wfont_glyph* wfont_face_glyph(const struct wfont_face* f, unsigned char c);
+
 #endif

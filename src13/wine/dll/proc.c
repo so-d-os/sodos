@@ -1759,7 +1759,28 @@ static WINAPI BOOL ShellExecuteExW(struct shexinfo* i) {
         strncat(line, " ", sizeof(line) - strlen(line) - 1);
         strncat(line, par, sizeof(line) - strlen(line) - 1);
       }
-      h = spawn(line, &err, 0, 0, 0, 0); /* ShellExecute: nada herdado */
+      /* "..\comercial\comercial.exe" (menu do Lucrativo, 05/12/26): o WIN
+       * nao conhece a pasta atual do pai e recusava ("nao e programa").
+       * Como no CreateProcess, o caminho relativo vai inteiro; e a pasta do
+       * filho e o lpDirectory, como no Windows (sem ele, a do pai). */
+      abs_program(line, sizeof(line));
+      {
+        char* dirs = 0;
+        if (i->dir && i->dir[0]) {
+          char d[300], dd[600];
+          int m = wutf16_to_8(i->dir, -1, d, (int)sizeof(d) - 1);
+          d[m > 0 ? m : 0] = 0;
+          wpath(d, dd, (int)sizeof(dd));
+          if (dd[0] && !strchr(dd, ':') && dd[0] != '\\' && wp()->cwd[0]) {
+            char t[600];
+            snprintf(t, sizeof(t), "%s\\%s", wp()->cwd, dd);
+            wpath(t, dd, (int)sizeof(dd));
+          }
+          dirs = (char*)k_malloc_shared((uint32_t)strlen(dd) + 1);
+          if (dirs) strcpy(dirs, dd);
+        }
+        h = spawn(line, &err, 0, 0, dirs, 0); /* ShellExecute: nada herdado */
+      }
     } else {
       wlog("ShellExecute: nao e um programa (ignorado): ", f);
       err = ERROR_FILE_NOT_FOUND;
