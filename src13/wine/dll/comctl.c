@@ -591,10 +591,27 @@ static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       c.cch = a->cch;
       c.image = a->image;
       c.param = a->param;
-      if ((intptr_t)a->text == LV_TEXTCB) c.text = (wchar16*)LV_TEXTCB;
+      /* sem LVIF_TEXT o pszText e lixo (o IBOConsole insere itens so com
+       * imagem e lParam e pszText = 0x10: "Access violation ... Read of
+       * address 00000010" ao conectar um banco). O LVM_SETITEMTEXTA usa
+       * sempre o texto. */
+      if (m != 0x102E && !(a->mask & LVIF_TEXT)) c.mask &= ~(DWORD)LVIF_TEXT;
+      else if ((intptr_t)a->text == LV_TEXTCB) c.text = (wchar16*)LV_TEXTCB;
       else if (a->text) c.text = t = wdup8to16(a->text);
       r = lv_proc(w, m == 0x1007 ? 0x104D : m == 0x1006 ? 0x104C : 0x1074, wp_, (intptr_t)&c);
       k_free(t);
+      return r;
+    }
+    case 0x100D: { /* LVM_FINDITEMA: o mesmo LVFINDINFO, texto em ANSI */
+      const struct { DWORD flags; const char* psz; intptr_t param; DWORD rest[3]; } * a =
+          (const void*)lp;
+      struct { DWORD flags; wchar16* psz; intptr_t param; DWORD rest[3]; } c;
+      intptr_t r;
+      if (!a) return -1;
+      memcpy(&c, a, sizeof(c));
+      c.psz = (a->flags & 2) && a->psz ? wdup8to16(a->psz) : 0;
+      r = lv_proc(w, 0x1053, wp_, (intptr_t)&c);
+      k_free(c.psz);
       return r;
     }
     case 0x1005:   /* LVM_GETITEMA */
@@ -681,7 +698,7 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   }
   switch (m) {
     case 0x1007: case 0x1006: case 0x1005: case 0x102E: case 0x102D:
-    case 0x101B: case 0x101A: case 0x1019:
+    case 0x101B: case 0x101A: case 0x1019: case 0x100D:
       l->ansi = 1; /* quem manda LVM_*A responde as notificacoes em ANSI */
       return lv_ansi(w, m, wp_, lp);
     case WM_PAINT: lv_paint(w); return 0;
@@ -1027,7 +1044,34 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     case 0x1043: { int o = l->mark; l->mark = (int)lp; return o; } /* LVM_SETSELECTIONMARK */
     case 0x1042: return l->mark;                                   /* LVM_GETSELECTIONMARK */
     case 0x1057: return text_width((const wchar16*)lp, -1);        /* LVM_GETSTRINGWIDTHW */
-    case 0x1053: return -1;                                        /* LVM_FINDITEMW */
+    case 0x1053: {                                                 /* LVM_FINDITEMW */
+      /* LVFINDINFOW: flags, psz, lParam. LVFI_PARAM (1), LVFI_STRING (2),
+       * LVFI_PARTIAL (8), LVFI_WRAP (0x20); comeca depois de wParam (-1 = do
+       * inicio). Antes sempre -1: o TListItem.Index do Delphi acha o item
+       * por aqui (LVFI_PARAM) e o IBOConsole so dava nome ao primeiro das 154
+       * tabelas. */
+      const struct { DWORD flags; const wchar16* psz; intptr_t param; } * f = (const void*)lp;
+      int from = (int)(intptr_t)wp_ + 1, k, i;
+      if (!f || l->n <= 0) return -1;
+      if (from < 0 || from >= l->n) from = (f->flags & 0x20) ? 0 : l->n;
+      for (k = 0; k < l->n; k++) {
+        i = from + k;
+        if (i >= l->n) {
+          if (!(f->flags & 0x20) && from > 0) break;
+          i -= l->n;
+        }
+        if (f->flags & 1) {
+          if (l->rows[i].param == f->param) return i;
+        } else if ((f->flags & 2) && f->psz) {
+          const wchar16* t = l->rows[i].sub[0];
+          int j = 0;
+          if (!t || t == (wchar16*)-1) continue;
+          while (f->psz[j] && t[j] && (f->psz[j] | 0x20) == (t[j] | 0x20)) j++;
+          if (!f->psz[j] && ((f->flags & 8) || !t[j])) return i;
+        }
+      }
+      return -1;
+    }
     case 0x1015: case 0x102A: win_invalidate(w); return 1;         /* LVM_REDRAWITEMS / UPDATE */
     case 0x108F: return w->style & 3;                              /* LVM_GETVIEW */
     case 0x108E: w->style = (w->style & ~3u) | ((DWORD)wp_ & 3); win_invalidate(w); return 1; /* LVM_SETVIEW */

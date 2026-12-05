@@ -589,7 +589,7 @@ static LRESULT ansi_list_msg(void* proc, HANDLE h, DWORD m, uintptr_t wp, intptr
     return (LRESULT)strlen((const char*)lp);
   }
 }
-static int proc_is_wine(const void* proc) { return proc && !pe_from_addr((uint64_t)(uintptr_t)proc); }
+static int proc_is_wine(const void* proc) { return wine_proc_own(proc); }
 static WINAPI LRESULT DefWindowProcA(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp) {
   return ansi_text_msg(0, h, m, wp, lp);
 }

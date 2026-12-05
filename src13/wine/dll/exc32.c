@@ -75,6 +75,43 @@ void WINAPI wow_RaiseException(DWORD code, DWORD fl, DWORD n, const uintptr_t* a
 #define EXC_COLLIDED_UNWIND 0x40
 #define END_OF_CHAIN 0xFFFFFFFFu
 
+/* Quem chamou: o topo cru da pilha (retorno de funcao sem quadro) e a cadeia
+ * do ebp, com modulo e rva; nos 3 primeiros, o codigo antes do retorno (a
+ * chamada e o que preparou os argumentos: EXE compactado nao tem copia em
+ * disco). Retorno fora de modulo cai no WINE32 (WINE32.MAP). */
+static void exc_frames(const uint8_t* ctx) {
+  const uint32_t* sp = (const uint32_t*)(uintptr_t)C32(ctx, CTX_ESP);
+  uint32_t bp = C32(ctx, CTX_EBP), lo = C32(ctx, CTX_ESP);
+  int i;
+  for (i = 0; i < 4; i++) {
+    struct wmod* mm = pe_from_addr(sp[i]);
+    wlogx("  [esp+4*i] ", sp[i]);
+    if (mm) wlogx("    rva no modulo ", sp[i] - (uint32_t)(uintptr_t)mm->base);
+  }
+  for (i = 0; i < 10 && bp > lo && bp < lo + 0x100000 && !(bp & 3); i++) {
+    uint32_t ret = ((const uint32_t*)(uintptr_t)bp)[1];
+    struct wmod* mm = pe_from_addr(ret);
+    if (mm) {
+      wlog("  quadro: modulo ", mm->name);
+      wlogx("    rva ", ret - (uint32_t)(uintptr_t)mm->base);
+      if (i < 3 && ret >= (uint32_t)(uintptr_t)mm->base + 48 && ret + 16 <= (uint32_t)(uintptr_t)mm->base + mm->size) {
+        static const char hx[] = "0123456789abcdef";
+        char line[140];
+        const uint8_t* c = (const uint8_t*)(uintptr_t)(ret - 48);
+        int j, k = 0;
+        for (j = 0; j < 64; j++) {
+          line[k++] = hx[c[j] >> 4];
+          line[k++] = hx[c[j] & 15];
+        }
+        line[k] = 0;
+        wlog("    codigo ret-48..+16 ", line);
+      }
+    } else wlogx("  quadro: retorno fora de modulo ", ret);
+    lo = bp;
+    bp = ((const uint32_t*)(uintptr_t)bp)[0];
+  }
+}
+
 static void exc_report(const char* what, const struct exc_record* rec, const uint8_t* ctx) {
   struct wmod* m;
   uint32_t eip = C32(ctx, CTX_EIP);
@@ -321,39 +358,8 @@ __attribute__((noreturn)) void wow_fault32(struct wow_fault* f) {
       if (rec.code == 0xC0000005u && __sync_fetch_and_add(&av_reports, 1) < 20) {
         /* e quem chamou: palavras da pilha que caem dentro de um modulo
          * (candidatas a endereco de retorno), ate 12 */
-        const uint32_t* sp = (const uint32_t*)(uintptr_t)C32(ctx, CTX_ESP);
-        uint32_t bp = C32(ctx, CTX_EBP), lo = C32(ctx, CTX_ESP);
-        int i;
         exc_report("violacao de acesso (antes dos handlers), codigo ", &rec, ctx);
-        for (i = 0; i < 4; i++) { /* topo da pilha cru: o retorno de uma funcao sem quadro esta aqui */
-          struct wmod* mm = pe_from_addr(sp[i]);
-          wlogx("  [esp+4*i] ", sp[i]);
-          if (mm) wlogx("    rva no modulo ", sp[i] - (uint32_t)(uintptr_t)mm->base);
-        }
-        for (i = 0; i < 10 && bp > lo && bp < lo + 0x100000 && !(bp & 3); i++) { /* cadeia do ebp */
-          uint32_t ret = ((const uint32_t*)(uintptr_t)bp)[1];
-          struct wmod* mm = pe_from_addr(ret);
-          if (mm) {
-            wlog("  quadro: modulo ", mm->name);
-            wlogx("    rva ", ret - (uint32_t)(uintptr_t)mm->base);
-            if (i < 3 && ret >= (uint32_t)(uintptr_t)mm->base + 48 && ret + 16 <= (uint32_t)(uintptr_t)mm->base + mm->size) {
-              /* codigo antes do retorno: a chamada e o que preparou os
-               * argumentos (EXE compactado nao tem copia em disco) */
-              static const char hx[] = "0123456789abcdef";
-              char line[140];
-              const uint8_t* c = (const uint8_t*)(uintptr_t)(ret - 48);
-              int j, k = 0;
-              for (j = 0; j < 64; j++) {
-                line[k++] = hx[c[j] >> 4];
-                line[k++] = hx[c[j] & 15];
-              }
-              line[k] = 0;
-              wlog("    codigo ret-48..+16 ", line);
-            }
-          } else wlogx("  quadro: retorno fora de modulo ", ret);
-          lo = bp;
-          bp = ((const uint32_t*)(uintptr_t)bp)[0];
-        }
+        exc_frames(ctx);
       }
     }
     if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
@@ -481,7 +487,10 @@ void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* arg
   if (wine_debug) {
     wlogx("RaiseException, codigo ", code);
     wlogx("  eip ", C32(ctx, CTX_EIP));
-    if (code == 0x0EEDFADEu && rec.nparams >= 2) delphi_exc_log((const uint8_t*)(uintptr_t)rec.info[1]);
+    if (code == 0x0EEDFADEu && rec.nparams >= 2) {
+      delphi_exc_log((const uint8_t*)(uintptr_t)rec.info[1]);
+      exc_frames(ctx); /* quem levantou (EInvalidGraphic do IBOConsole) */
+    }
     if (code == 0xE06D7363u && rec.nparams >= 3) cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1],
                                                              (const uint32_t*)(uintptr_t)rec.info[2]);
   }

@@ -336,6 +336,7 @@ static int try_load(const char* path) {
   wi[k].handle = h;
   wi[k].ops = ops;
   wi[k].busy = 0;
+  wi[k].broken = 0; /* a vaga pode ter sido de uma copia que deu falta */
   wi[k].num = ++wi_num;
   scopy(wi[k].path, path, (int)sizeof(wi[k].path));
   serial_puts("[wine] ");

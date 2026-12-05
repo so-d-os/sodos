@@ -410,6 +410,7 @@ struct wmod* pe_from_handle(void* h);
 void* pe_handle(struct wmod* m);
 struct wmod* pe_find(const char* name);
 struct wmod* pe_from_addr(uint64_t addr);
+int wine_proc_own(const void* proc); /* procedimento de janela do proprio WINE (nao do programa) */
 int pe_delay_has(struct wmod* m, const char* dll, const char* name); /* m importa dll!name com carga atrasada */
 int pe_delay_dll(struct wmod* m, const char* dll);                   /* m importa algo de dll com carga atrasada */
 int pe_import_name_has(struct wmod* m, const char* p); /* m importa a DLL p (tabela de imports) */

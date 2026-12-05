@@ -726,7 +726,12 @@ static WINAPI int GetObjectW(HANDLE h, int n, void* out) {
     b->width_bytes = o->dsh ? o->dsh->stride : o->s.w * 4;
     b->planes = 1;
     b->bpp = (uint16_t)(o->dsh ? o->dsh->bpp : 32);
-    b->bits = o->dsh ? o->dsh->bits : o->s.px;
+    /* bmBits so numa DIB section, como no Windows (num DDB e NULL). O
+     * TBitmap.SetHandle do Delphi trata como DIB todo bitmap com bmBits; com
+     * o ponteiro de um DDB ele gravava o bitmap com o BITMAPINFOHEADER zerado
+     * e sem pixels, e ao reler dava "Bitmap image is not valid" (IBOConsole,
+     * ao logar e a cada clique na arvore). */
+    b->bits = !o->isdib ? 0 : o->dsh ? o->dsh->bits : o->s.px;
     /* DIBSECTION: BITMAP + BITMAPINFOHEADER + 3 mascaras + secao + deslocamento
      * (a VCL acha os bits e o formato por aqui) */
     if (o->isdib && n >= (int)(sizeof(*b) + 40 + 12 + sizeof(void*) + 4)) {
@@ -991,27 +996,141 @@ static WINAPI BOOL GetWorldTransform(HANDLE dc, float* x) {
   x[0] = 1; x[1] = 0; x[2] = 0; x[3] = 1; x[4] = 0; x[5] = 0;
   return 1;
 }
-/* GetDIBits/SetDIBits: so 32 bpp, de cima para baixo conforme biHeight */
+/* Paleta para GetDIBits em 1/4/8 bits: a da DIB section quando ela tem o
+ * mesmo numero de bits; senao as cores do bitmap, se couberem; senao uma
+ * fixa (preto e branco, as 16 da VGA, ou cubo 6x6x6 + cinzas). B,G,R,0. */
+static int gdib_pal(struct wgdi* b, int bpp, uint32_t* pal) {
+  static const uint32_t vga[16] = {0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xC0C0C0,
+                                   0x808080, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF};
+  int max = 1 << bpp, n = 0, x, y, i;
+  if (b->dsh && b->dsh->bpp == bpp && b->dsh->ncol > 0) {
+    for (i = 0; i < b->dsh->ncol; i++) pal[i] = b->dsh->pal[i];
+    return b->dsh->ncol;
+  }
+  for (y = 0; y < b->s.h && n <= max; y++) {
+    const uint8_t* p = surf_row(&b->s, y);
+    for (x = 0; x < b->s.w && n <= max; x++, p += 4) {
+      uint32_t c = b->s.rgba ? (uint32_t)p[2] | (uint32_t)p[1] << 8 | (uint32_t)p[0] << 16
+                             : (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+      for (i = 0; i < n && pal[i] != c; i++) {}
+      if (i == n) {
+        if (n < max) pal[n] = c;
+        n++;
+      }
+    }
+  }
+  if (n <= max) return n ? n : 1;
+  if (bpp == 1) {
+    pal[0] = 0;
+    pal[1] = 0xFFFFFF;
+    return 2;
+  }
+  if (bpp == 4) {
+    for (i = 0; i < 16; i++) pal[i] = vga[i];
+    return 16;
+  }
+  for (i = 0; i < 216; i++) pal[i] = (uint32_t)(i % 6 * 51) | (uint32_t)(i / 6 % 6 * 51) << 8 | (uint32_t)(i / 36 * 51) << 16;
+  for (; i < 256; i++) pal[i] = (uint32_t)((i - 216) * 255 / 39) * 0x010101u;
+  return 256;
+}
+static int gdib_near(const uint32_t* pal, int n, uint32_t c) {
+  int i, best = 0;
+  long bd = 1L << 30;
+  for (i = 0; i < n; i++) {
+    int db = (int)(pal[i] & 255) - (int)(c & 255), dg = (int)((pal[i] >> 8) & 255) - (int)((c >> 8) & 255),
+        dr = (int)((pal[i] >> 16) & 255) - (int)((c >> 16) & 255);
+    long d = (long)db * db + (long)dg * dg + (long)dr * dr;
+    if (d < bd) {
+      bd = d;
+      best = i;
+      if (!d) break;
+    }
+  }
+  return best;
+}
+/* GetDIBits(dc, bmp, inicio, linhas, bits, BITMAPINFO, uso): no formato que o
+ * BITMAPINFO pede (biBitCount 1/4/8/16/24/32; a paleta vai depois do
+ * cabecalho). Antes gravava sempre 32 bits por pixel: o TBitmap do Delphi
+ * pede o formato do proprio bitmap (4 ou 8 bits com paleta) e o buffer dele
+ * estourava; o stream que o Delphi guardava do bitmap saia estragado e a
+ * volta dava "Bitmap image is not valid" (IBOConsole, 05/12/2026). Sem bits
+ * e com biBitCount 0: so o cabecalho, no formato do bitmap. */
 static WINAPI int GetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, void* bits, uint8_t* bmi, DWORD use) {
   struct wgdi* b = gdi_of(bmp);
-  DWORD y;
-  int h;
-  (void)dc; (void)use;
+  uint32_t pal[256], mk[3] = {0x7C00, 0x03E0, 0x001F};
+  int bpp, nbpp, ncol = 0, h, H, stride, x, i, raw;
+  DWORD hs, comp, y;
+  (void)dc;
   if (!b || b->kind != G_BITMAP || !bmi) return 0;
   dib_sync_down(b);
-  if (!bits) { /* so o cabecalho */
+  hs = *(const DWORD*)bmi;
+  if (hs < 40) return 0; /* BITMAPCOREHEADER: nao */
+  H = b->s.h;
+  nbpp = b->dsh ? b->dsh->bpp : b->mono ? 1 : 32;
+  bpp = *(const uint16_t*)(bmi + 14);
+  if (!bits && !bpp) { /* so o cabecalho, no formato do bitmap */
     *(int32_t*)(bmi + 4) = b->s.w;
-    *(int32_t*)(bmi + 8) = b->s.bottom_up ? b->s.h : -b->s.h;
+    *(int32_t*)(bmi + 8) = H;
     *(uint16_t*)(bmi + 12) = 1;
-    *(uint16_t*)(bmi + 14) = 32;
-    *(DWORD*)(bmi + 16) = 0;
-    *(DWORD*)(bmi + 20) = (DWORD)(b->s.w * b->s.h * 4);
-    return b->s.h;
+    *(uint16_t*)(bmi + 14) = (uint16_t)nbpp;
+    *(DWORD*)(bmi + 16) = nbpp == 16 && b->dsh ? 3 : 0;
+    *(DWORD*)(bmi + 20) = (DWORD)(((b->s.w * nbpp + 31) / 32) * 4 * H);
+    *(DWORD*)(bmi + 32) = b->dsh && nbpp <= 8 ? (DWORD)b->dsh->ncol : 0;
+    *(DWORD*)(bmi + 36) = 0;
+    if (nbpp == 16 && b->dsh) memcpy(bmi + 40, b->dsh->mask, 12);
+    return H;
   }
+  if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
+  comp = *(const DWORD*)(bmi + 16);
+  if (bpp == 16 && comp == 3) memcpy(mk, bmi + hs, 12);
+  stride = ((b->s.w * bpp + 31) / 32) * 4;
+  if (bpp <= 8) {
+    ncol = gdib_pal(b, bpp, pal);
+    for (i = ncol; i < (1 << bpp); i++) pal[i] = 0;
+    if (use == 0) memcpy(bmi + hs, pal, (size_t)(1 << bpp) * 4u); /* DIB_RGB_COLORS */
+    *(DWORD*)(bmi + 32) = 0;
+  }
+  *(int32_t*)(bmi + 4) = b->s.w;
+  if (!*(const int32_t*)(bmi + 8)) *(int32_t*)(bmi + 8) = H;
+  *(uint16_t*)(bmi + 12) = 1;
+  *(DWORD*)(bmi + 20) = (DWORD)(stride * H);
+  if (!bits) return H;
   h = *(const int32_t*)(bmi + 8);
-  for (y = 0; y < lines && (int)(start + y) < b->s.h; y++) {
-    int sy = h < 0 ? (int)(start + y) : b->s.h - 1 - (int)(start + y); /* linha pedida, de cima */
-    memcpy((uint8_t*)bits + (size_t)y * (size_t)b->s.w * 4u, surf_row(&b->s, sy), (size_t)b->s.w * 4u);
+  /* DIB section no mesmo formato e mesma paleta: os bits como estao */
+  raw = b->dsh && b->dsh->bpp == bpp && (bpp != 16 || !memcmp(b->dsh->mask, mk, 12)) &&
+        (bpp > 8 || (b->dsh->ncol == ncol && !memcmp(b->dsh->pal, pal, (size_t)ncol * 4u)));
+  for (y = 0; y < lines && (int)(start + y) < H; y++) {
+    int t = h < 0 ? (int)(start + y) : H - 1 - (int)(start + y); /* linha pedida, de cima */
+    uint8_t* dp = (uint8_t*)bits + (size_t)y * (size_t)stride;
+    const uint8_t* sp;
+    if (raw) {
+      int mem = b->s.bottom_up ? H - 1 - t : t;
+      memcpy(dp, b->dsh->bits + (size_t)mem * (size_t)b->dsh->stride,
+             (size_t)(stride < b->dsh->stride ? stride : b->dsh->stride));
+      continue;
+    }
+    sp = surf_row(&b->s, t);
+    if (bpp <= 8) memset(dp, 0, (size_t)stride);
+    for (x = 0; x < b->s.w; x++, sp += 4) {
+      uint8_t B = b->s.rgba ? sp[2] : sp[0], G = sp[1], R = b->s.rgba ? sp[0] : sp[2];
+      switch (bpp) {
+        case 32: dp[4 * x] = B; dp[4 * x + 1] = G; dp[4 * x + 2] = R; dp[4 * x + 3] = sp[3]; break;
+        case 24: dp[3 * x] = B; dp[3 * x + 1] = G; dp[3 * x + 2] = R; break;
+        case 16: {
+          uint32_t v = mask_put(R, mk[0]) | mask_put(G, mk[1]) | mask_put(B, mk[2]);
+          dp[2 * x] = (uint8_t)v;
+          dp[2 * x + 1] = (uint8_t)(v >> 8);
+          break;
+        }
+        default: {
+          int c = gdib_near(pal, ncol, (uint32_t)B | (uint32_t)G << 8 | (uint32_t)R << 16);
+          if (bpp == 8) dp[x] = (uint8_t)c;
+          else if (bpp == 4) dp[x >> 1] |= (uint8_t)(x & 1 ? c : c << 4);
+          else if (c) dp[x >> 3] |= (uint8_t)(0x80 >> (x & 7));
+          break;
+        }
+      }
+    }
   }
   return (int)y;
 }

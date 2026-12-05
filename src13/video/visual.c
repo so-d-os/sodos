@@ -6668,6 +6668,10 @@ struct gui_win {
 #define GUI_EST_SEM_MAX 1    /* sem maximizar (botao, duplo clique, k_gui_max) */
 #define GUI_EST_SEM_MIN 2    /* sem minimizar */
 #define GUI_EST_SEM_RESIZE 4 /* sem mudar o tamanho pelos cantos */
+/* Interno: aberta pelo k_gui_win_open_ex (dialogo do WINE). Fica sempre por
+ * cima da principal do programa, como uma janela com dona no Windows. */
+#define GUI_EST_MODELO 0x100
+static void gui_modelo_acima(void);
 
 static void menu_fora(int x, int y);   /* clique fora do painel de menu */
 static int (*task_pending_cmd)(int, char**); /* proximo task_spawn roda isto */
@@ -14625,6 +14629,7 @@ static int win_wm_run_u(void) {
     }
     gui_paste_pump();
     gui_max_pump();
+    gui_modelo_acima();
     if (win_api_dirty) {
       /* 2: so janelas de programa mudaram; vira need_draw 2 se nada mais pediu */
       need_draw = win_api_dirty == 2 && need_draw != 1 ? 2 : 1;
@@ -17032,6 +17037,7 @@ int gui_win_open_ex(const char* title, int cw, int ch, int estilo) {
   save = gui_ix;
   gui_ix = g;
   gui.estilo = estilo & (GUI_EST_SEM_MAX | GUI_EST_SEM_MIN | GUI_EST_SEM_RESIZE);
+  if (GOWN(g)) gui.estilo |= GUI_EST_MODELO; /* janela a mais: tem dona */
   if (cw > 0 && ch > 0) {
     uint32_t* pix;
     scale = gui.scale > 0 ? gui.scale : 1;
@@ -17076,8 +17082,37 @@ int gui_win_open_ex(const char* title, int cw, int ch, int estilo) {
 int gui_win_estilo(int g, int estilo) {
   int s = gui_win_enter(g);
   if (s == -2) return -1;
-  gui.estilo = estilo & (GUI_EST_SEM_MAX | GUI_EST_SEM_MIN | GUI_EST_SEM_RESIZE);
+  gui.estilo = (gui.estilo & GUI_EST_MODELO) | (estilo & (GUI_EST_SEM_MAX | GUI_EST_SEM_MIN | GUI_EST_SEM_RESIZE));
   gui_win_leave(s);
   win_api_dirty = 1;
   return 0;
+}
+
+/* Janela-modelo por cima da principal do programa, como as janelas com dona
+ * do Windows. O clique na barra, o Alt+Tab e o clique na principal so sobem a
+ * principal: o login do IBOConsole (modal) ficava escondido atras dela e o
+ * programa parecia travado (05/12/2026). Roda a cada volta do laco do WIN;
+ * sobe na ordem de z de agora, para dialogo de dialogo ficar por cima. O foco
+ * da principal passa para o dialogo (num modal a principal nao aceita nada). */
+static void gui_modelo_acima(void) {
+  int g, t, g0, best;
+  if (!gwins || !gtasks || !gui_owner) return;
+  for (;;) {
+    best = -1;
+    for (g = 0; g < GUI_MAX; g++) {
+      if (!gwins[g].open || gwins[g].min || !(gwins[g].estilo & GUI_EST_MODELO)) continue;
+      t = gui_owner[g] - 1;
+      if (t < 0 || t >= TASK_MAX || !gtasks[t].used) continue;
+      g0 = gtasks[t].gid;
+      if (g0 < 0 || g0 >= GUI_MAX || g0 == g || !gwins[g0].open) continue;
+      if (gwins[g0].z < gwins[g].z) continue;
+      if (best < 0 || gwins[g].z < gwins[best].z) best = g;
+    }
+    if (best < 0) return;
+    t = gui_owner[best] - 1;
+    g0 = gtasks[t].gid;
+    gwins[best].z = ++zseq;
+    if (gui_focus == g0) gui_focus = best;
+    win_api_dirty = 1;
+  }
 }

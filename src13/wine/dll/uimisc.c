@@ -284,7 +284,14 @@ struct wmenu {
   DWORD magic;
   int n, cap;
   struct mitem* it;
+  struct wmenu* live_next; /* lista dos menus vivos (menu_free desliga quem aponta) */
 };
+static struct wmenu* menu_live;
+static volatile int menu_lk;
+static void menu_lock(void) {
+  while (__sync_lock_test_and_set(&menu_lk, 1)) k_thread_yield();
+}
+static void menu_unlock(void) { __sync_lock_release(&menu_lk); }
 struct menuitem_info {
   DWORD size, mask, type, state, id;
   HANDLE sub, checked, unchecked;
@@ -313,7 +320,13 @@ static struct wmenu* menu_of(HANDLE h) {
 }
 static struct wmenu* menu_new(void) {
   struct wmenu* m = (struct wmenu*)wzalloc(sizeof(*m));
-  if (m) m->magic = MENU_MAGIC;
+  if (m) {
+    m->magic = MENU_MAGIC;
+    menu_lock();
+    m->live_next = menu_live;
+    menu_live = m;
+    menu_unlock();
+  }
   return m;
 }
 static wchar16* dup16(const wchar16* s) {
@@ -363,15 +376,34 @@ static struct mitem* menu_item(struct wmenu* m, DWORD what, int bypos, struct wm
   }
   return 0;
 }
+/* Solta o menu e os submenus. Antes, tira o menu da lista dos vivos e
+ * desliga os itens de outros menus que apontam para ele: a VCL do Delphi
+ * destroi o submenu (DestroyMenu) com o pai ainda apontando, e o
+ * DestroyMenu do pai descia no submenu ja solto (IBOConsole caia ao
+ * fechar: "Access violation ... at 8CE940A6", 05/12/2026). No Windows os
+ * menus sao handles conferidos e isso nao quebra. */
 static void menu_free(struct wmenu* m) {
+  struct wmenu **pp, *o;
   int i;
-  if (!m) return;
+  if (!m || m->magic != MENU_MAGIC) return;
+  m->magic = 0;
+  menu_lock();
+  for (pp = &menu_live; *pp; pp = &(*pp)->live_next)
+    if (*pp == m) {
+      *pp = m->live_next;
+      break;
+    }
+  for (o = menu_live; o; o = o->live_next)
+    for (i = 0; i < o->n; i++)
+      if (o->it[i].sub == m) o->it[i].sub = 0;
+  menu_unlock();
   for (i = 0; i < m->n; i++) {
+    struct wmenu* sub = m->it[i].sub;
+    m->it[i].sub = 0;
     k_free(m->it[i].text);
-    menu_free(m->it[i].sub);
+    if (sub && sub != m) menu_free(sub);
   }
   k_free(m->it);
-  m->magic = 0;
   k_free(m);
 }
 static WINAPI HANDLE CreateMenu(void) { return (HANDLE)menu_new(); }

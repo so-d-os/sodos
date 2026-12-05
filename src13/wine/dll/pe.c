@@ -226,6 +226,25 @@ struct wmod* pe_from_addr(uint64_t addr) {
   return 0;
 }
 
+/* Procedimento de janela do WINE (DefWindowProc, controles embutidos) ou do
+ * programa? No WINE32: do WINE so o que esta no codigo do WINE32. O "fora de
+ * todo PE" de antes pegava tambem os thunks do Delphi (MakeObjectInstance,
+ * no VirtualAlloc): o WM_SETTEXT da TApplication ia em UTF-16 ao
+ * DefWindowProcA do programa e o titulo "IBOConsole" virava "I" (e o
+ * detalhe do erro de login, num TMemo, "C"). No WINE de 64 bits fica o
+ * criterio antigo. */
+int wine_proc_own(const void* proc) {
+  if (!proc) return 0;
+#ifdef __i386__
+  {
+    extern char __executable_start[], etext[];
+    return (const char*)proc >= __executable_start && (const char*)proc < etext;
+  }
+#else
+  return !pe_from_addr((uint64_t)(uintptr_t)proc);
+#endif
+}
+
 /* ---------- carga atrasada ---------- */
 /* nome de DLL para comparar: sem pasta, minusculas, sem ".dll" */
 static void dll_key(char* d, const char* s, int max) {

@@ -1777,7 +1777,7 @@ static WINAPI BOOL SetWindowTextW(HANDLE h, const wchar16* t) {
  * DefWindowProcA, que converte. Com UTF-16 o titulo "Setup" ficava "S" e o
  * GetWindowTextA lia lixo: a caixa do fim da instalacao saia com "S??". */
 static int win_proc_is_app(struct wwin* w) {
-  return w && w->proc && pe_from_addr((uint64_t)(uintptr_t)w->proc) != 0;
+  return w && w->proc && !wine_proc_own(w->proc); /* thunk do Delphi tambem e do programa */
 }
 static WINAPI BOOL SetWindowTextA(HANDLE h, const char* t) {
   struct wwin* ww = win_of(h);
