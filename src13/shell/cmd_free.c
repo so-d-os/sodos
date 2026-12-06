@@ -376,7 +376,149 @@ static int donos(uint32_t pid) {
   return 0;
 }
 
+/* ---- resumo da memoria no log serial (KILL WINE, FREE RESUMO) ----
+ * Uma linha com os totais (arena baixa, acima de 4 GB, heap do kernel, vmem)
+ * e uma por dono, do que ocupa mais para o que ocupa menos. Vai para o
+ * SERIAL.LOG: o que ficou preso depois de um KILL WINE sobrevive ao reboot.
+ * Dono 0 = kernel e drivers (os "Buffers" do TOP; os blocos do vmem, a
+ * memoria virtual dos EXEs do Windows, tambem sao do kernel). */
+#define RS_SZ 96
+#define RS_TOP 16
+static struct {
+  uint32_t owner, used, n1, n2;
+  uint64_t b1, b2;       /* bytes na arena baixa / acima de 4 GB */
+} rs_t[RS_SZ];
+static uint32_t rs_resto_n;
+static uint64_t rs_resto_b;
+void vmem_stats(uint64_t* reserved, uint64_t* committed);   /* kernel/vmem.c */
+void wine_pid_name(uint32_t pid, const char* path);
+
+static void rs_walk(void* arg, int area, uint64_t addr, uint64_t size, int used, uint32_t owner) {
+  uint32_t i;
+  (void)arg;
+  (void)addr;
+  if (area == 0 || !used) return;
+  for (i = 0; i < RS_SZ && rs_t[i].used; i++)
+    if (rs_t[i].owner == owner) break;
+  if (i == RS_SZ) {
+    rs_resto_n++;
+    rs_resto_b += size;
+    return;
+  }
+  rs_t[i].used = 1;
+  rs_t[i].owner = owner;
+  if (area == 1) rs_t[i].n1++, rs_t[i].b1 += size;
+  else rs_t[i].n2++, rs_t[i].b2 += size;
+}
+
+static void rs_dec(uint64_t v) {
+  char num[16];
+  uint32_to_string(v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v, num, (int)sizeof(num));
+  serial_puts(num);
+}
+
+static void rs_dono(uint32_t owner) {
+  char names[24][32];
+  uint32_t pids[24];
+  const char* nm = 0;
+  int i, n;
+  if (owner == 0) {
+    serial_puts("kernel e drivers");
+    return;
+  }
+  if (WINE_SHARED_IS(owner)) {
+    serial_puts("WINE (memoria compartilhada)");
+    return;
+  }
+  serial_puts("pid ");
+  rs_dec(owner);
+  n = win_task_list(names, pids, 24);
+  for (i = 0; i < n && !nm; i++)
+    if (pids[i] == owner) nm = names[i];
+  if (!nm) {
+    nm = mod_pid_name(owner);
+    if (nm && strcmp(nm, "pid?") == 0) nm = 0;
+  }
+  serial_puts(" (");
+  serial_puts(nm ? nm : "nao roda mais");
+  serial_puts(")");
+}
+
+void mem_resumo_serial(const char* quando) {
+  uint32_t total, used, free_b, largest, i, k;
+  uint64_t ht = 0, hu = 0, hf = 0, hl = 0, vr = 0, vc = 0;
+  for (i = 0; i < RS_SZ; i++) rs_t[i].used = rs_t[i].owner = rs_t[i].n1 = rs_t[i].n2 = 0, rs_t[i].b1 = rs_t[i].b2 = 0;
+  rs_resto_n = 0;
+  rs_resto_b = 0;
+  serial_puts("[mem] ===== ");
+  serial_puts(quando ? quando : "resumo");
+  serial_puts(" =====\n[mem] arena baixa: livre ");
+  um_stats(&total, &used, &free_b, &largest);
+  rs_dec(free_b >> 20);
+  serial_puts(" MB de ");
+  rs_dec(total >> 20);
+  serial_puts(", maior bloco ");
+  rs_dec(largest >> 20);
+  serial_puts(" MB | acima de 4 GB: livre ");
+  hm_stats(&ht, &hu, &hf, &hl);
+  rs_dec(hf >> 20);
+  serial_puts(" MB de ");
+  rs_dec(ht >> 20);
+  serial_puts(", maior bloco ");
+  rs_dec(hl >> 20);
+  serial_puts(" MB | heap do kernel: usado ");
+  mm_stats(&total, &used, &free_b, &largest);
+  rs_dec(used >> 10);
+  serial_puts(" KB de ");
+  rs_dec(total >> 10);
+  serial_puts("\n[mem] vmem (memoria virtual dos EXEs do Windows): reservado ");
+  vmem_stats(&vr, &vc);
+  rs_dec(vr >> 20);
+  serial_puts(" MB, com RAM ");
+  rs_dec(vc >> 20);
+  serial_puts(" MB\n");
+  mm_walk(rs_walk, 0);
+  for (k = 0; k < RS_TOP; k++) {
+    uint32_t best = RS_SZ;
+    for (i = 0; i < RS_SZ; i++)
+      if (rs_t[i].used == 1 && (best == RS_SZ || rs_t[i].b1 + rs_t[i].b2 > rs_t[best].b1 + rs_t[best].b2)) best = i;
+    if (best == RS_SZ) break;
+    serial_puts("[mem] ");
+    rs_dono(rs_t[best].owner);
+    serial_puts(": baixa ");
+    rs_dec(rs_t[best].b1 >> 10);
+    serial_puts(" KB em ");
+    rs_dec(rs_t[best].n1);
+    serial_puts(" blocos, acima de 4 GB ");
+    rs_dec(rs_t[best].b2 >> 20);
+    serial_puts(" MB em ");
+    rs_dec(rs_t[best].n2);
+    serial_puts(" blocos\n");
+    rs_t[best].used = 2;
+  }
+  {
+    uint32_t n = rs_resto_n ? 1u : 0u;
+    uint64_t b = rs_resto_b;
+    for (i = 0; i < RS_SZ; i++)
+      if (rs_t[i].used == 1) n++, b += rs_t[i].b1 + rs_t[i].b2;
+    if (n) {
+      serial_puts("[mem] outros donos (");
+      rs_dec(n);
+      serial_puts(rs_resto_n ? " ou mais): " : "): ");
+      rs_dec(b >> 10);
+      serial_puts(" KB\n");
+    }
+  }
+}
+
 int cmd_free(int argc, char** argv) {
+  if (argc > 1 && (strcmp(argv[1], "resumo") == 0 || strcmp(argv[1], "RESUMO") == 0)) {
+    int serial_log_save(void);
+    mem_resumo_serial("free resumo");
+    (void)serial_log_save();
+    puts_k("Resumo da memoria por dono gravado no log serial ([mem] no D:\\LOG\\SERIAL.LOG).\n");
+    return 0;
+  }
   if (argc > 1 && (strcmp(argv[1], "donos") == 0 || strcmp(argv[1], "DONOS") == 0)) {
     uint32_t pid = 0;
     const char* s = argc > 2 ? argv[2] : "0";

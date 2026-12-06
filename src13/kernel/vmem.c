@@ -66,9 +66,19 @@ struct chunk {
   void* raw;
   int high;
 };
-#define MAX_CHUNKS 8192 /* 16 GB de quadros */
+/* A tabela de blocos cresce (dobra) quando enche: nao ha teto fixo de quadros.
+ * Quem limita e a RAM: acima de CHK_FREE blocos altos o grow(0) confere a
+ * memoria livre acima de 4 GB e para quando sobraria menos que a reserva
+ * (1/16 dela, minimo 1 GB), para o resto do sistema continuar abrindo. */
+#define CHK_MIN 8192  /* tabela inicial: 16 GB de quadros */
+#define CHK_FREE 4096 /* ate 8 GB de quadros nem olha a memoria livre */
+#define CHK_STEP 64   /* depois, confere de 128 em 128 MB */
 static struct chunk* chunks;
-static int nchunks;
+static int nchunks, chunk_cap, nhigh;
+static uint64_t hm_left;  /* livre acima de 4 GB na ultima conferencia */
+static int hm_left_n;     /* blocos altos ate conferir de novo */
+static uint64_t hm_keep;  /* a reserva, calculada na conferencia */
+static unsigned grow_logs;
 static uint64_t free_frames;  /* lista: o 1o uint64 do quadro aponta o proximo */
 static uint64_t free_tables;  /* idem, quadros abaixo de 4 GB (tabelas) */
 static uint64_t frames_used, tables_used;
@@ -83,25 +93,84 @@ static void zero_page(uint64_t pa) {
   for (i = 0; i < 512; i++) p[i] = 0;
 }
 
+/* Por que o commit vai falhar: as 5 primeiras vezes e depois de 1000 em 1000
+ * (o Chromium cai e reabre em laco). Devolve 0 para o grow(). */
+static int grow_log(const char* why, int low) {
+  uint64_t hf = 0;
+  uint32_t uf = 0;
+  grow_logs++;
+  if (grow_logs > 5 && grow_logs % 1000) return 0;
+  if (hm_ready()) hm_stats(0, 0, &hf, 0);
+  um_stats(0, 0, &uf, 0);
+  serial_puts("[vmem] ");
+  serial_puts(why);
+  serial_puts(low ? " (tabelas)" : " (quadros)");
+  serial_puts(": blocos=");
+  serial_hex32((uint32_t)nchunks);
+  serial_puts(" altos=");
+  serial_hex32((uint32_t)nhigh);
+  serial_puts(" quadros em uso=");
+  serial_hex32((uint32_t)(frames_used >> 32));
+  serial_hex32((uint32_t)frames_used);
+  serial_puts(" livre alto MB=");
+  serial_hex32((uint32_t)(hf >> 20));
+  serial_puts(" livre baixo MB=");
+  serial_hex32(uf >> 20);
+  serial_puts(" vezes=");
+  serial_hex32(grow_logs);
+  serial_puts("\n");
+  return 0;
+}
+
 /* um bloco de 2 MB vira 512 quadros na lista escolhida */
 static int grow(int low) {
   void* raw = 0;
   int high = 0;
   uint64_t a, i;
   if (!chunks) {
-    chunks = (struct chunk*)kmem(sizeof(struct chunk) * MAX_CHUNKS);
-    if (!chunks) return 0;
+    chunks = (struct chunk*)kmem(sizeof(struct chunk) * CHK_MIN);
+    if (!chunks) return grow_log("sem memoria para a tabela de blocos", low);
+    chunk_cap = CHK_MIN;
   }
-  if (nchunks >= MAX_CHUNKS) return 0;
+  if (!chunk_cap) { /* troca a quente: a tabela do kernel anterior tinha CHK_MIN */
+    int k;
+    chunk_cap = CHK_MIN;
+    for (nhigh = 0, k = 0; k < nchunks; k++) nhigh += chunks[k].high != 0;
+  }
+  if (nchunks >= chunk_cap) {
+    struct chunk* n = (struct chunk*)kmem(sizeof(struct chunk) * (uint32_t)chunk_cap * 2);
+    int k;
+    if (!n) return grow_log("sem memoria para crescer a tabela de blocos", low);
+    for (k = 0; k < nchunks; k++) n[k] = chunks[k];
+    ufree(chunks);
+    chunks = n;
+    chunk_cap *= 2;
+  }
   if (!low) {
+    if (nhigh >= CHK_FREE && hm_ready()) {
+      uint64_t total = 0;
+      if (hm_left_n <= 0) {
+        hm_stats(&total, 0, &hm_left, 0);
+        hm_left_n = CHK_STEP;
+        hm_keep = total / 16;
+        if (hm_keep < (1ull << 30)) hm_keep = 1ull << 30;
+      }
+      if (hm_left < hm_keep + CHUNK + PG) {
+        hm_left_n = 0; /* confere de novo na proxima: alguem pode ter soltado */
+        return grow_log("reserva de memoria do sistema atingida", low);
+      }
+      hm_left -= CHUNK + PG;
+      hm_left_n--;
+    }
     raw = hmalloc(CHUNK + PG);
     high = raw != 0;
   }
   if (!raw) raw = kmem((uint32_t)(low ? (256u << 10) + PG : CHUNK + PG));
-  if (!raw) return 0;
+  if (!raw) return grow_log("sem memoria para mais um bloco", low);
   chunks[nchunks].raw = raw;
   chunks[nchunks].high = high;
   nchunks++;
+  nhigh += high;
   a = ((uint64_t)(uintptr_t)raw + PG - 1) & ~(PG - 1);
   for (i = 0; i < (low ? (256u << 10) : CHUNK) / PG; i++) {
     uint64_t f = a + i * PG;
@@ -210,7 +279,8 @@ static void drop_all(void) {
     if (chunks[i].high) hfree(chunks[i].raw);
     else ufree(chunks[i].raw);
   }
-  nchunks = 0;
+  nchunks = chunk_cap = nhigh = 0;
+  hm_left_n = 0;
   free_frames = free_tables = 0;
   frames_used = tables_used = 0;
   if (chunks) ufree(chunks);

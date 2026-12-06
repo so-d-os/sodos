@@ -1894,12 +1894,16 @@ static WINAPI BOOL ExtTextOutW(HANDLE dc, int x, int y, DWORD opt, const struct 
   struct rect clip;
   int w;
   const struct tfont* F;
-  (void)dx;
+  DWORD i;
   if (!d || !(su = dc_surf(d))) return 0;
   if (r && (opt & 2)) dc_fill(d, r->left, r->top, r->right, r->bottom, d->bk_color); /* ETO_OPAQUE */
   if (!s || !n) return 1;
   F = dc_tfont(d);
-  w = text_width_f(F, s, (int)n);
+  if (dx) { /* lpDx: avanco de cada caractere (SynEdit, grades: celulas fixas) */
+    for (w = 0, i = 0; i < n; i++) w += dx[(opt & 0x2000) ? i * 2 : i]; /* ETO_PDY: pares x,y */
+  } else {
+    w = text_width_f(F, s, (int)n);
+  }
   if (d->align & 6) x -= (d->align & 2) ? w : w / 2; /* TA_RIGHT / TA_CENTER */
   if (d->bk_mode == 2 && !(opt & 2)) dc_fill(d, x, y, x + w, y + text_height_f(F), d->bk_color);
   clip = dc_clip_abs(d);
@@ -1910,16 +1914,51 @@ static WINAPI BOOL ExtTextOutW(HANDLE dc, int x, int y, DWORD opt, const struct 
     if (c2.right < clip.right) clip.right = c2.right;
     if (c2.bottom < clip.bottom) clip.bottom = c2.bottom;
   }
+  if (dx) {
+    int cx = x;
+    for (i = 0; i < n; i++) {
+      /* a fonte daqui e proporcional: centrada na celula, "I" e "l" nao
+       * deixam buraco do lado direito ("CODI GO") */
+      int adv = dx[(opt & 0x2000) ? i * 2 : i], gw = text_width_f(F, s + i, 1), off = 0;
+      if (gw < adv) off = (adv - gw) / 2;
+      text_draw_f(F, su, &clip, cx + off + d->ox, y + d->oy, s + i, 1, d->text_color, font_bold(d));
+      cx += adv;
+    }
+    return 1;
+  }
   text_draw_f(F, su, &clip, x + d->ox, y + d->oy, s, (int)n, d->text_color, font_bold(d));
   return 1;
 }
 static WINAPI BOOL TextOutW(HANDLE dc, int x, int y, const wchar16* s, int n) {
   return ExtTextOutW(dc, x, y, 0, 0, s, (DWORD)n, 0);
 }
-static WINAPI BOOL TextOutA(HANDLE dc, int x, int y, const char* s, int n) {
+/* Versoes A: o texto e ANSI (Latin-1, um byte por caractere, como o a2w), nao
+ * UTF-8; o lpDx tem uma entrada por byte, que aqui e um caractere. Sem a
+ * ExtTextOutA o SynEdit do IBOConsole (Delphi 6) nao pintava nada: a aba
+ * Metadata ficava com barras cinzas no lugar das linhas. */
+static wchar16* gdi_a2w(const char* s, int n, wchar16* buf, int cap) {
+  wchar16* w = n < cap ? buf : (wchar16*)k_malloc((unsigned)(n + 1) * 2u);
+  int i;
+  if (!w) return 0;
+  for (i = 0; i < n; i++) w[i] = (uint8_t)s[i];
+  w[n] = 0;
+  return w;
+}
+static WINAPI BOOL ExtTextOutA(HANDLE dc, int x, int y, DWORD opt, const struct rect* r, const char* s, DWORD n,
+                               const int* dx) {
   wchar16 buf[512];
-  int k = wutf8_to_16(s, n, buf, 511);
-  return ExtTextOutW(dc, x, y, 0, 0, buf, (DWORD)k, 0);
+  wchar16* w;
+  BOOL ok;
+  if (!s || !n) return ExtTextOutW(dc, x, y, opt, r, 0, 0, dx);
+  w = gdi_a2w(s, (int)n, buf, 512);
+  if (!w) return 0;
+  ok = ExtTextOutW(dc, x, y, opt & ~0x10u /* ETO_GLYPH_INDEX */, r, w, n, dx);
+  if (w != buf) k_free(w);
+  return ok;
+}
+static WINAPI BOOL TextOutA(HANDLE dc, int x, int y, const char* s, int n) {
+  if (n < 0) n = s ? (int)strlen(s) : 0;
+  return ExtTextOutA(dc, x, y, 0, 0, s, (DWORD)n, 0);
 }
 static WINAPI int DrawTextW(HANDLE dc, const wchar16* s, int n, struct rect* r, DWORD fmt) {
   struct wdc* d = dc_of(dc);
@@ -2048,7 +2087,7 @@ const struct wine_sym gdi_syms[] = {
     S(PolylineTo), S(Polygon), S(PolyPolyline), S(CreatePenIndirect), S(ExtCreatePen), S(SetPixel), S(GetPixel), S(GetNearestColor),
     S(Ellipse), S(RoundRect), S(StretchBlt), S(BitBlt), S(AlphaBlend), S(TransparentBlt), S(CreateDIBSection),
     S(CreateCompatibleBitmap), S(CreateDIBitmap), S(CreateBitmap), S(SetDIBitsToDevice), S(StretchDIBits), S(LoadBitmapW),
-    S(ExtTextOutW), S(TextOutW), S(TextOutA), S(DrawTextW), S(DrawTextExW), S(GetTextExtentPoint32W),
+    S(ExtTextOutW), S(ExtTextOutA), S(TextOutW), S(TextOutA), S(DrawTextW), S(DrawTextExW), S(GetTextExtentPoint32W),
     S(GetTextExtentExPointW), S(GetTextMetricsW), S(GetTextFaceW), S(GdiplusStartup), S(GdiplusShutdown),
     {"GdipCreateBitmapFromStream", (void*)GdipNotImplemented}, {"GdipCreateHBITMAPFromBitmap", (void*)GdipNotImplemented},
     {"GdipDisposeImage", (void*)GdipNotImplemented}, {"GdipCloneImage", (void*)GdipNotImplemented}, S(GdipAlloc),

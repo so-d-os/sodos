@@ -764,6 +764,83 @@ void putc(char c) {
 
 void puts_k(const char* s) { while (*s) putc(*s++); }
 
+/* Historico do log serial: o SERIAL.LOG do boot anterior (log, n bytes) vai
+ * tambem para D:\LOG\SERIAL\AAAAMMDD-HHMMSS.LOG, com a data e a hora daquele
+ * boot, tiradas da linha "[ver] AAAA-MM-DD hh:mm:ss" do proprio log. Um
+ * arquivo por boot (ate 1,2 MB cada); ficam os SLH_KEEP mais novos. Sem a
+ * linha [ver] (log cortado, relogio sem data) o nome e SEMDATA.LOG, que o
+ * proximo assim sobrescreve. */
+#define SLH_KEEP 60
+int file_list_long(const char* path, char* out, int max);
+static void serial_log_history(const char* log, int n) {
+  static const char dir[] = "D:\\LOG\\SERIAL";
+  static char lista[8192];
+  char path[64], nome[24];
+  int i, k, p = 0, len;
+  nome[0] = 0;
+  for (i = 0; i + 26 <= n; i++) {
+    const char* s = log + i;
+    if (s[0] != '[' || s[1] != 'v' || s[2] != 'e' || s[3] != 'r' || s[4] != ']' || s[5] != ' ') continue;
+    s += 6;                              /* AAAA-MM-DD hh:mm:ss */
+    if (s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':') continue;
+    for (k = 0; k < 19; k++) {
+      if (k == 4 || k == 7 || k == 13 || k == 16) continue;
+      if (k == 10) { nome[p++] = '-'; continue; }
+      if (s[k] < '0' || s[k] > '9') break;
+      nome[p++] = s[k];
+    }
+    if (k == 19) break;
+    p = 0;
+  }
+  nome[p] = 0;
+  if (p != 15) {
+    static const char sem[] = "SEMDATA";
+    for (p = 0; sem[p]; p++) nome[p] = sem[p];
+    nome[p] = 0;
+  }
+  (void)drives_mkdir(dir);
+  for (len = 0; dir[len]; len++) path[len] = dir[len];
+  path[len++] = '\\';
+  for (k = 0; nome[k]; k++) path[len++] = nome[k];
+  path[len++] = '.'; path[len++] = 'L'; path[len++] = 'O'; path[len++] = 'G';
+  path[len] = 0;
+  if (file_save(path, log, n) < 0) {
+    serial_puts("[serial] historico: nao gravou ");
+    serial_puts(path);
+    serial_puts("\n");
+    return;
+  }
+  serial_puts("[serial] log do boot anterior guardado em ");
+  serial_puts(path);
+  serial_puts("\n");
+  /* os mais velhos saem: os nomes sao datas, o menor e o mais antigo
+   * (no maximo 8 por boot, para nao segurar o disco aqui) */
+  for (k = 0; k < 8; k++) {
+    int total = 0, best = -1, bl = 0, a, b;
+    int sz = file_list_long(dir, lista, (int)sizeof(lista));
+    if (sz <= 0) break;
+    for (a = 0; a < sz; a = b + 1) {
+      int j;
+      for (b = a; b < sz && lista[b] != '\n'; b++) { }
+      /* so os nossos: 8 digitos, '-', 6 digitos, ".LOG" */
+      if (b - a != 19 || lista[a + 8] != '-' || lista[a + 15] != '.') continue;
+      for (j = 0; j < 15; j++)
+        if (j != 8 && (lista[a + j] < '0' || lista[a + j] > '9')) break;
+      if (j < 15) continue;
+      total++;
+      if (best < 0) { best = a; bl = b - a; continue; }
+      for (j = 0; j < 15 && lista[a + j] == lista[best + j]; j++) { }
+      if (j < 15 && lista[a + j] < lista[best + j]) { best = a; bl = b - a; }
+    }
+    if (total <= SLH_KEEP || best < 0) break;
+    for (len = 0; dir[len]; len++) path[len] = dir[len];
+    path[len++] = '\\';
+    for (a = 0; a < bl; a++) path[len++] = lista[best + a];
+    path[len] = 0;
+    if (drives_del(path) < 0) break;
+  }
+}
+
 /* Grava o log da COM1 deste boot em D:\LOG\SERIAL.LOG (sobrescreve). O PC
  * real nao tem serial: o diagnostico (USB, NVMe, rede) vem por aqui, e o
  * Windows le o arquivo no E:. Chamado no fim do boot e pelo MOUSE e pelo USB. */
@@ -791,7 +868,10 @@ int serial_log_save(void) {
   if (!old_done) {
     int k = file_load("D:\\LOG\\SERIAL.LOG", out, (int)sizeof(out));
     old_done = 1;
-    if (k > 0) (void)file_save("D:\\LOG\\SERIAL.OLD", out, k);
+    if (k > 0) {
+      (void)file_save("D:\\LOG\\SERIAL.OLD", out, k);
+      serial_log_history(out, k);
+    }
   }
   for (t = 0; t < n; t++) out[t] = s[t];
   t = serial_log_tail(out + n + sizeof(mark) - 1, 1024u * 1024u, &skipped);

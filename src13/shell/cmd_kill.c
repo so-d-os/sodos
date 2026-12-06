@@ -25,6 +25,9 @@
 #include "vt.h"
 #include "kthread.h"
 
+void mem_resumo_serial(const char* quando);   /* cmd_free.c */
+int serial_log_save(void);                    /* kernel.c */
+
 static void put_n(int n) {
   char b[16];
   uint32_to_string((uint32_t)(n < 0 ? 0 : n), b, (int)sizeof(b));
@@ -116,6 +119,8 @@ static int kill_wine_run(struct kw_buf* k, int so_mostra) {
     puts_k(k->msg);
     return 0;
   }
+  /* quem segurava a memoria, antes de sair (vai para o SERIAL.LOG) */
+  mem_resumo_serial("kill wine: antes de encerrar");
   for (i = 0; i < n; i++) {
     r = win_kill(k->pids[i], 0);
     if (r < 0) return report(r);
@@ -131,6 +136,10 @@ static int kill_wine_run(struct kw_buf* k, int so_mostra) {
     (void)wine_reload(k->msg, KW_MSG);
   }
   puts_k(k->msg);
+  /* o que nao voltou: fica no disco mesmo que o proximo passo seja o reboot */
+  mem_resumo_serial("kill wine: depois (o que ficou preso)");
+  (void)serial_log_save();
+  puts_k("Resumo da memoria por dono no log serial ([mem] no D:\\LOG\\SERIAL.LOG).\n");
   return report(total);
 }
 
