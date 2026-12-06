@@ -194,21 +194,23 @@ static void fobj_clean(struct fobj* o) {
  * carrega). 0 ok; -9 a unidade nao sabe. */
 typedef int (*kwa_fn)(const char*, unsigned, const char*, int, unsigned);
 extern void* k_dl_sym(int h, const char* name, const void* caller);
+/* Os ponteiros se chamam k_*: o cc so passa os argumentos nos registradores
+ * do kernel para nomes k_* (com outro nome o kernel lia lixo). */
 static kwa_fn kwa_get(void) {
   static int tried;
-  static kwa_fn f;
+  static kwa_fn k_f;
   if (!tried) {
-    f = (kwa_fn)k_dl_sym(0, "k_fwrite_at", 0);
+    k_f = (kwa_fn)k_dl_sym(0, "k_fwrite_at", 0);
     tried = 1;
   }
-  return f;
+  return k_f;
 }
 
 /* So as paginas sujas, no lugar. 0 ok; <0 nao deu (quem chama grava inteiro). */
 static int fobj_patch(struct fobj* o, unsigned t0) {
-  kwa_fn wa = kwa_get();
+  kwa_fn k_wa = kwa_get();
   int npg, pg, cur, bytes = 0, r;
-  if (!wa || o->nopatch || o->all || o->disk_size < 0) return -1;
+  if (!k_wa || o->nopatch || o->all || o->disk_size < 0) return -1;
   /* o que passou do tamanho antigo e novo no disco */
   if (o->size > o->disk_size) fobj_mark(o, o->disk_size, o->size);
   if (o->all) return -1;
@@ -227,7 +229,7 @@ static int fobj_patch(struct fobj* o, unsigned t0) {
       int off = a << PG_SHIFT, end = b << PG_SHIFT;
       if (end > o->size) end = o->size;
       if (off > cur) return -1;  /* buraco: nao deveria acontecer */
-      r = wa(o->path, (unsigned)off, o->data + off, end - off, ~0u);
+      r = k_wa(o->path, (unsigned)off, o->data + off, end - off, ~0u);
       if (r == -9) o->nopatch = 1;
       if (r < 0) return -1;
       bytes += end - off;
@@ -236,7 +238,7 @@ static int fobj_patch(struct fobj* o, unsigned t0) {
   }
   if (o->size != cur) {
     /* encolheu (ftruncate, O_TRUNC) */
-    r = wa(o->path, (unsigned)(o->size < cur ? o->size : cur), "", 0, (unsigned)o->size);
+    r = k_wa(o->path, (unsigned)(o->size < cur ? o->size : cur), "", 0, (unsigned)o->size);
     if (r == -9) o->nopatch = 1;
     if (r < 0) return -1;
   }

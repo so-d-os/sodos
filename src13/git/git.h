@@ -34,6 +34,9 @@ int zinflate(const unsigned char* src, int slen, unsigned char* dst, int dlen, i
 /* zlib "guardado" (sem compressao, valido para qualquer zlib): dst precisa
  * de slen + 6 + 5 * (slen / 65535 + 1) bytes. Devolve o tamanho. */
 int zstore(const unsigned char* src, int slen, unsigned char* dst);
+/* zlib comprimido (deflate de codigos fixos); o que nao comprime sai como o
+ * zstore. dst precisa de slen + slen / 8 + 64 + 5 * (slen / 65535 + 1). */
+int zdeflate(const unsigned char* src, int slen, unsigned char* dst);
 
 /* ---------- http.c ---------- */
 /* GET (body = 0) ou POST para https://... Segue redirecionamentos.

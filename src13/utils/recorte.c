@@ -144,50 +144,62 @@ static struct box area_on(void) {
 
 /* --- quadro --- */
 
-/* Monta o pedaco r do quadro: dentro do retangulo a tela como estava, fora
- * escurecida, e a borda. */
-static void compose(struct box r) {
-  struct box s = sel_box();
-  int x, y;
-  for (y = r.y0; y < r.y1; y++) {
-    const unsigned char* src = g_img + ((size_t)y * g_sw + r.x0) * 4;
-    unsigned char* dst = g_frame + ((size_t)y * g_sw + r.x0) * 4;
-    int in_y = g_on && y >= s.y0 && y < s.y1;
-    int near_y = g_on && y >= s.y0 - BORDA && y < s.y1 + BORDA;
-    for (x = r.x0; x < r.x1; x++, src += 4, dst += 4) {
-      int in = in_y && x >= s.x0 && x < s.x1;
-      if (in) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-      } else if (near_y && x >= s.x0 - BORDA && x < s.x1 + BORDA) {
-        dst[0] = (unsigned char)(C_LINE >> 16);
-        dst[1] = (unsigned char)(C_LINE >> 8);
-        dst[2] = (unsigned char)C_LINE;
-      } else {
-        dst[0] = (unsigned char)(src[0] * 2 / 5);
-        dst[1] = (unsigned char)(src[1] * 2 / 5);
-        dst[2] = (unsigned char)(src[2] * 2 / 5 + 10);
-      }
-      dst[3] = 255;
-    }
+/* g_frame = a tela inteira escurecida, montada uma vez so na abertura. Ao
+ * arrastar nada e calculado pixel a pixel aqui (o laco do cc era o que
+ * deixava o arrasto lento, 06/12/2026): o kernel copia pedacos prontos do
+ * g_frame (escuro) e do g_img (claro) e a borda sao quatro k_gui_fill. */
+static void escurece(void) {
+  size_t n = (size_t)g_sw * g_sh, i;
+  const unsigned char* src = g_img;
+  unsigned char* dst = g_frame;
+  for (i = 0; i < n; i++, src += 4, dst += 4) {
+    dst[0] = (unsigned char)(src[0] * 2 / 5);
+    dst[1] = (unsigned char)(src[1] * 2 / 5);
+    dst[2] = (unsigned char)(src[2] * 2 / 5 + 10);
+    dst[3] = 255;
   }
 }
 
+/* copia o pedaco r de base (g_frame ou g_img) para a janela */
+static void put(const unsigned char* base, struct box r) {
+  clip_box(&r);
+  if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+  k_gui_pixels(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, base + ((size_t)r.y0 * g_sw + r.x0) * 4,
+               g_sw * 4);
+}
+
+/* volta o pedaco r ao escuro */
 static void show(struct box r) {
   clip_box(&r);
   if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
-  compose(r);
-  k_gui_pixels(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, g_frame + ((size_t)r.y0 * g_sw + r.x0) * 4,
-               g_sw * 4);
+  put(g_frame, r);
   if (meets(r, dica_box())) dica_draw();
 }
 
-/* Redesenha so o que mudou: onde o retangulo estava e onde esta agora. */
+static void fill_box(int x0, int y0, int x1, int y1) {
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > g_sw) x1 = g_sw;
+  if (y1 > g_sh) y1 = g_sh;
+  if (x1 > x0 && y1 > y0) k_gui_fill(x0, y0, x1 - x0, y1 - y0, C_LINE);
+}
+
+/* o retangulo marcado: a tela como estava, a borda e a etiqueta do tamanho */
+static void sel_draw(void) {
+  struct box s = sel_box();
+  put(g_img, s);
+  fill_box(s.x0 - BORDA, s.y0 - BORDA, s.x1 + BORDA, s.y0);
+  fill_box(s.x0 - BORDA, s.y1, s.x1 + BORDA, s.y1 + BORDA);
+  fill_box(s.x0 - BORDA, s.y0, s.x0, s.y1);
+  fill_box(s.x1, s.y0, s.x1 + BORDA, s.y1);
+  tam_draw();
+}
+
+/* Redesenha so o que mudou: escurece as faixas que o retangulo deixou (e a
+ * borda e a etiqueta antigas) e desenha o retangulo de agora. */
 static void update(struct box antes) {
-  struct box agora = area_on();
-  show(join(antes, agora));
-  if (g_on) tam_draw();
+  show(antes);
+  if (g_on) sel_draw();
   k_gui_present();
 }
 
@@ -196,6 +208,7 @@ static void full(void) {
   r.x0 = r.y0 = 0;
   r.x1 = g_sw;
   r.y1 = g_sh;
+  escurece();
   show(r);
   dica_draw();
   k_gui_present();
@@ -230,7 +243,7 @@ typedef int (*clip_area_fn)(const void*, int, int, char*, int);
 static void entrega(struct box s) {
   int w = s.x1 - s.x0, h = s.y1 - s.y0, y, r;
   unsigned char* out = (unsigned char*)malloc((size_t)w * h * 4);
-  clip_area_fn area = (clip_area_fn)k_dl_sym(0, "k_clip_area", 0);
+  clip_area_fn k_area = (clip_area_fn)k_dl_sym(0, "k_clip_area", 0);
   char path[160], l1[64];
   path[0] = 0;
   g_aviso_r = (s.x0 + s.x1) / 2 < g_pw ? g_pw : g_sw;
@@ -245,12 +258,12 @@ static void entrega(struct box s) {
   g_frame = 0;
   free(g_img);
   g_img = 0;
-  if (!area) {
+  if (!k_area) {
     free(out);
     aviso("Recorte: este kernel n\xC6o tem k_clip_area", "");
     return;
   }
-  r = area(out, w, h, path, (int)sizeof(path));
+  r = k_area(out, w, h, path, (int)sizeof(path));
   free(out);
   if (r < 0) {
     sprintf(l1, "Recorte falhou (%d)", r);
@@ -263,6 +276,7 @@ static void entrega(struct box s) {
 
 int main(void) {
   int ev[4], t, fim = 0;
+  int pend = 0, pev[4];   /* evento lido adiante ao juntar os de arrasto */
   struct box s;
   if (k_win_size(&g_sw, &g_sh) != 0 || g_sw < 1 || g_sh < 1) return 1;
   k_gui_font(&g_cw, &g_ch);
@@ -281,7 +295,13 @@ int main(void) {
   full();
   while (!fim) {
     struct box antes;
-    t = k_gui_event(ev, 1000);
+    if (pend) {
+      t = pend;
+      memcpy(ev, pev, sizeof(ev));
+      pend = 0;
+    } else {
+      t = k_gui_event(ev, 1000);
+    }
     if (t < 0 || t == EV_CLOSE) break;
     if (t == EV_KEY) {
       if (ev[3] == 27) break;
@@ -300,6 +320,17 @@ int main(void) {
       g_ay = g_by = ev[2];
       update(antes);
     } else if (t == EV_DRAG && g_on) {
+      /* varios arrastos na fila: so o ultimo vale; o que vier depois (soltar,
+       * tecla) fica guardado para a proxima volta */
+      for (;;) {
+        int t2 = k_gui_event(pev, 0);
+        if (t2 == EV_DRAG) {
+          memcpy(ev, pev, sizeof(ev));
+          continue;
+        }
+        if (t2 != 0) pend = t2;
+        break;
+      }
       antes = area_on();
       g_bx = imax(0, imin(g_sw - 1, ev[1]));
       g_by = imax(0, imin(g_sh - 1, ev[2]));

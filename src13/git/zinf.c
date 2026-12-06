@@ -254,3 +254,134 @@ int zstore(const unsigned char* src, int slen, unsigned char* dst) {
   dst[o++] = (unsigned char)a;
   return o;
 }
+
+/* ---------- compressor (push) ----------
+ * Deflate de um bloco so, com os codigos fixos (BTYPE=01) e LZ77 por
+ * cadeias de hash (janela de 32 KB, sem "lazy"). Texto de fonte fica com
+ * 1/3 do tamanho; o pack do push ia sem compressao nenhuma. */
+
+#define ZD_HBITS 15
+#define ZD_HSIZE (1 << ZD_HBITS)
+#define ZD_WIN 32768
+#define ZD_CHAIN 48
+
+typedef struct {
+  unsigned char* d;
+  int n;
+  unsigned acc;
+  int nb;
+} zd_out;
+
+static void zd_bits(zd_out* o, unsigned v, int n) {
+  o->acc |= v << o->nb;
+  o->nb += n;
+  while (o->nb >= 8) {
+    o->d[o->n++] = (unsigned char)(o->acc & 0xFF);
+    o->acc >>= 8;
+    o->nb -= 8;
+  }
+}
+
+/* codigo de Huffman: o bit mais alto vai primeiro */
+static void zd_code(zd_out* o, unsigned code, int n) {
+  unsigned r = 0;
+  int i;
+  for (i = 0; i < n; i++) r |= ((code >> i) & 1u) << (n - 1 - i);
+  zd_bits(o, r, n);
+}
+
+static void zd_sym(zd_out* o, int v) {
+  if (v < 144) zd_code(o, 0x30u + (unsigned)v, 8);
+  else if (v < 256) zd_code(o, 0x190u + (unsigned)(v - 144), 9);
+  else if (v < 280) zd_code(o, (unsigned)(v - 256), 7);
+  else zd_code(o, 0xC0u + (unsigned)(v - 280), 8);
+}
+
+static const int zd_lbase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const int zd_lext[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const int zd_dbase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const int zd_dext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static unsigned zd_hash(const unsigned char* p) {
+  return ((((unsigned)p[0] << 10) ^ ((unsigned)p[1] << 5) ^ (unsigned)p[2]) * 2654435761u) >> (32 - ZD_HBITS);
+}
+
+/* Fluxo zlib comprimido de src. dst precisa de slen + slen / 8 + 64 +
+ * 5 * (slen / 65535 + 1) bytes. Devolve o tamanho; quando comprimir nao
+ * ajuda (binario, ja comprimido) ou falta memoria, sai o zstore. */
+int zdeflate(const unsigned char* src, int slen, unsigned char* dst) {
+  zd_out o;
+  int* head;
+  int* prev;
+  int i = 0, k;
+  unsigned a = 1, b = 0;
+  if (slen < 16) return zstore(src, slen, dst);
+  head = (int*)malloc(sizeof(int) * ZD_HSIZE);
+  prev = (int*)malloc(sizeof(int) * ZD_WIN);
+  if (!head || !prev) {
+    free(head);
+    free(prev);
+    return zstore(src, slen, dst);
+  }
+  for (k = 0; k < ZD_HSIZE; k++) head[k] = -1;
+  o.d = dst;
+  o.n = 0;
+  o.acc = 0;
+  o.nb = 0;
+  dst[o.n++] = 0x78;
+  dst[o.n++] = 0x9C;
+  zd_bits(&o, 1, 1); /* ultimo bloco */
+  zd_bits(&o, 1, 2); /* codigos fixos */
+  while (i < slen) {
+    int best = 0, bdist = 0;
+    if (i + 3 <= slen) {
+      unsigned h = zd_hash(src + i);
+      int c = head[h], chain = ZD_CHAIN, max = slen - i > 258 ? 258 : slen - i;
+      while (c >= 0 && i - c < ZD_WIN && chain-- > 0) {
+        if (src[c + best] == src[i + best] && src[c] == src[i]) {
+          int l = 0;
+          while (l < max && src[c + l] == src[i + l]) l++;
+          if (l > best) {
+            best = l;
+            bdist = i - c;
+            if (l == max) break;
+          }
+        }
+        c = prev[c & (ZD_WIN - 1)];
+      }
+    }
+    if (best >= 3) {
+      int lc = 28, dc = 29;
+      while (zd_lbase[lc] > best) lc--;
+      while (zd_dbase[dc] > bdist) dc--;
+      zd_sym(&o, 257 + lc);
+      if (zd_lext[lc]) zd_bits(&o, (unsigned)(best - zd_lbase[lc]), zd_lext[lc]);
+      zd_code(&o, (unsigned)dc, 5);
+      if (zd_dext[dc]) zd_bits(&o, (unsigned)(bdist - zd_dbase[dc]), zd_dext[dc]);
+    } else {
+      best = 1;
+      zd_sym(&o, src[i]);
+    }
+    for (k = 0; k < best; k++, i++) {
+      if (i + 3 <= slen) {
+        unsigned h = zd_hash(src + i);
+        prev[i & (ZD_WIN - 1)] = head[h];
+        head[h] = i;
+      }
+    }
+  }
+  zd_sym(&o, 256);
+  if (o.nb) zd_bits(&o, 0, 8 - o.nb);
+  free(head);
+  free(prev);
+  if (o.n + 4 >= slen + 6 + 5 * (slen / 65535 + 1)) return zstore(src, slen, dst);
+  for (k = 0; k < slen; k++) {
+    a = (a + src[k]) % 65521u;
+    b = (b + a) % 65521u;
+  }
+  dst[o.n++] = (unsigned char)(b >> 8);
+  dst[o.n++] = (unsigned char)b;
+  dst[o.n++] = (unsigned char)(a >> 8);
+  dst[o.n++] = (unsigned char)a;
+  return o.n;
+}

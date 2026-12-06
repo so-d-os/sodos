@@ -79,6 +79,16 @@
  *           destino: renomeia no disco e no git; so a caixa passa por um nome
  *           temporario (o FAT acha BUILD e build iguais); --cached muda so o
  *           nome no git. (4) git status mostra "renomeado: a -> b".
+ *   1.0.19  (1) git push manda so o que o servidor nao tem. Antes ia todo
+ *           objeto solto de .git\objects alcancavel dos commits novos: os
+ *           blobs e arvores de pushes anteriores (e os dos commits do outro
+ *           git) iam de novo a cada push, e sem compressao. Agora a arvore
+ *           de cada commit e comparada com a dos pais e com o .idx do pack
+ *           do ultimo pull, e o pack vai comprimido (deflate, zinf.c).
+ *           git push --dry-run (-n) mostra o que iria, sem mandar.
+ *           (2) git pull mostra o resumo como o git: cada arquivo com as
+ *           linhas que entraram e sairam (+ e -), o total, e os criados e
+ *           apagados.
  *
  * Repositorio no formato padrao, em .git:
  *   HEAD, config, refs\heads\<ramo>, refs\remotes\origin\<ramo>, logs\HEAD
@@ -99,7 +109,7 @@
  * O que e so do git do SODOS (estado, lista de nomes, o que vai no
  * commit) fica em .git\sodos. Repositorios antigos (_GIT) sao migrados
  * sozinhos no primeiro comando. */
-#define GIT_SODOS_VER "1.0.18"
+#define GIT_SODOS_VER "1.0.19"
 #define GITDIR ".git\\sodos"
 #define OLDDIR "_GIT"
 #define PATHMAX 260
@@ -672,6 +682,24 @@ struct co {
 
 static unsigned char* obj_read(const char* root, const unsigned char* sha, int* type, int* len);
 
+/* Resumo do pull, como o do git: cada arquivo que o checkout gravou ou
+ * apagou, com as linhas que entraram (+) e sairam (-). Ligado so no pull
+ * (o clone nao lista o repositorio inteiro). */
+struct pstat_e {
+  char* name;
+  char mode[8];
+  int kind; /* 0 mudado, 1 novo, 2 apagado */
+  int add, del, bin, on, nn;
+};
+static struct {
+  int on, color, n, cap;
+  unsigned char from[20];
+  struct pstat_e* e;
+} pstat;
+static void pstat_add(const char* lng, const char* mode, const char* oldt, int on, const char* newt, int nn,
+                      int kind);
+static void pstat_print(const unsigned char* to);
+
 /* objeto para o checkout: o pack carregado; com loose tambem os soltos.
  * *own = 1: e malloc (quem chamou libera) */
 static unsigned char* co_get(struct co* c, const unsigned char* sha, int* type, int* size, int* own) {
@@ -760,11 +788,19 @@ static void put_file(struct co* c, const char* dosrel, const char* lng, const un
     return;
   }
   make_parents(c->root, full);
-  if (k_fsave(full, (const char*)data, size) != 0) {
-    printf("  nao gravou %s (%s)\n", full, lng);
-    if (own) free(data);
-    c->failed++;
-    return;
+  {
+    /* o que estava no disco e a versao anterior: vai para o resumo do pull */
+    int on = 0;
+    char* od = pstat.on && o ? load_file(full, &on) : 0;
+    if (k_fsave(full, (const char*)data, size) != 0) {
+      printf("  nao gravou %s (%s)\n", full, lng);
+      if (own) free(data);
+      free(od);
+      c->failed++;
+      return;
+    }
+    if (pstat.on) pstat_add(lng, mode, od, od ? on : 0, (const char*)data, size, o ? 0 : 1);
+    free(od);
   }
   if (own) free(data);
   c->written++;
@@ -1701,7 +1737,15 @@ static int checkout_save(const char* root, struct remote* r, char* resp, unsigne
       printf("  saiu do repositorio mas foi mudado aqui, mantido: %s\n", olds.e[i].lng);
       continue;
     }
-    if (k_fdelete(full) == 0) removed++;
+    {
+      int on = 0;
+      char* od = pstat.on ? load_file(full, &on) : 0;
+      if (k_fdelete(full) == 0) {
+        removed++;
+        if (pstat.on) pstat_add(olds.e[i].lng, olds.e[i].mode, od, od ? on : 0, 0, 0, 2);
+      }
+      free(od);
+    }
   }
   git_file(root, "NAMES.TXT", path);
   if (k_fsave(path, c.names.p ? c.names.p : "", c.names.len) != 0) printf("aviso: nao gravou %s\n", path);
@@ -1718,6 +1762,7 @@ static int checkout_save(const char* root, struct remote* r, char* resp, unsigne
   if (c.failed) sprintf(err, "%d arquivo(s) nao foram gravados (veja acima)", c.failed);
   if (keep) return c.failed ? 1 : 0;
   sha_hex(local, hex);
+  pstat_print(local);
   printf("\r%d arquivos (%d gravados", c.files, c.written);
   if (removed) printf(", %d apagados", removed);
   if (c.kept && !rebase) printf(", %d mantidos", c.kept);
@@ -1840,6 +1885,7 @@ static int cmd_clone(int argc, char** argv) {
 }
 
 static const char* path_arg(int argc, char** argv);
+static int want_color(const char* root, int argc, char** argv);
 static int count_ahead(const char* root, const unsigned char* cur, const unsigned char* base);
 static int pull_rebase(const char* root, struct remote* r, const unsigned char* cur, const unsigned char* base,
                        int autostash);
@@ -1916,6 +1962,9 @@ static int cmd_pull(int argc, char** argv) {
            count_ahead(root, cur, base));
     return 0;
   }
+  pstat.on = 1;
+  pstat.color = want_color(root, argc, argv);
+  memcpy(pstat.from, cur, 20);
   if (rebase && !ffonly) return pull_rebase(root, &r, cur, base, autostash);
   if (memcmp(cur, base, 20) != 0) {
     printf("Ha commits locais que nao foram para o servidor e o servidor mudou.\n");
@@ -3172,6 +3221,133 @@ static int is_binary(const unsigned char* s, int n) {
   for (i = 0; i < n && i < 8000; i++)
     if (!s[i]) return 1;
   return 0;
+}
+
+/* ---------- resumo do pull ---------- */
+
+static void pstat_add(const char* lng, const char* mode, const char* oldt, int on, const char* newt, int nn,
+                      int kind) {
+  struct pstat_e* e;
+  int add = 0, del = 0, bin;
+  if (!oldt) {
+    oldt = "";
+    on = 0;
+  }
+  if (!newt) {
+    newt = "";
+    nn = 0;
+  }
+  /* gravado de novo com o mesmo conteudo: nao mudou */
+  if (kind == 0 && on == nn && memcmp(oldt, newt, (size_t)on) == 0) return;
+  bin = is_binary((const unsigned char*)oldt, on) || is_binary((const unsigned char*)newt, nn);
+  if (!bin) {
+    struct line* A;
+    struct line* B;
+    int N = split_lines(oldt, on, &A), M = split_lines(newt, nn, &B);
+    if (!N) add = M;
+    else if (!M) del = N;
+    else {
+      struct op* ops;
+      int i, no = diff_ops(A, N, B, M, &ops);
+      for (i = 0; i < no; i++) {
+        if (ops[i].t < 0) del++;
+        else if (ops[i].t > 0) add++;
+      }
+      free(ops);
+    }
+    free(A);
+    free(B);
+  }
+  if (pstat.n == pstat.cap) {
+    pstat.cap = pstat.cap ? pstat.cap * 2 : 64;
+    pstat.e = (struct pstat_e*)realloc(pstat.e, sizeof(struct pstat_e) * (size_t)pstat.cap);
+  }
+  e = &pstat.e[pstat.n++];
+  e->name = xstrdup(lng);
+  strncpy(e->mode, mode && mode[0] ? mode : "100644", 7);
+  e->mode[7] = 0;
+  e->kind = kind;
+  e->add = add;
+  e->del = del;
+  e->bin = bin;
+  e->on = on;
+  e->nn = nn;
+}
+
+static int pstat_cmp(const void* a, const void* b) {
+  return strcmp(((const struct pstat_e*)a)->name, ((const struct pstat_e*)b)->name);
+}
+
+static void pstat_rep(int c, int n) {
+  while (n-- > 0) putchar(c);
+}
+
+/*  Atualizando 95a69e4..3f2c1ab
+ *   src13/git/git.c | 120 ++++++++++++-------
+ *   LOGO.BMP        | Bin 0 -> 4096 bytes
+ *   2 arquivos mudados, 80 insercoes(+), 40 remocoes(-)
+ *   criado  100644 LOGO.BMP                                  */
+static void pstat_print(const unsigned char* to) {
+  static char g[] = {27, '[', '3', '2', 'm', 0};
+  static char rd[] = {27, '[', '3', '1', 'm', 0};
+  static char e0[] = {27, '[', '0', 'm', 0};
+  char h1[41], h2[41];
+  int i, namew = 0, max = 0, cw = 1, gw, ta = 0, td = 0, anybin = 0;
+  if (!pstat.on || !pstat.n) return;
+  qsort(pstat.e, (size_t)pstat.n, sizeof(struct pstat_e), pstat_cmp);
+  for (i = 0; i < pstat.n; i++) {
+    struct pstat_e* e = &pstat.e[i];
+    int l = (int)strlen(e->name);
+    if (l > namew) namew = l;
+    if (e->add + e->del > max) max = e->add + e->del;
+    if (e->bin) anybin = 1;
+    ta += e->add;
+    td += e->del;
+  }
+  if (namew > 50) namew = 50;
+  for (i = max; i >= 10; i /= 10) cw++;
+  if (anybin && cw < 3) cw = 3;
+  gw = 79 - 1 - namew - 3 - cw - 1;
+  if (gw > 50) gw = 50;
+  sha_hex(pstat.from, h1);
+  sha_hex(to, h2);
+  printf("\rAtualizando %.7s..%.7s\n", h1, h2);
+  for (i = 0; i < pstat.n; i++) {
+    struct pstat_e* e = &pstat.e[i];
+    int l = (int)strlen(e->name), a = e->add, d = e->del;
+    if (l > namew) printf(" ...%s", e->name + l - namew + 3);
+    else printf(" %-*s", namew, e->name);
+    if (e->bin) {
+      printf(" | %*s %d -> %d bytes\n", cw, "Bin", e->on, e->nn);
+      continue;
+    }
+    if (max > gw) {
+      /* escala: quem mudou aparece com pelo menos um sinal */
+      a = e->add / max * gw + e->add % max * gw / max;
+      d = e->del / max * gw + e->del % max * gw / max;
+      if (e->add && !a) a = 1;
+      if (e->del && !d) d = 1;
+    }
+    printf(" | %*d ", cw, e->add + e->del);
+    if (pstat.color) printf("%s", g);
+    pstat_rep('+', a);
+    if (pstat.color) printf("%s%s", e0, rd);
+    pstat_rep('-', d);
+    if (pstat.color) printf("%s", e0);
+    printf("\n");
+  }
+  printf(" %d %s", pstat.n, pstat.n == 1 ? "arquivo mudado" : "arquivos mudados");
+  if (ta) printf(", %d %s(+)", ta, ta == 1 ? "insercao" : "insercoes");
+  if (td) printf(", %d %s(-)", td, td == 1 ? "remocao" : "remocoes");
+  printf("\n");
+  for (i = 0; i < pstat.n; i++) {
+    struct pstat_e* e = &pstat.e[i];
+    if (e->kind) printf(" %s %s %s\n", e->kind == 1 ? "criado " : "apagado", e->mode, e->name);
+    free(e->name);
+  }
+  free(pstat.e);
+  pstat.e = 0;
+  pstat.n = pstat.cap = 0;
 }
 
 static int not_repo(void);
@@ -4468,10 +4644,84 @@ static void oset_add(struct oset* o, const unsigned char* sha, int type) {
   o->type[o->n++] = type;
 }
 
-/* arvores e blobs criados aqui; o que nao esta em OBJ o servidor ja tem */
-static void walk_tree(const char* root, const unsigned char* sha, struct oset* o) {
+/* O .idx do pack do ultimo clone/pull (PACK.TXT) na memoria: tudo que esta
+ * nele veio do servidor, entao o servidor ja tem. */
+static unsigned char* sidx;
+static unsigned sidx_n;
+static int sidx_state;
+
+static int sidx_has(const char* root, const unsigned char* sha) {
+  unsigned lo, hi;
+  if (!sidx_state) {
+    char path[PATHMAX + 200];
+    char* t;
+    int n;
+    sidx_state = -1;
+    git_file(root, "PACK.TXT", path);
+    t = load_file(path, &n);
+    if (t) {
+      char* nl = strchr(t, '\n');
+      if (nl) *nl = 0;
+      n = (int)strlen(t);
+      if (n > 5 && n < 180) {
+        sprintf(path, "%s\\%s", root, t);
+        strcpy(path + strlen(path) - 5, ".idx");
+        sidx = (unsigned char*)load_file(path, &n);
+        if (sidx && n >= 8 + 1024 && memcmp(sidx, "\377tOc", 4) == 0 && be32(sidx + 4) == 2) {
+          sidx_n = be32(sidx + 8 + 4 * 255);
+          if (sidx_n <= (unsigned)(n - 8 - 1024) / 20) sidx_state = 1;
+        }
+      }
+      free(t);
+    }
+  }
+  if (sidx_state != 1) return 0;
+  lo = sha[0] ? be32(sidx + 8 + 4 * (unsigned)(sha[0] - 1)) : 0;
+  hi = be32(sidx + 8 + 4 * (unsigned)sha[0]);
+  if (hi > sidx_n) hi = sidx_n;
+  while (lo < hi) {
+    unsigned m = (lo + hi) / 2;
+    int c = memcmp(sidx + 8 + 1024 + 20 * m, sha, 20);
+    if (!c) return 1;
+    if (c < 0) lo = m + 1;
+    else hi = m;
+  }
+  return 0;
+}
+
+/* a entrada name de uma arvore: o sha (dentro de t) ou 0; *dir = e pasta */
+static const unsigned char* tree_entry(const unsigned char* t, int len, const char* name, int* dir) {
+  int p = 0, nl = (int)strlen(name);
+  while (p < len) {
+    int m = p, s;
+    while (p < len && t[p] != ' ') p++;
+    s = ++p;
+    while (p < len && t[p]) p++;
+    if (p + 21 > len) break;
+    if (p - s == nl && memcmp(t + s, name, (size_t)nl) == 0) {
+      *dir = t[m] == '4';
+      return t + p + 1;
+    }
+    p += 21;
+  }
+  return 0;
+}
+
+#define PUSH_PAR 8
+
+/* O que a arvore sha tem que o servidor nao tem. Fica de fora:
+ *  - a entrada igual (mesmo nome e sha) a de uma arvore old: sao as arvores
+ *    dos pais do commit, que o servidor ja tem ou que vao neste push;
+ *  - o que esta no pack do ultimo clone/pull (sidx);
+ *  - o que nao esta solto em .git\objects (nao ha de onde mandar).
+ * Ate a 1.0.18 ia todo objeto solto alcancavel: os de pushes anteriores e os
+ * dos commits feitos pelo outro git iam de novo a cada push. */
+static void walk_tree(const char* root, const unsigned char* sha, unsigned char (*old)[20], int nold,
+                      struct oset* o) {
   unsigned char* t;
-  int type, len, p = 0;
+  unsigned char* ot[PUSH_PAR];
+  int ol[PUSH_PAR];
+  int type, len, p = 0, k, no = 0;
   if (oset_has(o, sha)) return;
   t = obj_read(root, sha, &type, &len);
   if (!t || type != OBJ_TREE) {
@@ -4479,58 +4729,55 @@ static void walk_tree(const char* root, const unsigned char* sha, struct oset* o
     return;
   }
   oset_add(o, sha, OBJ_TREE);
+  for (k = 0; k < nold && no < PUSH_PAR; k++) {
+    int ty, l;
+    unsigned char* x = obj_read(root, old[k], &ty, &l);
+    if (x && ty == OBJ_TREE) {
+      ot[no] = x;
+      ol[no++] = l;
+    } else {
+      free(x);
+    }
+  }
   while (p < len) {
-    char mode[8];
-    int k = 0;
+    char mode[8], name[256];
+    unsigned char sub[PUSH_PAR][20];
+    int nsub = 0, known = 0, isdir;
     const unsigned char* s;
+    k = 0;
     while (p < len && t[p] != ' ' && k < 7) mode[k++] = (char)t[p++];
     mode[k] = 0;
+    p++;
+    k = 0;
+    while (p < len && t[p] && k < 255) name[k++] = (char)t[p++];
+    name[k] = 0;
     while (p < len && t[p]) p++;
     p++;
+    if (p + 20 > len) break;
     s = t + p;
     p += 20;
-    if (strcmp(mode, "40000") == 0) walk_tree(root, s, o);
-    else if (strcmp(mode, "160000") != 0 && !oset_has(o, s) && obj_exists(root, s)) oset_add(o, s, OBJ_BLOB);
+    if (strcmp(mode, "160000") == 0) continue;
+    isdir = strcmp(mode, "40000") == 0;
+    for (k = 0; k < no && !known; k++) {
+      int d;
+      const unsigned char* e = tree_entry(ot[k], ol[k], name, &d);
+      if (!e) continue;
+      if (memcmp(e, s, 20) == 0) known = 1;
+      else if (d && isdir) memcpy(sub[nsub++], e, 20);
+    }
+    if (known || oset_has(o, s) || sidx_has(root, s)) continue;
+    if (isdir) walk_tree(root, s, sub, nsub, o);
+    else if (obj_exists(root, s)) oset_add(o, s, OBJ_BLOB);
   }
+  for (k = 0; k < no; k++) free(ot[k]);
   free(t);
 }
 
-static unsigned adler32(const unsigned char* d, int n) {
-  unsigned a = 1, b = 0;
-  int i;
-  for (i = 0; i < n; i++) {
-    a = (a + d[i]) % 65521u;
-    b = (b + a) % 65521u;
-  }
-  return (b << 16) | a;
-}
-
-/* zlib sem compressao (blocos "stored"): o servidor aceita igual */
-static void z_store(struct sbuf* s, const unsigned char* d, int n) {
-  unsigned ad = adler32(d, n);
-  int p = 0;
-  sb_byte(s, 0x78);
-  sb_byte(s, 0x01);
-  do {
-    int k = n - p > 65535 ? 65535 : n - p;
-    sb_byte(s, p + k >= n ? 1 : 0);
-    sb_byte(s, k & 255);
-    sb_byte(s, k >> 8);
-    sb_byte(s, ~k & 255);
-    sb_byte(s, (~k >> 8) & 255);
-    sb_add(s, (const char*)d + p, k);
-    p += k;
-  } while (p < n);
-  sb_byte(s, (int)(ad >> 24) & 255);
-  sb_byte(s, (int)(ad >> 16) & 255);
-  sb_byte(s, (int)(ad >> 8) & 255);
-  sb_byte(s, (int)ad & 255);
-}
-
-static int build_pack(const char* root, struct oset* o, struct sbuf* s) {
+static int build_pack(const char* root, struct oset* o, struct sbuf* s, int* raw) {
   unsigned char sum[20];
   sha1_ctx c;
   int i, start = s->len;   /* o pedido ja tem as linhas de comando antes do PACK */
+  *raw = 0;
   sb_add(s, "PACK", 4);
   sb_byte(s, 0);
   sb_byte(s, 0);
@@ -4561,7 +4808,20 @@ static int build_pack(const char* root, struct oset* o, struct sbuf* s) {
       size >>= 7;
       sb_byte(s, b | (size ? 0x80 : 0));
     }
-    z_store(s, d, len);
+    {
+      /* comprimido (ate a 1.0.18 ia em blocos "stored", do tamanho do arquivo) */
+      unsigned char* z = (unsigned char*)malloc((size_t)(len + len / 8 + 64 + 5 * (len / 65535 + 1)));
+      int zn;
+      if (!z) {
+        free(d);
+        sprintf(err, "sem memoria");
+        return -1;
+      }
+      zn = zdeflate(d, len, z);
+      sb_add(s, (const char*)z, zn);
+      free(z);
+    }
+    *raw += len;
     free(d);
   }
   sha1_init(&c);
@@ -4821,7 +5081,16 @@ static int cmd_push(int argc, char** argv) {
   struct oset o;
   struct sbuf req;
   char* body;
-  int len, st, p, ncommits = 0, ok = 0, unpack_ok = 0;
+  int len, st, p, ncommits = 0, ok = 0, unpack_ok = 0, dry = 0, raw = 0;
+  const char* save = 0; /* --save-pack arquivo: grava o pack (para conferir com outro git) */
+  unsigned t0;
+  for (p = 2; p < argc; p++) {
+    if (strcmp(argv[p], "--dry-run") == 0 || strcmp(argv[p], "-n") == 0) dry = 1;
+    else if (strcmp(argv[p], "--save-pack") == 0 && p + 1 < argc) {
+      save = argv[p + 1];
+      argv[++p] = (char*)"-";
+    }
+  }
   if (find_root(path_arg(argc, argv), root) != 0) {
     printf("%s\n", err);
     return 1;
@@ -4902,7 +5171,21 @@ static int cmd_push(int argc, char** argv) {
       np = commit_parents(t, par, 8);
       free(t);
       oset_add(&o, c, OBJ_COMMIT);
-      walk_tree(root, tree, &o);
+      {
+        /* so o que este commit mudou: a arvore dele contra as dos pais */
+        unsigned char pt[PUSH_PAR][20];
+        int npt = 0, same = 0;
+        for (k = 0; k < np; k++) {
+          int pl;
+          char* pc = commit_get(root, par[k], &pl);
+          if (pc && commit_parse(pc, pt[npt], 0) == 0) {
+            if (memcmp(pt[npt], tree, 20) == 0) same = 1;
+            npt++;
+          }
+          free(pc);
+        }
+        if (!same && !sidx_has(root, tree)) walk_tree(root, tree, pt, npt, &o);
+      }
       ncommits++;
       for (k = 0; k < np; k++) {
         if (nq == cq) {
@@ -4932,12 +5215,25 @@ static int cmd_push(int argc, char** argv) {
     pkt_n(&req, line, n);
   }
   sb_add(&req, "0000", 4);
-  if (build_pack(root, &o, &req) != 0) {
+  p = req.len;
+  if (build_pack(root, &o, &req, &raw) != 0) {
     printf("erro: %s\n", err);
     free(req.p);
     return 1;
   }
-  printf("mandando %d commit(s), %d objetos (%d KB)\n", ncommits, o.n, req.len / 1024);
+  if (save && k_fsave(save, req.p + p, req.len - p) != 0) printf("aviso: nao gravou %s\n", save);
+  printf("%s %d commit(s), %d objetos: %d KB (%d KB antes de comprimir)\n", dry ? "mandaria" : "mandando", ncommits,
+         o.n, (req.len + 1023) / 1024, (raw + 1023) / 1024);
+  if (dry) {
+    /* --dry-run: a lista do que iria, sem falar com o receive-pack */
+    for (p = 0; p < o.n; p++)
+      printf("  %s %s\n", o.type[p] == OBJ_COMMIT ? "commit" : o.type[p] == OBJ_TREE ? "arvore" : "blob  ",
+             hex_of(o.sha[p], line));
+    printf("%.7s..%.7s  %s (nada foi mandado)\n", bhex, hex, r.ref);
+    free(req.p);
+    return 0;
+  }
+  t0 = k_ms();
   sprintf(url, "%s/git-receive-pack", r.url);
   st = http_req(url, "application/x-git-receive-pack-request", req.p, req.len, &body, &len, err);
   free(req.p);
@@ -4976,7 +5272,7 @@ static int cmd_push(int argc, char** argv) {
     return 1;
   }
   state_write(root, &r, cur, cur);
-  printf("%.7s..%.7s  %s\n", bhex, hex, r.ref);
+  printf("%.7s..%.7s  %s (%u s)\n", bhex, hex, r.ref, (k_ms() - t0) / 1000);
   return 0;
 }
 
@@ -5659,7 +5955,7 @@ static void usage(void) {
   printf("  git mv [--cached] a b   renomeia (so a caixa: build -> BUILD); --cached so no git\n");
   printf("  git diff [--cached] [arquivo]\n");
   printf("  git commit [-a] -m mensagem [-m paragrafo]   ou   -F arquivo (varias linhas)\n");
-  printf("  git push                manda os commits (o primeiro pede o login)\n");
+  printf("  git push [-n]           manda os commits (o primeiro pede o login); -n so mostra\n");
   printf("  git login               entra no GitHub: abre github.com/login/device e digita o codigo\n");
   printf("  git logout              apaga o token guardado\n");
   printf("  git log [pasta]\n");

@@ -180,6 +180,37 @@ static void usual_conv(Node* n) {
   n->rhs = cast_node(n->rhs, t);
 }
 
+/* Export do kernel achado com k_dl_sym(0, ...) e guardado num ponteiro de
+ * funcao cujo nome nao comeca com k_: a chamada por ele levaria os argumentos
+ * na pilha (is_kcall do gen.c olha o nome) e o kernel leria lixo dos
+ * registradores. Derrubou o SODOS em 26/11/2026 (kc_modes) e em 06/12/2026
+ * (ht no KTD.C). So no modo de 32 bits: no -m64 toda chamada e sysv. */
+static Node* skip_casts(Node* n) {
+  while (n && n->kind == ND_CAST) n = n->lhs;
+  return n;
+}
+
+static void kptr_check(Node* n) {
+  Node* r = skip_casts(n->rhs);
+  Node* l = n->lhs;
+  Node* h;
+  Type* t = l->ty;
+  if (opt_lp64 || !r || r->kind != ND_FUNCALL) return;
+  if (!r->lhs || r->lhs->kind != ND_VAR || !r->lhs->var || !r->lhs->var->name) return;
+  if (strcmp(r->lhs->var->name, "k_dl_sym") != 0) return;
+  h = skip_casts(r->args);
+  if (!h || h->kind != ND_NUM || h->val != 0) return;   /* de uma DLL: convencao do cc */
+  if (!t || t->kind != TY_PTR || !t->base || t->base->kind != TY_FUNC) return;
+  /* f(void): sem argumentos as duas convencoes dao no mesmo */
+  if (!t->base->params && !t->base->no_proto && !t->base->is_variadic) return;
+  if (l->kind == ND_VAR && l->var && l->var->name && l->var->name[0] == 'k' && l->var->name[1] == '_')
+    return;
+  error_tok(n->tok,
+            "export do kernel (k_dl_sym(0, ...)) guardado em ponteiro de funcao sem o prefixo k_: "
+            "a chamada passaria os argumentos na pilha e corromperia o kernel. "
+            "Use uma variavel chamada k_<nome>");
+}
+
 void add_type(Node* n) {
   Node* x;
   if (!n || n->ty) return;
@@ -214,6 +245,7 @@ void add_type(Node* n) {
     }
     case ND_ASSIGN:
       if (n->lhs->ty->kind == TY_ARRAY) error_tok(n->tok, "nao da para atribuir a um array");
+      kptr_check(n);
       if (!is_struct(n->lhs->ty)) n->rhs = cast_node(n->rhs, n->lhs->ty);
       n->ty = n->lhs->ty;
       return;

@@ -316,7 +316,8 @@ static int k_getenv(const char* name, char* out, int max) {
   while (v[n]) n++;
   return n;
 }
-/* Como o kernel: grava len bytes em off; o arquivo fica com nsize bytes. */
+/* Como o kernel: grava len bytes em off; o arquivo fica com nsize bytes
+ * (~0u: o maior entre o tamanho atual e off+len, como o f_write_at do FAT32). */
 static int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize) {
   char hp[300];
   FILE* f = fopen(host_path(path, hp, sizeof hp), "r+b");
@@ -325,6 +326,13 @@ static int k_fwrite_at(const char* path, unsigned off, const char* data, int len
     f = fopen(hp, "w+b");
   }
   if (!f) return -1;
+  if (nsize == ~0u) {
+    long cur;
+    fseek(f, 0, SEEK_END);
+    cur = ftell(f);
+    nsize = off + (unsigned)len;
+    if (cur > 0 && (unsigned long)cur > nsize) nsize = (unsigned)cur;
+  }
   if (fseek(f, (long)off, SEEK_SET) != 0 || (len > 0 && fwrite(data, 1, (size_t)len, f) != (size_t)len)) {
     fclose(f);
     return -1;
