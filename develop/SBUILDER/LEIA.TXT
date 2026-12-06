@@ -35,6 +35,30 @@ Pelo Bash da VM:
   sh /d/WSL/SODOS command /d/SOURCE/SODOS/develop/SBUILDER/SBUILDER.EXE
   sh /d/WSL/SODOS /d/SOURCE/SODOS/develop/SBUILDER/SBUILDER.EXE -l
 
+Deploy: instalar o que foi compilado (F3)
+-----------------------------------------
+F3 confere, para cada componente, se o compilado precisa ir para o sistema e
+mostra ao lado: PRECISA ATUALIZAR, em dia, instalado e mais novo, ou nao
+compilado. Os que precisam ja vem marcados; ESPACO marca/desmarca (so da para
+marcar o que precisa), ENTER pede a confirmacao e instala, ESC cancela.
+
+  KERNEL  src13\kernel_multiboot.elf -> D:\BOOT\KERNEL.ELF (vale no reboot).
+          O anterior fica tambem em D:\BOOT\KERNEL<build>.ELF.
+  WINE    src13\wine\build\WINE.DLL -> D:\SODOS\DRV\WINE.DLL (vale apos
+          "troca wine" ou no reboot).
+  APPS    c_compiler\out: cada EXE/DLL/OBJ/IMP que ja esta instalado em D:\,
+          D:\SODOS, D:\SODOS\BIN ou D:\WINE\BIN, e out\DRV\*.DLL em
+          D:\SODOS\DRV. So atualiza; nao instala programa novo.
+
+"Precisa atualizar" = o compilado e diferente do instalado E mais novo que
+ele. Antes de trocar, cada arquivo vai para
+D:\BACKUP\SBUILD\AAAAMMDD-HHMMSS\<mesma pasta>, conferido com cmp; a pasta
+ganha um LEIA.TXT e um RESTAURA.BAT que desfaz tudo. Se a gravacao de um
+arquivo falha, o anterior volta. O que foi feito fica em
+D:\TEMP\SBDEPLOY.LOG e na linha "Deploy" da tela.
+
+  SBUILDER -d       so mostra o que precisa atualizar (nao troca nada).
+
 Como funciona
 -------------
 Na VM
@@ -76,4 +100,5 @@ Arquivos
   TELA.C SB.H  camada de tela, copiada do TOP (src13/top)
   VIGIA.PY     vigia da VM          VIGIA.SH   liga/para o vigia
   COMPILA.SH   compila os componentes pedidos pelo F2 (roda na VM)
+  DEPLOY.SH    confere, faz o backup e troca os arquivos (F3; roda na VM)
   BUILD.BAT    compila com o CC do SODOS (rode dentro desta pasta)

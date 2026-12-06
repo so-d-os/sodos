@@ -364,6 +364,94 @@ static int pede_compilacao(const char* comps) {
   return 0;
 }
 
+/* ---------- deploy (F3 -> DEPLOY.SH na VM; estado em Z:\SBUILD.DEP) ---------- */
+struct deploy {
+  int valido;
+  char id[24], estado[16], backup[100];
+  int c[N_COMP];             /* 1 precisa, 0 em dia, 2 instalado mais novo, -1 nao compilado */
+  char ct[N_COMP][140];
+  int rtem[N_COMP], r[N_COMP];   /* resultado da troca: 0 ok */
+  char rt[N_COMP][140];
+};
+static struct deploy dep;
+
+static int comp_indice(const char* nome) {
+  int k;
+  for (k = 0; k < N_COMP; k++)
+    if (igual_nc(nome, comp_nome[k])) return k;
+  return -1;
+}
+
+static void le_dep(void) {
+  static char buf[2048];
+  static struct deploy novo;
+  char* p;
+  int n, cab = 0, fim = 0;
+  n = le_arq("Z:\\SBUILD.DEP", buf, (int)sizeof buf);
+  if (n <= 0) n = le_arq("D:\\TEMP\\SBUILD.DEP", buf, (int)sizeof buf);
+  if (n <= 0) {
+    dep.valido = 0;
+    return;
+  }
+  memset(&novo, 0, sizeof novo);
+  p = buf;
+  while (*p) {
+    char* l = p;
+    char* v;
+    while (*p && *p != '\n' && *p != '\r') p++;
+    while (*p == '\n' || *p == '\r') *p++ = 0;
+    if (!strcmp(l, "SBDEP 1")) {
+      cab = 1;
+      continue;
+    }
+    if (!strcmp(l, "FIM")) {
+      fim = 1;
+      break;
+    }
+    v = strchr(l, '=');
+    if (!v) continue;
+    *v++ = 0;
+    if (!strcmp(l, "id")) copia(novo.id, v, sizeof novo.id);
+    else if (!strcmp(l, "estado")) copia(novo.estado, v, sizeof novo.estado);
+    else if (!strcmp(l, "backup")) copia(novo.backup, v, sizeof novo.backup);
+    else if ((l[0] == 'c' || l[0] == 'r') && l[1] == '.') {
+      int k = comp_indice(l + 2), neg = v[0] == '-', val;
+      const char* t = v;
+      if (k < 0) continue;
+      val = (int)num(v + neg);
+      if (neg) val = -val;
+      while (*t && *t != ' ') t++;
+      while (*t == ' ') t++;
+      if (l[0] == 'c') {
+        novo.c[k] = val;
+        copia(novo.ct[k], t, sizeof novo.ct[0]);
+      } else {
+        novo.rtem[k] = 1;
+        novo.r[k] = val;
+        copia(novo.rt[k], t, sizeof novo.rt[0]);
+      }
+    }
+  }
+  if (!cab || !fim) return;
+  novo.valido = 1;
+  memcpy(&dep, &novo, sizeof dep);
+}
+
+/* Roda um script da pasta do SBUILDER na VM (o script volta na hora). */
+static void roda_sh(const char* nome, const char* args) {
+  char cmd[320], sh[200];
+  int n = (int)strlen(vigia_sh);
+  if (n < 8) return;
+  strcpy(sh, vigia_sh);
+  strcpy(sh + n - 8, nome);     /* no lugar de VIGIA.SH */
+  sprintf(cmd, "WSL exec sh %s %s", sh, args);
+  system(cmd);
+}
+
+static const char* nome_situacao(int c) {
+  return c == 1 ? "PRECISA ATUALIZAR" : c == 0 ? "em dia" : c == 2 ? "instalado e mais novo" : "nao compilado";
+}
+
 /* ---------- compilacao direta no SODOS ---------- */
 static void le_direto(void) {
   static char buf[200];
@@ -461,6 +549,7 @@ static void hist_poe(const char* alvo, const char* fase, const char* arq, unsign
 static void le_tudo(void) {
   le_vm();
   le_job();
+  le_dep();
   confere_vigia();
   le_direto();
   le_cpu();
@@ -481,7 +570,7 @@ static void le_tudo(void) {
 #define VAL 14           /* coluna do valor */
 
 static const char* const rotulos[10] = {
-  "Ajuda", "Iniciar", "", "Vigia", "Atualiz", "", "", "", "", "Sair"
+  "Ajuda", "Iniciar", "Deploy", "Vigia", "Atualiz", "", "", "", "", "Sair"
 };
 
 static void campo(int r, const char* rot, const char* val, int cor) {
@@ -584,6 +673,18 @@ static void desenha(void) {
       sprintf(b, "terminou em %s: %.200s", t, rs);
       campo(r++, "Pedido", b, strstr(rs, "ERRO") ? COR(AZUL_CLARO, AMARELO) : C_FORTE);
     }
+  }
+  /* o ultimo deploy (F3) */
+  if (dep.valido && vm_ligada && !strcmp(dep.estado, "fim")) {
+    int k, o = 0, ruim = 0;
+    b[0] = 0;
+    for (k = 0; k < N_COMP; k++) {
+      if (!dep.rtem[k]) continue;
+      if (dep.r[k]) ruim = 1;
+      o += sprintf(b + o, "%s%s %s", o ? ", " : "", comp_nome[k], dep.r[k] ? "ERRO" : "ok");
+    }
+    sprintf(b + o, "   backup: %.80s", dep.backup);
+    campo(r++, "Deploy", b, ruim ? COR(AZUL_CLARO, AMARELO) : C_FORTE);
   }
   /* as outras compilacoes ao mesmo tempo */
   for (i = na_vm ? 1 : 0; vigia_vivo && i < vm.n && r < 13; i++, r++) {
@@ -706,6 +807,117 @@ static int escolhe(void) {
   }
 }
 
+/* Espera o DEPLOY.SH gravar o estado pedido para este id. 1 chegou, 0 desistiu. */
+static int espera_dep(const char* id, const char* estado, unsigned ms, const char* msg) {
+  unsigned t0 = k_ms();
+  for (;;) {
+    int k, w = 60, r, c;
+    le_dep();
+    if (dep.valido && !strcmp(dep.id, id) && !strcmp(dep.estado, estado)) return 1;
+    if (k_ms() - t0 > ms) return 0;
+    desenha();
+    if (w > COLS - 4) w = COLS - 4;
+    r = (ROWS - 1 - 5) / 2;
+    c = (COLS - w) / 2;
+    janela(r, c, 5, w, " Deploy ");
+    textow(r + 2, c + 3, msg, w - 6, C_FORTE);
+    k = tecla(300);
+    if (k == K_ESC || k == K_EOF) return 0;
+  }
+}
+
+/* F3: mostra o que precisa atualizar, marca com Espaco, Enter faz o backup e troca. */
+static void deploy_tela(void) {
+  char id[24], b[260], comps[64];
+  int marca[N_COMP], sel = 0, i, w = 96, h = N_COMP * 2 + 9, r, c;
+  const char* nota = "";
+  if (!vm_ligada) {
+    aviso(" Deploy ", "A VM esta desligada (SET WSL=0).\nLigue com SET WSL=1: a conferencia e a copia rodam no Linux do WSL.");
+    return;
+  }
+  if (job.valido && job.rodando) {
+    aviso(" Deploy ", "Ha uma compilacao pedida em andamento.\nEspere terminar para instalar.");
+    return;
+  }
+  sprintf(id, "%u", k_ms());
+  sprintf(b, "--ve %s", id);
+  roda_sh("DEPLOY.SH", b);
+  tela_refaz();
+  if (!espera_dep(id, "visto", 60000u, "Conferindo o que precisa atualizar...")) {
+    aviso(" Deploy ", "A VM nao respondeu a conferencia.\nVeja se o WSL esta ligado (WSL status).");
+    return;
+  }
+  for (i = 0; i < N_COMP; i++) marca[i] = dep.c[i] == 1;
+  for (;;) {
+    int k, n = 0;
+    desenha();
+    if (w > COLS - 4) w = COLS - 4;
+    r = (ROWS - 1 - h) / 2;
+    if (r < 1) r = 1;
+    c = (COLS - w) / 2;
+    janela(r, c, h, w, " Deploy: instalar o que foi compilado ");
+    textow(r + 1, c + 2, "O que esta instalado hoje vai para um backup antes de ser trocado.", w - 4, C_JANELA);
+    for (i = 0; i < N_COMP; i++) {
+      int cor = i == sel ? C_SELECAO : C_JANELA;
+      int rr = r + 3 + i * 2;
+      linha(rr, c + 2, w - 4, ' ', cor);
+      poe(rr, c + 3, marca[i] ? G_CHKON : G_CHK, cor);
+      textow(rr, c + 5, comp_nome[i], 8, cor);
+      textow(rr, c + 13, nome_situacao(dep.c[i]), w - 16,
+             i == sel ? cor : dep.c[i] == 1 ? COR(AZUL_CLARO, AMARELO) : C_FRACO);
+      textow(rr + 1, c + 13, dep.ct[i], w - 16, C_JANELA);
+      if (marca[i]) n++;
+    }
+    separador(r + h - 5, c, w);
+    textow(r + h - 4, c + 2, nota, w - 4, COR(AZUL_CLARO, AMARELO));
+    textow(r + h - 3, c + 2, "Espaco marca/desmarca   Enter instala os marcados   Esc cancela", w - 4, C_FORTE);
+    textow(r + h - 2, c + 2, "Backup em D:\\BACKUP\\SBUILD\\<data-hora>, com RESTAURA.BAT para desfazer.", w - 4, C_JANELA);
+    k = tecla(0);
+    nota = "";
+    if (k == K_UP) sel = (sel + N_COMP - 1) % N_COMP;
+    else if (k == K_DOWN || k == K_TAB) sel = (sel + 1) % N_COMP;
+    else if (k == ' ') {
+      if (dep.c[sel] == 1) marca[sel] = !marca[sel];
+      else nota = dep.c[sel] == 0 ? "Este ja esta em dia: nao ha o que instalar."
+                  : dep.c[sel] == 2 ? "O instalado e mais novo que o compilado: compile de novo (F2) antes."
+                  : "Este ainda nao foi compilado: use o F2 antes.";
+    } else if (k == K_ESC || k == K_EOF || k == K_F(10)) {
+      return;
+    } else if (k == K_ENTER) {
+      char res[600];
+      int o = 0;
+      if (!n) {
+        nota = "Nada marcado. So da para marcar o que precisa atualizar.";
+        continue;
+      }
+      comps[0] = 0;
+      for (i = 0; i < N_COMP; i++) {
+        if (!marca[i]) continue;
+        if (comps[0]) strcat(comps, " ");
+        strcat(comps, comp_nome[i]);
+      }
+      sprintf(b, "Instalar: %s\nOs arquivos de hoje vao para D:\\BACKUP\\SBUILD\\<data-hora>.\nKERNEL so passa a valer no proximo reboot.", comps);
+      if (!pergunta(" Deploy: confirmar ", b)) continue;
+      sprintf(id, "%u", k_ms());
+      sprintf(b, "--faz %s %s", id, comps);
+      roda_sh("DEPLOY.SH", b);
+      tela_refaz();
+      if (!espera_dep(id, "fim", 300000u, "Fazendo o backup e trocando os arquivos...")) {
+        aviso(" Deploy ", "Nao vi o fim da copia.\nConfira D:\\TEMP\\SBDEPLOY.LOG e a pasta D:\\BACKUP\\SBUILD.");
+        return;
+      }
+      for (i = 0; i < N_COMP; i++) {
+        if (!dep.rtem[i]) continue;
+        o += sprintf(res + o, "%s: %s%.110s\n", comp_nome[i], dep.r[i] ? "ERRO - " : "", dep.rt[i]);
+      }
+      sprintf(res + o, "\nBackup: %.90s\nPara desfazer: RESTAURA.BAT nessa pasta.", dep.backup);
+      desenha();
+      aviso(" Deploy feito ", res);
+      return;
+    }
+  }
+}
+
 static void ajuda(void) {
   aviso(" SBUILDER ",
         "Mostra o que esta sendo compilado, o andamento e onde roda.\n"
@@ -719,6 +931,8 @@ static void ajuda(void) {
         "em Z:\\SBUILD.DOS.\n"
         "\n"
         "F2 escolhe o que compilar (KERNEL, WINE, APPS) e inicia na VM.\n"
+        "F3 instala o que foi compilado: mostra o que precisa atualizar,\n"
+        "faz backup do que esta instalado e troca pelos novos.\n"
         "F4 liga o vigia de novo   F5 atualiza   F10 ou ESC sai");
 }
 
@@ -730,7 +944,8 @@ static void lista(void) {
   le_tudo();
   /* o vigia grava a cada 1 s (3 s parado): espera o seq andar */
   while (vm_ligada && !vigia_vivo && k_ms() - t0 < 3600u) {
-    k_yield();
+    unsigned t1 = k_ms();
+    while (k_ms() - t1 < 200u) k_yield();
     le_vm();
     confere_vigia();
   }
@@ -770,6 +985,36 @@ int main(int argc, char** argv) {
   int so_lista = argc > 1 && (!strcmp(argv[1], "-l") || !strcmp(argv[1], "-L"));
   if (argc > 0) acha_vigia(argv[0]);
   inicio_ms = k_ms();
+  /* SBUILDER -d: so mostra o que precisa atualizar (nao troca nada; trocar e
+   * pelo F3, com a confirmacao) */
+  if (argc > 1 && (!strcmp(argv[1], "-d") || !strcmp(argv[1], "-D"))) {
+    char id[24], a[40];
+    unsigned t0 = k_ms();
+    int k, veio = 0;
+    le_tudo();
+    if (!vm_ligada) {
+      printf("SBUILDER: a VM esta desligada (SET WSL=1 liga)\n");
+      return 1;
+    }
+    sprintf(id, "%u", t0);
+    sprintf(a, "--ve %s", id);
+    roda_sh("DEPLOY.SH", a);
+    while (!veio && k_ms() - t0 < 60000u) {
+      /* le de 250 em 250 ms: lendo sem parar, o 9p da VM nao consegue a vez */
+      unsigned t1 = k_ms();
+      while (k_ms() - t1 < 250u) k_yield();
+      le_dep();
+      veio = dep.valido && !strcmp(dep.id, id) && !strcmp(dep.estado, "visto");
+    }
+    if (!veio) {
+      printf("SBUILDER: a VM nao respondeu a conferencia\n");
+      return 1;
+    }
+    for (k = 0; k < N_COMP; k++)
+      printf("%-7s %-22s %s\n", comp_nome[k], nome_situacao(dep.c[k]), dep.ct[k]);
+    printf("Para instalar: SBUILDER, F3 (faz backup em D:\\BACKUP\\SBUILD e troca).\n");
+    return 0;
+  }
   /* SBUILDER -c KERNEL WINE APPS: pede a compilacao e sai (o mesmo do F2) */
   if (argc > 2 && (!strcmp(argv[1], "-c") || !strcmp(argv[1], "-C"))) {
     char comps[64];
@@ -824,6 +1069,9 @@ int main(int argc, char** argv) {
       ajuda();
     } else if (k == K_F(2) || k == 'c' || k == 'C') {
       if (escolhe()) le_tudo();
+    } else if (k == K_F(3) || k == 'd' || k == 'D') {
+      deploy_tela();
+      le_tudo();
     } else if (k == K_F(4) || k == 'v' || k == 'V') {
       if (vm_ligada) {
         liga_vigia();
