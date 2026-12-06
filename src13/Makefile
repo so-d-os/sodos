@@ -256,6 +256,7 @@ kernel.elf: kernel/version.h kernel/kernel.c kernel/bootinfo.c fs/files.c execut
 	$(CC) $(CFLAGS) -c shell/cmd_kill.c -o shell/cmd_kill.o
 	$(CC) $(CFLAGS) -c shell/cmd_limpa.c -o shell/cmd_limpa.o
 	$(CC) $(CFLAGS) -c shell/cmd_ctrl.c -o shell/cmd_ctrl.o
+	$(CC) $(CFLAGS) -c shell/cmd_date.c -o shell/cmd_date.o
 	$(CC) $(CFLAGS) -c shell/cmd_dlls.c -o shell/cmd_dlls.o
 	$(AS) -f elf64 shell/cmd_shutdown.asm -o shell/cmd_shutdown.o
 	$(CC) $(CFLAGS) -c disks/cmd_mount.c -o disks/cmd_mount.o

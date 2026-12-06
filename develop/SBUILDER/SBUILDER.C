@@ -231,6 +231,139 @@ static void acha_vigia(const char* exe) {
   strcpy(vigia_sh, t);
 }
 
+/* ---------- pedido de compilacao (F2 -> COMPILA.SH na VM) ---------- */
+struct pedido {
+  int valido, rodando;
+  char lista[64], atual[16], res[160];
+  unsigned i, n, inicio, fim;
+};
+static struct pedido job;
+
+#define N_COMP 3
+static const char* const comp_nome[N_COMP] = { "KERNEL", "WINE", "APPS" };
+static const char* const comp_desc[N_COMP] = {
+  "kernel_multiboot.elf",
+  "WINE.DLL (programas do Windows)",
+  "c_compiler: LIBC, drivers e programas do SODOS",
+};
+static int comp_marca[N_COMP];
+
+static void le_job(void) {
+  static char buf[1024];
+  struct pedido novo;
+  char* p;
+  int n, cab = 0, fim = 0;
+  n = le_arq("Z:\\SBUILD.JOB", buf, (int)sizeof buf);
+  if (n <= 0) n = le_arq("D:\\TEMP\\SBUILD.JOB", buf, (int)sizeof buf);
+  if (n <= 0) {
+    job.valido = 0;
+    return;
+  }
+  memset(&novo, 0, sizeof novo);
+  p = buf;
+  while (*p) {
+    char* l = p;
+    char* v;
+    while (*p && *p != '\n' && *p != '\r') p++;
+    while (*p == '\n' || *p == '\r') *p++ = 0;
+    if (!strcmp(l, "SBJOB 1")) {
+      cab = 1;
+      continue;
+    }
+    if (!strcmp(l, "FIM")) {
+      fim = 1;
+      break;
+    }
+    v = strchr(l, '=');
+    if (!v) continue;
+    *v++ = 0;
+    if (!strcmp(l, "estado")) novo.rodando = !strcmp(v, "rodando");
+    else if (!strcmp(l, "lista")) copia(novo.lista, v, sizeof novo.lista);
+    else if (!strcmp(l, "atual")) copia(novo.atual, v, sizeof novo.atual);
+    else if (!strcmp(l, "res")) copia(novo.res, v, sizeof novo.res);
+    else if (!strcmp(l, "i")) novo.i = num(v);
+    else if (!strcmp(l, "n")) novo.n = num(v);
+    else if (!strcmp(l, "inicio")) novo.inicio = num(v);
+    else if (!strcmp(l, "fim")) novo.fim = num(v);
+  }
+  if (!cab || !fim) return;
+  novo.valido = 1;
+  memcpy(&job, &novo, sizeof job);
+}
+
+/* "KERNEL:0:368 WINE:2 " -> "KERNEL ok (build 368), WINE ERRO 2" */
+static void texto_res(char* out, int max, const char* res) {
+  int o = 0;
+  out[0] = 0;
+  while (*res) {
+    char nome[16], t[64];
+    unsigned rc, b = 0;
+    int k = 0;
+    while (*res == ' ') res++;
+    if (!*res) break;
+    while (*res && *res != ':' && *res != ' ' && k < 15) nome[k++] = *res++;
+    nome[k] = 0;
+    rc = *res == ':' ? num(++res) : 0;
+    while (*res && *res != ':' && *res != ' ') res++;
+    if (*res == ':') b = num(++res);
+    while (*res && *res != ' ') res++;
+    if (rc) sprintf(t, "%s ERRO %u", nome, rc);
+    else if (b) sprintf(t, "%s ok (build %u)", nome, b);
+    else sprintf(t, "%s ok", nome);
+    if (o + (int)strlen(t) + 3 >= max) break;
+    if (o) {
+      strcpy(out + o, ", ");
+      o += 2;
+    }
+    strcpy(out + o, t);
+    o += (int)strlen(t);
+  }
+}
+
+/* Numero do build dentro do kernel instalado ("SODOS 1.0 build N"); 0 se nao achou. */
+static unsigned build_do_boot(void) {
+  static char b[65536 + 64];
+  static const char marca[] = "SODOS 1.0 build ";
+  FILE* f = fopen("D:\\BOOT\\KERNEL.ELF", "rb");
+  int sobra = 0, n, i, m = (int)sizeof marca - 1;
+  unsigned achou = 0;
+  if (!f) return 0;
+  while (!achou && (n = (int)fread(b + sobra, 1, 65536, f)) > 0) {
+    n += sobra;
+    for (i = 0; i + m + 6 < n; i++) {
+      if (b[i] == 'S' && !memcmp(b + i, marca, (size_t)m) && b[i + m] >= '0' && b[i + m] <= '9') {
+        b[n] = 0;
+        achou = num(b + i + m);
+        break;
+      }
+    }
+    sobra = n < 48 ? n : 48;
+    memmove(b, b + n - sobra, (size_t)sobra);
+  }
+  fclose(f);
+  return achou;
+}
+
+/* O proximo build do kernel: maior entre kernel\BUILD e o do BOOT, mais 1. */
+static unsigned proximo_build(void) {
+  char t[32];
+  unsigned a = 0, b = build_do_boot();
+  if (le_arq("D:\\SOURCE\\SODOS\\src13\\kernel\\BUILD", t, (int)sizeof t) > 0) a = num(t);
+  return (a > b ? a : b) + 1u;
+}
+
+/* Manda a VM compilar os componentes ("KERNEL WINE"). 0 se pediu. */
+static int pede_compilacao(const char* comps) {
+  char cmd[300], sh[200];
+  int n = (int)strlen(vigia_sh);
+  if (n < 8) return -1;
+  strcpy(sh, vigia_sh);
+  strcpy(sh + n - 8, "COMPILA.SH");     /* no lugar de VIGIA.SH */
+  sprintf(cmd, "WSL exec sh %s %s", sh, comps);
+  system(cmd);
+  return 0;
+}
+
 /* ---------- compilacao direta no SODOS ---------- */
 static void le_direto(void) {
   static char buf[200];
@@ -327,6 +460,7 @@ static void hist_poe(const char* alvo, const char* fase, const char* arq, unsign
 
 static void le_tudo(void) {
   le_vm();
+  le_job();
   confere_vigia();
   le_direto();
   le_cpu();
@@ -347,7 +481,7 @@ static void le_tudo(void) {
 #define VAL 14           /* coluna do valor */
 
 static const char* const rotulos[10] = {
-  "Ajuda", "", "", "Vigia", "Atualiz", "", "", "", "", "Sair"
+  "Ajuda", "Iniciar", "", "Vigia", "Atualiz", "", "", "", "", "Sair"
 };
 
 static void campo(int r, const char* rot, const char* val, int cor) {
@@ -437,6 +571,20 @@ static void desenha(void) {
 
   separador(JR + 9, JC, JW);
   r = 10;
+  /* o pedido feito pelo F2 */
+  if (job.valido && vm_ligada) {
+    char rs[200];
+    texto_res(rs, (int)sizeof rs, job.res);
+    if (job.rodando) {
+      if (rs[0]) sprintf(b, "%u de %u: %s   (ja feito: %.150s)", job.i, job.n, job.atual, rs);
+      else sprintf(b, "%u de %u: %s   (fila: %.60s)", job.i, job.n, job.atual, job.lista);
+      campo(r++, "Pedido", b, COR(AZUL_CLARO, AMARELO));
+    } else {
+      hms(t, job.fim > job.inicio ? job.fim - job.inicio : 0);
+      sprintf(b, "terminou em %s: %.200s", t, rs);
+      campo(r++, "Pedido", b, strstr(rs, "ERRO") ? COR(AZUL_CLARO, AMARELO) : C_FORTE);
+    }
+  }
   /* as outras compilacoes ao mesmo tempo */
   for (i = na_vm ? 1 : 0; vigia_vivo && i < vm.n && r < 13; i++, r++) {
     const struct build* x = &vm.b[i];
@@ -497,6 +645,67 @@ static void desenha(void) {
   }
 }
 
+/* F2: escolhe os componentes (Espaco marca, Enter inicia). 1 se pediu. */
+static int escolhe(void) {
+  char b[200], comps[64];
+  unsigned prox = proximo_build();
+  int sel = 0, i, w = 72, h = N_COMP + 8, r, c;
+  if (!vm_ligada) {
+    aviso(" Compilar ", "A VM esta desligada (SET WSL=0).\nLigue com SET WSL=1: a compilacao roda no Linux do WSL.");
+    return 0;
+  }
+  if (job.valido && job.rodando) {
+    aviso(" Compilar ", "Ja ha um pedido de compilacao em andamento.\nEspere terminar para pedir outro.");
+    return 0;
+  }
+  for (;;) {
+    int k;
+    desenha();
+    if (w > COLS - 4) w = COLS - 4;
+    r = (ROWS - 1 - h) / 2;
+    c = (COLS - w) / 2;
+    janela(r, c, h, w, " Compilar: o que? ");
+    textow(r + 1, c + 2, "Marque os componentes e inicie. Roda na VM, um depois do outro.", w - 4, C_JANELA);
+    for (i = 0; i < N_COMP; i++) {
+      int cor = i == sel ? C_SELECAO : C_JANELA;
+      if (i == 0) sprintf(b, "%-7s %s, sobe a versao para o build %u", comp_nome[i], comp_desc[i], prox);
+      else sprintf(b, "%-7s %s", comp_nome[i], comp_desc[i]);
+      linha(r + 3 + i, c + 2, w - 4, ' ', cor);
+      poe(r + 3 + i, c + 3, comp_marca[i] ? G_CHKON : G_CHK, cor);
+      textow(r + 3 + i, c + 5, b, w - 8, cor);
+    }
+    separador(r + h - 4, c, w);
+    textow(r + h - 3, c + 2, "Espaco marca/desmarca   A todos   Enter inicia   Esc cancela", w - 4, C_FORTE);
+    textow(r + h - 2, c + 2, "So compila: nao instala no BOOT nem em D:\\SODOS.", w - 4, C_JANELA);
+    k = tecla(0);
+    if (k == K_UP) sel = (sel + N_COMP - 1) % N_COMP;
+    else if (k == K_DOWN || k == K_TAB) sel = (sel + 1) % N_COMP;
+    else if (k == ' ') comp_marca[sel] = !comp_marca[sel];
+    else if (k == 'a' || k == 'A') {
+      int todos = 1;
+      for (i = 0; i < N_COMP; i++) todos = todos && comp_marca[i];
+      for (i = 0; i < N_COMP; i++) comp_marca[i] = !todos;
+    } else if (k == K_ESC || k == K_EOF || k == K_F(10)) {
+      return 0;
+    } else if (k == K_ENTER) {
+      comps[0] = 0;
+      for (i = 0; i < N_COMP; i++) {
+        if (!comp_marca[i]) continue;
+        if (comps[0]) strcat(comps, " ");
+        strcat(comps, comp_nome[i]);
+      }
+      if (!comps[0]) {
+        aviso(" Compilar ", "Nenhum componente marcado.\nMarque com a barra de espaco.");
+        continue;
+      }
+      pede_compilacao(comps);
+      if (!vigia_vivo) liga_vigia();
+      tela_refaz();
+      return 1;
+    }
+  }
+}
+
 static void ajuda(void) {
   aviso(" SBUILDER ",
         "Mostra o que esta sendo compilado, o andamento e onde roda.\n"
@@ -509,6 +718,7 @@ static void ajuda(void) {
         "O andamento so aparece no KBUILD.BAT (kernel), que grava a etapa\n"
         "em Z:\\SBUILD.DOS.\n"
         "\n"
+        "F2 escolhe o que compilar (KERNEL, WINE, APPS) e inicia na VM.\n"
         "F4 liga o vigia de novo   F5 atualiza   F10 ou ESC sai");
 }
 
@@ -541,6 +751,13 @@ static void lista(void) {
     printf("  ultima na VM: %s, %u/%u, levou %s, acabou ha %s%s\n", vm.u.alvo, vm.u.feito, vm.u.total, t, t2,
            vm.u.ok == 1 ? " (completa)" : vm.u.ok == 0 ? " (nao chegou ao fim)" : "");
   }
+  if (job.valido && vm_ligada) {
+    char rs[200];
+    texto_res(rs, (int)sizeof rs, job.res);
+    if (job.rodando) printf("Pedido: %u de %u, %s (fila: %s)%s%s\n", job.i, job.n, job.atual, job.lista,
+                            rs[0] ? "; ja feito: " : "", rs);
+    else printf("Pedido: terminou: %s\n", rs);
+  }
   if (dir_ativa) {
     if (dos_vale) printf("SODOS: Kernel (KBUILD.BAT) direto no SODOS, etapa %u de %u, %s\n", dos_n, dos_tot, dos_arq);
     else printf("SODOS: compilando direto no SODOS, %s\n", dir_quem);
@@ -553,6 +770,39 @@ int main(int argc, char** argv) {
   int so_lista = argc > 1 && (!strcmp(argv[1], "-l") || !strcmp(argv[1], "-L"));
   if (argc > 0) acha_vigia(argv[0]);
   inicio_ms = k_ms();
+  /* SBUILDER -c KERNEL WINE APPS: pede a compilacao e sai (o mesmo do F2) */
+  if (argc > 2 && (!strcmp(argv[1], "-c") || !strcmp(argv[1], "-C"))) {
+    char comps[64];
+    int i, k;
+    comps[0] = 0;
+    for (i = 2; i < argc; i++) {
+      for (k = 0; k < N_COMP; k++)
+        if (igual_nc(argv[i], comp_nome[k])) break;
+      if (k == N_COMP) {
+        printf("SBUILDER: componente desconhecido: %s (use KERNEL, WINE, APPS)\n", argv[i]);
+        return 1;
+      }
+      if (comps[0]) strcat(comps, " ");
+      strcat(comps, comp_nome[k]);
+    }
+    le_tudo();
+    if (!vm_ligada) {
+      printf("SBUILDER: a VM esta desligada (SET WSL=1 liga)\n");
+      return 1;
+    }
+    if (job.valido && job.rodando) {
+      printf("SBUILDER: ja ha um pedido em andamento (%s)\n", job.lista);
+      return 1;
+    }
+    if (strstr(comps, "KERNEL")) printf("KERNEL: a versao sobe para o build %u\n", proximo_build());
+    pede_compilacao(comps);
+    {
+      char cmd[260];
+      sprintf(cmd, "WSL exec sh %s", vigia_sh);
+      system(cmd);
+    }
+    return 0;
+  }
   if (so_lista || tela_inicia() != 0) {
     lista();
     return 0;
@@ -572,6 +822,8 @@ int main(int argc, char** argv) {
       le_tudo();
     } else if (k == K_F(1) || k == '?') {
       ajuda();
+    } else if (k == K_F(2) || k == 'c' || k == 'C') {
+      if (escolhe()) le_tudo();
     } else if (k == K_F(4) || k == 'v' || k == 'V') {
       if (vm_ligada) {
         liga_vigia();

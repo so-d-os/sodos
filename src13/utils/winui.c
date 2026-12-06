@@ -539,8 +539,8 @@ static int font_build(struct font* f, const unsigned char* data, int len, int px
   for (c = 32; c <= 255; c++) f->g[c - 32] = *wfont_glyph((unsigned char)c);
   /* a memoria das mascaras passa a ser desta fonte: o proximo wfont_build
    * nao a solta (e o pool do wfont.c, incluido aqui) */
-  lo = pool;
-  pool = 0;
+  lo = def_face.pool;
+  def_face.pool = 0;
   f->mem = lo;
   f->asc = wfont_ascent();
   f->h = wfont_height();

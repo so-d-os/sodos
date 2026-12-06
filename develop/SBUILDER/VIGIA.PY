@@ -21,7 +21,7 @@ import time
 
 STA = '/z/SBUILD.STA' if os.path.isdir('/z') else '/d/TEMP/SBUILD.STA'
 COMPILA = {'gcc', 'cc', 'g++', 'nasm', 'x86_64-linux-gnu-gcc', 'zig'}
-LIGA = {'ld', 'link64', 'kld', 'collect2', 'ar', 'x86_64-linux-gnu-ld'}
+LIGA = {'ld', 'link', 'link64', 'kld', 'collect2', 'ar', 'x86_64-linux-gnu-ld'}
 FONTE = re.compile(r'\.(c|S|s|asm|cc|cpp)$')
 EU = os.getpid()
 HZ = os.sysconf('SC_CLK_TCK')
@@ -117,8 +117,11 @@ def tipo_proc(argv):
     if b in COMPILA:
         if b == 'nasm' or '-c' in argv or '-S' in argv or '-E' in argv:
             return 'compila'
-        # gcc sem -c: liga (ou so pergunta a versao)
-        return 'liga' if any(FONTE.search(a) or a.endswith('.o') for a in argv[1:]) else ''
+        # sem -c: com fonte compila e liga de uma vez (build/cc -o X.EXE x.c);
+        # so com .o, liga; sem nada, so pergunta a versao
+        if any(not a.startswith('-') and FONTE.search(a) for a in argv[1:]):
+            return 'compila'
+        return 'liga' if any(a.endswith('.o') for a in argv[1:]) else ''
     if b in LIGA:
         return 'liga'
     return ''
@@ -141,7 +144,7 @@ def alvo_make(cwd, argv):
     if pasta.endswith('/wsl') or sub.endswith('wsl'):
         return 'WSL.EXE'
     if pasta.endswith('/c_compiler') or sub.endswith('c_compiler'):
-        return 'Programas (c_compiler)'
+        return 'Apps (c_compiler)'
     if re.search(r'kernel|os\.img|\breal\b|\bsend\b', args):
         return 'Kernel'
     return ''
@@ -156,7 +159,7 @@ def alvo_arquivo(cwd, src, argv):
     if '/qemu' in p:
         return 'QEMU'
     if '/c_compiler/' in p + '/':
-        return 'Programas (c_compiler)'
+        return 'Apps (c_compiler)'
     if re.search(r'/(kernel|fs|net|video|shell|disks|drivers)/[^/]+$', p) or '-Ikernel' in argv:
         return 'Kernel'
     return 'Outro'

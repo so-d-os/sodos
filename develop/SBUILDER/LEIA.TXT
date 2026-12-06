@@ -10,6 +10,26 @@ Uso
   SBUILDER          tela cheia. F1 ajuda, F4 liga o vigia de novo,
                     F5 atualiza, F10 ou ESC sai.
   SBUILDER -l       imprime o estado e sai (scripts, saida desviada).
+  SBUILDER -c KERNEL WINE APPS
+                    pede a compilacao e sai (o mesmo do F2).
+
+Iniciar uma compilacao (F2)
+---------------------------
+F2 abre a lista de componentes. Setas escolhem, ESPACO marca/desmarca,
+A marca todos, ENTER inicia e volta para a tela de acompanhamento, ESC
+cancela. Os marcados rodam na VM, um depois do outro, na arvore de verdade
+(D:\SOURCE\SODOS\src13), pelo COMPILA.SH:
+
+  KERNEL  make kernel_multiboot.elf. SOBE A VERSAO: kernel\BUILD passa a ser
+          o maior entre ele e o build do D:\BOOT\KERNEL.ELF, e o make soma 1
+          (a lista mostra o numero que vai sair).
+  WINE    make -C wine build/WINE.DLL
+  APPS    make -C c_compiler all (LIBC, drivers e programas do SODOS)
+
+So compila: nao instala nada no BOOT nem em D:\SODOS. A linha "Pedido" da
+tela mostra a fila e, no fim, o resultado de cada um (ok, ERRO n, e o build
+do kernel). A saida dos make fica em D:\TEMP\SBUILD.LOG (na VM,
+/tmp/sbuild.log enquanto roda). Um pedido por vez.
 
 Pelo Bash da VM:
   sh /d/WSL/SODOS command /d/SOURCE/SODOS/develop/SBUILDER/SBUILDER.EXE
@@ -55,4 +75,5 @@ Arquivos
   SBUILDER.C   o programa (leitura do estado, k_ps, tela)
   TELA.C SB.H  camada de tela, copiada do TOP (src13/top)
   VIGIA.PY     vigia da VM          VIGIA.SH   liga/para o vigia
+  COMPILA.SH   compila os componentes pedidos pelo F2 (roda na VM)
   BUILD.BAT    compila com o CC do SODOS (rode dentro desta pasta)
