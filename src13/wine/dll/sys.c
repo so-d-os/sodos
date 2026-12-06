@@ -204,6 +204,110 @@ static WINAPI DWORD timeEndPeriod(DWORD p) {
 }
 static WINAPI DWORD timeGetTime(void) { return k_ms(); }
 
+/* timeSetEvent/timeKillEvent: uma thread do programa por timer, que dorme e
+ * chama o callback (stdcall: id, msg, user, 0, 0). A SDL 1.2 (AssaultCube)
+ * nao inicia sem ele. So TIME_CALLBACK_FUNCTION; TIME_PERIODIC = bit 0. */
+typedef void(WINAPI* mmtimer_cb)(unsigned, unsigned, uintptr_t, uintptr_t, uintptr_t);
+struct mmtimer {
+  volatile int live;
+  uint32_t pid; /* a tabela e compartilhada pelos processos: so o dono solta */
+  unsigned id, delay, periodic;
+  mmtimer_cb cb;
+  uintptr_t user;
+};
+#define MMTIMER_MAX 32
+static struct mmtimer* volatile mmtimers[MMTIMER_MAX];
+static volatile unsigned mmtimer_next = 1;
+static WINAPI DWORD mmtimer_thread(void* arg) {
+  struct mmtimer* t = (struct mmtimer*)arg;
+  void(WINAPI * sleep_fn)(DWORD) = (void(WINAPI*)(DWORD))builtin_lookup("Sleep");
+  uint64_t next = k_ms() + t->delay;
+  while (t->live) {
+    uint64_t now = k_ms();
+    if (now < next) {
+      if (sleep_fn) sleep_fn((DWORD)(next - now));
+      continue;
+    }
+    if (!t->live) break;
+    t->cb(t->id, 0, t->user, 0, 0);
+    if (!t->periodic) break;
+    next += t->delay ? t->delay : 1;
+    if (next + 1000 < k_ms()) next = k_ms() + t->delay; /* atrasou demais: nao recupera */
+  }
+  t->live = 0;
+  return 0;
+}
+static WINAPI unsigned timeSetEvent(unsigned delay, unsigned res, mmtimer_cb cb, uintptr_t user, unsigned flags) {
+  HANDLE(WINAPI * ct)(void*, size_t, void*, void*, DWORD, DWORD*) =
+      (HANDLE(WINAPI*)(void*, size_t, void*, void*, DWORD, DWORD*))builtin_lookup("CreateThread");
+  struct mmtimer* t;
+  int i;
+  (void)res;
+  if (!cb || !ct) return 0;
+  for (i = 0; i < MMTIMER_MAX; i++) /* solta os que ja acabaram */
+    if ((uintptr_t)mmtimers[i] > 1 && !mmtimers[i]->live && mmtimers[i]->pid == wp()->kpid) {
+      k_free(mmtimers[i]);
+      mmtimers[i] = 0;
+    }
+  for (i = 0; i < MMTIMER_MAX; i++)
+    if (!__sync_bool_compare_and_swap(&mmtimers[i], 0, (struct mmtimer*)1)) continue;
+    else break;
+  if (i == MMTIMER_MAX) return 0;
+  t = (struct mmtimer*)k_malloc(sizeof(*t));
+  if (!t) {
+    mmtimers[i] = 0;
+    return 0;
+  }
+  t->live = 1;
+  t->pid = wp()->kpid;
+  t->id = __sync_fetch_and_add(&mmtimer_next, 1);
+  t->delay = delay;
+  t->periodic = flags & 1;
+  t->cb = cb;
+  t->user = user;
+  mmtimers[i] = t;
+  if (!ct(0, 0, (void*)mmtimer_thread, t, 0, 0)) {
+    mmtimers[i] = 0;
+    k_free(t);
+    return 0;
+  }
+  return t->id;
+}
+static WINAPI unsigned timeKillEvent(unsigned id) {
+  int i;
+  for (i = 0; i < MMTIMER_MAX; i++)
+    if ((uintptr_t)mmtimers[i] > 1 && mmtimers[i]->id == id && mmtimers[i]->pid == wp()->kpid) {
+      mmtimers[i]->live = 0; /* a thread solta ao ver; a memoria sai no proximo timeSetEvent */
+      return 0;
+    }
+  return 97; /* MMSYSERR_INVALPARAM */
+}
+/* dsound: sem placa (o OpenAL Soft do AssaultCube enumera e desiste do som) */
+#define DSERR_NODRIVER 0x88780078u
+static WINAPI DWORD DirectSoundEnumerateA(void* cb, void* ctx) {
+  (void)cb; (void)ctx;
+  return 0;
+}
+static WINAPI DWORD DirectSoundCreate(const void* guid, void** ds, void* outer) {
+  (void)guid; (void)outer;
+  if (ds) *ds = 0;
+  return DSERR_NODRIVER;
+}
+#define DirectSoundEnumerateW DirectSoundEnumerateA
+#define DirectSoundCaptureEnumerateA DirectSoundEnumerateA
+#define DirectSoundCaptureEnumerateW DirectSoundEnumerateA
+#define DirectSoundCreate8 DirectSoundCreate
+#define DirectSoundCaptureCreate DirectSoundCreate
+#define DirectSoundCaptureCreate8 DirectSoundCreate
+
+static WINAPI unsigned timeGetDevCaps(unsigned* caps, unsigned size) {
+  if (caps && size >= 8) {
+    caps[0] = 1;
+    caps[1] = 1000000;
+  }
+  return 0;
+}
+
 /* ---------- processo / usuario ---------- */
 static DWORD put16(const char* s, wchar16* buf, DWORD* n) {
   int len = wutf8_to_16(s, -1, 0, 0);
@@ -898,7 +1002,13 @@ const struct wine_sym sys_syms[] = {
     S(RtlGetNtVersionNumbers), S(GetVersionExW), S(GetVersionExA), S(RtlGetCurrentPeb),
     S(IsWow64Process), S(IsWow64Process2), S(FindActCtxSectionStringW), S(Wow64DisableWow64FsRedirection), S(Wow64RevertWow64FsRedirection),
     S(Wow64EnableWow64FsRedirection), S(GetProductInfo), S(RtlNtStatusToDosError),
-    S(timeBeginPeriod), S(timeEndPeriod), S(timeGetTime), S(GetUserNameW), S(GetComputerNameW),
+    S(timeBeginPeriod), S(timeEndPeriod), S(timeGetTime), S(timeSetEvent), S(timeKillEvent), S(timeGetDevCaps),
+    {"DirectSoundEnumerateA", (void*)DirectSoundEnumerateA}, {"DirectSoundEnumerateW", (void*)DirectSoundEnumerateW},
+    {"DirectSoundCaptureEnumerateA", (void*)DirectSoundCaptureEnumerateA},
+    {"DirectSoundCaptureEnumerateW", (void*)DirectSoundCaptureEnumerateW},
+    {"DirectSoundCreate", (void*)DirectSoundCreate}, {"DirectSoundCreate8", (void*)DirectSoundCreate8},
+    {"DirectSoundCaptureCreate", (void*)DirectSoundCaptureCreate},
+    {"DirectSoundCaptureCreate8", (void*)DirectSoundCaptureCreate8}, S(GetUserNameW), S(GetComputerNameW),
     S(GetComputerNameExW), S(GetUserProfileDirectoryW), S(OpenProcessToken), S(OpenThreadToken),
     S(GetTokenInformation), S(ConvertSidToStringSidW), S(GetLengthSid), S(IsValidSid), S(CopySid),
     S(EqualSid), S(AllocateAndInitializeSid), S(FreeSid), S(CheckTokenMembership),

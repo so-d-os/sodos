@@ -2394,10 +2394,148 @@ static void tray_pump(struct wgui* g) {
   }
 }
 
+/* ---------- entrada crua (jogos) ----------
+ * Sem ela o WIN so avisa "tecla digitada" e cada tecla vira KEYDOWN+KEYUP no
+ * mesmo instante: segurar W num jogo nao andava. Com k_gui_raw(1) chegam os
+ * scancodes (set 1) de apertar e soltar e o rato com os botoes no MOVE. O
+ * ogl.c pede (wglMakeCurrent): quem usa OpenGL e jogo. */
+void wgui_want_raw(void) {
+  struct wgui* g = gui_get();
+  if (g) g->raw_want = 1;
+}
+/* Tela cheia de um jogo (ChangeDisplaySettings com CDS_FULLSCREEN, fill.c):
+ * maximiza a janela do WIN; a imagem do OpenGL e escalada para ela (ogl.c) */
+void wgui_want_max(int on) {
+  struct wgui* g = gui_get();
+  if (g) g->max_want = on ? 1 : 2;
+}
+/* scancode set 1 -> VK (sem E0) */
+static const uint8_t scan_vk[0x59] = {
+    0,    0x1B, '1',  '2',  '3',  '4',  '5',  '6',  '7',  '8',  '9',  '0',  0xBD, 0xBB, 0x08, 0x09,
+    'Q',  'W',  'E',  'R',  'T',  'Y',  'U',  'I',  'O',  'P',  0xDB, 0xDD, 0x0D, 0x11, 'A',  'S',
+    'D',  'F',  'G',  'H',  'J',  'K',  'L',  0xBA, 0xDE, 0xC0, 0x10, 0xDC, 'Z',  'X',  'C',  'V',
+    'B',  'N',  'M',  0xBC, 0xBE, 0xBF, 0x10, 0x6A, 0x12, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x67, 0x68, 0x69, 0x6D, 0x64, 0x65, 0x66, 0x6B, 0x61,
+    0x62, 0x63, 0x60, 0x6E, 0,    0,    0xE2, 0x7A, 0x7B};
+static int scan_to_vk(int sc, int ext) {
+  if (ext) switch (sc) {
+      case 0x1C: return 0x0D; /* Enter do teclado numerico */
+      case 0x1D: return 0x11;
+      case 0x35: return 0x6F;
+      case 0x38: return 0x12;
+      case 0x47: return 0x24; /* Home */
+      case 0x48: return 0x26; /* setas */
+      case 0x4B: return 0x25;
+      case 0x4D: return 0x27;
+      case 0x50: return 0x28;
+      case 0x49: return 0x21;
+      case 0x51: return 0x22;
+      case 0x4F: return 0x23;
+      case 0x52: return 0x2D;
+      case 0x53: return 0x2E;
+      case 0x5B: return 0x5B;
+      case 0x5C: return 0x5C;
+      case 0x5D: return 0x5D;
+      default: return 0;
+    }
+  return sc < (int)sizeof(scan_vk) ? scan_vk[sc] : 0;
+}
+/* caractere do WM_CHAR (teclado americano: o scancode nao diz o layout) */
+static int scan_char(int sc, int shift, int ctrl, int caps) {
+  static const char lo[0x3A] = "\0\033" "1234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+  static const char hi[0x3A] = "\0\033" "!@#$%^&*()_+\b\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+  int c;
+  if (sc >= 0x3A) return 0;
+  c = (unsigned char)(shift ? hi[sc] : lo[sc]);
+  if (caps && c >= 'a' && c <= 'z') c -= 32;
+  else if (caps && c >= 'A' && c <= 'Z') c += 32;
+  if (ctrl && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = (c | 32) - 'a' + 1;
+  return c;
+}
+static void raw_scan(struct wgui* g, struct wwin* root, int b) {
+  struct wwin* a = top_active(g, root);
+  struct wwin* f;
+  int up, sc, ext, vk, id, rep;
+  intptr_t lp;
+  if (b == 0xE0) {
+    g->scan_e0 = 1;
+    return;
+  }
+  if (b == 0xE1) return; /* Pause */
+  up = (b & 0x80) != 0;
+  sc = b & 0x7F;
+  ext = g->scan_e0;
+  g->scan_e0 = 0;
+  if (ext && sc == 0x2A) return; /* Shift falso do PrtSc */
+  id = sc | (ext ? 0x80 : 0);
+  rep = !up && g->scan_down[id];
+  g->scan_down[id] = (unsigned char)!up;
+  vk = scan_to_vk(sc, ext);
+  if (!vk || !a || !a->enabled) {
+    static int nlost;
+    if (nlost++ < 10) wlogx("cru: tecla sem destino (vk<<8|ativa) ", (uint64_t)vk << 8 | (a ? (a->enabled ? 3 : 1) : 0));
+    return;
+  }
+  f = a->focus && !a->focus->destroyed ? a->focus : a;
+  lp = 1 | ((intptr_t)sc << 16) | (ext ? (1 << 24) : 0);
+  if (up) lp |= (intptr_t)0xC0000000;
+  else if (rep) lp |= 0x40000000;
+  /* Alt: WM_SYSKEY*, como no Windows (F10 tambem) */
+  {
+    int alt = g->scan_down[0x38] || g->scan_down[0xB8];
+    DWORD m = up ? WM_KEYUP : WM_KEYDOWN;
+    if (alt || vk == 0x12 || vk == 0x79) m = up ? 0x0105 : 0x0104; /* WM_SYSKEYUP / WM_SYSKEYDOWN */
+    q_push(g, f, m, (uintptr_t)vk, lp, 0);
+  }
+  if (!up && !ext) {
+    int shift = g->scan_down[0x2A] || g->scan_down[0x36];
+    int ctrl = g->scan_down[0x1D] || g->scan_down[0x9D];
+    int ch = scan_char(sc, shift, ctrl, 0);
+    if (ch) q_push(g, f, WM_CHAR, (uintptr_t)ch, lp, 0);
+  } else if (!up && ext && sc == 0x1C) {
+    q_push(g, f, WM_CHAR, '\r', lp, 0);
+  }
+}
+/* botoes do rato no MOVE cru: bit 0 esq, 1 dir, 2 meio */
+static void raw_buttons(struct wgui* g, struct wwin* root, int nb, int x, int y) {
+  static const DWORD dn[3] = {WM_LBUTTONDOWN, WM_RBUTTONDOWN, 0x0207 /* WM_MBUTTONDOWN */};
+  static const DWORD upm[3] = {WM_LBUTTONUP, WM_RBUTTONUP, 0x0208 /* WM_MBUTTONUP */};
+  static const int mk[3] = {1, 2, 0x10}; /* MK_LBUTTON, MK_RBUTTON, MK_MBUTTON */
+  int i;
+  for (i = 0; i < 3; i++) {
+    int bit = 1 << i;
+    if ((nb & bit) == (g->raw_btns & bit)) continue;
+    mouse_sx = x;
+    mouse_sy = y;
+    if (nb & bit) {
+      g->mouse_down = 1;
+      g->cur_root = root;
+      mouse_msg(g, root, dn[i], mk[i], x, y);
+    } else {
+      g->mouse_down = (nb & 7) != 0;
+      mouse_msg(g, root, upm[i], 0, x, y);
+    }
+  }
+  g->raw_btns = nb & 7;
+}
+
 /* Eventos de uma tela: root = 0 a janela principal do WIN (k_gui_event, que
  * cede a vez ao WIN quando nao ha nada), senao a janela a mais id. */
 static void pump_scr(struct wgui* g, struct wwin* root, int id) {
   int ev[4], n;
+  if (!root && g->raw_want && !g->raw_on && g->canvas_open) {
+    g->raw_on = 1;
+    k_gui_raw(1);
+    wlog("entrada crua ligada (jogo OpenGL): teclas com apertar e soltar", 0);
+  }
+  if (!root && g->max_want && g->canvas_open) {
+    typedef int (*gui_max_fn)(int);
+    gui_max_fn gmax = (gui_max_fn)k_dl_sym(0, "k_gui_max", 0);
+    int on = g->max_want == 1;
+    g->max_want = 0;
+    if (gmax) gmax(on);
+    wlog(on ? "tela cheia: janela maximizada" : "tela cheia: janela restaurada", 0);
+  }
   for (n = 0; n < 32; n++) {
     int t;
     if (root && (!xtra_of(g, root) || xtra_of(g, root)->id != id)) break; /* fechou */
@@ -2421,7 +2559,16 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
       case 8: /* MOVE */
         mouse_sx = ev[1];
         mouse_sy = ev[2];
+        if (t == 8 && !root && g->raw_on) {
+          /* cru: os botoes vem no MOVE (os cliques nao chegam como DOWN/UP) */
+          if ((ev[3] & 7) != g->raw_btns) raw_buttons(g, root, ev[3] & 7, ev[1], ev[2]);
+          mouse_msg(g, root, WM_MOUSEMOVE, g->raw_btns & 1, ev[1], ev[2]);
+          break;
+        }
         mouse_msg(g, root, WM_MOUSEMOVE, g->mouse_down ? 1 : 0, ev[1], ev[2]);
+        break;
+      case 7: /* SCAN (entrada crua) */
+        if (!root && g->raw_on) raw_scan(g, root, ev[3] & 0xFF);
         break;
       case 6: { /* WHEEL */
         /* Vai para a janela debaixo do rato, com o ponto em coordenadas de
@@ -2517,9 +2664,17 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
           if (sh) q_push(g, f, WM_KEYUP, 0x10, (intptr_t)0xC0000001, 0);
           break;
         }
-        if (vk) q_push(g, f, WM_KEYDOWN, (uintptr_t)vk, 1, 0);
-        if (ch) q_push(g, f, WM_CHAR, (uintptr_t)ch, 1, 0);
-        if (vk) q_push(g, f, WM_KEYUP, (uintptr_t)vk, (intptr_t)0xC0000001, 0);
+        {
+          /* Shift+Enter, Shift+Tab e Shift+Backspace: o WIN manda o Shift no
+           * ev[1] (bit 0). Sem ele o Shift+Enter chegava como Enter puro e o
+           * Claude enviava a mensagem em vez de quebrar a linha. */
+          int sh = (ev[3] == 13 || ev[3] == 9 || ev[3] == 8) && (ev[1] & 1);
+          if (sh) q_push(g, f, WM_KEYDOWN, 0x10, 1, 0);
+          if (vk) q_push(g, f, WM_KEYDOWN, (uintptr_t)vk, 1, 0);
+          if (ch) q_push(g, f, WM_CHAR, (uintptr_t)ch, 1, 0);
+          if (vk) q_push(g, f, WM_KEYUP, (uintptr_t)vk, (intptr_t)0xC0000001, 0);
+          if (sh) q_push(g, f, WM_KEYUP, 0x10, (intptr_t)0xC0000001, 0);
+        }
         break;
       }
       case 3: { /* CLOSE */
@@ -3119,8 +3274,22 @@ static WINAPI BOOL DrawIcon(HANDLE dc, int x, int y, HANDLE icon) { return DrawI
 static WINAPI HANDLE SetCursor(HANDLE c) { return c; }
 static WINAPI BOOL GetCursorPos(struct point* p) {
   struct wgui* g = (struct wgui*)wp()->user;
-  p->x = mouse_sx + (g ? g->scr_dx : 0);
-  p->y = mouse_sy + (g ? g->scr_dy : 0);
+  p->x = mouse_sx + (g ? g->scr_dx + g->warp_dx : 0);
+  p->y = mouse_sy + (g ? g->scr_dy + g->warp_dy : 0);
+  return 1;
+}
+/* SetCursorPos: o kernel nao move o cursor do WIN, entao o processo guarda
+ * a diferenca e o GetCursorPos passa a responder a posicao pedida (andando
+ * junto com o rato de verdade). Antes era um "nao faz nada": a SDL 1.2 com o
+ * rato preso (mira do AssaultCube) le o cursor, ve que nao esta no centro,
+ * gera movimento e centraliza com SetCursorPos; sem efeito, cada
+ * SDL_PollEvent gerava outro evento e o jogo nunca saia do laco de eventos
+ * (travava ao clicar/atirar). */
+static WINAPI BOOL SetCursorPos(int x, int y) {
+  struct wgui* g = gui_get();
+  if (!g) return 0;
+  g->warp_dx = x - (mouse_sx + g->scr_dx);
+  g->warp_dy = y - (mouse_sy + g->scr_dy);
   return 1;
 }
 /* Janela mais funda no ponto (tela = canvas). O Chromium a pergunta para cada
@@ -3380,7 +3549,7 @@ const struct wine_sym gui_syms[] = {
     S(GetSystemMetricsForDpi), S(GetDpiForSystem), S(GetDpiForWindow), S(SetProcessDPIAware), S(ChangeWindowMessageFilterEx), S(ChangeWindowMessageFilter), S(GetCaretBlinkTime),
     S(SetProcessDpiAwarenessContext), S(SetProcessDpiAwareness), S(AdjustWindowRectEx), S(AdjustWindowRect),
     S(SystemParametersInfoW), S(LoadCursorW), S(LoadIconW), S(LoadImageW), S(DestroyIcon), S(CopyImage),
-    S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
+    S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursorPos), S(SetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
     S(MonitorFromWindow), S(MonitorFromPoint), S(GetMonitorInfoW), S(MessageBeep), S(SetUserObjectInformationW),
     S(WaitForInputIdle), S(SetProcessDefaultLayout), S(GetSystemMenu), S(EnableMenuItem), S(FlashWindowEx),
     S(IsWindowUnicode), S(SetRect), S(SetRectEmpty), S(CopyRect), S(OffsetRect), S(InflateRect), S(PtInRect),

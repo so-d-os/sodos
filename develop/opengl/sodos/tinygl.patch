@@ -1,0 +1,103 @@
+diff --git a/src/init.c b/src/init.c
+index a394759..1b27a36 100644
+--- a/src/init.c
++++ b/src/init.c
+@@ -1,6 +1,8 @@
+ #include "msghandling.h"
+ #include "zgl.h"
++#ifndef TGL_SODOS_CTX
+ GLContext gl_ctx;
++#endif
+ static const GLContext empty_gl_ctx = {0};
+ 
+ static void initSharedState(GLContext* c) {
+@@ -157,8 +159,13 @@ void glInit(void* zbuffer1) {
+ 	if (TinyGLRuntimeCompatibilityTest())
+ 		gl_fatal_error("TINYGL_FAILED_RUNTIME_COMPAT_TEST");
+ #endif
++#ifdef TGL_SODOS_CTX
++	c = gl_get_context();
++	*c = empty_gl_ctx;
++#else
+ 	gl_ctx = empty_gl_ctx;
+ 	c = &gl_ctx;
++#endif
+ 	if (!c)
+ 		gl_fatal_error("TINYGL_CANNOT_INIT_OOM");
+ 
+@@ -373,5 +380,5 @@ void glClose(void) {
+ 	}
+ #endif
+ 	endSharedState(c);
+-	gl_ctx = empty_gl_ctx;
++	*c = empty_gl_ctx;
+ }
+diff --git a/src/zgl.h b/src/zgl.h
+index 77cc70a..ca9895f 100644
+--- a/src/zgl.h
++++ b/src/zgl.h
+@@ -334,8 +334,14 @@ typedef struct GLContext {
+ #endif
+ } GLContext;
+ 
++#ifdef TGL_SODOS_CTX
++/* SODOS (opengl32 do WINE): um contexto por processo, que o ogl.c guarda */
++GLContext* ogl_ctx(void);
++static GLContext* gl_get_context(void) { return ogl_ctx(); }
++#else
+ extern GLContext gl_ctx;
+ static GLContext* gl_get_context(void) { return &gl_ctx; }
++#endif
+ 
+ extern void (*op_table_func[])(GLParam*);
+ extern GLint op_table_size[];
+diff --git a/src/zmath.c b/src/zmath.c
+index fd4e938..24b1a70 100644
+--- a/src/zmath.c
++++ b/src/zmath.c
+@@ -21,7 +21,7 @@ void gl_M4_Id(M4* a) {
+ 				else
+ 					a->m[i][j] = 0.0;
+ 	*/
+-	const M4 c = (M4){{
++	const M4 c = {{
+ 		{1, 0, 0, 0},
+ 		{0, 1, 0, 0},
+ 		{0, 0, 1, 0},
+@@ -32,7 +32,7 @@ void gl_M4_Id(M4* a) {
+ 
+ GLint gl_M4_IsId(M4* a) {
+ 	
+-	const M4 c = (M4){{
++	const M4 c = {{
+ 		{1, 0, 0, 0},
+ 		{0, 1, 0, 0},
+ 		{0, 0, 1, 0},
+diff --git a/src/zraster.c b/src/zraster.c
+index d19cfb2..37cc5d3 100644
+--- a/src/zraster.c
++++ b/src/zraster.c
+@@ -9,17 +9,16 @@ static void gl_vertex_transform_raster(GLVertex* v) {
+ 	{
+ 		/* no eye coordinates needed, no normal */
+ 		/* NOTE: W = 1 is assumed */
+-		GLfloat* m = &c->matrix_model_projection.m[0][0];
++		/* SODOS: matrix_model_projection so e recalculada no glBegin (e nunca
++		 * com luz ligada); aqui ela pode estar velha. Calcula na hora. */
++		M4 mvp;
++		GLfloat* m = &mvp.m[0][0];
++		gl_M4_Mul(&mvp, c->matrix_stack_ptr[1], c->matrix_stack_ptr[0]);
+ 
+ 		v->pc.X = (v->coord.X * m[0] + v->coord.Y * m[1] + v->coord.Z * m[2] + m[3]);
+ 		v->pc.Y = (v->coord.X * m[4] + v->coord.Y * m[5] + v->coord.Z * m[6] + m[7]);
+ 		v->pc.Z = (v->coord.X * m[8] + v->coord.Y * m[9] + v->coord.Z * m[10] + m[11]);
+-
+-		if (c->matrix_model_projection_no_w_transform) {
+-			v->pc.W = m[15];
+-		} else {
+-			v->pc.W = (v->coord.X * m[12] + v->coord.Y * m[13] + v->coord.Z * m[14] + m[15]);
+-		}
++		v->pc.W = (v->coord.X * m[12] + v->coord.Y * m[13] + v->coord.Z * m[14] + m[15]);
+ 		m = &c->matrix_stack_ptr[0]->m[0][0];
+ 		v->ec.X = (v->coord.X * m[0] + v->coord.Y * m[1] + v->coord.Z * m[2] + m[3]);
+ 		v->ec.Y = (v->coord.X * m[4] + v->coord.Y * m[5] + v->coord.Z * m[6] + m[7]);

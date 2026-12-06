@@ -48,3 +48,15 @@ develop/**/[Cc][Oo][Nn]
 /queue-purge-owed
 /remote-control-state.json
 window-state.json
+
+# Fontes do Notepad++ (clone do GitHub, com o .git deles): veja src13/docs/CPP.md
+develop/npp/
+
+# Bibliotecas baixadas para o port do Notepad++ (clones parciais): veja src13/docs/CPP.md
+develop/nppdeps/llvm/
+develop/nppdeps/mingw/
+
+# TinyGL (clone do GitHub, com o .git deles); nossas mudancas ficam em
+# develop/opengl/sodos/tinygl.patch. Veja develop/opengl/LEIAME.md
+develop/opengl/tinygl/
+develop/opengl/*.[Ll][Ii][Bb]

@@ -303,6 +303,9 @@ struct wproc {
   HANDLE spawn_std[3];          /* STARTUPINFO hStdInput/Output/Error para o filho */
   HANDLE std[3];                /* GetStdHandle: 0 = console */
   uint32_t kpid;                /* pid do SODOS (k_getpid na tarefa do loader) */
+  void* ogl;                    /* opengl32 deste processo (ogl.c) */
+  void* latoms;                 /* AddAtomA/FindAtomA: atomos locais (api32.c) */
+  volatile int prof_touched;    /* gravou algo no WINEAPPDATA: so entao salva o perfil (profsave.c) */
 };
 
 /* Processo corrente: PEB = gs:0x60 (fs:0x30 no WINE32). */
@@ -426,7 +429,7 @@ const uint8_t* pe_find_resource(struct wmod* m, uintptr_t type, uintptr_t name, 
 
 /* ---------- tabelas embutidas ---------- */
 extern const struct wine_sym k32_syms[], crt_syms[], vm_syms[], obj_syms[], exc_syms[], file_syms[],
-    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[];
+    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[], ogl_syms[], ogl_gen_syms[], oglu_syms[];
 /* pipe.c */
 HANDLE wpipe_open(const wchar16* name, DWORD flags);
 int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ov);
@@ -553,6 +556,8 @@ void wmem_info(uint64_t* total, uint64_t* avail);  /* util.c: RAM total e livre 
 /* heap do programa (util.c): blocos grandes acima de 4 GB */
 void* wheap_alloc(size_t n);
 void wprof_save(int force);   /* profsave.c: WINEAPPDATA -> WINEAPPSAVE, --user-data-dir -> WINEUDSAVE */
+void wprof_touch(const char* path); /* profsave.c: o processo mexeu em path (gravar, apagar, renomear) */
+void wgui_want_max(int on);         /* user.c: tela cheia pedida (ChangeDisplaySettings): maximiza/restaura no WIN */
 void wprof_restore(int argc, char** argv); /* na partida do processo de cima */
 void* wheap_realloc(void* p, size_t n);
 void wheap_free(void* p);

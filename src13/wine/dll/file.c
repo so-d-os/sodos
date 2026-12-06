@@ -128,6 +128,75 @@ char* wpath16(const wchar16* in, char* out, int max) {
   return wpath(tmp, out, max);
 }
 
+/* Caminho de arquivo completo: o relativo vale pela pasta atual DO PROCESSO
+ * (wp()->cwd), nao pela do SODOS, que e uma so para o sistema inteiro e muda
+ * quando outro programa (ou um "cd" no prompt) troca de pasta. O menu do
+ * Lucrativo abre "..\Comum\Imagens\menu.bmp" a cada clique e dava "Cannot
+ * open file ... Erro do Windows 2" depois de um cd em outro Command
+ * (06/12/2026). "." e ".." sao resolvidos aqui. */
+static int wf_device(const char* p) {
+  return wstreq(p, "NUL") || wstreq(p, "CON") || wstreq(p, "CONIN$") || wstreq(p, "CONOUT$") || wstreq(p, "PRN") ||
+         wstreq(p, "AUX");
+}
+static void wf_collapse(char* p) {
+  /* p = "X:\a\..\b": anda pelos nomes depois de "X:\" */
+  int r = 3, w = 3;
+  if (!p[0] || p[1] != ':' || p[2] != '\\') return;
+  while (p[r]) {
+    int s = r, n;
+    while (p[r] && p[r] != '\\') r++;
+    n = r - s;
+    if (n == 1 && p[s] == '.') {
+      /* fica onde esta */
+    } else if (n == 2 && p[s] == '.' && p[s + 1] == '.') {
+      if (w > 3) {
+        w--;                                   /* a barra do fim */
+        while (w > 3 && p[w - 1] != '\\') w--; /* o nome anterior */
+      }
+    } else if (n > 0) {
+      memmove(p + w, p + s, (size_t)n);
+      w += n;
+      p[w++] = '\\';
+    }
+    if (p[r] == '\\') r++;
+  }
+  if (w > 3) w--; /* sem a barra do fim (a raiz fica "X:\") */
+  p[w] = 0;
+}
+static char* wfpath(const char* in, char* out, int max) {
+  char t[400], a[640];
+  struct wproc* pr;
+  const char* cwd;
+  wpath(in, t, (int)sizeof(t));
+  pr = wp();
+  cwd = pr ? pr->cwd : "";
+  if (!t[0] || t[1] == ':' || (t[0] == '\\' && t[1] == '\\') || wf_device(t) || !cwd[0] || cwd[1] != ':') {
+    strncpy(out, t, (size_t)max - 1);
+    out[max - 1] = 0;
+    return out;
+  }
+  if (t[0] == '\\') { /* "\pasta": a unidade da pasta atual */
+    a[0] = cwd[0];
+    a[1] = ':';
+    a[2] = 0;
+  } else {
+    size_t n;
+    strncpy(a, cwd, 200);
+    a[200] = 0;
+    n = strlen(a);
+    if (n && a[n - 1] != '\\') strcat(a, "\\");
+  }
+  strncat(a, t, sizeof(a) - strlen(a) - 1);
+  wf_collapse(a);
+  return wpath(a, out, max);
+}
+static char* wfpath16(const wchar16* in, char* out, int max) {
+  char tmp[400];
+  int n = in ? wutf16_to_8(in, -1, tmp, (int)sizeof(tmp) - 1) : 0;
+  tmp[n] = 0;
+  return wfpath(tmp, out, max);
+}
+
 /* ---------- temporarios grandes em RAM ----------
  * O SODOS grava o arquivo inteiro de uma vez (k_fsave) e o disco e lento:
  * um download de 300 MB levaria minutos para ir a pasta TEMP so para ser
@@ -598,7 +667,7 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
     if (f) f->u1 = 0x4C554E; /* "NUL": dispositivo de caractere */
     return f ? wh_new(f) : INVALID_HANDLE_VALUE;
   }
-  wpath(name, path, (int)sizeof(path));
+  wfpath(name, path, (int)sizeof(path));
   {
     /* Fluxo alternativo do NTFS ("arq.zip:Zone.Identifier"): o FAT nao tem.
      * O Chrome grava a zona da internet no fim de cada download e, quando o
@@ -697,6 +766,7 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
   f->path = sdup(path);
   f->acc = wfile_access(access); /* GrantedAccess do NtQueryObject */
   f->writable = want_write || disp == 2 || disp == 5 || (!st && (disp == 4 || disp == 1));
+  if (f->writable) wprof_touch(path); /* perfil: so salva quem gravou no WINEAPPDATA */
   f->append = (access & 4u) && !(access & 0x40000000u) && !(access & 2u);
   if (f->writable && !is_temp_path(path) &&
       ((flags & 0xB0000000u) ||
@@ -1081,13 +1151,13 @@ static DWORD attrs_of(const char* path, uint32_t* size) {
 }
 static WINAPI DWORD GetFileAttributesA(const char* name) {
   char p[300];
-  DWORD a = attrs_of(wpath(name, p, (int)sizeof(p)), 0);
+  DWORD a = attrs_of(wfpath(name, p, (int)sizeof(p)), 0);
   if (a == INVALID_ATTRS) wset_lasterr(ERROR_FILE_NOT_FOUND);
   return a;
 }
 static WINAPI DWORD GetFileAttributesW(const wchar16* name) {
   char p[300];
-  DWORD a = attrs_of(wpath16(name, p, (int)sizeof(p)), 0);
+  DWORD a = attrs_of(wfpath16(name, p, (int)sizeof(p)), 0);
   if (a == INVALID_ATTRS) wset_lasterr(ERROR_FILE_NOT_FOUND);
   return a;
 }
@@ -1099,7 +1169,7 @@ struct attr_data {
 static WINAPI BOOL GetFileAttributesExW(const wchar16* name, int level, struct attr_data* d) {
   char p[300];
   uint32_t size = 0;
-  DWORD a = attrs_of(wpath16(name, p, (int)sizeof(p)), &size);
+  DWORD a = attrs_of(wfpath16(name, p, (int)sizeof(p)), &size);
   (void)level;
   if (a == INVALID_ATTRS) {
     wset_lasterr(ERROR_FILE_NOT_FOUND);
@@ -1209,7 +1279,8 @@ static int ram_delete(const char* path) {
 }
 static WINAPI BOOL DeleteFileW(const wchar16* name) {
   char p[300];
-  wpath16(name, p, (int)sizeof(p));
+  wfpath16(name, p, (int)sizeof(p));
+  wprof_touch(p);
   if (ram_delete(p)) return 1;
   if (k_fdelete(p) < 0) {
     wset_lasterr(ERROR_FILE_NOT_FOUND);
@@ -1219,7 +1290,7 @@ static WINAPI BOOL DeleteFileW(const wchar16* name) {
 }
 static WINAPI BOOL DeleteFileA(const char* name) {
   char p[300];
-  if (k_fdelete(wpath(name, p, (int)sizeof(p))) < 0) {
+  if (k_fdelete(wfpath(name, p, (int)sizeof(p))) < 0) {
     wset_lasterr(ERROR_FILE_NOT_FOUND);
     return 0;
   }
@@ -1238,8 +1309,10 @@ static int copy_file(const char* from, const char* to) {
 static WINAPI BOOL MoveFileExW(const wchar16* from, const wchar16* to, DWORD fl) {
   char a[300], b[300];
   int r, sa, sb;
-  wpath16(from, a, (int)sizeof(a));
-  wpath16(to, b, (int)sizeof(b));
+  wfpath16(from, a, (int)sizeof(a));
+  wfpath16(to, b, (int)sizeof(b));
+  wprof_touch(a);
+  wprof_touch(b);
   {
     struct ramfile* rf;
     ram_lock();
@@ -1314,8 +1387,8 @@ static WINAPI BOOL MoveFileExW(const wchar16* from, const wchar16* to, DWORD fl)
 static WINAPI BOOL MoveFileW(const wchar16* from, const wchar16* to) { return MoveFileExW(from, to, 0); }
 static WINAPI BOOL CopyFileW(const wchar16* from, const wchar16* to, BOOL fail_exists) {
   char a[300], b[300];
-  wpath16(from, a, (int)sizeof(a));
-  wpath16(to, b, (int)sizeof(b));
+  wfpath16(from, a, (int)sizeof(a));
+  wfpath16(to, b, (int)sizeof(b));
   if (fail_exists && k_fsize(b) >= 0) {
     wset_lasterr(ERROR_FILE_EXISTS);
     return 0;
@@ -1328,8 +1401,9 @@ static WINAPI BOOL CopyFileW(const wchar16* from, const wchar16* to, BOOL fail_e
 }
 static WINAPI BOOL CreateDirectoryW(const wchar16* name, void* sa) {
   char p[300];
-  int r = k_mkdir(wpath16(name, p, (int)sizeof(p)));
+  int r = k_mkdir(wfpath16(name, p, (int)sizeof(p)));
   (void)sa;
+  wprof_touch(p);
   if (is_lock_path(p)) wlog(r == 0 ? "trava pega: " : r == 1 ? "trava ocupada: " : "trava: mkdir falhou ", p);
   if (r == 1) {
     wset_lasterr(ERROR_ALREADY_EXISTS);
@@ -1343,7 +1417,7 @@ static WINAPI BOOL CreateDirectoryW(const wchar16* name, void* sa) {
 }
 static WINAPI BOOL CreateDirectoryA(const char* name, void* sa) {
   char p[300];
-  int r = k_mkdir(wpath(name, p, (int)sizeof(p)));
+  int r = k_mkdir(wfpath(name, p, (int)sizeof(p)));
   (void)sa;
   if (r == 1) wset_lasterr(ERROR_ALREADY_EXISTS);
   else if (r) wset_lasterr(ERROR_PATH_NOT_FOUND);
@@ -1352,7 +1426,7 @@ static WINAPI BOOL CreateDirectoryA(const char* name, void* sa) {
 }
 static WINAPI BOOL RemoveDirectoryW(const wchar16* name) {
   char p[300];
-  int r = k_rmdir(wpath16(name, p, (int)sizeof(p)));
+  int r = k_rmdir(wfpath16(name, p, (int)sizeof(p)));
   lockt_set(p, 0);
   /* nao existe (-1) e nao vazia (-2) sao respostas normais (rimraf, limpeza
    * de pastas do Claude Code): so o resto vai para a serial */
@@ -1423,7 +1497,7 @@ static WINAPI HANDLE FindFirstFileW(const wchar16* spec, struct find_dataw* d) {
   struct wobj* f;
   struct k_direntl* ents;
   int n, max = 512;
-  wpath16(spec, p, (int)sizeof(p));
+  wfpath16(spec, p, (int)sizeof(p));
   fs_trace("amostra FindFirstFile ", p);
   slash = strrchr(p, '\\');
   if (slash) {
@@ -1515,7 +1589,7 @@ static WINAPI DWORD GetCurrentDirectoryA(DWORD n, char* buf) { return put8(wp()-
 static WINAPI BOOL SetCurrentDirectoryW(const wchar16* name) {
   char p[300];
   struct wproc* pr = wp();
-  wpath16(name, p, (int)sizeof(p));
+  wfpath16(name, p, (int)sizeof(p));
   if (wstat(p, 0) != 2) {
     wset_lasterr(ERROR_PATH_NOT_FOUND);
     return 0;

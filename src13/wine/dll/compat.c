@@ -165,6 +165,15 @@ void* builtin_ordinal(const char* dll, unsigned ord) {
     else if (ord == 151) nm = "__WSAFDIsSet";
     return nm ? builtin_lookup(nm) : 0;
   }
+  if (strncmp(n, "dsound", 6) == 0) {
+    /* dsound.spec: 1 Create, 2/3 Enumerate A/W, 6 CaptureCreate, 7/8 CaptureEnumerate A/W,
+     * 11 Create8, 12 CaptureCreate8 */
+    static const char* const ds[] = {0, "DirectSoundCreate", "DirectSoundEnumerateA", "DirectSoundEnumerateW", 0, 0,
+                                     "DirectSoundCaptureCreate", "DirectSoundCaptureEnumerateA",
+                                     "DirectSoundCaptureEnumerateW", 0, 0, "DirectSoundCreate8",
+                                     "DirectSoundCaptureCreate8"};
+    return ord < sizeof(ds) / sizeof(ds[0]) && ds[ord] ? builtin_lookup(ds[ord]) : 0;
+  }
   if (strncmp(n, "shlwapi", 7) == 0) {
     for (i = 0; i < sizeof(shlwapi_ord) / sizeof(shlwapi_ord[0]); i++)
       if (shlwapi_ord[i].ord == ord) return shlwapi_ord[i].fn;

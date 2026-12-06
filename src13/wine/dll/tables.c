@@ -33,7 +33,9 @@ static const char* const known[] = {
     /* IE embutido (mshtml.c): o wxWebView liga recursos do IE pelo urlmon */
     "urlmon",
     /* wininet (misc.c): falha como sem rede; stubs davam lixo no InternetReadFile */
-    "wininet", 0};
+    "wininet",
+    /* OpenGL por software (ogl.c, TinyGL) */
+    "opengl32", "glu32", "dsound", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 static const struct wine_sym* const tables[] = {
@@ -41,11 +43,14 @@ static const struct wine_sym* const tables[] = {
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif
                                                 picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms,
-                                                crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms, mshtml_syms,
+                                                crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms, mshtml_syms, ogl_syms, ogl_gen_syms, oglu_syms,
 #ifdef __i386__
                                                 api32_syms, /* api32.c: so o WINE32 */
                                                 api64_syms, /* e o que estava so no x64 (RegisterClassA, LoadCursorA...):
                                                              * o firebird.tmp ANSI parava em "Error creating window class" */
+                                                ucrt_syms,  /* ucrt.c por ultimo: so completa o que falta
+                                                             * (fopen/fread/_setjmp do msvcrt para a SDL e a
+                                                             * libpng do AssaultCube) sem trocar o crt.c */
 #else
                                                 api64_syms, /* api32.c: o pedaco que o x64 tambem usa */
                                                 kbd_syms,   /* kbd.c: KBDBR.DLL */

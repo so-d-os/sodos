@@ -322,7 +322,15 @@ struct wgui {
   int req_id;
   void* menu_ui;         /* menu aberto (uimisc.c, c_compiler/gui/menu.c) */
   void* menu_live;       /* menus vivos deste processo (uimisc.c menu_free) */
+  /* entrada crua (jogos OpenGL: ogl.c pede): scancodes com apertar e soltar
+   * e os botoes do rato no MOVE (k_gui_raw(1) na janela principal) */
+  volatile int raw_want, raw_on;
+  int scan_e0, raw_btns;
+  int warp_dx, warp_dy;  /* SetCursorPos: diferenca para o cursor do WIN (user.c) */
+  volatile int max_want; /* ChangeDisplaySettings: 1 maximizar, 2 restaurar (no pump_scr) */
+  unsigned char scan_down[256];
 };
+void wgui_want_raw(void); /* user.c: o processo e um jogo (teclas apertadas/soltas de verdade) */
 
 struct wgui* gui_get(void);
 /* barra de menus e menus suspensos (uimisc.c, com c_compiler/gui/menu.c) */

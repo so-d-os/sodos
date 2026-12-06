@@ -266,6 +266,36 @@ static void pf_save_one(struct pf_prof* f, int force) {
   wheap_free(b.p);
 }
 
+/* So salva o WINEAPPDATA o processo que gravou nele. O WINEAPPSAVE e um SET
+ * global: antes todo EXE de topo (o AssaultCube, por exemplo) empacotava e
+ * gravava os ~48 MB do perfil do Claude a cada minuto, segurando a trava de
+ * arquivos do kernel (fs_lock) durante a gravacao: o jogo travava. */
+static int pf_under(const char* path, const char* dir) {
+  size_t i, n = strlen(dir);
+  while (n > 0 && dir[n - 1] == '\\') n--;
+  if (n == 0) return 0;
+  for (i = 0; i < n; i++) {
+    char a = path[i], b = dir[i];
+    if (!a) return 0;
+    if (a >= 'a' && a <= 'z') a -= 32;
+    if (b >= 'a' && b <= 'z') b -= 32;
+    if (a == '/') a = '\\';
+    if (b == '/') b = '\\';
+    if (a != b) return 0;
+  }
+  return path[n] == 0 || path[n] == '\\' || path[n] == '/';
+}
+void wprof_touch(const char* path) {
+  struct wproc* p = wp();
+  char d[260];
+  int a;
+  if (!path || !p || p->prof_touched) return;
+  a = k_getenv("WINEAPPDATA", d, (int)sizeof(d));
+  if (a <= 0 || a >= (int)sizeof(d)) return;
+  d[a] = 0;
+  if (pf_under(path, d)) p->prof_touched = 1;
+}
+
 void wprof_save(int force) {
   /* com --user-data-dir (o Chrome) so o perfil dele: o do Claude e o
    * processo do Claude que salva */
@@ -273,6 +303,7 @@ void wprof_save(int force) {
     pf_save_one(&pf_ud, force);
     return;
   }
+  if (!wp()->prof_touched) return;
   if (pf_app_env(&pf_app)) pf_save_one(&pf_app, force);
 }
 

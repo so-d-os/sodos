@@ -560,6 +560,61 @@ static WINAPI BOOL EnumDisplaySettingsExW(const wchar16* dev, DWORD mode, uint8_
 static WINAPI BOOL EnumDisplaySettingsW(const wchar16* dev, DWORD mode, uint8_t* dm) {
   return EnumDisplaySettingsExW(dev, mode, dm, 0);
 }
+/* DEVMODEA (versao A, 156 bytes): os modos que a SDL 1.2 lista para o jogo.
+ * Indice 0.. = alguns modos comuns e o da tela; ENUM_CURRENT/REGISTRY = a
+ * tela. Trocar de modo nao muda nada no WIN: a imagem do OpenGL e escalada
+ * para a janela (ogl.c) e o "tela cheia" maximiza a janela. */
+static WINAPI BOOL EnumDisplaySettingsA(const char* dev, DWORD mode, uint8_t* dm) {
+  static const int modes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}};
+  int w, h, n = (int)(sizeof(modes) / sizeof(modes[0]));
+  (void)dev;
+  if (!dm) return 0;
+  if (mode == 0xFFFFFFFFu || mode == 0xFFFFFFFEu) {
+    w = screen(0);
+    h = screen(1);
+  } else if ((int)mode < n) {
+    w = modes[mode][0];
+    h = modes[mode][1];
+  } else if ((int)mode == n) {
+    w = screen(0);
+    h = screen(1);
+  } else {
+    return 0;
+  }
+  memset(dm + 32, 0, 156 - 32);
+  *(uint16_t*)(dm + 36) = 156;                                  /* dmSize */
+  *(DWORD*)(dm + 40) = 0x40000 | 0x80000 | 0x100000 | 0x400000; /* BITSPERPEL|PELSWIDTH|PELSHEIGHT|FREQ */
+  *(DWORD*)(dm + 104) = 32;
+  *(DWORD*)(dm + 108) = (DWORD)w;
+  *(DWORD*)(dm + 112) = (DWORD)h;
+  *(DWORD*)(dm + 120) = 60;
+  return 1;
+}
+/* ChangeDisplaySettings: sempre "certo" (DISP_CHANGE_SUCCESSFUL). Com
+ * CDS_FULLSCREEN (4) a janela principal do programa maximiza no WIN; com
+ * dm = 0 (volta ao modo do registro) ela restaura. */
+static void cds_apply(const void* dm, DWORD fl) {
+  if (!dm) wgui_want_max(0);
+  else if (fl & 4) wgui_want_max(1);
+}
+static WINAPI int ChangeDisplaySettingsA(const void* dm, DWORD fl) {
+  cds_apply(dm, fl);
+  return 0;
+}
+static WINAPI int ChangeDisplaySettingsW(const void* dm, DWORD fl) {
+  cds_apply(dm, fl);
+  return 0;
+}
+static WINAPI int ChangeDisplaySettingsExA(const char* dev, const void* dm, HANDLE hw, DWORD fl, void* p) {
+  (void)dev; (void)hw; (void)p;
+  cds_apply(dm, fl);
+  return 0;
+}
+static WINAPI int ChangeDisplaySettingsExW(const wchar16* dev, const void* dm, HANDLE hw, DWORD fl, void* p) {
+  (void)dev; (void)hw; (void)p;
+  cds_apply(dm, fl);
+  return 0;
+}
 typedef HANDLE(WINAPI* mfp_fn)(int64_t, DWORD);
 static WINAPI HANDLE MonitorFromRect(const int32_t* r, DWORD fl) {
   mfp_fn f = LOOKF(mfp_fn, "MonitorFromPoint");
@@ -603,11 +658,7 @@ static WINAPI BOOL UnregisterHotKey(HANDLE w, int id) {
   (void)id;
   return 1;
 }
-static WINAPI BOOL SetCursorPos(int x, int y) {
-  (void)x;
-  (void)y;
-  return 1;
-}
+/* SetCursorPos: em user.c (guarda a diferenca para o GetCursorPos) */
 static WINAPI BOOL ClipCursor(const void* r) {
   (void)r;
   return 1;
@@ -1955,8 +2006,9 @@ const struct wine_sym fill_syms[] = {
     S(GetPointerType), S(GetPointerDevices), S(GetPointerDevice), S(GetPointerPenInfo),
     S(RegisterPointerDeviceNotifications), S(EnumThreadWindows), S(CopyIcon), S(GetCursorInfo), S(GetGuiResources),
     S(GetDisplayConfigBufferSizes), S(QueryDisplayConfig), S(DisplayConfigGetDeviceInfo), S(EnumDisplayDevicesW),
-    S(EnumDisplaySettingsExW), S(EnumDisplaySettingsW), S(MonitorFromRect), S(GetMonitorInfoA),
-    {"CharUpperA", (void*)CharUpperA_}, S(RegisterHotKey), S(UnregisterHotKey), S(SetCursorPos), S(ClipCursor),
+    S(EnumDisplaySettingsExW), S(EnumDisplaySettingsW), S(EnumDisplaySettingsA), S(ChangeDisplaySettingsA),
+    S(ChangeDisplaySettingsW), S(ChangeDisplaySettingsExA), S(ChangeDisplaySettingsExW), S(MonitorFromRect), S(GetMonitorInfoA),
+    {"CharUpperA", (void*)CharUpperA_}, S(RegisterHotKey), S(UnregisterHotKey), S(ClipCursor),
     S(CloseTouchInputHandle), S(WindowFromDC), S(InvertRect), S(DrawFrameControl), S(PrintWindow),
     S(GetClipboardFormatNameW), S(UnregisterClassA),
     S(GetDpiForMonitor), S(GetScaleFactorForMonitor), S(DwmDefWindowProc), S(DwmExtendFrameIntoClientArea),

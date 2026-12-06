@@ -779,11 +779,14 @@ static WINAPI int WSAPoll(struct ws_pollfd* fds, DWORD nfds, int timeout) {
 
 /* ---------- API ---------- */
 static WINAPI int WSAStartup(uint16_t ver, uint8_t* data) {
-  (void)ver;
+  /* wVersion = a pedida, se nao passa de 2.2 (como no Windows): a ENet do
+   * AssaultCube pede 1.1 e recusa outra */
+  int maj = ver & 0xFF, min = ver >> 8;
+  if (maj > 2 || (maj == 2 && min > 2)) maj = min = 2;
   if (data) {
     memset(data, 0, sizeof(void*) == 8 ? 408 : 400); /* WSADATA */
-    data[0] = 2;
-    data[1] = 2;
+    data[0] = (uint8_t)maj;
+    data[1] = (uint8_t)min;
     data[2] = 2;
     data[3] = 2;
     strcpy((char*)data + 4, "SODOS Winsock");

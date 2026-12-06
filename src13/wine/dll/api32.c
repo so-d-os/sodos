@@ -1396,6 +1396,122 @@ static WINAPI DWORD MapVirtualKeyA(DWORD code, DWORD type) {
   AW("MapVirtualKeyW", DWORD(WINAPI*)(DWORD, DWORD));
   return f_ ? f_(code, type) : 0;
 }
+static WINAPI DWORD MapVirtualKeyExA(DWORD code, DWORD type, HANDLE hkl) {
+  AW("MapVirtualKeyExW", DWORD(WINAPI*)(DWORD, DWORD, HANDLE));
+  return f_ ? f_(code, type, hkl) : 0;
+}
+/* ToUnicode/ToAscii(Ex): o ToUnicodeEx do fill.c (SDL 1.2 traduz as teclas assim) */
+static WINAPI int ToUnicode(DWORD vk, DWORD sc, const uint8_t* st, wchar16* out, int n, DWORD fl) {
+  AW("ToUnicodeEx", int(WINAPI*)(DWORD, DWORD, const uint8_t*, wchar16*, int, DWORD, HANDLE));
+  return f_ ? f_(vk, sc, st, out, n, fl, 0) : 0;
+}
+static WINAPI int ToAsciiEx(DWORD vk, DWORD sc, const uint8_t* st, uint16_t* out, DWORD fl, HANDLE hkl) {
+  wchar16 w[4];
+  int r;
+  AW("ToUnicodeEx", int(WINAPI*)(DWORD, DWORD, const uint8_t*, wchar16*, int, DWORD, HANDLE));
+  if (!f_ || !out) return 0;
+  r = f_(vk, sc, st, w, 4, fl, hkl);
+  if (r > 0) out[0] = (uint16_t)(w[0] < 256 ? w[0] : '?');
+  if (r > 1) out[0] |= (uint16_t)((w[1] < 256 ? w[1] : '?') << 8);
+  return r > 2 ? 2 : r;
+}
+static WINAPI int ToAscii(DWORD vk, DWORD sc, const uint8_t* st, uint16_t* out, DWORD fl) {
+  return ToAsciiEx(vk, sc, st, out, fl, 0);
+}
+
+/* msvcrt antigo: tabela de tipos de caractere (_pctype aponta para ctab+1,
+ * para que ctab[-1] = EOF valha) e gmtime com time_t de 32 bits */
+/* _UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 0x10, _CONTROL 0x20,
+ * _BLANK 0x40, _HEX 0x80, _ALPHA 0x100; ctab[0] e o EOF */
+static const unsigned short ctab[257] = {
+    0x0, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x68, 0x28, 0x28, 0x28, 0x28, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x48, 0x10, 0x10,
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x84, 0x84, 0x84, 0x84, 0x84,
+    0x84, 0x84, 0x84, 0x84, 0x84, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x181, 0x181, 0x181, 0x181, 0x181,
+    0x181, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+    0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x182, 0x182, 0x182, 0x182,
+    0x182, 0x182, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+    0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x10, 0x10, 0x10, 0x10, 0x20};
+static const unsigned short* pctype_ptr = ctab + 1;
+static WCDECL int _isctype(int c, int mask) {
+  if (c < -1 || c > 255) return 0;
+  return ctab[c + 1] & mask;
+}
+typedef WCDECL void* (*gmtime64_fn)(const int64_t*);
+static WCDECL void* gmtime32(const int32_t* t) {
+  int64_t t64;
+  gmtime64_fn g = (gmtime64_fn)builtin_lookup("_gmtime64");
+  if (!t || !g) return 0;
+  t64 = *t;
+  return g(&t64);
+}
+
+/* Atomos locais (AddAtomA/FindAtomA/GetAtomNameA): por processo. O runtime
+ * antigo do mingw (w32_sharedptr) guarda bits de um ponteiro DESTE processo
+ * no nome; com os globais (que ficam para sempre) a 2a execucao achava os da
+ * 1a e usava um ponteiro morto. */
+#define LATOM_MAX 256
+struct latoms {
+  char* name[LATOM_MAX];
+};
+static struct latoms* latoms_get(void) {
+  struct wproc* p = wp();
+  if (!p->latoms) {
+    struct latoms* a = (struct latoms*)k_malloc(sizeof(struct latoms));
+    if (a) memset(a, 0, sizeof(*a));
+    p->latoms = a;
+  }
+  return (struct latoms*)p->latoms;
+}
+static int latom_ieq(const char* a, const char* b) {
+  for (; *a && *b; a++, b++) {
+    char x = *a >= 'a' && *a <= 'z' ? *a - 32 : *a, y = *b >= 'a' && *b <= 'z' ? *b - 32 : *b;
+    if (x != y) return 0;
+  }
+  return *a == *b;
+}
+static WINAPI uint16_t FindAtomA(const char* s) {
+  struct latoms* a = latoms_get();
+  int i;
+  if ((uintptr_t)s < 0x10000) return (uint16_t)(uintptr_t)s;
+  if (!a) return 0;
+  for (i = 0; i < LATOM_MAX; i++)
+    if (a->name[i] && latom_ieq(a->name[i], s)) return (uint16_t)(0xC000 + i);
+  return 0;
+}
+static WINAPI uint16_t AddAtomA(const char* s) {
+  struct latoms* a = latoms_get();
+  uint16_t r = FindAtomA(s);
+  int i;
+  if (r || (uintptr_t)s < 0x10000 || !a) return r;
+  for (i = 0; i < LATOM_MAX; i++)
+    if (!a->name[i]) {
+      size_t n = strlen(s);
+      a->name[i] = (char*)k_malloc((unsigned)n + 1);
+      if (!a->name[i]) return 0;
+      memcpy(a->name[i], s, n + 1);
+      return (uint16_t)(0xC000 + i);
+    }
+  return 0;
+}
+static WINAPI uint16_t DeleteAtom(uint16_t at) {
+  struct latoms* a = latoms_get();
+  int i = at - 0xC000;
+  if (a && i >= 0 && i < LATOM_MAX && a->name[i]) {
+    k_free(a->name[i]);
+    a->name[i] = 0;
+    return 0;
+  }
+  return at;
+}
+static WINAPI unsigned GetAtomNameA(uint16_t at, char* buf, int n) {
+  struct latoms* a = latoms_get();
+  int i = at - 0xC000, k;
+  if (!a || !buf || n <= 0 || i < 0 || i >= LATOM_MAX || !a->name[i]) return 0;
+  for (k = 0; k < n - 1 && a->name[i][k]; k++) buf[k] = a->name[i][k];
+  buf[k] = 0;
+  return (unsigned)k;
+}
 static WINAPI BOOL ReplyMessage(intptr_t r) {
   (void)r;
   return 0; /* nao veio de outra thread */
@@ -2526,7 +2642,9 @@ const struct wine_sym api32_syms[] = {
     S(MessageBoxIndirectW), S(SearchPathW), S(FindResourceA), S(CharPrevA), S(LookupPrivilegeValueA),
     S(GetClassInfoA), S(DrawTextA), S(GetTextExtentPoint32A), S(GetTextExtentPointA), S(GetTextMetricsA), S(CreateFontIndirectA),
     S(GetObjectA), S(LoadIconA), S(LoadBitmapA), S(GetWindowTextA), S(SetPropA), S(GetPropA),
-    S(RemovePropA), S(FindWindowA), S(SendMessageTimeoutA), S(SendNotifyMessageA), S(SetWindowsHookExA), S(MapVirtualKeyA),
+    S(RemovePropA), S(FindWindowA), S(SendMessageTimeoutA), S(SendNotifyMessageA), S(SetWindowsHookExA), S(MapVirtualKeyA), S(MapVirtualKeyExA), S(ToUnicode), S(ToAsciiEx), S(ToAscii),
+    S(FindAtomA), S(AddAtomA), S(DeleteAtom), S(GetAtomNameA), {"_pctype", (void*)&pctype_ptr}, S(_isctype),
+    {"gmtime", (void*)gmtime32}, {"_gmtime32", (void*)gmtime32},
     S(ReplyMessage), S(GetShortPathNameA), S(MoveFileExA), S(ShellExecuteA), S(ShellExecuteExA), S(Shell_NotifyIconA), S(RegCreateKeyExA), S(RegSetValueExA),
     S(RegDeleteKeyA), S(RegDeleteValueA), S(RegEnumKeyExA), S(RegEnumValueA), S(RegQueryInfoKeyA), S(GetPrivateProfileStringA),
     S(WritePrivateProfileStringA), S(GetProfileStringA), S(WriteProfileStringA), S(GetFileVersionInfoSizeA), S(GetFileVersionInfoA), S(VerQueryValueA),

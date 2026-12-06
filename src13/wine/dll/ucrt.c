@@ -3277,6 +3277,41 @@ static WCDECL int u_vcprintf(uint64_t opt, const char* fmt, void* loc, msva ap) 
 static WCDECL int u_getmaxstdio(void) { return UFD_MAX; }
 static WCDECL int u_setmaxstdio(int n) { return n <= UFD_MAX ? n : -1; }
 
+#ifdef __i386__
+/* ---------- setjmp / longjmp (x86 _JUMP_BUFFER do msvcrt, cdecl) ----------
+ * Ebp 0, Ebx 4, Edi 8, Esi 12, Esp 16, Eip 20 (o resto, SEH, fica zerado). */
+__asm__(
+    ".text\n"
+    ".globl ucrt_setjmp\n"
+    "ucrt_setjmp:\n"
+    "  mov 4(%esp), %ecx\n"
+    "  mov %ebp, 0(%ecx)\n"
+    "  mov %ebx, 4(%ecx)\n"
+    "  mov %edi, 8(%ecx)\n"
+    "  mov %esi, 12(%ecx)\n"
+    "  lea 4(%esp), %eax\n"
+    "  mov %eax, 16(%ecx)\n"
+    "  mov (%esp), %eax\n"
+    "  mov %eax, 20(%ecx)\n"
+    "  movl $0, 24(%ecx)\n"
+    "  movl $-1, 28(%ecx)\n"
+    "  xor %eax, %eax\n"
+    "  ret\n"
+    ".globl ucrt_longjmp\n"
+    "ucrt_longjmp:\n"
+    "  mov 4(%esp), %ecx\n"
+    "  mov 8(%esp), %eax\n"
+    "  test %eax, %eax\n"
+    "  jnz 1f\n"
+    "  inc %eax\n"
+    "1:\n"
+    "  mov 0(%ecx), %ebp\n"
+    "  mov 4(%ecx), %ebx\n"
+    "  mov 8(%ecx), %edi\n"
+    "  mov 12(%ecx), %esi\n"
+    "  mov 16(%ecx), %esp\n"
+    "  jmp *20(%ecx)\n");
+#else
 /* ---------- setjmp / longjmp (x64 _JUMP_BUFFER) ----------
  * Frame 0, Rbx 8, Rsp 16, Rbp 24, Rsi 32, Rdi 40, R12 48, R13 56, R14 64,
  * R15 72, Rip 80, MxCsr 88, FpCsr 92, Xmm6..15 96.. (16 cada). O longjmp nao
@@ -3342,6 +3377,7 @@ __asm__(
     "  movdqu 240(%rcx), %xmm15\n"
     "  mov 16(%rcx), %rsp\n"
     "  jmp *80(%rcx)\n");
+#endif
 int ucrt_setjmp(void* buf, void* frame);
 void ucrt_longjmp(void* buf, int v);
 

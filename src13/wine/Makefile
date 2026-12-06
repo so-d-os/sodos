@@ -19,7 +19,7 @@ CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns 
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu
 # Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
 # Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
 # malloc da libc guarda estado num static (compartilhado pelos processos no
@@ -27,7 +27,15 @@ SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt w
 BRSRC = html url docview
 BRDIR = $(CC_DIR)/browser
 BRFLAGS = -Dmalloc=wbr_malloc -Dcalloc=wbr_calloc -Drealloc=wbr_realloc -Dfree=wbr_free -Wno-unused-variable
-OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(patsubst %,$(B)/br_%.o,$(BRSRC)) $(B)/gui_menu.o $(B)/wowk64.o $(B)/wow32bin.o
+# opengl32 (dll/ogl.c): TinyGL de src13/libs/tinygl, com um contexto por processo
+# (TGL_SODOS_CTX) e a memoria no heap do processo (ogl_malloc), porque os dados
+# do WINE.DLL sao compartilhados. Ver src13/docs/OPENGL32.md.
+TGLDIR = ../libs/tinygl/src
+TGLSRC = $(filter-out msghandling,$(patsubst $(TGLDIR)/%.c,%,$(wildcard $(TGLDIR)/*.c)))
+TGLFLAGS = -DTGL_SODOS_CTX -Dmalloc=ogl_malloc -Dcalloc=ogl_calloc -Drealloc=ogl_realloc -Dfree=ogl_free \
+  -Dexit=ogl_exit -I$(TGLDIR) -w
+OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(patsubst %,$(B)/br_%.o,$(BRSRC)) $(B)/gui_menu.o $(B)/wowk64.o $(B)/wow32bin.o \
+  $(patsubst %,$(B)/tgl_%.o,$(TGLSRC))
 
 # ---------- WINE32 (EXEs de 32 bits, docs/07-32bits.md) ----------
 # O mesmo codigo em i386, com exc32/wow no lugar do exc e sem o que so serve
@@ -37,10 +45,10 @@ CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 ucrt kbd mshtml,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 kbd mshtml,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
-  $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC))
+  $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC))
 SRC_ALL_C = $(wildcard dll/*.c)
 
 $(B32):
@@ -54,6 +62,15 @@ $(B32)/wfont.o: ../video/wfont.c ../video/wfont.h | $(B32)
 
 $(B32)/libc_%.o: $(CC_DIR)/lib/%.c | $(B32)
 	gcc $(CFLAGS32) -c $< -o $@
+
+$(B32)/tgl_%.o: $(TGLDIR)/%.c $(TGLDIR)/zgl.h | $(B32)
+	gcc $(CFLAGS32) $(TGLFLAGS) -c $< -o $@
+
+$(B32)/oglu.o: dll/oglu.c dll/wine_int.h $(TGLDIR)/zgl.h | $(B32)
+	gcc $(CFLAGS32) -DTGL_SODOS_CTX -I$(TGLDIR) -c $< -o $@
+
+$(B32)/ogl.o: dll/ogl.c dll/wine_int.h dll/gui_int.h $(TGLDIR)/zgl.h | $(B32)
+	gcc $(CFLAGS32) -DTGL_SODOS_CTX -I$(TGLDIR) -I../video -c $< -o $@
 
 $(B32)/wow32.o: dll/wow32.S | $(B32)
 	gcc -m32 -c $< -o $@
@@ -94,6 +111,15 @@ $(B)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h ../kernel/w
 
 $(B)/mshtml.o: dll/mshtml.c $(BRDIR)/docview.h $(BRDIR)/browser.h dll/wine_int.h | $(B)
 	gcc $(CFLAGS) -c $< -o $@
+
+$(B)/tgl_%.o: $(TGLDIR)/%.c $(TGLDIR)/zgl.h | $(B)
+	gcc $(CFLAGS) $(TGLFLAGS) -c $< -o $@
+
+$(B)/oglu.o: dll/oglu.c dll/wine_int.h $(TGLDIR)/zgl.h | $(B)
+	gcc $(CFLAGS) -DTGL_SODOS_CTX -I$(TGLDIR) -c $< -o $@
+
+$(B)/ogl.o: dll/ogl.c dll/wine_int.h dll/gui_int.h $(TGLDIR)/zgl.h | $(B)
+	gcc $(CFLAGS) -DTGL_SODOS_CTX -I$(TGLDIR) -I../video -c $< -o $@
 
 $(B)/br_%.o: $(BRDIR)/%.c $(BRDIR)/browser.h $(BRDIR)/docview.h | $(B)
 	gcc $(CFLAGS) $(BRFLAGS) -c $< -o $@
