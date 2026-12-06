@@ -2365,11 +2365,7 @@ static WINAPI DWORD SHRestricted(DWORD what) {
   (void)what;
   return 0;
 }
-static WINAPI long AssocQueryStringW(DWORD fl, DWORD str, const wchar16* a, const wchar16* x, wchar16* out,
-                                     DWORD* n) {
-  (void)fl; (void)str; (void)a; (void)x; (void)out; (void)n;
-  return (long)0x80070483; /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
-}
+/* AssocQueryStringW: proc.c (LINKEXT.CFG) */
 /* comparacao "natural": numeros pelo valor, o resto sem caixa */
 static WINAPI int StrCmpLogicalW(const wchar16* a, const wchar16* b) {
   while (*a && *b) {
@@ -2763,7 +2759,7 @@ const struct wine_sym uimisc_syms[] = {
     S(BufferedPaintInit), S(BufferedPaintUnInit), S(BeginBufferedPaint), S(EndBufferedPaint), S(BufferedPaintSetAlpha),
     S(BufferedPaintClear), S(GetBufferedPaintBits), S(GetBufferedPaintDC), S(GetBufferedPaintTargetDC),
     S(Shell_NotifyIconW), S(SHAddToRecentDocs), S(SHGetFolderLocation),
-    S(SHGetStockIconInfo), S(SHRestricted), S(AssocQueryStringW), S(StrCmpLogicalW), S(QISearch), S(GetMapMode),
+    S(SHGetStockIconInfo), S(SHRestricted),S(StrCmpLogicalW), S(QISearch), S(GetMapMode),
     S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GradientFill),
     S(GdipAddPathArc), S(GdipAddPathLine), S(GdipBitmapGetPixel), S(GdipBitmapSetPixel), S(GdipCloneBrush),
     S(GdipClosePathFigure), S(GdipCreateBitmapFromFile), S(GdipCreateBitmapFromHBITMAP), S(GdipCreateFromHDC),

@@ -1813,6 +1813,215 @@ static WINAPI HANDLE ShellExecuteW(HANDLE w, const wchar16* verb, const wchar16*
   ShellExecuteExW(&i);
   return i.inst;
 }
+/* ---------- programa associado (FindExecutable, AssocQueryString) ----------
+ * A mesma tabela do "Abrir com" do SODOS: PATHSODOS\LINKEXT.CFG
+ * (drivers/linkext/linkext.c; "EXT[,EXT...]=programa"). Quem pergunta ao
+ * Windows qual programa abre um .PDF recebe o que o Explorer e o ShellExecute
+ * usam. Os visores do WIN (@NOTEPAD, @IMAGEM, @VIDEO) nao sao um .EXE: para
+ * quem pergunta, sem associacao (o ShellExecute do arquivo abre assim mesmo). */
+static char assoc_up(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
+
+/* "D:\X\NOME.pdf", ".pdf", "pdf" ou "https://..." -> "PDF" / "HTTPS" */
+static int assoc_ext(const char* f, char* out, int max) {
+  const char* dot = 0;
+  const char* s = f;
+  int i, n = 0;
+  if (is_url(f)) {
+    for (i = 0; f[i] != ':' && n < max - 1; i++) out[n++] = assoc_up(f[i]);
+    out[n] = 0;
+    return n;
+  }
+  for (i = 0; f[i]; i++) {
+    if (f[i] == '\\' || f[i] == '/' || f[i] == ':') {
+      dot = 0;
+      s = f + i + 1;
+    } else if (f[i] == '.') {
+      dot = f + i + 1;
+    }
+  }
+  if (!dot) {
+    if (s != f) return 0; /* caminho sem extensao */
+    dot = f;              /* so "pdf" */
+  }
+  for (i = 0; dot[i] && dot[i] != '"' && dot[i] != ' ' && n < max - 1; i++) out[n++] = assoc_up(dot[i]);
+  out[n] = 0;
+  return n;
+}
+
+/* A lista "JPG, .PNG,gif" (ate o '=') tem ext? */
+static int assoc_list_has(const char* s, const char* end, const char* ext) {
+  while (s < end) {
+    const char* a;
+    int k;
+    while (s < end && (*s == ' ' || *s == '\t' || *s == ',' || *s == ';' || *s == '.')) s++;
+    a = s;
+    while (s < end && *s != ',' && *s != ';' && *s != ' ' && *s != '\t') s++;
+    if (s == a) continue;
+    for (k = 0; a + k < s && ext[k] && assoc_up(a[k]) == ext[k]; k++) {
+    }
+    if (a + k == s && !ext[k]) return 1;
+  }
+  return 0;
+}
+
+/* Programa (.EXE que existe) associado ao arquivo ou a extensao. 1 = achou. */
+static int assoc_program(const char* file, char* out, int max) {
+  char ext[24], dir[200], cfgf[240];
+  char* cfg;
+  char* p;
+  int n, found = 0;
+  out[0] = 0;
+  if (!file || !assoc_ext(file, ext, (int)sizeof(ext))) return 0;
+  if (k_getenv("PATHSODOS", dir, (int)sizeof(dir)) <= 0) strcpy(dir, "D:\\SODOS");
+  n = (int)strlen(dir);
+  if (n && dir[n - 1] == '\\') dir[n - 1] = 0;
+  snprintf(cfgf, sizeof(cfgf), "%s\\LINKEXT.CFG", dir);
+  n = k_fsize(cfgf);
+  if (n <= 0) {
+    strcpy(cfgf, "D:\\SODOS\\LINKEXT.CFG");
+    n = k_fsize(cfgf);
+  }
+  if (n <= 0 || n > 65536) return 0;
+  cfg = (char*)k_malloc((unsigned)n + 1);
+  if (!cfg) return 0;
+  if (k_fread(cfgf, 0, cfg, n) != n) {
+    k_free(cfg);
+    return 0;
+  }
+  cfg[n] = 0;
+  p = cfg;
+  while (*p && !found) {
+    char* line = p;
+    char* eq = 0;
+    char* e;
+    while (*p && *p != '\n') {
+      if (!eq && *p == '=') eq = p;
+      p++;
+    }
+    e = p;
+    if (*p) p++;
+    while (*line == ' ' || *line == '\t') line++;
+    if (!eq || *line == ';' || *line == '#' || *line == '[') continue;
+    if (!assoc_list_has(line, eq, ext)) continue;
+    eq++;
+    while (*eq == ' ' || *eq == '\t') eq++;
+    while (e > eq && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+    if (e == eq || *eq == '@') break; /* vazio ou visor do WIN */
+    *e = 0;
+    if (eq[0] && eq[1] == ':') snprintf(out, (size_t)max, "%s", eq);
+    else snprintf(out, (size_t)max, "%s\\%s", dir, eq[0] == '\\' ? eq + 1 : eq);
+    found = k_fsize(out) > 0;
+  }
+  k_free(cfg);
+  if (!found) out[0] = 0;
+  return found;
+}
+
+/* > 32 = achou; 31 = SE_ERR_NOASSOC; 2 = sem nome */
+static int find_executable(const char* file, char* out, int max) {
+  size_t n;
+  out[0] = 0;
+  if (!file || !file[0]) return 2;
+  n = strlen(file);
+  if (n > 4 && wstreq(file + n - 4, ".exe")) {
+    snprintf(out, (size_t)max, "%s", file);
+    return 42;
+  }
+  if (!assoc_program(file, out, max)) {
+    wlog("FindExecutable: sem programa no LINKEXT.CFG para ", file);
+    return 31;
+  }
+  return 42;
+}
+static WINAPI HANDLE FindExecutableA(const char* file, const char* dir, char* result) {
+  char exe[300];
+  int rc = find_executable(file, exe, 260);
+  (void)dir;
+  if (result) strcpy(result, exe);
+  return (HANDLE)(uintptr_t)rc;
+}
+static WINAPI HANDLE FindExecutableW(const wchar16* file, const wchar16* dir, wchar16* result) {
+  char exe[300];
+  char* f = file ? wdup16to8(file) : 0;
+  int rc = find_executable(f, exe, 260), m;
+  (void)dir;
+  k_free(f);
+  if (result) {
+    m = wutf8_to_16(exe, -1, result, 259);
+    result[m > 0 ? m : 0] = 0;
+  }
+  return (HANDLE)(uintptr_t)rc;
+}
+
+/* ASSOCSTR_COMMAND (1), _EXECUTABLE (2) e _FRIENDLYAPPNAME (4), em UTF-8.
+ * 0 = sem associacao. */
+static int assoc_string(DWORD str, const char* assoc, char* out, int max) {
+  char exe[300];
+  if (str != 1 && str != 2 && str != 4) return 0;
+  if (!assoc_program(assoc, exe, (int)sizeof(exe))) return 0;
+  if (str == 1) {
+    snprintf(out, (size_t)max, "\"%s\" \"%%1\"", exe);
+  } else if (str == 2) {
+    snprintf(out, (size_t)max, "%s", exe);
+  } else {
+    const char* leaf = exe;
+    char* d;
+    int i;
+    for (i = 0; exe[i]; i++)
+      if (exe[i] == '\\') leaf = exe + i + 1;
+    snprintf(out, (size_t)max, "%s", leaf);
+    d = strrchr(out, '.');
+    if (d) *d = 0;
+  }
+  return 1;
+}
+#define ASSOC_NONE ((long)0x80070483) /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
+static WINAPI long AssocQueryStringW(DWORD fl, DWORD str, const wchar16* a, const wchar16* x, wchar16* out,
+                                     DWORD* n) {
+  char s[640];
+  char* a8;
+  int ok, need;
+  (void)fl;
+  (void)x;
+  if (!a || !n) return ASSOC_NONE;
+  a8 = wdup16to8(a);
+  ok = a8 && assoc_string(str, a8, s, (int)sizeof(s));
+  k_free(a8);
+  if (!ok) return ASSOC_NONE;
+  need = wutf8_to_16(s, -1, 0, 0) + 1;
+  if (!out) {
+    *n = (DWORD)need;
+    return 1; /* S_FALSE: so o tamanho */
+  }
+  if (*n < (DWORD)need) {
+    *n = (DWORD)need;
+    return (long)0x80004003; /* E_POINTER */
+  }
+  wutf8_to_16(s, -1, out, need - 1);
+  out[need - 1] = 0;
+  *n = (DWORD)need;
+  return 0;
+}
+static WINAPI long AssocQueryStringA(DWORD fl, DWORD str, const char* a, const char* x, char* out, DWORD* n) {
+  char s[640];
+  DWORD need;
+  (void)fl;
+  (void)x;
+  if (!a || !n || !assoc_string(str, a, s, (int)sizeof(s))) return ASSOC_NONE;
+  need = (DWORD)strlen(s) + 1;
+  if (!out) {
+    *n = need;
+    return 1;
+  }
+  if (*n < need) {
+    *n = need;
+    return (long)0x80004003;
+  }
+  memcpy(out, s, need);
+  *n = need;
+  return 0;
+}
+
 static WINAPI BOOL TerminateProcess_child(HANDLE h, DWORD code) {
   (void)h;
   (void)code;
@@ -1820,4 +2029,6 @@ static WINAPI BOOL TerminateProcess_child(HANDLE h, DWORD code) {
 }
 
 #define S(n) {#n, (void*)n}
-const struct wine_sym proc_syms[] = {S(CreateProcessW), S(CreateProcessA), S(ShellExecuteExW), S(ShellExecuteW), {0, 0}};
+const struct wine_sym proc_syms[] = {S(CreateProcessW), S(CreateProcessA), S(ShellExecuteExW), S(ShellExecuteW),
+                                          S(FindExecutableA), S(FindExecutableW), S(AssocQueryStringW), S(AssocQueryStringA),
+                                          {0, 0}};
