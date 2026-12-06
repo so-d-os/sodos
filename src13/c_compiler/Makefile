@@ -7,17 +7,17 @@
 LIBC_WITH ?= cc
 
 HOSTCC = gcc
-HCFLAGS = -O2 -g -Wall -Wno-unused-function -I.
+HCFLAGS = -pipe -O2 -g -Wall -Wno-unused-function -I.
 B = build
 O = out
 
 TGCC = gcc
-TGFLAGS = -m32 -march=i386 -mno-sse -mno-mmx -O2 -ffreestanding -fno-pic -fno-pie \
+TGFLAGS = -pipe -m32 -march=i386 -mno-sse -mno-mmx -O2 -ffreestanding -fno-pic -fno-pie \
 	-fno-stack-protector -fno-asynchronous-unwind-tables -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-jump-tables -nostdinc -Iinclude -Wall
 
 # gcc -mx32: long mode + ponteiros 32 bits (ABI do SO). Preferir a -m32.
-XGFLAGS = -mx32 -march=x86-64 -mno-sse -mno-mmx -mno-red-zone -O2 -ffreestanding \
+XGFLAGS = -pipe -mx32 -march=x86-64 -mno-sse -mno-mmx -mno-red-zone -O2 -ffreestanding \
 	-fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables \
 	-fno-builtin -fno-jump-tables -nostdinc -Iinclude -Wall
 
@@ -329,7 +329,7 @@ hello64: $(O)/HELLO64.EXE
 # kernel, entao sem SSE, sem red zone e sem libc. Ficam em out/DRV para o
 # disk-files levar a D:\SODOS\DRV (e nao a raiz do D:).
 DRV = $(O)/DRV
-DRVCC = gcc -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
+DRVCC = gcc -pipe -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
 	-mno-sse -mno-mmx -mcmodel=large -fno-asynchronous-unwind-tables \
 	-fno-tree-loop-distribute-patterns -I../video
 

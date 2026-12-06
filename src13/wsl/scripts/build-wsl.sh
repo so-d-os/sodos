@@ -11,7 +11,7 @@ make -s -C "$C" build/link64 build/x_crt0_64libc.o out/KERNEL.IMP \
   build/x64_string.o build/x64_ctype.o build/x64_stdlib.o build/x64_stdio.o build/x64_printf.o \
   build/x64_scanf.o build/x64_fpconv.o build/x64_math.o build/x64_time.o build/x64_misc.o \
   build/x64_sigfault64.o build/x64_wchar.o build/x64_setjmp64.o build/x64_ctors64.o
-CF="-m64 -O2 -Wall -Wno-unused-function -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
+CF="-pipe -m64 -O2 -Wall -Wno-unused-function -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
   -mno-red-zone -mcmodel=large -mstackrealign -fno-asynchronous-unwind-tables \
   -fno-tree-loop-distribute-patterns -nostdinc -isystem $C/include"
 OBJS=

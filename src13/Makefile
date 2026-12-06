@@ -18,7 +18,7 @@ IMAGE_MAX_SECTORS := 1048576
 
 # Kernel em long mode (identidade, abaixo de 2 GB). Sem red zone: IRQ usa a pilha.
 # -I. acha shell.h. kernel, fs, net e video guardam o nucleo.
-CFLAGS=-ffreestanding -fno-pic -fno-stack-protector -fno-pie -nostdlib -O2 -fno-jump-tables \
+CFLAGS=-pipe -ffreestanding -fno-pic -fno-stack-protector -fno-pie -nostdlib -O2 -fno-jump-tables \
 	-m64 -mcmodel=small -mno-red-zone -march=x86-64 -mno-sse -mno-mmx \
 	-Werror -Wstrict-prototypes -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
 	-I. -Ikernel -Ifs -Inet -Ivideo
@@ -30,7 +30,7 @@ CFLAGS=-ffreestanding -fno-pic -fno-stack-protector -fno-pie -nostdlib -O2 -fno-
 # tools/relaoculta, que so troca o tipo dessas secoes (o TROCA acha pelo nome).
 LDFLAGS=-m elf_x86_64 -z max-page-size=0x1000 -q
 # Hello/testapp/editor continuam 32 bits (so entram no disco; o kernel 64 nao os executa).
-APP_CFLAGS=-ffreestanding -fno-pic -fno-stack-protector -fno-pie -nostdlib -O2 -fno-jump-tables \
+APP_CFLAGS=-pipe -ffreestanding -fno-pic -fno-stack-protector -fno-pie -nostdlib -O2 -fno-jump-tables \
 	-m32 -march=i386 -mtune=i386 -mno-sse -mno-mmx -mno-3dnow \
 	-Werror -Wstrict-prototypes -I.
 APP_LDFLAGS=-m elf_i386

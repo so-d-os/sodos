@@ -15,7 +15,7 @@ LIBC64_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar 
 LIBC64_OBJ = $(patsubst %,$(CC_DIR)/build/x64_%.o,$(LIBC64_SRC))
 
 # Como a LIBC64: codigo de programa (SSE liberado), modelo large para o link64.
-CFLAGS = -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding \
+CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding \
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
@@ -33,7 +33,7 @@ OBJ = $(patsubst %,$(B)/%.o,$(SRC)) $(patsubst %,$(B)/br_%.o,$(BRSRC)) $(B)/gui_
 # O mesmo codigo em i386, com exc32/wow no lugar do exc e sem o que so serve
 # ao Claude/Chromium; vai embutido no WINE.DLL (wow32bin.S).
 B32 = build32
-CFLAGS32 = -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath=sse -O2 \
+CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath=sse -O2 \
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
