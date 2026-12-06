@@ -67,6 +67,8 @@ lines.insert(2, 'echo KBUILD: kernel do SODOS compilado no SODOS (' + str(total)
 for n, o in enumerate(todos, 1):
     src = ASM[o] if o in ASM else o[:-2] + '.c'
     lines.append('echo [%d/%d] %s' % (n, total, src))
+    # etapa para o SBUILDER (develop/SBUILDER): "n total fonte"
+    lines.append('echo %d %d %s > Z:' % (n, total, src) + BS + 'SBUILD.DOS')
     if o in ASM:
         # fonte com '/', como no make da VM: o NASM grava o caminho no
         # STT_FILE, e o TROCA chaveia as static por ele (kernel/x.asm#0:nome)
@@ -77,9 +79,12 @@ for n, o in enumerate(todos, 1):
             raise SystemExit('sem fonte para ' + o)
         lines.append(CC + ' -c ' + win(c) + ' -o ' + objname(o))
 lines.append('echo [%d/%d] KLD: kernel.elf e kernel.bin' % (total - 1, total))
+lines.append('echo %d %d KLD: kernel.elf e kernel.bin > Z:' % (total - 1, total) + BS + 'SBUILD.DOS')
 lines.append(KLD + ' @' + K + BS + 'KLD1.TXT')
 lines.append('echo [%d/%d] KLD: kernel multiboot (OUT' % (total, total) + BS + 'KERNELMB.ELF)')
+lines.append('echo %d %d KLD: kernel multiboot > Z:' % (total, total) + BS + 'SBUILD.DOS')
 lines.append(KLD + ' @' + K + BS + 'KLD2.TXT')
+lines.append('echo fim > Z:' + BS + 'SBUILD.DOS')
 lines.append('echo KBUILD: pronto')
 
 with open(HERE + '/KBUILD.BAT', 'w', newline='\r\n') as f:

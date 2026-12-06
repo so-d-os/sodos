@@ -1,0 +1,58 @@
+SBUILDER - acompanhamento de compilacao do SODOS (modo texto, como o TOP)
+=========================================================================
+
+Mostra o que esta sendo compilado (Kernel, Wine, WSL.EXE, programas do
+c_compiler...), o andamento (etapa, total, barra, tempo e quanto falta) e
+ONDE a compilacao roda: na VM (Linux do WSL) ou direto no SODOS.
+
+Uso
+---
+  SBUILDER          tela cheia. F1 ajuda, F4 liga o vigia de novo,
+                    F5 atualiza, F10 ou ESC sai.
+  SBUILDER -l       imprime o estado e sai (scripts, saida desviada).
+
+Pelo Bash da VM:
+  sh /d/WSL/SODOS command /d/SOURCE/SODOS/develop/SBUILDER/SBUILDER.EXE
+  sh /d/WSL/SODOS /d/SOURCE/SODOS/develop/SBUILDER/SBUILDER.EXE -l
+
+Como funciona
+-------------
+Na VM
+  O VIGIA.PY roda dentro da VM, olha o /proc uma vez por segundo e acha os
+  make, gcc, cc, nasm, ld e link64 em andamento. Grava o estado em
+  Z:\SBUILD.STA (texto, chave=valor) e o SBUILDER le. O vigia so observa:
+  nao mexe em nenhum build, e serve para qualquer make ou gcc da VM, sem
+  precisar mudar scripts.
+  - O que: pela pasta e pelos argumentos do make (-C wine, kernel.elf...) ou
+    pelo caminho do arquivo compilado.
+  - Total de etapas: de um "make -n" com os mesmos argumentos, na pasta do
+    make. Sem make (um script com gcc em laco), so conta os arquivos.
+  - Fim: quando o make some. "completa" se a ultima saida da lista existe e
+    e nova; "NAO chegou ao fim" se nao (erro de compilacao ou de link).
+  O SBUILDER liga o vigia sozinho quando a VM esta ligada (SET WSL=1) e ele
+  nao responde:  WSL exec sh /d/SOURCE/SODOS/develop/SBUILDER/VIGIA.SH
+  Parar o vigia:  sh VIGIA.SH para      Log: /tmp/sbvigia.log na VM.
+  O vigia some quando a VM reinicia; o SBUILDER liga de novo.
+
+Direto no SODOS
+  CC.EXE, NASM.EXE, KLD.EXE, MAKE.EXE, LINK.EXE ou LINK64.EXE na lista de
+  programas (k_ps). O SODOS nao informa a linha de comando, entao o arquivo
+  e o andamento so aparecem no KBUILD.BAT (kernel compilado no SODOS,
+  develop\kbuild): ele grava "n total fonte" em Z:\SBUILD.DOS a cada etapa
+  e "fim" no final (linhas postas pelo gen_bat.py).
+
+Limites
+-------
+- Duas compilacoes ao mesmo tempo na VM: a mais antiga fica em destaque e as
+  outras aparecem na linha "Tambem".
+- So a ultima compilacao terminada fica na linha "Ult. VM".
+- Etapas muito rapidas (menos de 1 s) podem nao aparecer na lista de
+  arquivos; a contagem continua certa quando ha make.
+- Sem Z: (ramdisk), o vigia grava em D:\TEMP\SBUILD.STA.
+
+Arquivos
+--------
+  SBUILDER.C   o programa (leitura do estado, k_ps, tela)
+  TELA.C SB.H  camada de tela, copiada do TOP (src13/top)
+  VIGIA.PY     vigia da VM          VIGIA.SH   liga/para o vigia
+  BUILD.BAT    compila com o CC do SODOS (rode dentro desta pasta)

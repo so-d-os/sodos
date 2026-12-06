@@ -34,8 +34,10 @@
 ..\develop\kbuild\OUT\fs_fsdrv.o
 ..\develop\kbuild\OUT\kernel_env.o
 ..\develop\kbuild\OUT\kernel_linkext.o
+..\develop\kbuild\OUT\kernel_rec.o
 ..\develop\kbuild\OUT\kernel_wine.o
 ..\develop\kbuild\OUT\kernel_vmem.o
+..\develop\kbuild\OUT\kernel_vspace.o
 ..\develop\kbuild\OUT\kernel_bootpak.o
 ..\develop\kbuild\OUT\kernel_mm.o
 ..\develop\kbuild\OUT\net_net.o
@@ -59,6 +61,7 @@
 ..\develop\kbuild\OUT\kernel_hang.o
 ..\develop\kbuild\OUT\kernel_troca.o
 ..\develop\kbuild\OUT\kernel_audio.o
+..\develop\kbuild\OUT\kernel_mic.o
 ..\develop\kbuild\OUT\shell_cmd_help.o
 ..\develop\kbuild\OUT\shell_cmd_keyb.o
 ..\develop\kbuild\OUT\shell_cmd_more.o
@@ -80,6 +83,7 @@
 ..\develop\kbuild\OUT\shell_cmd_mouse.o
 ..\develop\kbuild\OUT\shell_cmd_usb.o
 ..\develop\kbuild\OUT\shell_cmd_audio.o
+..\develop\kbuild\OUT\shell_cmd_mic.o
 ..\develop\kbuild\OUT\shell_cmd_win.o
 ..\develop\kbuild\OUT\shell_cmd_ping.o
 ..\develop\kbuild\OUT\shell_cmd_dlls.o
@@ -88,6 +92,7 @@
 ..\develop\kbuild\OUT\shell_cmd_kill.o
 ..\develop\kbuild\OUT\shell_cmd_limpa.o
 ..\develop\kbuild\OUT\shell_cmd_ctrl.o
+..\develop\kbuild\OUT\shell_cmd_date.o
 ..\develop\kbuild\OUT\disks_cmd_mount.o
 ..\develop\kbuild\OUT\disks_cmd_dir.o
 ..\develop\kbuild\OUT\disks_cmd_cat.o
