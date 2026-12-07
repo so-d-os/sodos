@@ -673,13 +673,18 @@ static void vm_estado(const char* onde) {
   k->log("\n");
 }
 
-static void vm_pte(uint64_t va, uint64_t fis, uint64_t flags) {
-  uint32_t i = (uint32_t)(va >> 12);
+/* PTE na tabela plana de 4 GB que comeca no deslocamento tab da VRAM */
+static void vm_pte_em(uint64_t tab, uint64_t va, uint64_t fis, uint64_t flags) {
+  uint64_t i = va >> 12;
   uint64_t e = (fis & 0x000000FFFFFFF000ull) | flags;
+  volatile uint32_t* q;
   if (i >= VM_PAGINAS) return;
-  *sd_p(VM_TAB + i * 8u) = (uint32_t)e;
-  *sd_p(VM_TAB + i * 8u + 4u) = (uint32_t)(e >> 32);
+  q = (volatile uint32_t*)(sd_cpu + tab + i * 8u);
+  q[0] = (uint32_t)e;
+  q[1] = (uint32_t)(e >> 32);
 }
+
+static void vm_pte(uint64_t va, uint64_t fis, uint64_t flags) { vm_pte_em(VM_TAB, va, fis, flags); }
 
 /* VM_INVALIDATE_REQUEST (gmc_v8_0_flush_gpu_tlb): o Linux so escreve; aqui
  * le a resposta para o log. 0 = respondeu. */
@@ -872,6 +877,7 @@ static int vm_testes(void) {
 #define G3_RAM 1u
 #define G3_VIS 2u
 #define G3_VRAM 3u
+#define G3_TAB 4u                          /* tabela de um contexto (G2b), na VRAM */
 #define G3_IB_MAX 0xFFFFFu                 /* palavras: campo de 20 bits */
 #define G3_RAM_MIN 0x01000000ull           /* abaixo: kernel e a janela das bases fixas */
 #define G3_RAM_MAX 0x10000000000ull        /* PTE: endereco de 40 bits */
@@ -889,16 +895,21 @@ static uint64_t g3_vram_fim;
 /* VRAM com ponteiro da CPU, do deslocamento 0 ate aqui: 64 MB (o que o boot
  * mapeia) ou o BAR0 inteiro depois do map_bar (G2a; RX 570 com Resizable BAR) */
 static uint64_t g3_cpu_fim = G3_VIS_FIM;
+static int g3_ctx_ok;                      /* 1 = o teste dos contextos (G2b) passou */
 static uint32_t g3_envios;
+
+static void g3_ctx_zera(void);
 
 static void g3_zera(void) {
   int i;
   g3_ok = 0;
+  g3_ctx_zera();
   for (i = 0; i < G3_MAX; i++) g3_bo[i].tipo = 0;
 }
 
 static void g3_mapeia(const struct g3_bo* b, int liga) {
   uint64_t i;
+  if (!b->va) return;   /* GPU3D_SEM_VA e tabelas: nada no VMID 1 */
   for (i = 0; i < b->tam; i += 4096u)
     if (liga) vm_pte(b->va + i, b->fis + i, b->tipo == G3_RAM ? VM_PTE_RAM : VM_PTE_VRAM);
     else vm_pte(b->va + i, 0, 0);
@@ -913,7 +924,7 @@ static uint64_t g3_faixa(int va, uint32_t tipo, uint64_t ini, uint64_t fim, uint
     mexeu = 0;
     for (i = 0; i < G3_MAX; i++) {
       const struct g3_bo* b = &g3_bo[i];
-      if (!b->tipo || (!va && b->tipo != tipo)) continue;
+      if (!b->tipo || (va && !b->va) || (!va && (b->tipo == G3_RAM) != (tipo == G3_RAM))) continue;
       bi = va ? b->va : b->fis;
       bf = bi + b->tam;
       if (c < bf && bi < c + tam) {
@@ -936,17 +947,18 @@ static uint64_t g3_usado(uint32_t tipo) {
 
 /* tam ja em paginas inteiras; fis so para G3_RAM. quer_cpu (G3_VRAM): so na
  * parte da VRAM que a CPU enxerga. */
-static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, int quer_cpu, struct gpu3d* p) {
+static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, int quer_cpu, int sem_va,
+                   struct gpu3d* p) {
   uint64_t al = tam >= 0x10000u ? 0x10000u : 0x1000u, va, i;
   uint64_t fim = quer_cpu && g3_cpu_fim < g3_vram_fim ? g3_cpu_fim : g3_vram_fim;
   int n;
   for (n = 0; n < G3_MAX && g3_bo[n].tipo; n++) {}
   if (n == G3_MAX) return -3;
   if (tipo == G3_VIS) fis = g3_faixa(0, tipo, G3_VIS_INI, G3_VIS_FIM, tam, 0x1000u);
-  else if (tipo == G3_VRAM) fis = g3_faixa(0, tipo, G3_VRAM_INI, fim, tam, al);
+  else if (tipo == G3_VRAM || tipo == G3_TAB) fis = g3_faixa(0, tipo, G3_VRAM_INI, fim, tam, al);
   if (!fis) return -3;
-  va = g3_faixa(1, 0, G3_VA_INI, G3_VA_FIM, tam, al);
-  if (!va) return -3;
+  va = sem_va ? 0 : g3_faixa(1, 0, G3_VA_INI, G3_VA_FIM, tam, al);
+  if (!va && !sem_va) return -3;
   if (tipo == G3_VIS)
     for (i = 0; i < tam; i += 4) *sd_p((uint32_t)(fis + i)) = 0;
   g3_bo[n].pid = pid;
@@ -955,7 +967,7 @@ static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, int 
   g3_bo[n].fis = fis;
   g3_bo[n].tipo = tipo;
   g3_mapeia(&g3_bo[n], 1);
-  if (vm_invalida(1u << 1)) {
+  if (va && vm_invalida(1u << 1)) {
     g3_mapeia(&g3_bo[n], 0);
     g3_bo[n].tipo = 0;
     return -4;
@@ -969,14 +981,167 @@ static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, int 
   return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * G2b: contextos. Cada um e um VMID (2..15) com tabela plana propria de 4 GB
+ * (8 MB, um BO G3_TAB na VRAM, que a CPU enxerga depois da G2a), e o
+ * programa escolhe o VA (GPU3D_MAPEIA), como o amdgpu_bo_va_op do Linux.
+ * O VMID 1 continua sendo a tabela compartilhada da G1 (VA escolhido pelo
+ * driver). Os registradores VM_CONTEXT1_* (fim da tabela, falhas, nivel)
+ * valem para os contextos 1..15: todos tem 4 GB.
+ * ------------------------------------------------------------------------- */
+#define G3_CTX_MIN 2u
+#define G3_CTX_N 16u
+#define G3_MAPS 2048
+
+struct g3_ctx {
+  uint32_t pid, vivo;
+  int32_t bo;                              /* id do BO da tabela */
+  uint64_t tab;                            /* deslocamento da tabela na VRAM */
+};
+static struct g3_ctx g3_ctx[G3_CTX_N];
+
+struct g3_map {
+  uint32_t ctx;                            /* 0 = livre */
+  int32_t bo;
+  uint64_t va, tam;
+};
+static struct g3_map g3_map[G3_MAPS];
+
+static void g3_ctx_base(uint32_t vmid, uint64_t tab) {
+  uint64_t a = sd_mc + tab;
+  pl_w(vmid < 8 ? VM_CONTEXT0_PT_BASE + vmid : VM_CONTEXT8_PT_BASE + vmid - 8u, (uint32_t)(a >> 12));
+}
+
+static uint32_t g3_ctx_livres(void) {
+  uint32_t v, n = 0;
+  if (g3_cpu_fim <= G3_VRAM_INI) return 0;
+  for (v = G3_CTX_MIN; v < G3_CTX_N; v++)
+    if (!g3_ctx[v].vivo) n++;
+  return n;
+}
+
+/* contexto do pid ou 0 */
+static struct g3_ctx* g3_ctx_de(uint32_t pid, uint32_t vmid) {
+  if (vmid < G3_CTX_MIN || vmid >= G3_CTX_N || !g3_ctx[vmid].vivo || g3_ctx[vmid].pid != pid) return 0;
+  return &g3_ctx[vmid];
+}
+
+/* apaga as PTEs de um mapeamento e libera a entrada */
+static void g3_map_tira(struct g3_map* mp) {
+  uint64_t i;
+  if (!gx_morta && g3_ctx[mp->ctx].vivo)
+    for (i = 0; i < mp->tam; i += 4096u) vm_pte_em(g3_ctx[mp->ctx].tab, mp->va + i, 0, 0);
+  mp->ctx = 0;
+}
+
+static int g3_ctx_novo(uint32_t pid, struct gpu3d* p) {
+  struct gpu3d t;
+  struct g3_bo* b;
+  uint32_t v;
+  uint64_t i;
+  volatile uint64_t* q;
+  if (g3_cpu_fim <= G3_VRAM_INI) return -1;   /* tabela pela CPU: precisa do BAR inteiro */
+  for (v = G3_CTX_MIN; v < G3_CTX_N && g3_ctx[v].vivo; v++) {}
+  if (v == G3_CTX_N) return -3;
+  if (g3_novo(pid, G3_TAB, 0, VM_TAB_TAM, 1, 1, &t)) return -3;
+  b = &g3_bo[t.id - 1];
+  q = (volatile uint64_t*)(sd_cpu + b->fis);
+  for (i = 0; i < VM_TAB_TAM / 8u; i++) q[i] = 0;   /* tudo invalido: falha -> pagina dummy */
+  sd_hdp_flush();
+  g3_ctx[v].pid = pid;
+  g3_ctx[v].bo = t.id;
+  g3_ctx[v].tab = b->fis;
+  g3_ctx[v].vivo = 1;
+  g3_ctx_base(v, b->fis);
+  if (vm_invalida(1u << v)) {
+    g3_ctx[v].vivo = 0;
+    g3_ctx_base(v, VM_TAB);
+    b->tipo = 0;
+    return -4;
+  }
+  p->id = (int32_t)v;
+  return 0;
+}
+
+static int g3_ctx_solta(uint32_t pid, uint32_t vmid) {
+  struct g3_ctx* c = g3_ctx_de(pid, vmid);
+  int i;
+  if (!c) return -2;
+  for (i = 0; i < G3_MAPS; i++)
+    if (g3_map[i].ctx == vmid) g3_map[i].ctx = 0;   /* a tabela some inteira */
+  g3_ctx_base(vmid, VM_TAB);                        /* VMID sem dono: a tabela da G1 */
+  c->vivo = 0;
+  (void)vm_invalida(1u << vmid);
+  g3_bo[c->bo - 1].tipo = 0;
+  return 0;
+}
+
+static int g3_mapeia_ctx(uint32_t pid, struct gpu3d* p) {
+  struct g3_ctx* c = g3_ctx_de(pid, p->ctx);
+  struct g3_bo* b;
+  uint64_t tam = (p->tam + 4095u) & ~4095ull, i, fl;
+  uint32_t f = p->flags & (GPU3D_LE | GPU3D_ESCREVE | GPU3D_EXEC);
+  int n;
+  if (!c || p->id < 1 || p->id > G3_MAX) return -2;
+  b = &g3_bo[p->id - 1];
+  if (!b->tipo || b->tipo == G3_TAB || b->pid != pid) return -2;
+  if (!tam || (p->va & 4095u) || (p->desloc & 4095u) || p->va < G3_VA_INI || p->va + tam > G3_VA_FIM ||
+      p->desloc + tam > b->tam || p->desloc + tam < p->desloc)
+    return -2;
+  for (n = 0; n < G3_MAPS && g3_map[n].ctx; n++) {}
+  if (n == G3_MAPS) return -3;
+  if (!f) f = GPU3D_LE | GPU3D_ESCREVE | GPU3D_EXEC;
+  fl = VM_PTE_VALID | (b->tipo == G3_RAM ? VM_PTE_SYSTEM | VM_PTE_SNOOPED : 0) |
+       (f & GPU3D_LE ? VM_PTE_READ : 0) | (f & GPU3D_ESCREVE ? VM_PTE_WRITE : 0) |
+       (f & GPU3D_EXEC ? VM_PTE_EXEC : 0);
+  for (i = 0; i < tam; i += 4096u) vm_pte_em(c->tab, p->va + i, b->fis + p->desloc + i, fl);
+  g3_map[n].ctx = p->ctx;
+  g3_map[n].bo = p->id;
+  g3_map[n].va = p->va;
+  g3_map[n].tam = tam;
+  return vm_invalida(1u << p->ctx) ? -4 : 0;
+}
+
+static int g3_desmapeia_ctx(uint32_t pid, struct gpu3d* p) {
+  struct g3_ctx* c = g3_ctx_de(pid, p->ctx);
+  int i, n = 0;
+  if (!c || !p->tam) return -2;
+  for (i = 0; i < G3_MAPS; i++)
+    if (g3_map[i].ctx == p->ctx && g3_map[i].va < p->va + p->tam && p->va < g3_map[i].va + g3_map[i].tam) {
+      g3_map_tira(&g3_map[i]);
+      n++;
+    }
+  if (n && vm_invalida(1u << p->ctx)) return -4;
+  return n;
+}
+
+/* BO saindo: tira os mapeamentos dele de todos os contextos */
+static void g3_bo_desmapeia(int32_t id) {
+  uint32_t mask = 0;
+  int i;
+  for (i = 0; i < G3_MAPS; i++)
+    if (g3_map[i].ctx && g3_map[i].bo == id) {
+      mask |= 1u << g3_map[i].ctx;
+      g3_map_tira(&g3_map[i]);
+    }
+  if (mask && !gx_morta) (void)vm_invalida(mask);
+}
+
 static int g3_solta(uint32_t pid, int32_t id) {
   struct g3_bo* b;
   if (id < 1 || id > G3_MAX) return -2;
   b = &g3_bo[id - 1];
-  if (!b->tipo || b->pid != pid) return -2;
+  if (!b->tipo || b->tipo == G3_TAB || b->pid != pid) return -2;
+  g3_bo_desmapeia(id);
   g3_mapeia(b, 0);
   b->tipo = 0;
-  return vm_invalida(1u << 1) ? -4 : 0;
+  return b->va && vm_invalida(1u << 1) ? -4 : 0;
+}
+
+static void g3_ctx_zera(void) {
+  int i;
+  for (i = 0; i < (int)G3_CTX_N; i++) g3_ctx[i].vivo = 0;
+  for (i = 0; i < G3_MAPS; i++) g3_map[i].ctx = 0;
 }
 
 /* lugar para n palavras no anel (o CP escreve o rptr, em palavras, em GX_WB) */
@@ -990,7 +1155,12 @@ static int g3_espaco(uint32_t n) {
   }
 }
 
-static int g3_envia(struct gpu3d* p) {
+static int g3_envia(uint32_t pid, struct gpu3d* p) {
+  uint32_t vmid = 1;
+  if (p->ctx) {
+    if (!g3_ctx_de(pid, p->ctx)) return -2;
+    vmid = p->ctx;
+  }
   if (!p->tam || p->tam > G3_IB_MAX || (p->va & 3u) || p->va < G3_VA_INI ||
       p->va + p->tam * 4u > G3_VA_FIM)
     return -2;
@@ -999,7 +1169,7 @@ static int g3_envia(struct gpu3d* p) {
   gx_put(GX_PKT3(GX_OP_INDIRECT_BUFFER, 2));
   gx_put((uint32_t)p->va & 0xFFFFFFFCu);
   gx_put((uint32_t)(p->va >> 32) & 0xFFFFu);
-  gx_put((uint32_t)p->tam | 1u << 24);        /* VMID 1 */
+  gx_put((uint32_t)p->tam | vmid << 24);
   p->seq = gx_fence();
   g3_envios++;
   return 0;
@@ -1011,19 +1181,29 @@ static int g3_fim_pid(uint32_t pid) {
   int i, n = 0;
   for (i = 0; i < G3_MAX; i++)
     if (g3_bo[i].tipo && g3_bo[i].pid == pid) n++;
+  for (i = (int)G3_CTX_MIN; i < (int)G3_CTX_N; i++)
+    if (g3_ctx[i].vivo && g3_ctx[i].pid == pid) n++;
   if (!n) return 0;
   if (vm_ligada && gx_ligado && !gx_morta) {
     t0 = k->ms();
     while (sd_le(GX_FENCE) != gx_seq && k->ms() - t0 < 500u && ++voltas < 20000000u) {}
   }
+  for (i = (int)G3_CTX_MIN; i < (int)G3_CTX_N; i++)
+    if (g3_ctx[i].vivo && g3_ctx[i].pid == pid) {
+      if (vm_ligada && !gx_morta) (void)g3_ctx_solta(pid, (uint32_t)i);
+      else g3_ctx[i].vivo = 0;
+    }
   for (i = 0; i < G3_MAX; i++)
     if (g3_bo[i].tipo && g3_bo[i].pid == pid) {
-      if (vm_ligada && !gx_morta) g3_mapeia(&g3_bo[i], 0);
+      if (vm_ligada && !gx_morta) {
+        g3_bo_desmapeia(i + 1);
+        g3_mapeia(&g3_bo[i], 0);
+      }
       g3_bo[i].tipo = 0;
     }
   if (vm_ligada && !gx_morta) (void)vm_invalida(1u << 1);
   log_kv("[amdg3] fim do pid ", pid);
-  log_kv(": BOs soltos ", (uint32_t)n);
+  log_kv(": BOs e contextos soltos ", (uint32_t)n);
   k->log("\n");
   return n;
 }
@@ -1037,11 +1217,12 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
   if (!gx_vivo("k_gpu")) return -1;
   switch (op) {
   case GPU3D_INFO:
-    in->versao = 1;
+    in->versao = 2;
+    in->ctx_livres = g3_ctx_ok ? g3_ctx_livres() : 0;
     in->vram_mb = (uint32_t)(g3_vram_fim >> 20);
     in->va_ini = G3_VA_INI;
     in->va_fim = G3_VA_FIM;
-    in->vram_livre = g3_vram_fim - G3_VRAM_INI - g3_usado(G3_VRAM);
+    in->vram_livre = g3_vram_fim - G3_VRAM_INI - g3_usado(G3_VRAM) - g3_usado(G3_TAB);
     in->vis_livre = G3_VIS_FIM - G3_VIS_INI - g3_usado(G3_VIS);
     in->seq_enviado = gx_seq;
     in->seq_feito = sd_le(GX_FENCE);
@@ -1055,17 +1236,28 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
   case GPU3D_VRAM:
     if (!p->tam || p->tam > 0x40000000ull) return -2;
     if ((p->flags & GPU3D_CPU) && g3_cpu_fim <= G3_VRAM_INI)
-      return g3_novo(pid, G3_VIS, 0, (p->tam + 4095u) & ~4095ull, 0, p);   /* sem o BAR inteiro */
-    return g3_novo(pid, G3_VRAM, 0, (p->tam + 4095u) & ~4095ull, (p->flags & GPU3D_CPU) != 0, p);
+      return g3_novo(pid, G3_VIS, 0, (p->tam + 4095u) & ~4095ull, 0, (p->flags & GPU3D_SEM_VA) != 0,
+                     p);   /* sem o BAR inteiro */
+    return g3_novo(pid, G3_VRAM, 0, (p->tam + 4095u) & ~4095ull, (p->flags & GPU3D_CPU) != 0,
+                   (p->flags & GPU3D_SEM_VA) != 0, p);
   case GPU3D_RAM:
     if (!p->tam || p->tam > 0x40000000ull || (p->cpu & 4095u) || p->cpu < G3_RAM_MIN ||
         p->cpu + p->tam > G3_RAM_MAX)
       return -2;
-    return g3_novo(pid, G3_RAM, p->cpu, (p->tam + 4095u) & ~4095ull, 0, p);
+    return g3_novo(pid, G3_RAM, p->cpu, (p->tam + 4095u) & ~4095ull, 0, (p->flags & GPU3D_SEM_VA) != 0, p);
   case GPU3D_SOLTA:
     return g3_solta(pid, p->id);
   case GPU3D_ENVIA:
-    return g3_envia(p);
+    return g3_envia(pid, p);
+  case GPU3D_CTX:
+    if (!g3_ctx_ok) return -1;
+    return g3_ctx_novo(pid, p);
+  case GPU3D_CTX_SOLTA:
+    return g3_ctx_solta(pid, (uint32_t)p->id);
+  case GPU3D_MAPEIA:
+    return g3_mapeia_ctx(pid, p);
+  case GPU3D_DESMAPEIA:
+    return g3_desmapeia_ctx(pid, p);
   case GPU3D_FEITO:
     p->seq = sd_le(GX_FENCE);
     return 0;
@@ -1144,7 +1336,8 @@ static int g3_bar_teste(uint32_t* ib, uint32_t* dst, uint64_t ib_va, uint64_t ds
   g3_wd(ib + 6, va + 4u, 0x57575757u);
   e.va = ib_va;
   e.tam = 11;
-  if (r == 0 && (g3_envia(&e) || gx_espera(e.seq, 1000, "IB do fim da VRAM"))) r = -3;
+  e.ctx = 0;
+  if (r == 0 && (g3_envia(0, &e) || gx_espera(e.seq, 1000, "IB do fim da VRAM"))) r = -3;
   lido_gpu = vm_le_ram(dst + 3);
   lido_cpu = g3_le64(topo + 4u);
   log_kv("[amdg3] fim da VRAM (desloc. em MB ", (uint32_t)(topo >> 20));
@@ -1155,6 +1348,67 @@ static int g3_bar_teste(uint32_t* ib, uint32_t* dst, uint64_t ib_va, uint64_t ds
   else k->log("[amdg3] BAR0 inteiro: CPU e placa enxergam a VRAM toda\n");
   for (i = 0; i < 0x10000u; i += 4096u) vm_pte(va + i, 0, 0);
   (void)vm_invalida(1u << 1);
+  return r;
+}
+
+/* G2b: um contexto (VMID 2..15) com tabela propria. O IB e a RAM ganham VAs
+ * so do contexto, e o VA que no VMID 1 e a pagina da RAM (bdst->va) aqui e a
+ * VRAM: a escrita nele tem de cair na VRAM e deixar a RAM como estava. */
+static int g3_ctx_teste(uint32_t* ib, uint32_t* dst, const struct gpu3d* bib, const struct gpu3d* bdst,
+                        const struct gpu3d* bvr) {
+  struct gpu3d c, mp, e;
+  uint64_t vr = g3_bo[bvr->id - 1].fis;
+  uint32_t a, b, v;
+  int r = 0;
+  if (g3_ctx_novo(0, &c)) {
+    k->log("[amdg3] contexto: nao criou\n");
+    return -1;
+  }
+  mp.ctx = (uint32_t)c.id;
+  mp.flags = 0;
+  mp.desloc = 0;
+  mp.id = bib->id;
+  mp.va = 0x40000000u;
+  mp.tam = 4096;
+  if (g3_mapeia_ctx(0, &mp)) r = -2;
+  mp.id = bdst->id;
+  mp.va = 0x40001000u;
+  if (g3_mapeia_ctx(0, &mp)) r = -2;
+  mp.id = bvr->id;
+  mp.va = bdst->va;
+  mp.tam = 0x10000;
+  if (g3_mapeia_ctx(0, &mp)) r = -2;
+  if (r) {
+    k->log("[amdg3] contexto: mapear falhou\n");
+    goto fim;
+  }
+  dst[5] = 0x11111111u;
+  dst[6] = 0x11111111u;
+  *(volatile uint32_t*)(sd_cpu + vr + 24u) = 0x11111111u;
+  sd_hdp_flush();
+  g3_wd(ib, 0x40001000u + 20u, 0x62626262u);   /* a RAM pelo VA do contexto */
+  g3_wd(ib + 5, bdst->va + 24u, 0x61616161u);  /* o VA da RAM no VMID 1: aqui e a VRAM */
+  e.va = 0x40000000u;
+  e.tam = 10;
+  e.ctx = (uint32_t)c.id;
+  if (g3_envia(0, &e) || gx_espera(e.seq, 1000, "IB no contexto")) {
+    vm_estado("sem fence");
+    r = -3;
+    goto fim;
+  }
+  a = vm_le_ram(dst + 5);
+  b = vm_le_ram(dst + 6);
+  v = g3_le64(vr + 24u);
+  log_kv("[amdg3] contexto VMID ", (uint32_t)c.id);
+  log_kv(": ram pelo VA dele ", a);
+  log_kv(" vram pelo VA que no VMID 1 e a ram ", v);
+  log_kv(" ram intacta ", b);
+  log_kv(" falha ", pl_r(VM_CONTEXT1_FAULT_STATUS));
+  k->log("\n");
+  if (a != 0x62626262u || v != 0x61616161u || b != 0x11111111u) r = -4;
+  else k->log("[amdg3] contexto proprio: VMID e tabela separados, VA escolhido ok\n");
+fim:
+  (void)g3_ctx_solta(0, (uint32_t)c.id);
   return r;
 }
 
@@ -1176,9 +1430,9 @@ static int g3_teste(void) {
     ib[i] = 0x80000000u;   /* NOP tipo 2 */
     dst[i] = 0x11111111u;
   }
-  if (g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)ib, 4096, 0, &bib) ||
-      g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)dst, 4096, 0, &bdst) ||
-      g3_novo(0, G3_VIS, 0, 8192, 0, &bvis) || g3_novo(0, G3_VRAM, 0, 0x10000, 0, &bvr)) {
+  if (g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)ib, 4096, 0, 0, &bib) ||
+      g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)dst, 4096, 0, 0, &bdst) ||
+      g3_novo(0, G3_VIS, 0, 8192, 0, 0, &bvis) || g3_novo(0, G3_VRAM, 0, 0x10000, 0, 0, &bvr)) {
     k->log("[amdg3] BOs do teste nao couberam\n");
     r = -3;
     goto fim;
@@ -1202,7 +1456,8 @@ static int g3_teste(void) {
   n += 5;
   e.va = bib.va;
   e.tam = n;
-  if (g3_envia(&e) || gx_espera(e.seq, 1000, "IB do k_gpu")) {
+  e.ctx = 0;
+  if (g3_envia(0, &e) || gx_espera(e.seq, 1000, "IB do k_gpu")) {
     vm_estado("sem fence");
     r = -4;
     goto fim;
@@ -1233,6 +1488,10 @@ static int g3_teste(void) {
   if (r == 0 && g3_cpu_fim > G3_VRAM_INI && g3_bar_teste(ib, dst, bib.va, bdst.va)) {
     g3_cpu_fim = G3_VIS_FIM;   /* o BAR fica mapeado, mas os BOs nao o usam */
     k->log("[amdg3] o fim da VRAM pela CPU nao bateu: BOs so com os 64 MB do boot\n");
+  }
+  if (r == 0 && g3_cpu_fim > G3_VRAM_INI) {
+    g3_ctx_ok = g3_ctx_teste(ib, dst, &bib, &bdst, &bvr) == 0;
+    if (!g3_ctx_ok) k->log("[amdg3] contextos (G2b) desligados; o resto do k_gpu segue\n");
   }
 fim:
   /* os BOs do teste saem; as paginas da RAM ficam (o driver nao devolve memoria no meio) */

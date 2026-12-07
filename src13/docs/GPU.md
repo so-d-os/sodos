@@ -1733,6 +1733,49 @@ exatamente o esperado (4096 MB mapeados; fim da VRAM no deslocamento de
 1 GB com `cpu` `F905010000`, fim dele `B1B1B1B1` da CPU para a placa e
 `B2B2B2B2` da placa para a CPU; 1000 envios em 26 ms. G2a feita.
 
+### Etapa G2b: contextos (VMID e tabela por processo, 2026-12-07)
+
+So o `AMDGFX.DLL` muda (o kernel so repassa as operacoes).
+
+- **Contexto = VMID 2..15** com tabela plana propria de 4 GB (8 MB, um BO
+  `G3_TAB` na VRAM, zerado pela CPU). O VMID 1 continua sendo a tabela
+  compartilhada da G1. Os registradores `VM_CONTEXT1_*` (fim da tabela,
+  falhas, profundidade) valem para os contextos 1..15, entao todos tem 4 GB.
+  Com 4 GB de VA a libdrm tira a faixa HIGH e, sem a faixa "low" acima de
+  4 GB, usa a de 32 bits (`amdgpu_va_range_alloc2`): o `amdgpu_vamgr.c` serve
+  sem mudanca. Precisa do BAR inteiro (G2a): a tabela e escrita pela CPU.
+- **`k_gpu` novo:** `KG_CTX` / `KG_CTX_SOLTA`; `KG_MAPEIA` (contexto, BO,
+  deslocamento, VA escolhido pelo programa, tamanho, `KG_LE`/`KG_ESCREVE`/
+  `KG_EXEC`; nenhum = os tres), como o `amdgpu_bo_va_op`; `KG_DESMAPEIA`
+  (tira os mapeamentos que cruzam a faixa, devolve quantos); `KG_ENVIA` com
+  `ctx` roda o IB no VMID do contexto. `KG_SEM_VA` cria o BO sem VA no
+  VMID 1. A `struct k_gpu` ganhou `ctx` e `desloc` (mesmo tamanho) e a info
+  `ctx_livres` (versao 2).
+- **Mapeamentos registrados** (`g3_map`, 2048): soltar um BO tira os
+  mapeamentos dele de todos os contextos; soltar o contexto devolve o VMID a
+  tabela da G1; o fim do processo solta contextos, mapeamentos e BOs.
+- **Teste no init** (`g3_ctx_teste`, depois do teste do BAR): no contexto, o
+  VA que no VMID 1 e a pagina da RAM aponta para a VRAM; o IB escreve nele e
+  num VA so do contexto. Tem de cair na VRAM e na RAM pelo VA do contexto,
+  deixando a RAM do VMID 1 intacta. Se falhar, `KG_CTX` responde -1 e o
+  resto segue.
+- **`GPUTESTE.EXE`:** dois contextos com o mesmo VA (`0x30000000`) em BOs
+  diferentes, copia e escrita pelo VA do contexto, desmapear (a escrita vai
+  para a pagina dummy e o BO nao muda) e um contexto deixado para o fim do
+  programa soltar.
+
+Esperado no log: `[amdg3] contexto VMID 00000002: ram pelo VA dele 62626262
+vram pelo VA que no VMID 1 e a ram 61616161 ram intacta 11111111` e
+`[amdg3] contexto proprio: VMID e tabela separados, VA escolhido ok`.
+
+**Resultado na placa (2026-12-07, `D:\LOG\GPU\20261207-140234.LOG`):** o teste
+do init deu exatamente o esperado (VMID 2, sem falha). O `GPUTESTE.EXE` deu
+"TUDO CERTO": contextos 2 e 3 com o mesmo VA `0x30000000` em BOs diferentes
+(`C1C1C1C1` num, `C3C3C3C3` no outro, sem um mexer no outro), copia e
+escrita pelo VA do contexto, e depois de `KG_DESMAPEIA` a escrita foi para a
+pagina dummy sem mudar o BO. G2b feita. (Os 1000 envios levaram 115 ms nesta
+rodada, contra 26 ms antes, com o desktop em uso; nao mudou nada no envio.)
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |

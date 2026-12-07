@@ -117,16 +117,28 @@ struct gpu_drv {
 #define GPU3D_SOLTA 3     /* struct gpu3d: id */
 #define GPU3D_ENVIA 4     /* struct gpu3d: va do IB, tam em palavras -> seq */
 #define GPU3D_FEITO 5     /* struct gpu3d: -> seq (ultimo fence que a placa escreveu) */
+/* G2b: contexto = VMID 2..15 com tabela propria de 4 GB; o programa escolhe
+ * o VA (como o amdgpu_bo_va_op do Linux). */
+#define GPU3D_CTX 6       /* struct gpu3d: -> id (contexto) */
+#define GPU3D_CTX_SOLTA 7 /* struct gpu3d: id (contexto) */
+#define GPU3D_MAPEIA 8    /* struct gpu3d: ctx, id (BO), desloc, va, tam, flags LE/ESCREVE/EXEC */
+#define GPU3D_DESMAPEIA 9 /* struct gpu3d: ctx, va, tam: tira os mapeamentos que cruzam a faixa */
 #define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
 #define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: com ponteiro da CPU (sem o BAR inteiro, so 8 MB) */
+#define GPU3D_SEM_VA 2u   /* GPU3D_VRAM/RAM: nao mapeia no VMID 1 (va = 0; so GPU3D_MAPEIA) */
+#define GPU3D_LE 0x10u    /* GPU3D_MAPEIA; nenhum dos tres = os tres */
+#define GPU3D_ESCREVE 0x20u
+#define GPU3D_EXEC 0x40u
 struct gpu3d {
-  uint64_t va;            /* endereco na placa (VMID 1) */
+  uint64_t va;            /* endereco na placa (VMID 1, ou do contexto) */
   uint64_t cpu;           /* endereco para a CPU; 0 = so a placa enxerga */
   uint64_t tam;
   uint32_t flags;
   int32_t id;
   uint32_t seq;
-  uint32_t pad[5];
+  uint32_t ctx;           /* GPU3D_MAPEIA/DESMAPEIA/ENVIA: contexto; 0 = VMID 1 */
+  uint64_t desloc;        /* GPU3D_MAPEIA: deslocamento dentro do BO */
+  uint32_t pad[2];
 };
 struct gpu3d_info {
   uint32_t versao;        /* 1 */
@@ -137,7 +149,8 @@ struct gpu3d_info {
   uint32_t seq_enviado, seq_feito;
   uint32_t bos;
   uint32_t vram_cpu_mb;   /* VRAM que a CPU enxerga (BAR0 mapeado), a partir do 0 */
-  uint32_t pad[6];
+  uint32_t ctx_livres;    /* contextos (VMIDs) livres; 0 sem o BAR inteiro */
+  uint32_t pad[5];
 };
 
 /* Unico simbolo que o DLL exporta. */

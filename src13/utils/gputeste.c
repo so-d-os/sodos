@@ -58,6 +58,32 @@ static int confere(const char* o_que, unsigned lido, unsigned certo) {
   return lido == certo ? 0 : 1;
 }
 
+/* G2b: BO no VA escolhido pelo programa, dentro do contexto */
+static int mapeia(int ctx, int bo, unsigned long long va, unsigned long long tam) {
+  struct k_gpu m;
+  memset(&m, 0, sizeof(m));
+  m.ctx = (unsigned)ctx;
+  m.id = bo;
+  m.va = va;
+  m.tam = tam;
+  return k_gpu(KG_MAPEIA, &m);
+}
+
+/* IB no VA 0x20000000 do contexto; espera o fence. 0 = ok */
+static int envia_ctx(int ctx, unsigned palavras) {
+  struct k_gpu e;
+  int r;
+  memset(&e, 0, sizeof(e));
+  e.ctx = (unsigned)ctx;
+  e.va = 0x20000000ull;
+  e.tam = palavras;
+  if ((r = k_gpu(KG_ENVIA, &e)) < 0 || espera(e.seq, 1000)) {
+    printf("  envio no contexto %d: %d (sem fence?)\n", ctx, r);
+    return 1;
+  }
+  return 0;
+}
+
 int main(void) {
   struct k_gpu_info in;
   struct k_gpu bib, bdst, bvis, bvr, e;
@@ -181,6 +207,63 @@ int main(void) {
     }
   } else {
     printf("VRAM com CPU: %u MB (sem o BAR0 inteiro; precisa do kernel 379)\n", in.vram_cpu_mb);
+  }
+
+  /* G2b: contextos com VMID e tabela proprios; o programa escolhe o VA. O
+   * mesmo VA (0x30000000) e um BO de VRAM diferente em cada contexto. */
+  if (in.versao >= 2 && in.ctx_livres >= 2) {
+    struct k_gpu c1, c2, v1, v2, d;
+    volatile unsigned *p1, *p2;
+    memset(&c1, 0, sizeof(c1));
+    c2 = c1;
+    v1 = c1;
+    v1.tam = 65536;
+    v1.flags = KG_CPU | KG_SEM_VA;
+    v2 = v1;
+    if ((r = k_gpu(KG_CTX, &c1)) < 0 || (r = k_gpu(KG_CTX, &c2)) < 0 || (r = k_gpu(KG_VRAM, &v1)) < 0 ||
+        (r = k_gpu(KG_VRAM, &v2)) < 0 || (r = mapeia(c1.id, bib.id, 0x20000000ull, 4096)) < 0 ||
+        (r = mapeia(c1.id, bdst.id, 0x20001000ull, 4096)) < 0 ||
+        (r = mapeia(c1.id, v1.id, 0x30000000ull, 65536)) < 0 ||
+        (r = mapeia(c2.id, bib.id, 0x20000000ull, 4096)) < 0 ||
+        (r = mapeia(c2.id, v2.id, 0x30000000ull, 65536)) < 0) {
+      printf("contextos: %d\n", r);
+      erros++;
+    } else {
+      printf("contextos %d e %d (VA escolhido 0x30000000 nos dois; BOs %llX e %llX)\n", c1.id, c2.id, v1.cpu,
+             v2.cpu);
+      p1 = (volatile unsigned*)v1.cpu;
+      p2 = (volatile unsigned*)v2.cpu;
+      p1[0] = 0x11111111u;
+      p2[0] = 0x11111111u;
+      p = wd(ib, 0x30000000ull, 0xC1C1C1C1u);
+      p = cd(p, 0x30000000ull, 0x20001000ull + 20u);
+      p = wd(p, 0x20001000ull + 24u, 0xC2C2C2C2u);
+      erros += envia_ctx(c1.id, (unsigned)(p - ib));
+      erros += confere("contexto 1: VRAM pelo VA dele", p1[0], 0xC1C1C1C1u);
+      erros += confere("contexto 1: copia para a RAM", dst[5], 0xC1C1C1C1u);
+      erros += confere("contexto 1: RAM pelo VA dele", dst[6], 0xC2C2C2C2u);
+      wd(ib, 0x30000000ull, 0xC3C3C3C3u);
+      erros += envia_ctx(c2.id, 5);
+      erros += confere("contexto 2: mesmo VA, outro BO", p2[0], 0xC3C3C3C3u);
+      erros += confere("contexto 1 nao mudou", p1[0], 0xC1C1C1C1u);
+      memset(&d, 0, sizeof(d));
+      d.ctx = (unsigned)c1.id;
+      d.va = 0x30000000ull;
+      d.tam = 65536;
+      r = k_gpu(KG_DESMAPEIA, &d);
+      wd(ib, 0x30000000ull, 0xC4C4C4C4u);   /* sem mapeamento: vai para a pagina dummy */
+      erros += envia_ctx(c1.id, 5);
+      erros += confere("desmapeado: o BO nao muda", p1[0], 0xC1C1C1C1u);
+      if (r != 1) {
+        printf("  KG_DESMAPEIA devolveu %d (esperado 1)\n", r);
+        erros++;
+      }
+      k_gpu(KG_CTX_SOLTA, &c1);
+      k_gpu(KG_SOLTA, &v1);
+      printf("o contexto %d fica: o fim do programa solta\n", c2.id);
+    }
+  } else {
+    printf("contextos: versao %u, livres %u (precisa do AMDGFX da G2b)\n", in.versao, in.ctx_livres);
   }
 
   k_gpu(KG_SOLTA, &bib);

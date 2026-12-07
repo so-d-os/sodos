@@ -221,15 +221,26 @@ int k_vram(struct k_vram* v);
  *   KG_ENVIA  va do IB (pacotes PM4), tam em palavras -> seq. Volta na hora.
  *   KG_FEITO  -> seq do ultimo fence que a placa escreveu; o IB de seq s
  *             terminou quando (int)(feito - s) >= 0.
- * Os VAs valem para todos os programas (uma tabela so, VMID 1). A RAM de
- * KG_RAM continua do programa: solte o BO antes de liberar a memoria. */
+ * Sem contexto (ctx 0) os VAs saem do driver e valem para todos os programas
+ * (uma tabela so, VMID 1). Com KG_CTX o programa tem VMID e tabela proprios
+ * (VA de 1 MB a 4 GB) e escolhe o VA em KG_MAPEIA, como o Mesa faz; o
+ * KG_ENVIA com ctx roda o IB nesse VMID. A RAM de KG_RAM continua do
+ * programa: solte o BO antes de liberar a memoria. */
 #define KG_INFO 0
 #define KG_VRAM 1
 #define KG_RAM 2
 #define KG_SOLTA 3
 #define KG_ENVIA 4
 #define KG_FEITO 5
+#define KG_CTX 6          /* -> id: contexto (VMID proprio, tabela de 4 GB) */
+#define KG_CTX_SOLTA 7    /* id: contexto */
+#define KG_MAPEIA 8       /* ctx, id (BO), desloc, va (o programa escolhe), tam, flags */
+#define KG_DESMAPEIA 9    /* ctx, va, tam */
 #define KG_CPU 1u
+#define KG_SEM_VA 2u      /* KG_VRAM/KG_RAM: sem VA no VMID 1 (so KG_MAPEIA) */
+#define KG_LE 0x10u       /* KG_MAPEIA; nenhum = os tres */
+#define KG_ESCREVE 0x20u
+#define KG_EXEC 0x40u
 struct k_gpu {
   unsigned long long va;    /* endereco na placa */
   unsigned long long cpu;   /* endereco para a CPU; 0 = so a placa enxerga */
@@ -237,7 +248,9 @@ struct k_gpu {
   unsigned flags;
   int id;
   unsigned seq;
-  unsigned pad[5];
+  unsigned ctx;             /* KG_MAPEIA/DESMAPEIA/ENVIA: contexto; 0 = o VMID 1 */
+  unsigned long long desloc;
+  unsigned pad[2];
 };
 struct k_gpu_info {
   unsigned versao;
@@ -248,7 +261,8 @@ struct k_gpu_info {
   unsigned seq_enviado, seq_feito;
   unsigned bos;
   unsigned vram_cpu_mb;            /* VRAM com ponteiro da CPU (BAR0 mapeado) */
-  unsigned pad[6];
+  unsigned ctx_livres;             /* contextos livres (KG_CTX) */
+  unsigned pad[5];
 };
 int k_gpu(int op, void* arg);
 
