@@ -1960,7 +1960,8 @@ para o radeonsi compilar e achar a placa:
   `ac_linux_drm_sodos.c` define (`sodos_drm_versao`, `sodos_drm_aparelho2`,
   `sodos_drm_aparelhos2`, `sodos_drm_abre`). Sem a placa com 3D (o mesmo
   teste do `ac_drm_device_initialize`) nenhum no aparece. O fd e a ponta de
-  leitura de um pipe do port (o `fcntl(F_DUPFD)` e o `close` o tratam). No
+  leitura de um pipe do port (o `fcntl(F_DUPFD)`, que chama o `dup` da
+  posix-lite e dali o `sodos_pipe_dup`, e o `close` o tratam). No
   build do llvmpipe o arquivo nao entra, os ganchos ficam nulos e a libdrm
   segue como antes.
 
@@ -1980,8 +1981,24 @@ onde) e uma thread avisa a cada 5 s quando um passo demora:
 6. 100 quadros de clear + triangulo, com `glFinish` em cada um e so no fim.
 
 `GPURSI /V` liga `EGL_LOG_LEVEL=debug` e `AMD_DEBUG=info` (o Mesa escreve no
-stderr). Ainda nao rodou na placa: e o proximo passo. Depois vem a G4 (o EGL
-do Firefox na placa).
+stderr). Para guardar o log, num Command: `GPURSI /V > D:\TEMP\RSIV.TXT`.
+
+**Na placa (2026-12-07 17:43, kernel build 379): TUDO CERTO.** A primeira
+rodada (17:14) parou no `eglInitialize` (`EGL_NOT_INITIALIZED`, "failed to
+create dri2 screen"): o loader achava o radeonsi, mas o `os_dupfd_cloexec` do
+pipe-loader (`fcntl(F_DUPFD)` -> `dup`) dava `EBADF`, porque o `dup` da
+posix-lite nao conhecia os fds de pipe. Com o `sodos_pipe_dup` (commit
+f61f894) e o GPURSI religado:
+
+- `GL_RENDERER`: AMD Radeon RX 570 (SODOS) (radeonsi, polaris10, ACO, DRM
+  3.42), OpenGL ES 3.2 Mesa 25.0.7, GLSL ES 3.20, textura maxima 16384;
+- EGL 1.5 no `/dev/dri/renderD128`;
+- clear 256x256: 0 de 65536 pixels errados; triangulo com shader (compilado
+  pelo ACO): 0 pixels fora do lugar;
+- 100 quadros: 0,74 ms por quadro com `glFinish` em cada um e 0,03 ms
+  enfileirados.
+
+Proximo: a G4 (o EGL do Firefox na placa).
 
 ### Etapas da RX 570
 
@@ -1995,7 +2012,7 @@ do Firefox na placa).
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
 | F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). G3 compilada (2026-12-07): LLVM com AMDGPU, Mesa com o radeonsi, libelf e render node do SODOS, `GPURSI.EXE`; falta rodar na placa. Depois: G4 (EGL do Firefox) |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). G3 compilada (2026-12-07): LLVM com AMDGPU, Mesa com o radeonsi, libelf e render node do SODOS, `GPURSI.EXE`. G3 feita: o GPURSI rodou na placa (GLES 3.2 do radeonsi, clear e triangulo certos, 2026-12-07). Depois: G4 (EGL do Firefox) |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua
