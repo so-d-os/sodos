@@ -105,3 +105,84 @@ O `SET` do SODOS vale para o sistema todo: os `.BAT` deixam
 - Um contexto por vez por processo (o `wglShareLists` só diz que sim).
 - Os programas de 32 bits que já rodavam (Lucrativo, IBOConsole) não foram
   testados de novo depois das mudanças no WINE32.
+
+## Pela placa, 64 bits: plano (levantamento de 2026-12-07)
+
+Objetivo: programas OpenGL do Windows de 64 bits desenharem na RX 570 pelo
+radeonsi, o mesmo Mesa da G3/G4 (`docs/GPU.md`), e o TinyGL continuar
+como está quando não houver placa. Os de 32 bits (o AssaultCube) ficam para
+depois: o Mesa é de 64 bits e os BOs ficam acima de 4 GB.
+
+### O nome continua opengl32
+
+No Windows de 64 bits a DLL também se chama `opengl32.dll` (a de 64 bits
+fica no `System32`), e é esse nome que os EXEs importam. As exportações
+continuam no `WINE.DLL` (`"opengl32"` na lista do `tables.c`). O que é novo
+é um módulo do SODOS com o Mesa, `OGLRSI.SO`, que o `WINE.DLL` só carrega
+quando vai usar a placa.
+
+| Peça | O que faz |
+|---|---|
+| `WINE.DLL` (`ogl.c`) | escolhe o caminho no `wglCreateContext`: placa ou TinyGL. As exportações `gl*` do GL 1.1 desviam para o módulo quando o contexto atual **do thread** é da placa |
+| `OGLRSI.SO` | `.so` ELF do port (`SODOS_DYNAMIC`, `libs/dso`): o Mesa com radeonsi e llvmpipe (o objeto da G4a), a ponte `wgl_sodos.c` e os envelopes ms_abi -> SysV gerados do `gl.xml`. A ponte pega o EGL e o GL pelo `sodos_mesa_eglGetProcAddress`, o único símbolo global do objeto |
+| `libc.so.6`, `libc++.so.1` | as de `D:\LIB`, que o kernel carrega junto |
+
+O quadro: o programa desenha num pbuffer EGL do tamanho do cliente da
+janela; o `SwapBuffers` lê o quadro (BGRA) para a superfície da janela do
+WINE e chama `win_canvas_redraw`, como hoje; o WIN compõe e o `AMDGFX`
+apresenta.
+
+### Os pontos difíceis
+
+1. **TLS num processo do WINE.** O Mesa usa `__thread` (despacho do GL,
+   contexto atual) no modelo initial-exec (`%fs`). O kernel recusa `.so`
+   com TLS num processo sem executável ELF (`tls_assign` em `kernel/elf.c`:
+   "TLS exige executavel ELF"), e o processo do WINE é um PE. Os threads do
+   WINE x64 não usam o FS (o TEB fica no GS), mas o FS deles não aponta para
+   um bloco do módulo (o `mod_exec` aponta o FS para o `mod_tls_block` do
+   kernel, compartilhado). Correção: o kernel dá ao processo sem ELF uma
+   área de TLS estática (os 64 KB de `TLS_SURPLUS`); a `libc.so.6`
+   (`sodos_tls.c`, variante dinâmica, que hoje tira o tamanho do
+   `K_DL_EXE`) passa a usar esse tamanho; e o módulo instala o bloco do
+   thread (`k_thread_tls`) na primeira vez que o thread fica com um contexto
+   da placa. Thread sem bloco nunca entra no Mesa: a exportação do WINE
+   confere antes.
+2. **Protocolo de chamada.** O programa chama com o ms_abi e o Mesa espera
+   o SysV. Cada função ganha um envelope (o gcc converte os argumentos,
+   inclusive float e double). As 336 do GL 1.1 já têm envelope no
+   `ogl_gen.c`; as extensões, pedidas pelo `wglGetProcAddress`, precisam de
+   um envelope por comando do `gl.xml` (~3000), gerado como o
+   `genogl.py`. Comando que o Mesa não tem: `wglGetProcAddress` devolve 0.
+   Ponteiro de função do programa que o Mesa chama de volta
+   (`glDebugMessageCallback`) precisa do caminho contrário (SysV ->
+   ms_abi). Até isso estar coberto, `mesa_glthread=false`: tudo roda no
+   thread do programa.
+3. **Buffer de trás.** No `platform_surfaceless.c` do Mesa 25.0.7 o
+   pbuffer só tem buffer da frente (o comentário perto da linha 80 explica),
+   então o `glDrawBuffer(GL_BACK)` que muitos programas chamam daria erro.
+   Um patch pequeno do port, como o `mesa-0003`, dá ao pbuffer um buffer de
+   trás e uma config com double buffer.
+4. **Limites do `AMDGFX`.** 512 BOs e 2.048 mapeamentos no sistema inteiro
+   (`G3_MAX`, `G3_MAPS` no `drivers/amdgop/gfx8.c`). Um jogo com centenas de
+   texturas passa disso.
+5. **Tamanho.** O objeto do Mesa com o LLVM tem ~160 MB e cada programa GL
+   carrega o seu. O Mesa 25.0.7 exige o LLVM para o radeonsi (`meson.build`),
+   mesmo com os shaders no ACO.
+
+### Etapas
+
+| # | O que | Onde | Teste |
+|---|---|---|---|
+| O1 | TLS de `.so` em processo sem executável ELF: área estática no kernel, `sodos_tls.c` dinâmico sem `K_DL_EXE`, bloco por thread instalado pelo módulo | `kernel/elf.c`, `firefox/sodos/port/sodos_tls.c` | QEMU: `.so` de teste com `__thread`, `pthread_create`, `malloc` e construtor, aberta pelo `WINE.DLL` num processo PE x64 e usada por dois threads do Windows |
+| O2 | `OGLRSI.SO`: o objeto da G4a ligado como `.so` (primeiro o não-PIC com `-z notext`, que o `gnu_link_dyn` já passa; recompilar o LLVM com PIC só se o carregador recusar), a ponte `wgl_sodos.c` (iniciar, contexto, pbuffer, quadro, thread), o gerador dos envelopes e o patch do pbuffer | `firefox/sodos/mesa/`, `build-mesa.sh` | QEMU com o llvmpipe: contexto, desenho e leitura do pbuffer |
+| O3 | `ogl.c`: escolha do caminho (`SET WINEGL=auto\|placa\|mesa\|tinygl`; `auto` = placa só com o `AMDGFX` ativo pelo `k_gpu`, o mesmo teste do `GfxInfo`, e um `GL_RENDERER` que não seja o llvmpipe); contexto atual por thread; formatos de pixel de verdade; `wglGetProcAddress` pela tabela do módulo; `WGL_ARB_extensions_string`, `_pixel_format`, `_create_context` (+ `_profile`) e `WGL_EXT_swap_control`; `wglShareLists` na criação do contexto | `wine/dll/ogl.c`, `wine/scripts/genogl.py` | junto com a O5 |
+| O4 | `SwapBuffers`: leitura do pbuffer direto para a superfície quando o tamanho bate; tela cheia com a escala de hoje; janela de outro tamanho = pbuffer novo. Sem mexer no estado do programa (contexto próprio para a leitura, ou salvar e voltar o estado de leitura) | `ogl.c`, `wgl_sodos.c` | junto com a O5 |
+| O5 | `gltest64` (o `gltest32` em 64 bits) e um teste de GL 3.3 core (`wglCreateContextAttribsARB`, VAO, VBO, shader, pixels conferidos) | `wine/tests/` | QEMU com `SET WINEGL=mesa` (o caminho inteiro, no llvmpipe) e o PC com a RX 570 |
+| O6 | Um programa de verdade de 64 bits, de preferência com SDL2 (que usa os `WGL_ARB_*`); subir `G3_MAX`/`G3_MAPS` se ele passar | `drivers/amdgop/gfx8.c` | PC |
+| O7 | Depois: leitura assíncrona (PBO), cópia da VRAM pela SDMA (G4d), callbacks e `glthread`, 32 bits (ponte no WINE32 com `lcall`, como os `k_*`) | | |
+
+Sem placa (ou com `SET WINEGL=tinygl`) o `OGLRSI.SO` nem é lido do disco: o
+custo para quem não usa é zero, como no resto do WINE. Com
+`SET WINEGL=mesa` o llvmpipe também serve sem placa; se ele for melhor que o
+TinyGL para algum programa, vira opção, mas o padrão sem placa continua
+sendo o TinyGL.
