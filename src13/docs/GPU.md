@@ -1897,6 +1897,33 @@ Mesa 25.0.7 e da libdrm 2.4.124 (`-Wall -Wextra`). Depende so da libc, do
 G2f. Limites do driver que o Mesa vai sentir: 512 BOs e 2048 mapeamentos no
 sistema inteiro (`G3_MAX`, `G3_MAPS` no `gfx8.c`).
 
+### Etapa G2f: a camada na placa, sem o resto do Mesa (2026-12-07)
+
+`firefox/sodos/mesa/teste_ac_drm.c` vira `D:\GPUACDRM.EXE` pelo
+`sodos/scripts/build-teste-acdrm.sh` (o `x86_64-sodos-gcc64` liga o teste, o
+`ac_linux_drm_sodos.c` e o `amdgpu_vamgr.c` da libdrm, com
+`-DHAVE_LIBDRM_ATOMIC_PRIMITIVES=1` como o meson dela). Chama a camada na
+ordem do winsys `amdgpu`: `device_initialize`, o que o `ac_query_gpu_info`
+le, BOs com VA pelo gerenciador da libdrm e `bo_va_op` MAP, `cs_ctx_create2`,
+syncobj, `cs_submit_raw2` com BO_HANDLES + FENCE + IB + SYNCOBJ_OUT (como o
+`amdgpu_cs_submit_ib`), `query_fence_status`, `syncobj_wait`, user fence, e
+desfaz tudo. A saida tambem vai para `D:\TEMP\GPUACDRM.TXT`.
+
+**Resultado na placa (2026-12-07):** "TUDO CERTO". DRM 3.42; familia 130,
+externa `0x51` (Polaris 10), device `67DF`, 32 CUs, 8 RBs, `gb_addr`
+`12011003`, tiling e raster lidos da placa, VA `100000..100000000`, contador
+de 25000 kHz, VRAM 4096 MB toda visivel, GTT 2048 MB, ME 161/46,
+`address32_hi` 0. Os BOs de VRAM ficaram no BAR (`F9_0480_0000`) e o de
+GTT na RAM alta do programa (`8_2EDA_C000`): a placa le e escreve RAM acima
+de 4 GB pelo VMID do contexto. O IB (32 palavras, com padding de NOP como o
+Mesa) escreveu na VRAM, copiou da VRAM para a GTT, usou o meio de um BO de
+1 MB e escreveu na GTT; fence, syncobj e user fence (seq 2031) chegaram.
+
+Com isso a G2 esta feita: o caminho que o radeonsi usa para falar com a
+placa (`ac_drm_*`) roda no SODOS. A proxima e a G3: compilar o LLVM com o
+alvo AMDGPU e o Mesa com o radeonsi (`MESA_DRIVER=radeonsi`), e depois o
+radeonsi de verdade criando um contexto GL na placa.
+
 Nota: `VM_CONTEXT1_PROTECTION_FAULT_STATUS` fica com a ultima falha (ex.: a
 escrita de proposito numa pagina desmapeada do GPUTESTE) ate alguem zerar;
 o teste do contexto da sessao seguinte mostra `falha 05048014` sem que nada
@@ -1914,7 +1941,7 @@ tenha falhado nela.
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
 | F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 levantada e planejada (G2a..G2f, "Etapa G2: plano") |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). Proximo: G3 (LLVM com AMDGPU e radeonsi) |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua
