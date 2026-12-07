@@ -44,6 +44,12 @@ else
   (cd "$SRC" && git apply "$P21")
 fi
 
+etapa "1b. port 64 (build/libcxx64: o dup de pipe da G3 e o resto do sodos/port)"
+# O FIREFOX.EXE liga os objetos do port que estiverem em build/libcxx64; sem
+# refazer, fica o port de antes (sem o dup do fd do render node, o radeonsi
+# nao cria a tela e o Gecko cai no llvmpipe).
+make -C "$S" libcxx64
+
 etapa "2. Mesa com radeonsi + llvmpipe"
 if [ -f "$M" ] && [ ! -f "$F/mesa-build/mesa_sodos.llvmpipe.o" ]; then
   cp -p "$M" "$F/mesa-build/mesa_sodos.llvmpipe.o"
@@ -53,7 +59,16 @@ nm -u "$M" | grep -q ' k_gpu$' || { echo "o $M saiu sem o radeonsi" >&2; exit 1;
 
 etapa "3. Firefox: export e compile"
 sh "$S/sodos/scripts/build-browser64.sh" build pre-export export
-sh "$S/sodos/scripts/build-browser64.sh" build compile
+# O compile termina com erro nos links das .so e do "firefox" (o check_binary
+# nao le o readelf delas; o SODOS liga tudo no FIREFOX.EXE): so para se houver
+# erro de compilacao de verdade.
+if ! sh "$S/sodos/scripts/build-browser64.sh" build compile; then
+  if grep -qE ' error: |fatal error' "$O/build.log"; then
+    echo "erro de compilacao: veja $O/build.log" >&2
+    exit 1
+  fi
+  echo "compile: so os links das .so falharam (esperado no SODOS)"
+fi
 grep -q 'RenderCompositorSodos\.o' "$O/toolkit/library/build/libxul_so.list" || {
   echo "o libxul_so.list nao tem o RenderCompositorSodos.o: rode" >&2
   echo "  sh $S/sodos/scripts/build-browser64.sh configure" >&2
