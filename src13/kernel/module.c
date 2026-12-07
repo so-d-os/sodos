@@ -18,6 +18,7 @@
 #include "audio.h"
 #include "mic.h"
 #include "visual.h"
+void gpu_pid_gone(uint32_t pid);   /* video/gpu.c */
 
 void* kexport_find(const char* name);
 int mod_call_entry(void* fn, int argc, char** argv, void* stack_top);
@@ -776,6 +777,7 @@ static void mod_fault_release(uint32_t pid) {
 static void exec_release(uint32_t pid, int id) {
   kt_release_pid(pid);   /* threads param antes do heap sumir */
   wine_pid_gone(pid);    /* registro de esperas do WINE.DLL (antes do ufree_owner) */
+  gpu_pid_gone(pid);     /* BOs da placa (k_gpu): a placa para de usar a RAM dele */
   audio_pid_gone(pid);   /* som aberto pelo programa: para */
   mic_pid_gone(pid);     /* microfone aberto pelo programa: solta */
   bandeja_pid_gone(pid); /* icones da bandeja do WIN (WINE.DLL) */

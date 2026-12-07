@@ -40,7 +40,7 @@ CC_SRC = cc/main.c cc/util.c cc/lex.c cc/pp.c cc/type.c cc/parse.c cc/gen.c cc/g
 all: $(LINK) $(SOXRUN) $(HCC) $(O)/KERNEL.IMP $(O)/LIBC.DLL $(O)/CRT0.OBJ $(O)/HELLO.EXE $(O)/CRASHT.EXE $(O)/SOCKT.EXE $(O)/SIGT64.EXE $(O)/FAT32T.EXE \
 	$(O)/CC.EXE $(O)/LINK.EXE $(O)/TLS.DLL $(O)/HTTPS.EXE $(O)/GUI.DLL $(O)/IMG.DLL \
 	$(O)/BROWSER.EXE $(O)/IMAGEVW.EXE $(O)/VIDPLAY.EXE $(O)/WEBCAMV.EXE $(O)/FONTADV.EXE $(O)/COMMAND.EXE $(O)/HTTPD.EXE \
-	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/SOMDIAG.EXE \
+	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/GPUTESTE.EXE $(O)/SOMDIAG.EXE \
 	$(O)/WGET.EXE $(O)/BAT.EXE $(O)/POSIX.DLL $(O)/LIBCX.DLL $(O)/XHELLO.EXE \
 	$(O)/TERM.DLL $(O)/TTERM.EXE $(O)/GLIB.DLL $(O)/TGLIB.EXE \
 	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE $(O)/CHKDISK.EXE $(O)/RECVID.EXE \
@@ -380,6 +380,13 @@ $(B)/drv_amddual.o: ../drivers/amdgop/amdgop.c ../drivers/amdgop/vbios.c ../driv
 $(DRV)/AMDDUAL.DLL: $(B)/drv_amddual.o $(LINK64) | $(DRV)
 	$(LINK64) /dll /export:gpu_driver /out:$@ $(B)/drv_amddual.o
 
+# AMDGFX.DLL: AMDDUAL + motor grafico GFX 8 (RLC, CP, anel GFX 0, fence EOP e
+# IB) com os microcodigos carregados pelo SMU (docs/GPU.md, etapa F).
+$(B)/drv_amdgfx.o: ../drivers/amdgop/amdgop.c ../drivers/amdgop/vbios.c ../drivers/amdgop/atom.c ../drivers/amdgop/tela2.c ../drivers/amdgop/gfx8.c ../drivers/amdgop/clearstate_vi.h ../video/gpu.h | $(B)
+	$(DRVCC) -DAMD_TELA2 -DAMD_GFX -c $< -o $@
+$(DRV)/AMDGFX.DLL: $(B)/drv_amdgfx.o $(LINK64) | $(DRV)
+	$(LINK64) /dll /export:gpu_driver /out:$@ $(B)/drv_amdgfx.o
+
 # FAT32.DLL (fs/fsdrv.h): leitura de FAT32, carregado so quando o kernel
 # acha uma unidade FAT32 (pendrive em U:, mount).
 $(B)/drv_fat32.o: ../drivers/fat32/fat32.c ../fs/fsdrv.h | $(B)
@@ -416,7 +423,7 @@ $(B)/drv_audio.o: ../drivers/audio/hda.c ../kernel/audio.h | $(B)
 $(DRV)/AUDIO.DLL: $(B)/drv_audio.o $(LINK64) | $(DRV)
 	$(LINK64) /dll /export:audio_driver /out:$@ $(B)/drv_audio.o
 
-drivers: $(DRV)/LINKEXT.DLL $(DRV)/REC.DLL $(DRV)/AUDIO.DLL $(DRV)/FAT32.DLL $(DRV)/NTFS.DLL $(DRV)/GPUTEST.DLL $(DRV)/GPUFAIL.DLL $(DRV)/VIRTGPU.DLL $(DRV)/AMDGOP.DLL $(DRV)/AMDCUR.DLL $(DRV)/AMDSMC.DLL $(DRV)/AMDSDMA.DLL $(DRV)/AMDDUAL.DLL
+drivers: $(DRV)/LINKEXT.DLL $(DRV)/REC.DLL $(DRV)/AUDIO.DLL $(DRV)/FAT32.DLL $(DRV)/NTFS.DLL $(DRV)/GPUTEST.DLL $(DRV)/GPUFAIL.DLL $(DRV)/VIRTGPU.DLL $(DRV)/AMDGOP.DLL $(DRV)/AMDCUR.DLL $(DRV)/AMDSMC.DLL $(DRV)/AMDSDMA.DLL $(DRV)/AMDDUAL.DLL $(DRV)/AMDGFX.DLL
 
 # LIBCX64 estatica: mesma libc, compilada -m64, ligada no HELLO64C.
 LIBC64_SRC = string ctype stdlib stdio printf scanf fpconv math time misc sigfault64 wchar setjmp64 ctors64
@@ -686,6 +693,15 @@ $(O)/PLAY.EXE: ../utils/play.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 # HDAVERB.EXE: verbo cru ao codec HD Audio em uso (diagnostico do AUDIO.DLL).
 $(O)/HDAVERB.EXE: ../utils/hdaverb.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ ../utils/hdaverb.c
+
+# GPUTESTE.EXE: confere o k_gpu (placa 3D para os programas, etapa G1 de docs/GPU.md).
+# 64 bits (gcc, como o TROCA): o cc faz ponteiros de 32 bits, e a VRAM vista
+# (BAR0, 0xF9_0000_0000 na RX 570) fica acima de 4 GB.
+$(B)/gputeste.o: ../utils/gputeste.c include/so.h | $(B)
+	gcc -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
+	  -mcmodel=large -fno-asynchronous-unwind-tables -nostdinc -isystem include -Wall -c $< -o $@
+$(O)/GPUTESTE.EXE: $(B)/x_crt0_64libc.o $(B)/gputeste.o $(LIBC64_OBJ) $(LINK64) $(O)/KERNEL.IMP
+	$(LINK64) /out:$@ $(B)/x_crt0_64libc.o $(B)/gputeste.o $(LIBC64_OBJ) $(O)/KERNEL.IMP
 
 # SOMDIAG.EXE: RAM do EC e foto do FCH da AMD (alto-falante mudo no boot frio, docs/AUDIO.md).
 $(O)/SOMDIAG.EXE: ../utils/somdiag.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL

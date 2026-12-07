@@ -53,9 +53,15 @@ static const char* want_dll;
 static const char* card_name;
 
 /* GPU.LOG: so existe enquanto ha driver para tentar */
-#define LOG_MAX 8192
+/* 32 KB: so o AMDDUAL ja escreve 7,8 KB, e a etapa F do AMDGFX passava dos 8 KB
+ * de antes (o fim do log, onde ela fica, era cortado). */
+#define LOG_MAX 32768
 static char* log_buf;
 static int log_len;
+/* Copia do log de cada sessao em \LOG\GPU\AAAAMMDD-HHMMSS.LOG (a hora em que o
+ * driver comecou a carregar): o GPU.LOG e sobrescrito na sessao seguinte, e
+ * depois de um travamento a sessao seguinte e justamente a do driver antigo. */
+static char log_hist[40];
 
 static int dll_handle;
 static uint32_t mem_bytes;
@@ -128,6 +134,34 @@ static void log_save(void) {
   if (!drives_is_mounted(path[0])) return;
   (void)drives_mkdir(dir);
   file_save(path, log_buf, log_len);
+  if (log_hist[0]) {
+    char hdir[12] = "D:\\LOG\\GPU";
+    hdir[0] = log_hist[0] = path[0];
+    (void)drives_mkdir(hdir);
+    file_save(log_hist, log_buf, log_len);
+  }
+}
+
+int kexp_date(void);   /* kexports.c: AAAAMMDD do CMOS, 0 se invalido */
+int kexp_time(void);   /* HHMMSS, -1 se invalido */
+
+/* \LOG\GPU\AAAAMMDD-HHMMSS.LOG desta sessao; sem relogio valido, nenhum */
+static void log_hist_nome(void) {
+  static const char pre[] = "D:\\LOG\\GPU\\";
+  int d = kexp_date(), t = kexp_time(), i, n = 0;
+  log_hist[0] = 0;
+  if (d <= 0 || t < 0) return;
+  for (i = 0; pre[i]; i++) log_hist[n++] = pre[i];
+  for (i = 7; i >= 0; i--, d /= 10) log_hist[n + i] = (char)('0' + d % 10);
+  n += 8;
+  log_hist[n++] = '-';
+  for (i = 5; i >= 0; i--, t /= 10) log_hist[n + i] = (char)('0' + t % 10);
+  n += 6;
+  log_hist[n++] = '.';
+  log_hist[n++] = 'L';
+  log_hist[n++] = 'O';
+  log_hist[n++] = 'G';
+  log_hist[n] = 0;
 }
 
 static void k_log(const char* s) { log_put(s); }
@@ -162,7 +196,8 @@ static int k_fw_read(const char* nome, void* buf, uint32_t max) {
 
 static const struct gpu_kapi kapi = {
   GPU_ABI, k_log, log_hex, k_pci_read32, k_pci_write32, k_alloc, k_free, net_ms,
-  GPU_KAPI_EXT, k_fw_size, k_fw_read
+  GPU_KAPI_EXT, k_fw_size, k_fw_read,
+  GPU_KAPI_EXT2, log_save
 };
 
 static int hexval(char c) {
@@ -409,6 +444,7 @@ int gpu_start(const struct gpu_mode* m) {
   failed = 1;   /* so volta a 0 se tudo der certo */
   if (!log_buf) log_buf = (char*)umalloc_owned(LOG_MAX, 0);
   log_len = 0;
+  log_hist_nome();
   log_put("[gpu] placa ");
   log_hex(pci_id);
   log_put(" em ");
@@ -570,3 +606,18 @@ const char* gpu_name(void) {
 }
 
 uint32_t gpu_mem_kb(void) { return gpu_name() ? (mem_bytes + 1023u) >> 10 : 0; }
+
+/* k_gpu (etapa G1, docs/GPU.md): a placa para os programas. O driver so
+ * atende com GPU_CAP_3D; com o WIN ao fundo (parked) os programas esperam. */
+int gpu_3d(int op, void* arg, uint32_t pid) {
+  const struct gpu_drv* d = gpu_drv;
+  if (op == GPU3D_FIM_PID) return -2;   /* so pelo gpu_pid_gone */
+  if (!d || !(d->caps & GPU_CAP_3D) || !d->g3d) return -1;
+  return d->g3d(op, arg, pid);
+}
+
+void gpu_pid_gone(uint32_t pid) {
+  const struct gpu_drv* d = gpu_drv ? gpu_drv : parked;
+  if (!pid || !d || !(d->caps & GPU_CAP_3D) || !d->g3d) return;
+  (void)d->g3d(GPU3D_FIM_PID, 0, pid);
+}

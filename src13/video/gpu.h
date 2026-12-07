@@ -28,8 +28,15 @@ struct gpu_kapi {
    * D:). fw_size: bytes, <0 se nao ha. fw_read: bytes lidos (ate max). */
   int (*fw_size)(const char* nome);
   int (*fw_read)(const char* nome, void* buf, uint32_t max);
+  /* Extensao 2 (2026-12-07), so com ext2 == GPU_KAPI_EXT2: grava o GPU.LOG
+   * ja, no meio do init. Para passos que podem derrubar a maquina (o PC
+   * reinicia sozinho e o log, so em RAM, se perdia). Um DLL num kernel sem
+   * ela le ext2 depois do fim da tabela (so leitura) e nao acha a marca. */
+  uint32_t ext2;
+  void (*log_save)(void);
 };
-#define GPU_KAPI_EXT 0x44525746u   /* "FWRD" */
+#define GPU_KAPI_EXT 0x44525746u    /* "FWRD" */
+#define GPU_KAPI_EXT2 0x5653474Cu   /* "LGSV" */
 
 /* Placa achada e quadro que o kernel ja usa. */
 struct gpu_mode {
@@ -89,6 +96,41 @@ struct gpu_drv {
   int (*cursor_move)(int x, int y);
   /* So com GPU_CAP_TELAS (um DLL antigo nao tem este campo). 0 = ok. */
   int (*telas)(int op, struct gpu_telas* t, const struct gpu_mode* m);
+  /* So com GPU_CAP_3D (2026-12-07; um DLL sem ela nao tem o campo): a placa
+   * para os programas, pelo k_gpu (so.h). op GPU3D_*; pid = quem chamou. */
+  int (*g3d)(int op, void* arg, uint32_t pid);
+};
+
+/* Etapa G1 (docs/GPU.md): BOs e IBs dos programas. As mesmas estruturas
+ * estao no so.h (k_gpu); mude nos dois. Devolve >= 0 ok; -1 placa sem 3D
+ * agora, -2 argumento, -3 sem lugar, -4 a placa nao andou. */
+#define GPU_CAP_3D 64u
+#define GPU3D_INFO 0      /* struct gpu3d_info */
+#define GPU3D_VRAM 1      /* struct gpu3d: tam (bytes), flags -> va, cpu, id */
+#define GPU3D_RAM 2       /* struct gpu3d: cpu, tam (paginas do programa) -> va, id */
+#define GPU3D_SOLTA 3     /* struct gpu3d: id */
+#define GPU3D_ENVIA 4     /* struct gpu3d: va do IB, tam em palavras -> seq */
+#define GPU3D_FEITO 5     /* struct gpu3d: -> seq (ultimo fence que a placa escreveu) */
+#define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
+#define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: na VRAM que a CPU enxerga (pouca) */
+struct gpu3d {
+  uint64_t va;            /* endereco na placa (VMID 1) */
+  uint64_t cpu;           /* endereco para a CPU; 0 = so a placa enxerga */
+  uint64_t tam;
+  uint32_t flags;
+  int32_t id;
+  uint32_t seq;
+  uint32_t pad[5];
+};
+struct gpu3d_info {
+  uint32_t versao;        /* 1 */
+  uint32_t vram_mb;
+  uint64_t va_ini, va_fim;
+  uint64_t vram_livre;    /* bytes, VRAM so da placa */
+  uint64_t vis_livre;     /* bytes, VRAM que a CPU enxerga */
+  uint32_t seq_enviado, seq_feito;
+  uint32_t bos;
+  uint32_t pad[7];
 };
 
 /* Unico simbolo que o DLL exporta. */
@@ -140,6 +182,11 @@ int gpu_telas_cfg(void);
 /* Repassa ao driver ativo (GPU_TELAS_*); -1 se ele nao tem duas telas.
  * Se o driver falhar, ele e desligado e o quadro volta a CPU. */
 int gpu_telas(int op, struct gpu_telas* t, const struct gpu_mode* m);
+/* k_gpu: repassa ao driver ativo (GPU3D_*); -1 sem driver com GPU_CAP_3D. */
+int gpu_3d(int op, void* arg, uint32_t pid);
+/* Fim do programa pid (exec_release, antes de soltar a memoria dele): o
+ * driver desmapeia os BOs dele. Sem driver, nada. */
+void gpu_pid_gone(uint32_t pid);
 /* Para o TOP (k_vram): nome do driver ativo e KB que ele reservou. */
 const char* gpu_name(void);
 uint32_t gpu_mem_kb(void);

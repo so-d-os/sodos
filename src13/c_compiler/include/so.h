@@ -209,6 +209,47 @@ struct k_vram {
 };
 int k_vram(struct k_vram* v);
 
+/* Placa 3D (RX 570 com o AMDGFX.DLL; docs/GPU.md, etapa G1). Uma operacao
+ * por chamada; as estruturas sao as do video/gpu.h (mude nos dois).
+ * Devolve >= 0 ok; -1 placa sem 3D agora (outro driver, WIN ao fundo),
+ * -2 argumento, -3 sem lugar, -4 a placa nao andou.
+ *   KG_INFO   struct k_gpu_info
+ *   KG_VRAM   tam (bytes), flags -> va, cpu (so com KG_CPU), id
+ *   KG_RAM    cpu (alinhado em 4 KB, memoria do programa), tam -> va, id
+ *   KG_SOLTA  id
+ *   KG_ENVIA  va do IB (pacotes PM4), tam em palavras -> seq. Volta na hora.
+ *   KG_FEITO  -> seq do ultimo fence que a placa escreveu; o IB de seq s
+ *             terminou quando (int)(feito - s) >= 0.
+ * Os VAs valem para todos os programas (uma tabela so, VMID 1). A RAM de
+ * KG_RAM continua do programa: solte o BO antes de liberar a memoria. */
+#define KG_INFO 0
+#define KG_VRAM 1
+#define KG_RAM 2
+#define KG_SOLTA 3
+#define KG_ENVIA 4
+#define KG_FEITO 5
+#define KG_CPU 1u
+struct k_gpu {
+  unsigned long long va;    /* endereco na placa */
+  unsigned long long cpu;   /* endereco para a CPU; 0 = so a placa enxerga */
+  unsigned long long tam;
+  unsigned flags;
+  int id;
+  unsigned seq;
+  unsigned pad[5];
+};
+struct k_gpu_info {
+  unsigned versao;
+  unsigned vram_mb;
+  unsigned long long va_ini, va_fim;
+  unsigned long long vram_livre;   /* bytes, VRAM so da placa */
+  unsigned long long vis_livre;    /* bytes, VRAM que a CPU enxerga */
+  unsigned seq_enviado, seq_feito;
+  unsigned bos;
+  unsigned pad[7];
+};
+int k_gpu(int op, void* arg);
+
 /* CPUs (SMP): quantas o kernel acordou e o que cada uma esta fazendo.
  * Uso em milesimos: busy_ms / (busy_ms + idle_ms). index 0 = BSP. */
 struct k_cpu_stat {
@@ -564,6 +605,11 @@ int k_gui_transp(int on);
  * aplica no proximo quadro e o programa recebe GUI_EV_RESIZE. Build 76; quem
  * roda em kernel antigo procura com k_dl_sym(0, "k_gui_max", 0). */
 int k_gui_max(int op);
+/* Tela cheia (a mesma do F11: sem titulo e sem barra de tarefas). id < 0 a
+ * janela do k_gui_open, senao uma do k_gui_win_open. op 1 entra, 0 sai, < 0
+ * so consulta. Devolve 1 em tela cheia, 0 nao, -1 sem janela. Procure com
+ * k_dl_sym(0, "k_gui_full", 0): kernel antigo nao tem. */
+int k_gui_full(int id, int op);
 /* Abre o arquivo com o programa associado a extensao (LINKEXT.DLL, SET
  * LINKEXT=1). 0 = abriu; 1 = sem associacao ou LINKEXT desligado. */
 int k_open_file(const char* path);

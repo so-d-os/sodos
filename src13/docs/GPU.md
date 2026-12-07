@@ -1367,6 +1367,275 @@ da fatia mede a SDMA so entre um bloco e outro da CPU e a subestima (a
 corrigir). A troca da tela em memoria pelo WINE nao aconteceu neste teste:
 os EXEs abertos eram relocaveis.
 
+### Etapa F, primeira parte: o motor grafico (`AMDGFX.DLL`, 2026-12-07)
+
+`drivers/amdgop/gfx8.c`, incluido pelo `amdgop.c` com `-DAMD_GFX` (que liga
+`AMD_SDMA`). O `AMDGFX.DLL` e o `AMDDUAL.DLL` mais o GFX 8, na sequencia do
+`gfx_v8_0.c` do Linux 6.12:
+
+1. **Microcodigos pelo SMU**, como a SDMA: `\SODOS\FW\P10RLC.BIN`,
+   `P10CE.BIN`, `P10PFP.BIN` e `P10ME.BIN` (`polaris10_rlc/ce/pfp/me.bin`)
+   vao para a VRAM, uma TOC propria com quatro entradas (RLC_G com
+   `flags = 1`) e `LoadUcodes` com a mascara `0x438`; quem diz se carregou e o
+   `UcodeLoadStatus`. O MEC (computacao) fica parado e fora da carga. Antes,
+   o CP (ME, PFP, CE e MEC) e o RLC param.
+2. **RLC**: na Polaris 10 o `rlc_resume` e so parar, reset pelo
+   `GRBM_SOFT_RESET` e ligar (o CSB e as listas de save/restore do
+   `init_pg` sao da Polaris 11/12). A interrupcao de GUI idle fica
+   desligada: nao ha anel de IH, e sem clock gating o RLC nao precisa dela.
+3. **Anel GFX 0** de 16 KB na VRAM (`RB_BUFSZ` 11, MTYPE UC), VMID 0 com a VM
+   desligada (enderecos do MC), sem doorbell, rptr escrito pelo CP na VRAM; o
+   CP sai do halt e recebe o preambulo de clear state (`vi_cs_data`, copiado
+   do Linux em `clearstate_vi.h`), o `PA_SC_RASTER_CONFIG` da Polaris 10
+   (`0x16000012`/`0x2A`), `CLEAR_STATE` e as particoes do CE.
+4. **Testes**: `SET_UCONFIG_REG` no `SCRATCH_REG0` (`ring_test_ring`),
+   fence por `EVENT_WRITE_EOP` duplo na VRAM (`emit_fence_gfx`), um IB na
+   VRAM com `WRITE_DATA` para a memoria (`ring_test_ib`) e o tempo de ida e
+   volta de 16 fences vazios. Falhou algo: CP e RLC param, o log ganha os
+   registradores do CP (`CP_STAT`, `CP_BUSY_STAT`, `CP_STALLED_STAT1`,
+   cabecalhos do ME/PFP, rptr) e a tela, o cursor e a SDMA seguem iguais.
+
+VRAM usada: 44 a 45 MB (a SDMA vai ate 44 MB). O fim do WIN para o CP e o
+RLC antes da SDMA.
+
+**Chave de teste.** Enquanto a etapa e nova, o GFX so liga com o arquivo
+`\SODOS\FW\GFXTESTE`; sem ele o `AMDGFX.DLL` e igual ao `AMDDUAL.DLL`. O
+`AUTOEXEC.BAT` apaga a chave antes do `WIN`
+(`IF EXIST D:\SODOS\FW\GFXTESTE DEL D:\SODOS\FW\GFXTESTE`), entao um boot
+depois de um travamento volta sem o GFX. Para testar: criar a chave, sair do
+WIN (Esc no desktop) e digitar `WIN`. O driver so e carregado na partida do
+WIN; o Ctrl+F1/Ctrl+F7 suspende e volta sem recarregar.
+
+O que esperar no `GPU.LOG`:
+
+```
+[amdgfx] antes: grbm ... me_cntl ...
+[amdgfx] P10RLC.BIN bytes 00005BC0 v00000002 ucode_versao 0000011E ucode 00004014 em 00000100
+[amdgfx] P10CE.BIN ... P10PFP.BIN ... P10ME.BIN ...
+[amdgfx] RLC, CE, PFP e ME carregados pelo SMU: UcodeLoadStatus ...
+[amdgfx] anel 000000F4:02C80000 rb_cntl ... clear state em palavras ...
+[amdgfx] teste do anel ok ...
+[amdgfx] fence EOP ok
+[amdgfx] teste do IB ok (WRITE_DATA pela VRAM)
+[amdgfx] fence vazio: ciclos da CPU ...
+[amdgfx] GFX FUNCIONANDO (anel 0, fence EOP, IB)
+```
+
+**Primeira tentativa (2026-12-07, kernel build 374):** ao abrir o WIN com a
+chave, o PC reiniciou sozinho, sem `CRASH.LOG`, e o `GPU.LOG` (so em RAM ate o
+fim do init) se perdeu; o `SERIAL.LOG` termina em `[visual] enter`. Um reset
+sem travar aponta para um sync flood do PCIe (no Ryzen, uma leitura de MMIO
+sem resposta reinicia a maquina), nao para um erro da CPU: a VRAM usada esta
+dentro dos 64 MB mapeados.
+
+Mudancas para a segunda tentativa:
+
+- `gpu_kapi` ganhou `log_save` (marca `GPU_KAPI_EXT2`, kernel build 375): o
+  driver grava o `GPU.LOG` no disco antes de cada passo arriscado, e o log
+  sobrevive ao reset.
+- O init foi dividido em passos numerados (1 estado, 2 para CP/MEC/RLC,
+  3 microcodigos pelo SMU, 4 RLC, 5 anel e clear state, 6 testes). O 1o byte
+  da chave `GFXTESTE` (`1`..`9`) diz o ultimo passo a rodar; o log diz onde
+  parou.
+- Antes de ligar o RLC, clock gating (`RLC_CGCG_CGLS_CTRL` e `_3D`, bits
+  CGCG/CGLS) e power gating (`RLC_PG_CNTL`) do GFX ficam desligados, e o
+  estado mostra esses registradores: com gating, uma leitura de registrador
+  do GFX ocioso pode ficar sem resposta.
+
+**Segunda tentativa (2026-12-07, kernel build 375, `WINGFX`):** travou (sem
+reiniciar sozinho). O `GPU.LOG` gravado pelos marcos foi sobrescrito pelo
+`WINBASICO` seguinte, antes de ser lido; por isso os dois BATs passaram a
+guardar o `GPU.LOG` anterior em `D:\LOG\GPUANT.LOG`. E desde o kernel build
+376 o `gpu.c` grava, alem do `GPU.LOG`, uma copia por sessao em
+`\LOG\GPU\AAAAMMDD-HHMMSS.LOG` (hora UTC do inicio da carga do driver), que
+nao e sobrescrita; o limite do log subiu de 8 para 32 KB (so o AMDDUAL ja
+escrevia 7,8 KB, e o fim do log, onde fica a etapa F, era cortado).
+
+**Terceira tentativa (kernel build 376, log `\LOG\GPU\20261207-093541.LOG`):**
+o log com data mostrou o ponto exato.
+
+- Antes: `rlc 0`, `rlc_gpm 00080016`, **`cgcg 0001003F` e `cgcg3d 0001003F`**:
+  o VBIOS deixa o clock gating do GFX (CGCG/CGLS) ligado.
+- Parar o RLC no passo 2: limpo. O SMU carregou os quatro microcodigos
+  (`UcodeLoadStatus 00000438`).
+- Parar o RLC de novo, depois da carga: `RLC serdes ocupado` nos quatro
+  SEs. O RLC parece ter comecado a fazer o clock gating assim que ganhou
+  firmware.
+- Reset pelo `GRBM_SOFT_RESET` e RLC ligado: **todo registrador e a VRAM
+  passam a ler `FFFFFFFF`**. A placa saiu do barramento, e o passo seguinte
+  (escrever o anel) travou a maquina.
+
+O Linux aplica os golden registers antes de tocar no RLC, e um deles
+(`RLC_CGCG_CGLS_CTRL`, mascara 3, valor `0x1003C`) desliga o clock gating;
+o driver so fazia isso depois do reset. Quarta versao, com oito passos:
+
+| Passo | O que faz |
+|---|---|
+| 1 | estado (so leitura) |
+| 2 | `golden_settings_polaris10_a11` + `polaris10_golden_common_all` (menos o `CG_ACLK_CNTL` do SMC), `GRBM_CNTL.READ_TIMEOUT` e power gating desligado |
+| 3 | para CP, MEC e RLC; se os serdes nao ficam livres, para aqui |
+| 4 | microcodigos pelo SMU, estado logo depois |
+| 5 | reset do RLC, so com os serdes livres |
+| 6 | liga o RLC |
+| 7 | anel GFX 0 e clear state |
+| 8 | testes |
+
+Depois dos passos 2, 4, 5, 6 e 7 o driver confere se a placa responde
+(`GRBM_STATUS` e `CONFIG_MEMSIZE` diferentes de `FFFFFFFF`). Se nao responde,
+nada mais e escrito nela: o `a_init` devolve erro sem ler o VBIOS nem ligar a
+segunda tela, e o `a_fini` so escreve no log.
+
+**Quarta tentativa: FUNCIONOU (2026-12-07, kernel build 376,
+`\LOG\GPU\20261207-094037.LOG`).** Os oito passos rodaram e o WIN abriu com
+o `amdgfx`:
+
+- os golden registers levaram `cgcg`/`cgcg3d` de `0001003F` a `0001003C`
+  (CGCG e CGLS desligados);
+- **o SMU liga o RLC sozinho ao carregar o microcodigo** (`rlc 00000001`
+  logo depois da carga): por isso, com o clock gating ligado, o RLC ja
+  trabalhava quando o driver o parou na terceira tentativa. Agora ele para
+  com os serdes livres, e o reset e a partida passam limpos;
+- o clear state tem 916 palavras (`0x394`) e o CP as consome todas;
+- `SCRATCH_REG0` escrito pelo anel antes do primeiro ms, fence EOP na VRAM,
+  `WRITE_DATA` por um IB, tudo certo;
+- ida e volta de um fence vazio: 55.236 ciclos (~11,8 us a 4,69 GHz);
+- depois: `me_cntl 00000000` (ME, PFP e CE rodando), `rptr = wptr = rptr_wb
+  = 0x473`, `me_hdr`/`pfp_hdr C0044700` (o ultimo pacote foi o
+  `EVENT_WRITE_EOP`), GRBM ocioso.
+
+Para testar: durante a etapa F o `AUTOEXEC.BAT` para no prompt, sem abrir o
+WIN. `D:\WINGFX.BAT` copia `D:\SODOS.GFX` (driver `AMDGFX.DLL`) para o
+`SODOS.CFG`, cria a chave com `9` e abre o WIN; `D:\WINBASICO.BAT` copia
+`D:\SODOS.DUA` (driver `AMDDUAL.DLL`), apaga a chave e abre o WIN.
+
+### Etapa G1, primeira parte: a VM do GMC 8 (`AMDGFX.DLL`, passo 9, 2026-12-07)
+
+Objetivo da etapa G: o Firefox (WebRender por GL) e outros programas
+desenharem pela placa, com o Mesa radeonsi falando com o SODOS. Caminho:
+
+| # | O que | Onde |
+|---|---|---|
+| G1 | VM da placa (contextos 1..15), buffers (BOs) na VRAM e na RAM, mapear no processo, mandar IBs com VMID e esperar o fence | `AMDGFX.DLL` + API `k_gpu_*` no kernel |
+| G2 | uma camada no lugar da `libdrm_amdgpu`, sobre essa API | port |
+| G3 | Mesa radeonsi + LLVM com o alvo AMDGPU (hoje o LLVM do build so tem X86 e o Mesa so o llvmpipe) | build na VM |
+| G4 | EGL do Firefox: WebRender pela placa quando o driver esta ativo; sem placa, o SWGL de hoje | widget do port |
+
+Por que: o perfil de 07/12 (YouTube 720p em tela cheia) mostrou ~95% do tempo
+do Firefox no SWGL (`linear_row_yuv`, `blendTextureLinear*`, `scale_blit`) e
+44% dos quadros perdidos; o `Compose` do port era 1,2%.
+
+**Primeira parte (este passo):** `gfx8.c`, `polaris_vm()`, roda depois do
+"GFX FUNCIONANDO", com a chave `GFXTESTE` em `9` (o `WINGFX.BAT` ja grava
+9; `8` para antes da VM). Segue o `gmc_v8_0_gart_enable` do Linux 6.12, com
+duas diferencas:
+
+- o **VMID 0 fica como o GOP deixou**: contexto 0 desligado e
+  `SYSTEM_ACCESS_MODE` sem mudar (0, "PA only"). O present pela SDMA e o anel
+  GFX usam enderecos fisicos e dependem disso; no Linux o VMID 0 passa pelo
+  GART (modo 3);
+- o **contexto 1 usa tabela plana** (`PAGE_TABLE_DEPTH` 0, como o GART), de
+  4 GB: 1M entradas de 8 bytes = 8 MB na VRAM, de 48 a 56 MB. Os contextos
+  2..15 apontam para a mesma tabela. Falhas vao para uma pagina "dummy" da
+  RAM cheia de NOP tipo 2.
+
+Registradores: `MC_VM_MX_L1_TLB_CNTL` (L1 TLB, fragmentos, advanced driver
+model), `VM_L2_CNTL/2/3/4` como o Linux, `VM_CONTEXT1_PAGE_TABLE_START/END/BASE`,
+`VM_CONTEXT1_CNTL` (liga, profundidade 0, falhas para a pagina padrao),
+`VM_INVALIDATE_REQUEST`. Os valores antigos voltam no fim do WIN e se o
+teste falhar. PTE de pagina da RAM: `VALID | SYSTEM | SNOOPED | EXEC | READ |
+WRITE` + endereco fisico (bits 12..39).
+
+Teste, feito para nao estragar nada se o VMID 1 nao traduzir:
+
+1. `WRITE_DATA` pelo anel (VMID 0) numa pagina da RAM: o caminho fisico de
+   sempre continua de pe depois da L1/L2 ligadas;
+2. um IB numa pagina da RAM mapeada nela mesma (VA = fisico: o CP le o mesmo
+   IB com ou sem traducao) faz `WRITE_DATA` no VA da pagina A, que a tabela
+   mapeia na pagina B. **B mudou = o VMID 1 traduz**; A mudou = a placa tratou
+   o VA como fisico; nenhuma = falha (o log traz
+   `VM_CONTEXT1_PROTECTION_FAULT_STATUS/ADDR` e a pagina dummy).
+
+O que esperar no `GPU.LOG`:
+
+```
+[amdgfx] passo 9: G1: VM do GMC 8 no contexto 1 ...
+[amdvm] antes: l1 ... l2 ... ctx1 ...
+[amdvm] ligada: ...
+[amdvm] VMID 0 continua escrevendo na RAM pelo fisico
+[amdvm] depois do IB no VMID 1: pagina A 11111111 pagina B 51515151 ...
+[amdvm] VMID 1 TRADUZ: o VA da pagina A foi para a pagina B
+[amdvm] VM FUNCIONANDO (contexto 1, tabela plana, IB no VMID 1)
+```
+
+**Resultado na placa (2026-12-07, `D:\LOG\GPU\20261207-122222.LOG`):** VMID 0
+continuou escrevendo pelo fisico; depois do IB no VMID 1, pagina A
+`11111111` (intacta) e pagina B `51515151`, sem falha
+(`PROTECTION_FAULT_STATUS` 0): **o VMID 1 traduz** com o `SYSTEM_ACCESS_MODE`
+0, entao o GART no VMID 0 nao e preciso. Tabela em `0F403000`, `ctx1`
+`00492491`.
+
+### Etapa G1, segunda parte: BOs e IBs dos programas (`k_gpu`, 2026-12-07)
+
+Kernel build 378 + `AMDGFX.DLL` (`gfx8.c`, bloco `g3_*`). O programa chama
+`k_gpu(op, arg)` (`so.h`); o kernel (`video/gpu.c`, `gpu_3d`) repassa ao
+campo novo `g3d` do `gpu_drv`, so se o driver tiver `GPU_CAP_3D`. As
+estruturas estao no `video/gpu.h` (`GPU3D_*`) e no `so.h` (`KG_*`), iguais.
+
+| op | O que faz |
+|---|---|
+| `KG_INFO` | VRAM, faixa de VA, livre, fences enviados/feitos, BOs |
+| `KG_VRAM` | BO na VRAM: so da placa (64 MB ate o fim da VRAM) ou, com `KG_CPU`, nos 8 MB de 56 a 64 MB que a CPU ve pelo BAR0 (o kernel mapeia so 64 MB) |
+| `KG_RAM` | mapeia paginas do proprio programa (alinhadas em 4 KB, acima de 16 MB), como o userptr do Linux |
+| `KG_SOLTA` | desmapeia e devolve o BO |
+| `KG_ENVIA` | `INDIRECT_BUFFER` no VMID 1 no anel GFX 0 + fence EOP; devolve o seq na hora |
+| `KG_FEITO` | ultimo seq que a placa escreveu (o programa espera com `k_yield`, sem prender o kernel) |
+
+Decisoes:
+
+- **Uma tabela so** (a do contexto 1) em vez de uma por processo: no SODOS os
+  programas ja dividem a memoria da CPU (endereco = fisico); o VA e
+  distribuido sem sobrepor, e uma tabela por processo so serviria para VAs
+  iguais em programas diferentes. Fica para quando o Mesa pedir.
+- **PTE da VRAM = deslocamento na VRAM**, sem `SYSTEM` (o `vram_base_offset`
+  do Linux e 0 numa placa dedicada). A tabela em si continua no endereco do
+  MC (`0xF4...`), como na primeira parte.
+- **Fim do programa**: o `exec_release` chama `gpu_pid_gone` antes do
+  `ufree_owner`; o driver espera o ultimo fence (ate 500 ms) e desmapeia os
+  BOs do pid (`[amdg3] fim do pid` no log). A RAM do `KG_RAM` e do programa e
+  sai com ele.
+- O anel agora confere espaco (`rptr` escrito pelo CP) antes de cada envio.
+
+Teste no init (passo 9, depois de "VM FUNCIONANDO"), pelos mesmos caminhos do
+`k_gpu`: um IB na RAM escreve na VRAM vista, copia dela para a RAM
+(`COPY_DATA`), escreve e le 64 KB de VRAM so da placa e escreve na RAM.
+Exigidas: as escritas na VRAM e na RAM. Esperado no log:
+
+```
+[amdg3] VAs: ib ... ram ... vram vista ... vram ...
+[amdg3] depois do IB: vram vista 52525252 copia dela 44444444 copia da vram 53535353 ram 55555555 ...
+[amdg3] k_gpu PRONTO (BOs na VRAM e na RAM, IB no VMID 1)
+```
+
+Depois, com o WIN aberto, `D:\GPUTESTE.EXE` (`utils/gputeste.c`) faz o mesmo
+como programa, mede 1000 envios com espera e deixa 16 MB de VRAM sem soltar
+para o fim do programa soltar.
+
+**Resultado na placa (2026-12-07, build 378, `D:\LOG\GPU\20261207-131523.LOG`):**
+o teste do init deu `vram vista 52525252 copia dela 44444444 copia da vram
+53535353 ram 55555555`, sem falha, e "k_gpu PRONTO". O `GPUTESTE.EXE`
+acertou tudo: escrita na VRAM vista lida pela CPU, `COPY_DATA` da VRAM para
+a RAM, VRAM so da placa, RAM, e 1000 envios com espera em 27 a 63 ms (16 a
+37 mil por segundo). Os 16 MB deixados de proposito sairam no fim do programa
+(a rodada seguinte comecou com `BOs 0`).
+
+Cuidado: o `cc` do SODOS faz ponteiros de **32 bits**. O BAR0 da RX 570 fica
+em `0xF9_0000_0000`, entao o `cpu` de um BO com `KG_CPU` so serve a um
+programa de 64 bits (gcc `-m64` + libc64, como o `GPUTESTE` e o `TROCA`).
+A primeira versao, feita com o `cc`, cortou o endereco para `0x03800000` e
+escreveu numa pagina da RAM.
+
+Proximo: G2, a camada no lugar da `libdrm_amdgpu` sobre o `k_gpu`.
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |
@@ -1377,9 +1646,9 @@ os EXEs abertos eram relocaveis.
 | C2 | Carregar o `polaris10_k_smc.bin` (assinado) na RAM do SMC em modo protegido, como `polaris10_start_smu_in_protection_mode` + `smu7_upload_smu_firmware_image`, e esperar `SMU_DONE`/`SMU_PASS` | feito: firmware do SMU rodando na placa (2026-11-18) |
 | D | A SDMA lendo a RAM do PC para o `present` pela placa: primeiro pelo modo PA (sem GART), testado antes de usar (`AMDSDMA.DLL`); GART (GMC 8, VM contexto 0) so se o modo PA nao servir | feito: present pela placa em modo PA (abertura AGP desligada), dividido com a CPU: 1,61 ciclo por pixel contra 2,51 da CPU (2026-11-18). GART so se precisar |
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
-| F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | em aberto |
+| F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | em aberto |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. Proximo: G2 |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua
@@ -1404,6 +1673,7 @@ gpudrv=GPUTEST.DLL forca este driver de D:\SODOS\DRV, com ou sem placa na tabela
 | `1002:67DF` Radeon RX 570 (pelo `SODOS.CFG`) | `AMDSMC.DLL` | funciona no desktop: tela, cursor da placa e firmware do SMU carregado (etapa C2) |
 | `1002:67DF` Radeon RX 570 (pelo `SODOS.CFG`) | `AMDSDMA.DLL` | funciona no desktop: tela, cursor da placa, firmware do SMU e present pela SDMA dividido com a CPU (1,56x mais rapido) |
 | `1002:67DF` Radeon RX 570 (pelo `SODOS.CFG`) | `AMDDUAL.DLL` | funciona no desktop: o `AMDSDMA` mais a segunda tela em espelho no HDMI (CRTC 1 pelo AtomBIOS) |
+| `1002:67DF` Radeon RX 570 (pelo `SODOS.CFG`) | `AMDGFX.DLL` | o `AMDDUAL` mais o motor grafico (etapa F), so com a chave `\SODOS\FW\GFXTESTE`; funciona no desktop: anel GFX 0, fence EOP e IB (2026-12-07) |
 | nenhuma (so `gpudrv=`) | `GPUTEST.DLL` | teste: copia o back buffer para o LFB pela CPU, reserva 64 KB para aparecer no TOP |
 | nenhuma (so `gpudrv=`) | `GPUFAIL.DLL` | o mesmo, mas `present` falha no 20o quadro |
 

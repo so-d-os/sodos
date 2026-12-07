@@ -1,0 +1,1274 @@
+/* gfx8.c - Etapa F da RX 570: o motor grafico (GFX 8, gfx_v8_0 do Linux 6.12).
+ * Incluido pelo amdgop.c com AMD_GFX (que liga AMD_SDMA: usa o SMU, o HDP e
+ * a VRAM ja preparados pela etapa E). docs/GPU.md, "Etapa F".
+ *
+ * 1. microcodigos: como a SDMA, pelo SMU (smu7_request_smu_load_fw). Uma
+ *    tabela SMU_DRAMData_TOC propria com RLC_G, CP_CE, CP_PFP e CP_ME; o MEC
+ *    (computacao) fica de fora e parado. Antes da carga o CP e o RLC param.
+ * 2. RLC: na Polaris 10 o gfx_v8_0_rlc_resume e so parar, reset pelo GRBM e
+ *    ligar (o init_pg com CSB e listas de save/restore e da Polaris 11/12).
+ *    A interrupcao de GUI idle fica desligada: nao ha anel de IH, e sem
+ *    clock gating o RLC nao precisa dela.
+ * 3. CP: anel GFX 0 de 16 KB na VRAM, VMID 0 com a VM desligada (enderecos do
+ *    MC, 0xF4_xxxx_xxxx), sem doorbell, rptr escrito pelo CP na VRAM; depois o
+ *    preambulo de clear state (vi_cs_data) como gfx_v8_0_cp_gfx_start.
+ * 4. testes: SCRATCH_REG0 por SET_UCONFIG_REG (ring_test_ring), fence por
+ *    EVENT_WRITE_EOP na VRAM, WRITE_DATA por um IB (ring_test_ib) e o tempo de
+ *    ida e volta de um fence.
+ *
+ * Memoria: VRAM de 44 a 45 MB (acima da SDMA, que vai ate SD_FIM = 44 MB).
+ * Toda espera tem limite em ms e em voltas. Se algo falha, o CP e o RLC
+ * voltam a parar e o resto do driver (tela, cursor, SDMA) segue igual. */
+
+#include "clearstate_defs.h"
+#include "clearstate_vi.h"
+
+#define GX_BASE 0x02C00000u
+#define GX_TOC (GX_BASE + 0x00000u)
+#define GX_UCODE (GX_BASE + 0x10000u)    /* 4 imagens de ate 64 KB */
+#define GX_UCODE_MAX 0x10000u
+#define GX_RING (GX_BASE + 0x80000u)
+#define GX_RING_DW 4096u                 /* 16 KB: RB_BUFSZ = log2(16384 / 8) = 11 */
+#define GX_RING_BUFSZ 11u
+#define GX_WB (GX_BASE + 0x90000u)       /* rptr escrito pelo CP */
+#define GX_FENCE (GX_BASE + 0x90040u)
+#define GX_TESTE (GX_BASE + 0x90080u)
+#define GX_IB (GX_BASE + 0x91000u)
+#define GX_FIM (GX_BASE + 0x100000u)
+
+/* registradores (gfx_8_0_d.h) */
+#define GX_GRBM_CNTL 0x2000u
+#define GX_GRBM_SOFT_RESET 0x2008u
+#define GX_GRBM_GFX_INDEX 0xC200u
+#define GX_SCRATCH_REG0 0xC040u
+#define GX_CP_STAT 0x21A0u
+#define GX_CP_BUSY_STAT 0x219Fu
+#define GX_CP_STALLED_STAT1 0x219Du
+#define GX_CP_ME_HEADER_DUMP 0x21A1u
+#define GX_CP_PFP_HEADER_DUMP 0x21A2u
+#define GX_CP_CPF_STATUS 0x2087u
+#define GX_CP_RB0_RPTR 0x21C0u
+#define GX_CP_RB_WPTR_DELAY 0x21C1u
+#define GX_CP_RB0_BASE 0x3040u
+#define GX_CP_RB0_CNTL 0x3041u
+#define GX_CP_RB0_RPTR_ADDR 0x3043u
+#define GX_CP_RB0_RPTR_ADDR_HI 0x3044u
+#define GX_CP_RB0_WPTR 0x3045u
+#define GX_CP_RB_WPTR_POLL_ADDR_LO 0x3046u
+#define GX_CP_RB_WPTR_POLL_ADDR_HI 0x3047u
+#define GX_CP_DEVICE_ID 0x304Bu
+#define GX_CP_ENDIAN_SWAP 0x3050u
+#define GX_CP_RB_VMID 0x3051u
+#define GX_CP_RB_DOORBELL_CONTROL 0x3059u
+#define GX_CP_INT_CNTL_RING0 0x306Au
+#define GX_CP_MAX_CONTEXT 0x30AEu
+#define GX_CP_RB0_BASE_HI 0x30B1u
+#define GX_RLC_CNTL 0xEC00u
+#define GX_RLC_STAT 0xEC04u
+#define GX_RLC_GPM_STAT 0xEC40u
+#define GX_RLC_SERDES_CU 0xEC61u
+#define GX_RLC_SERDES_NONCU 0xEC62u
+/* campos (gfx_8_0_sh_mask.h) */
+#define GX_ME_HALT 0x10000000u
+#define GX_PFP_HALT 0x04000000u
+#define GX_CE_HALT 0x01000000u
+#define GX_MEC_HALT 0x50000000u          /* CP_MEC_CNTL: MEC_ME1_HALT | MEC_ME2_HALT */
+#define GX_RLC_F32 1u
+#define GX_RESET_RLC 0x4u
+#define GX_INT_IDLE 0x003C0000u          /* CNTX_BUSY, CNTX_EMPTY, CMP_BUSY, GFX_IDLE */
+#define GX_DOORBELL_EN 0x40000000u
+#define GX_RPTR_WR_ENA 0x80000000u
+#define GX_NONCU_MASK 0x000DFFFFu        /* SE, GC, TC0, TC1 */
+#define GX_BROADCAST 0xE0000000u         /* GRBM_GFX_INDEX: SE, SH e instancia */
+#define GX_POLARIS10_SE 4u
+/* pacotes PM4 (vid.h) */
+#define GX_PKT3(op, n) (3u << 30 | ((uint32_t)(op) & 0xFFu) << 8 | ((uint32_t)(n) & 0x3FFFu) << 16)
+#define GX_OP_NOP 0x10u
+#define GX_OP_SET_BASE 0x11u
+#define GX_OP_CLEAR_STATE 0x12u
+#define GX_OP_CONTEXT_CONTROL 0x28u
+#define GX_OP_WRITE_DATA 0x37u
+#define GX_OP_INDIRECT_BUFFER 0x3Fu
+#define GX_OP_EVENT_WRITE_EOP 0x47u
+#define GX_OP_PREAMBLE_CNTL 0x4Au
+#define GX_OP_SET_CONTEXT_REG 0x69u
+#define GX_OP_SET_UCONFIG_REG 0x79u
+#define GX_CONTEXT_REG_START 0xA000u
+#define GX_UCONFIG_REG_START 0xC000u
+#define GX_PA_SC_RASTER_CONFIG 0xA0D4u
+#define GX_PREAMBLE_BEGIN (2u << 28)
+#define GX_PREAMBLE_END (3u << 28)
+#define GX_CE_PARTITION_BASE 3u
+#define GX_WD_DST_MEM (5u << 8)          /* WRITE_DATA_DST_SEL(5): memoria */
+#define GX_WR_CONFIRM (1u << 20)
+#define GX_EOP_FLAGS (1u << 16 | 1u << 17 | 1u << 15 | 0x14u | 5u << 8)
+                                         /* TCL1, TC, TC_WB, CACHE_FLUSH_AND_INV_TS_EVENT, index 5 */
+#define GX_DATA_SEL32 (1u << 29)
+/* Polaris 10: golden_settings_polaris10_a11 / polaris10_golden_common_all */
+#define GX_RASTER_CONFIG 0x16000012u
+#define GX_RASTER_CONFIG_1 0x0000002Au
+#define GX_MAX_HW_CONTEXTS 8u
+/* SMU (smu_ucode_xfer_vi.h) */
+#define GX_ID_CP_CE 3u
+#define GX_ID_CP_PFP 4u
+#define GX_ID_CP_ME 5u
+#define GX_ID_RLC_G 10u
+#define GX_MASK_CARGA (0x400u | 0x8u | 0x10u | 0x20u)   /* RLC_G, CE, PFP, ME */
+
+#define GX_RLC_PG_CNTL 0xEC43u
+#define GX_RLC_CGCG_CGLS_CTRL 0xEC49u
+#define GX_RLC_CGCG_CGLS_CTRL_3D 0xEC9Du
+#define GX_CGCG_CGLS_EN 0x3u
+#define GX_PG_EN 0x1Du                   /* GFX_POWER_GATING, DYN/STATIC_PER_CU, GFX_PIPELINE */
+
+static int gx_ligado;            /* anel ligado (o fini para) */
+static uint32_t gx_max = 99;     /* ultimo passo a rodar (1o byte da chave GFXTESTE) */
+static int gx_res = 1;           /* 1 = nao tentou; 0 = funcionando; <0 = falhou */
+static uint32_t gx_wptr;         /* em palavras, sem dar a volta */
+static uint32_t gx_seq;
+static uint32_t gx_ciclos_fence; /* ida e volta de um fence vazio */
+
+static void gx_pausa_ms(uint32_t ms) {
+  uint32_t t0 = k->ms(), voltas = 0;
+  while (k->ms() - t0 <= ms && ++voltas < 50000000u) {}
+}
+
+static void gx_salva(void) {
+  if (k->ext2 == GPU_KAPI_EXT2 && k->log_save) k->log_save();
+}
+
+/* Marco antes de cada passo arriscado: vai para o GPU.LOG no disco ja (o PC
+ * reinicia sozinho se a placa derruba o barramento, e o log so em RAM se
+ * perdia; 2026-12-07). Devolve 0 se o passo n pode rodar. */
+static int gx_passo(uint32_t n, const char* texto) {
+  log_kv("[amdgfx] passo ", n);
+  k->log(": ");
+  k->log(texto);
+  if (n > gx_max) {
+    log_kv(" (parado aqui: a chave GFXTESTE pede ate o passo ", gx_max);
+    k->log(")\n");
+  } else {
+    k->log("\n");
+  }
+  gx_salva();
+  return n > gx_max ? 1 : 0;
+}
+
+static void gx_put(uint32_t v) {
+  *sd_p(GX_RING + (gx_wptr % GX_RING_DW) * 4u) = v;
+  gx_wptr++;
+}
+
+static void gx_commit(void) {
+  sd_hdp_flush();
+  pl_w(GX_CP_RB0_WPTR, gx_wptr % GX_RING_DW);
+  (void)pl_r(GX_CP_RB0_WPTR);
+}
+
+static void gx_estado(const char* onde) {
+  k->log("[amdgfx] ");
+  k->log(onde);
+  log_kv(": grbm ", pl_r(PL_GRBM_STATUS));
+  log_kv(" grbm2 ", pl_r(PL_GRBM_STATUS2));
+  log_kv(" cp_stat ", pl_r(GX_CP_STAT));
+  log_kv(" busy ", pl_r(GX_CP_BUSY_STAT));
+  log_kv(" stalled1 ", pl_r(GX_CP_STALLED_STAT1));
+  log_kv(" cpf ", pl_r(GX_CP_CPF_STATUS));
+  log_kv("\n[amdgfx]   me_cntl ", pl_r(PL_CP_ME_CNTL));
+  log_kv(" rptr ", pl_r(GX_CP_RB0_RPTR));
+  log_kv(" wptr ", pl_r(GX_CP_RB0_WPTR));
+  log_kv(" rptr_wb ", sd_le(GX_WB));
+  log_kv(" me_hdr ", pl_r(GX_CP_ME_HEADER_DUMP));
+  log_kv(" pfp_hdr ", pl_r(GX_CP_PFP_HEADER_DUMP));
+  log_kv(" rlc ", pl_r(GX_RLC_CNTL));
+  log_kv(" rlc_stat ", pl_r(GX_RLC_STAT));
+  log_kv(" rlc_gpm ", pl_r(GX_RLC_GPM_STAT));
+  log_kv(" cgcg ", pl_r(GX_RLC_CGCG_CGLS_CTRL));
+  log_kv(" cgcg3d ", pl_r(GX_RLC_CGCG_CGLS_CTRL_3D));
+  log_kv(" pg ", pl_r(GX_RLC_PG_CNTL));
+  k->log("\n");
+}
+
+/* CP grafico e MEC parados (gfx_v8_0_cp_enable(false)) */
+static void gx_cp_para(void) {
+  pl_w(PL_CP_ME_CNTL, pl_r(PL_CP_ME_CNTL) | GX_ME_HALT | GX_PFP_HALT | GX_CE_HALT);
+  pl_w(PL_CP_MEC_CNTL, GX_MEC_HALT);
+  gx_pausa_ms(1);
+}
+
+static int gx_rlc_serdes(void) {
+  uint32_t se, t0, voltas;
+  int r = 0;
+  for (se = 0; se < GX_POLARIS10_SE; se++) {
+    pl_w(GX_GRBM_GFX_INDEX, 0x40000000u | se << 16);   /* SE se, SH 0, todas as instancias */
+    t0 = k->ms();
+    voltas = 0;
+    while (pl_r(GX_RLC_SERDES_CU) != 0)
+      if (k->ms() - t0 > 2u || ++voltas > 2000000u) {
+        log_kv("[amdgfx] RLC serdes ocupado no SE ", se);
+        log_kv(": cu ", pl_r(GX_RLC_SERDES_CU));
+        k->log("\n");
+        r = -1;
+        break;
+      }
+  }
+  pl_w(GX_GRBM_GFX_INDEX, GX_BROADCAST);
+  if (pl_espera(0, GX_RLC_SERDES_NONCU, GX_NONCU_MASK, 0, 0, 2) != 0) {
+    log_kv("[amdgfx] RLC serdes (nao CU) ocupado: ", pl_r(GX_RLC_SERDES_NONCU));
+    k->log("\n");
+    r = -1;
+  }
+  return r;
+}
+
+/* gfx_v8_0_rlc_stop */
+static int gx_rlc_para(void) {
+  pl_w(GX_RLC_CNTL, pl_r(GX_RLC_CNTL) & ~GX_RLC_F32);
+  pl_w(GX_CP_INT_CNTL_RING0, pl_r(GX_CP_INT_CNTL_RING0) & ~GX_INT_IDLE);
+  return gx_rlc_serdes();
+}
+
+/* A placa ainda responde? Depois do reset do RLC na 1a versao (2026-12-07)
+ * todo registrador e a VRAM liam FFFFFFFF: a placa saiu do barramento, e
+ * escrever nela depois travou a maquina. */
+static int gx_morta;
+static int gx_vivo(const char* onde) {
+  if (pl_r(PL_GRBM_STATUS) != 0xFFFFFFFFu && pl_r(PL_CONFIG_MEMSIZE) != 0xFFFFFFFFu) return 1;
+  gx_morta = 1;
+  k->log("[amdgfx] A PLACA NAO RESPONDE (FFFFFFFF) depois de: ");
+  k->log(onde);
+  k->log("; nada mais e escrito nela\n");
+  return 0;
+}
+
+/* golden_settings_polaris10_a11 + polaris10_golden_common_all (gfx_v8_0.c),
+ * como amdgpu_device_program_register_sequence da familia VI: mascara
+ * FFFFFFFF = grava o valor; senao (lido & ~mascara) | valor. O
+ * RLC_CGCG_CGLS_CTRL com mascara 3 desliga o clock gating: o Linux faz isto
+ * antes de tocar no RLC. Fica de fora o CG_ACLK_CNTL (registrador do SMC). */
+static const uint32_t gx_golden[] = {
+  0x0CD4u, 0x000C0FC0u, 0x000C0200u,   /* ATC_MISC_CG */
+  0x2684u, 0x0001F3CFu, 0x00007208u,   /* CB_HW_CONTROL */
+  0x2686u, 0x0F000000u, 0x0F000000u,   /* CB_HW_CONTROL_2 */
+  0x2683u, 0x000001FFu, 0x00000040u,   /* CB_HW_CONTROL_3 */
+  0x260Du, 0xF00FFFFFu, 0x00000400u,   /* DB_DEBUG2 */
+  0x22FCu, 0xFFFFFFFFu, 0x20000001u,   /* PA_SC_ENHANCE */
+  0xC281u, 0x0000FF0Fu, 0x00000000u,   /* PA_SC_LINE_STIPPLE_STATE */
+  0xA0D4u, 0x3F3FFFFFu, 0x16000012u,   /* PA_SC_RASTER_CONFIG */
+  0xA0D5u, 0x0000003Fu, 0x0000002Au,   /* PA_SC_RASTER_CONFIG_1 */
+  0xEC49u, 0x00000003u, 0x0001003Cu,   /* RLC_CGCG_CGLS_CTRL */
+  0xEC9Du, 0xFFFFFFFFu, 0x0001003Cu,   /* RLC_CGCG_CGLS_CTRL_3D */
+  0x2300u, 0x07F80000u, 0x07180000u,   /* SQ_CONFIG */
+  0x2542u, 0x000F000Fu, 0x000B0000u,   /* TA_CNTL_AUX */
+  0x2B80u, 0x00100000u, 0xF31FFF7Fu,   /* TCC_CTRL */
+  0x2B05u, 0x000003FFu, 0x000000F7u,   /* TCP_ADDR_CONFIG */
+  0x2B04u, 0xFFFFFFFFu, 0x00000000u,   /* TCP_CHAN_STEER_HI */
+  0x2232u, 0x00000004u, 0x00000004u,   /* VGT_RESET_DEBUG */
+  0xC200u, 0xFFFFFFFFu, 0xE0000000u,   /* GRBM_GFX_INDEX (todos) */
+  0xA0D4u, 0xFFFFFFFFu, 0x16000012u,   /* PA_SC_RASTER_CONFIG */
+  0xA0D5u, 0xFFFFFFFFu, 0x0000002Au,   /* PA_SC_RASTER_CONFIG_1 */
+  0x263Eu, 0xFFFFFFFFu, 0x22011003u,   /* GB_ADDR_CONFIG */
+  0x31DCu, 0xFFFFFFFFu, 0x00000800u,   /* SPI_RESOURCE_RESERVE_CU_0 */
+  0x31DDu, 0xFFFFFFFFu, 0x00000800u,   /* SPI_RESOURCE_RESERVE_CU_1 */
+  0x31E6u, 0xFFFFFFFFu, 0x00FF7FBFu,   /* SPI_RESOURCE_RESERVE_EN_CU_0 */
+  0x31E7u, 0xFFFFFFFFu, 0x00FF7FAFu,   /* SPI_RESOURCE_RESERVE_EN_CU_1 */
+};
+
+static void gx_golden_aplica(void) {
+  uint32_t i, v;
+  for (i = 0; i + 2 < sizeof(gx_golden) / sizeof(gx_golden[0]); i += 3) {
+    v = gx_golden[i + 1] == 0xFFFFFFFFu ? gx_golden[i + 2]
+                                        : (pl_r(gx_golden[i]) & ~gx_golden[i + 1]) | gx_golden[i + 2];
+    pl_w(gx_golden[i], v);
+  }
+  /* constants_init: tempo limite de leitura do GRBM no maximo */
+  pl_w(GX_GRBM_CNTL, (pl_r(GX_GRBM_CNTL) & ~0xFFu) | 0xFFu);
+  /* power gating do GFX desligado (o Linux so o liga depois, no late_init) */
+  pl_w(GX_RLC_PG_CNTL, pl_r(GX_RLC_PG_CNTL) & ~GX_PG_EN);
+}
+
+/* Le \SODOS\FW\<nome> (gfx_firmware_header_v1_0 ou rlc v2) e poe o ucode na
+ * VRAM em dest. Preenche a entrada da TOC. 0 = ok. */
+static int gx_ucode(const char* nome, uint32_t id, uint32_t dest, volatile uint32_t* e) {
+  uint8_t* fw;
+  int tam, n;
+  uint32_t hsize, vmaj, versao, ucode, off, i;
+  uint64_t a = sd_mc + dest;
+  tam = k->fw_size(nome);
+  if (tam < 0x20 + 4 || tam > 0x40000) {
+    k->log("[amdgfx] sem \\SODOS\\FW\\");
+    k->log(nome);
+    log_kv(" valido, tamanho ", (uint32_t)tam);
+    k->log("\n");
+    return -1;
+  }
+  fw = (uint8_t*)k->alloc((uint32_t)tam, 64);
+  if (!fw) return -1;
+  n = k->fw_read(nome, fw, (uint32_t)tam);
+  /* common_firmware_header: size_bytes, header_size_bytes, versao do
+   * cabecalho, versao do IP, ucode_version, ucode_size_bytes, ucode_array_offset */
+  hsize = le32(fw);
+  vmaj = le32(fw + 8) & 0xFFFFu;
+  versao = le32(fw + 16);
+  ucode = le32(fw + 20);
+  off = le32(fw + 24);
+  k->log("[amdgfx] ");
+  k->log(nome);
+  log_kv(" bytes ", (uint32_t)n);
+  log_kv(" v", vmaj);
+  log_kv(" ucode_versao ", versao);
+  log_kv(" ucode ", ucode);
+  log_kv(" em ", off);
+  k->log("\n");
+  if (n != tam || hsize != (uint32_t)tam || (vmaj != 1u && vmaj != 2u) || ucode == 0 ||
+      (ucode & 3u) || off < 0x20u || off + ucode > (uint32_t)tam || ucode > GX_UCODE_MAX) {
+    k->log("[amdgfx] cabecalho invalido\n");
+    k->free(fw);
+    return -1;
+  }
+  for (i = 0; i < ucode; i += 4) *sd_p(dest + i) = le32(fw + off + i);
+  k->free(fw);
+  /* SMU_Entry: id, version (16+16), image hi/lo, meta hi/lo, bytes, flags */
+  e[0] = id | (versao & 0xFFFFu) << 16;
+  e[1] = (uint32_t)(a >> 32);
+  e[2] = (uint32_t)a;
+  e[3] = 0;
+  e[4] = 0;
+  e[5] = ucode;
+  e[6] = id == GX_ID_RLC_G ? 1u : 0u;   /* smu7_populate_single_firmware_entry */
+  return 0;
+}
+
+/* 1. RLC, CE, PFP e ME pelo SMU */
+static int gx_carrega_ucode(void) {
+  static const char* const nomes[4] = { "P10RLC.BIN", "P10CE.BIN", "P10PFP.BIN", "P10ME.BIN" };
+  static const uint32_t ids[4] = { GX_ID_RLC_G, GX_ID_CP_CE, GX_ID_CP_PFP, GX_ID_CP_ME };
+  volatile uint32_t* toc = sd_p(GX_TOC);
+  uint32_t soft, st, idx, t0, voltas = 0, i;
+  if (k->ext != GPU_KAPI_EXT || !k->fw_size || !k->fw_read) return -1;
+  idx = pl_r(PL_SMC_IND_INDEX_11);
+  soft = pl_smc_r(SD_SOFTREGS_PTR);
+  pl_w(PL_SMC_IND_INDEX_11, idx);
+  if (soft < 0x20000u || soft + 0x80u > 0x40000u || (soft & 3u)) {
+    log_kv("[amdgfx] SoftRegisters fora da RAM do SMC: ", soft);
+    k->log("\n");
+    return -1;
+  }
+  for (i = 0; i < 1024; i++) toc[i] = 0;
+  toc[0] = 1;   /* structure_version */
+  toc[1] = 4;   /* num_entries */
+  for (i = 0; i < 4; i++)
+    if (gx_ucode(nomes[i], ids[i], GX_UCODE + i * GX_UCODE_MAX, toc + 2 + i * 7u)) return -2;
+  sd_hdp_flush();
+  idx = pl_r(PL_SMC_IND_INDEX_11);
+  pl_smc_w(soft + SD_UCODE_LOAD_STATUS, 0);
+  pl_w(PL_SMC_IND_INDEX_11, idx);
+  (void)sd_msg(SD_MSG_SMU_DRAM_HI, (uint32_t)((sd_mc + SD_SMUBUF) >> 32), "SMU_DRAM_ADDR_HI");
+  (void)sd_msg(SD_MSG_SMU_DRAM_LO, (uint32_t)(sd_mc + SD_SMUBUF), "SMU_DRAM_ADDR_LO");
+  (void)sd_msg(SD_MSG_DRV_DRAM_HI, (uint32_t)((sd_mc + GX_TOC) >> 32), "DRV_DRAM_ADDR_HI");
+  (void)sd_msg(SD_MSG_DRV_DRAM_LO, (uint32_t)(sd_mc + GX_TOC), "DRV_DRAM_ADDR_LO");
+  (void)sd_msg(SD_MSG_LOAD_UCODES, GX_MASK_CARGA, "LoadUcodes");
+  t0 = k->ms();
+  for (;;) {
+    idx = pl_r(PL_SMC_IND_INDEX_11);
+    st = pl_smc_r(soft + SD_UCODE_LOAD_STATUS);
+    pl_w(PL_SMC_IND_INDEX_11, idx);
+    if ((st & GX_MASK_CARGA) == GX_MASK_CARGA) break;
+    if (k->ms() - t0 > 2000u || ++voltas > 20000000u) {
+      log_kv("[amdgfx] SMU nao carregou o GFX: UcodeLoadStatus ", st);
+      log_kv(" esperado ", GX_MASK_CARGA);
+      k->log("\n");
+      return -3;
+    }
+  }
+  log_kv("[amdgfx] RLC, CE, PFP e ME carregados pelo SMU: UcodeLoadStatus ", st);
+  k->log("\n");
+  return 0;
+}
+
+/* 2. RLC (gfx_v8_0_rlc_resume da Polaris 10). O reset so com os serdes
+ * livres: na 1a versao o reset com eles ocupados derrubou a placa do
+ * barramento (2026-12-07). */
+static int gx_rlc_reset(void) {
+  if (gx_rlc_para() != 0) {
+    k->log("[amdgfx] serdes do RLC ocupados: sem reset (seria derrubar a placa)\n");
+    return -1;
+  }
+  pl_w(GX_GRBM_SOFT_RESET, pl_r(GX_GRBM_SOFT_RESET) | GX_RESET_RLC);
+  (void)pl_r(GX_GRBM_SOFT_RESET);
+  gx_pausa_ms(1);
+  pl_w(GX_GRBM_SOFT_RESET, pl_r(GX_GRBM_SOFT_RESET) & ~GX_RESET_RLC);
+  (void)pl_r(GX_GRBM_SOFT_RESET);
+  gx_pausa_ms(1);
+  return 0;
+}
+
+static void gx_rlc_liga(void) {
+  pl_w(GX_RLC_CNTL, pl_r(GX_RLC_CNTL) | GX_RLC_F32);
+  gx_pausa_ms(1);
+}
+
+/* 3. anel GFX 0 (gfx_v8_0_cp_gfx_resume + cp_gfx_start) */
+static void gx_anel_liga(void) {
+  const struct cs_section_def* s;
+  const struct cs_extent_def* x;
+  uint64_t ring = sd_mc + GX_RING, wb = sd_mc + GX_WB;
+  uint32_t v, i;
+  pl_w(GX_GRBM_CNTL, (pl_r(GX_GRBM_CNTL) & ~0xFFu) | 0xFFu);   /* READ_TIMEOUT */
+  pl_w(GX_CP_INT_CNTL_RING0, pl_r(GX_CP_INT_CNTL_RING0) & ~GX_INT_IDLE);
+  *sd_p(GX_WB) = 0;
+  *sd_p(GX_FENCE) = 0;
+  sd_hdp_flush();
+  pl_w(GX_CP_RB_WPTR_DELAY, 0);
+  pl_w(GX_CP_RB_VMID, 0);
+  /* RB_BUFSZ, RB_BLKSZ = BUFSZ - 2, MTYPE 3 (UC), MIN_IB_AVAILSZ 1 */
+  v = GX_RING_BUFSZ | (GX_RING_BUFSZ - 2u) << 8 | 3u << 15 | 1u << 22;
+  pl_w(GX_CP_RB0_CNTL, v);
+  pl_w(GX_CP_RB0_CNTL, v | GX_RPTR_WR_ENA);
+  gx_wptr = 0;
+  pl_w(GX_CP_RB0_WPTR, 0);
+  pl_w(GX_CP_RB0_RPTR_ADDR, (uint32_t)wb & 0xFFFFFFFCu);
+  pl_w(GX_CP_RB0_RPTR_ADDR_HI, (uint32_t)(wb >> 32) & 0xFFu);
+  pl_w(GX_CP_RB_WPTR_POLL_ADDR_LO, (uint32_t)(wb + 0x20u));
+  pl_w(GX_CP_RB_WPTR_POLL_ADDR_HI, (uint32_t)((wb + 0x20u) >> 32));
+  gx_pausa_ms(1);
+  pl_w(GX_CP_RB0_CNTL, v);
+  pl_w(GX_CP_RB0_BASE, (uint32_t)(ring >> 8));
+  pl_w(GX_CP_RB0_BASE_HI, (uint32_t)(ring >> 40));
+  pl_w(GX_CP_RB_DOORBELL_CONTROL, pl_r(GX_CP_RB_DOORBELL_CONTROL) & ~GX_DOORBELL_EN);
+  for (i = 0; i < GX_RING_DW; i++) *sd_p(GX_RING + i * 4u) = 0;
+  sd_hdp_flush();
+  /* cp_gfx_start */
+  pl_w(GX_CP_MAX_CONTEXT, GX_MAX_HW_CONTEXTS - 1u);
+  pl_w(GX_CP_ENDIAN_SWAP, 0);
+  pl_w(GX_CP_DEVICE_ID, 1);
+  pl_w(PL_CP_ME_CNTL, pl_r(PL_CP_ME_CNTL) & ~(GX_ME_HALT | GX_PFP_HALT | GX_CE_HALT));
+  gx_pausa_ms(1);
+  gx_ligado = 1;
+  gx_put(GX_PKT3(GX_OP_PREAMBLE_CNTL, 0));
+  gx_put(GX_PREAMBLE_BEGIN);
+  gx_put(GX_PKT3(GX_OP_CONTEXT_CONTROL, 1));
+  gx_put(0x80000000u);
+  gx_put(0x80000000u);
+  for (s = vi_cs_data; s->section; s++)
+    for (x = s->section; x->extent; x++) {
+      if (s->id != SECT_CONTEXT) continue;
+      gx_put(GX_PKT3(GX_OP_SET_CONTEXT_REG, x->reg_count));
+      gx_put(x->reg_index - GX_CONTEXT_REG_START);
+      for (i = 0; i < x->reg_count; i++) gx_put(x->extent[i]);
+    }
+  gx_put(GX_PKT3(GX_OP_SET_CONTEXT_REG, 2));
+  gx_put(GX_PA_SC_RASTER_CONFIG - GX_CONTEXT_REG_START);
+  gx_put(GX_RASTER_CONFIG);
+  gx_put(GX_RASTER_CONFIG_1);
+  gx_put(GX_PKT3(GX_OP_PREAMBLE_CNTL, 0));
+  gx_put(GX_PREAMBLE_END);
+  gx_put(GX_PKT3(GX_OP_CLEAR_STATE, 0));
+  gx_put(0);
+  gx_put(GX_PKT3(GX_OP_SET_BASE, 2));
+  gx_put(GX_CE_PARTITION_BASE);
+  gx_put(0x8000u);
+  gx_put(0x8000u);
+  log_kv("[amdgfx] anel ", (uint32_t)(ring >> 32));
+  log_kv(":", (uint32_t)ring);
+  log_kv(" rb_cntl ", pl_r(GX_CP_RB0_CNTL));
+  log_kv(" clear state em palavras ", gx_wptr);
+  k->log("\n");
+  gx_commit();
+}
+
+/* fence: EVENT_WRITE_EOP duplo, como gfx_v8_0_ring_emit_fence_gfx */
+static uint32_t gx_fence(void) {
+  uint64_t a = sd_mc + GX_FENCE;
+  uint32_t seq = ++gx_seq, j;
+  for (j = 0; j < 2; j++) {
+    gx_put(GX_PKT3(GX_OP_EVENT_WRITE_EOP, 4));
+    gx_put(GX_EOP_FLAGS);
+    gx_put((uint32_t)a & 0xFFFFFFFCu);
+    gx_put(((uint32_t)(a >> 32) & 0xFFFFu) | GX_DATA_SEL32);
+    gx_put(j ? seq : seq - 1u);
+    gx_put(0);
+  }
+  gx_commit();
+  return seq;
+}
+
+static int gx_espera(uint32_t seq, uint32_t ms, const char* onde) {
+  uint32_t t0 = k->ms(), voltas = 0;
+  for (;;) {
+    if (sd_le(GX_FENCE) == seq) return 0;
+    if (k->ms() - t0 > ms || ++voltas > 50000000u) {
+      k->log("[amdgfx] sem fence (");
+      k->log(onde);
+      log_kv("): esperado ", seq);
+      log_kv(" fence ", sd_le(GX_FENCE));
+      k->log("\n");
+      gx_estado("estado");
+      return -1;
+    }
+  }
+}
+
+/* 4. testes */
+static int gx_testes(void) {
+  uint32_t t0, voltas = 0, seq, i;
+  uint64_t c0, soma = 0;
+  uint64_t ib = sd_mc + GX_IB, dst = sd_mc + GX_TESTE;
+  /* ring_test_ring: o ME escreve num registrador */
+  pl_w(GX_SCRATCH_REG0, 0xCAFEDEADu);
+  gx_put(GX_PKT3(GX_OP_SET_UCONFIG_REG, 1));
+  gx_put(GX_SCRATCH_REG0 - GX_UCONFIG_REG_START);
+  gx_put(0xDEADBEEFu);
+  gx_commit();
+  t0 = k->ms();
+  while (pl_r(GX_SCRATCH_REG0) != 0xDEADBEEFu)
+    if (k->ms() - t0 > 1000u || ++voltas > 20000000u) {
+      log_kv("[amdgfx] teste do anel: SCRATCH_REG0 ", pl_r(GX_SCRATCH_REG0));
+      k->log(" (o CP nao executou o anel)\n");
+      gx_estado("estado");
+      return -1;
+    }
+  log_kv("[amdgfx] teste do anel ok (SCRATCH_REG0 em ms ", k->ms() - t0);
+  log_kv(", rptr ", pl_r(GX_CP_RB0_RPTR));
+  log_kv(" wptr ", gx_wptr);
+  k->log(")\n");
+  gx_salva();
+  /* fence na VRAM pelo fim do pipeline (EOP, com flush dos caches) */
+  seq = gx_fence();
+  if (gx_espera(seq, 1000, "primeiro fence")) return -2;
+  k->log("[amdgfx] fence EOP ok\n");
+  gx_salva();
+  /* ring_test_ib: um IB na VRAM com WRITE_DATA para a memoria */
+  *sd_p(GX_TESTE) = 0xCAFEDEADu;
+  *sd_p(GX_IB + 0) = GX_PKT3(GX_OP_WRITE_DATA, 3);
+  *sd_p(GX_IB + 4) = GX_WD_DST_MEM | GX_WR_CONFIRM;
+  *sd_p(GX_IB + 8) = (uint32_t)dst;
+  *sd_p(GX_IB + 12) = (uint32_t)(dst >> 32);
+  *sd_p(GX_IB + 16) = 0xDEADBEEFu;
+  gx_put(GX_PKT3(GX_OP_INDIRECT_BUFFER, 2));
+  gx_put((uint32_t)ib & 0xFFFFFFFCu);
+  gx_put((uint32_t)(ib >> 32) & 0xFFFFu);
+  gx_put(5u);   /* tamanho em palavras, VMID 0 */
+  seq = gx_fence();
+  if (gx_espera(seq, 1000, "IB")) return -3;
+  if (sd_le(GX_TESTE) != 0xDEADBEEFu) {
+    log_kv("[amdgfx] teste do IB: lido ", sd_le(GX_TESTE));
+    k->log("\n");
+    return -4;
+  }
+  k->log("[amdgfx] teste do IB ok (WRITE_DATA pela VRAM)\n");
+  gx_salva();
+  /* ida e volta de um fence vazio, 16 vezes */
+  for (i = 0; i < 16; i++) {
+    c0 = tsc();
+    seq = gx_fence();
+    if (gx_espera(seq, 1000, "medida")) return -5;
+    soma += tsc() - c0;
+  }
+  gx_ciclos_fence = (uint32_t)(soma / 16u);
+  log_kv("[amdgfx] fence vazio: ciclos da CPU ", gx_ciclos_fence);
+  log_kv(" rptr ", pl_r(GX_CP_RB0_RPTR));
+  log_kv(" wptr ", gx_wptr % GX_RING_DW);
+  k->log("\n");
+  return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Etapa G1, primeira parte: a VM do GMC 8 (gmc_v8_0_gart_enable do Linux 6.12)
+ * nos contextos 1..15, para os programas um dia terem enderecos da placa
+ * proprios (docs/GPU.md, "Etapa G1").
+ *
+ * - O VMID 0 continua como esta: contexto 0 desligado e SYSTEM_ACCESS_MODE do
+ *   GOP (0, "PA only"). O present pela SDMA e o anel GFX usam enderecos
+ *   fisicos da RAM e do MC, e isso nao muda. Por isso o modo de acesso do
+ *   sistema NAO vai para 3 como no Linux (la o VMID 0 passa pelo GART).
+ * - Contexto 1: tabela plana (PAGE_TABLE_DEPTH 0, como o GART do contexto 0)
+ *   de 4 GB, 1M entradas de 8 bytes = 8 MB na VRAM, de 48 a 56 MB. Os
+ *   contextos 2..15 apontam para a mesma tabela, desligados (so o CNTL do 1
+ *   liga todos, como no Linux).
+ * - Falhas de protecao vao para a pagina "dummy" (RAM, cheia de NOP tipo 2).
+ *
+ * Teste, montado para nao fazer estrago se o VMID 1 NAO traduzir (se a placa
+ * tratasse o endereco como fisico): o IB fica numa pagina da RAM mapeada nela
+ * mesma (VA = fisico), entao o CP le o mesmo IB com ou sem traducao. O
+ * WRITE_DATA do IB escreve no VA da pagina A, mapeado na pagina B:
+ * traduziu = B muda; nao traduziu = A muda (A e uma pagina so nossa).
+ * ------------------------------------------------------------------------- */
+#define VM_TAB 0x03000000u                /* 48 MB da VRAM */
+#define VM_TAB_TAM 0x00800000u
+#define VM_PAGINAS 0x00100000u            /* 4 GB / 4 KB */
+#define VM_MC_VM_MX_L1_TLB_CNTL 0x0819u
+#define VM_L2_CNTL 0x0500u
+#define VM_L2_CNTL2 0x0501u
+#define VM_L2_CNTL3 0x0502u
+#define VM_L2_STATUS 0x0503u
+#define VM_CONTEXT1_CNTL 0x0505u
+#define VM_CONTEXT1_CNTL2 0x050Du
+#define VM_CONTEXT8_PT_BASE 0x050Eu      /* VM_CONTEXT8..15_PAGE_TABLE_BASE_ADDR */
+#define VM_INVALIDATE_REQUEST 0x051Eu
+#define VM_INVALIDATE_RESPONSE 0x051Fu
+#define VM_CONTEXT1_FAULT_STATUS 0x0537u
+#define VM_CONTEXT1_FAULT_ADDR 0x053Fu
+#define VM_CONTEXT1_FAULT_DEFAULT 0x0547u
+#define VM_CONTEXT0_PT_BASE 0x054Fu      /* VM_CONTEXT0..7_PAGE_TABLE_BASE_ADDR */
+#define VM_CONTEXT1_PT_START 0x0558u
+#define VM_CONTEXT1_PT_END 0x0560u
+#define VM_L2_CTX1_IDENT_LOW 0x0575u
+#define VM_L2_CTX1_IDENT_HIGH 0x0576u
+#define VM_L2_IDENT_PHYS_OFFSET 0x0577u
+#define VM_L2_CNTL4 0x0578u
+/* campos (gmc_8_1_sh_mask.h) */
+#define VM_L1_ENABLE 0x1u
+#define VM_L1_FRAG 0x2u
+#define VM_L1_ACCESS_MODE 0x18u           /* SYSTEM_ACCESS_MODE: fica como o GOP deixou */
+#define VM_L1_UNMAPPED 0x20u
+#define VM_L1_ADV_DRIVER 0x40u
+#define VM_L2_SETA (0x1u | 0x2u | 0x200u | 0x400u | 0x800u | 7u << 15 | 1u << 19)
+                                         /* L2 cache, fragmentos, LRU de PTE e PDE0, pagina padrao na RAM,
+                                            fila 7, CONTEXT1_IDENTITY_ACCESS_MODE 1 */
+#define VM_L2_LIMPA (0x38000u | 0x180000u)
+#define VM_L2_INVALIDA 0x3u               /* CNTL2: INVALIDATE_ALL_L1_TLBS | INVALIDATE_L2_CACHE */
+#define VM_FRAG 4u
+#define VM_L2_CNTL3_MASK (0x3Fu | 0xF8000u | 0x100000u)
+#define VM_L2_CNTL3_VAL (VM_FRAG | VM_FRAG << 15 | 1u << 20)
+#define VM_L2_CNTL4_MASK 0x0003FFC0u      /* PDE/PTE dos contextos 0 e 1: nada fisico, shared nem snoop */
+#define VM_CTX_LIGA 0x1u                  /* ENABLE_CONTEXT, PAGE_TABLE_DEPTH 0, BLOCK_SIZE 0 */
+#define VM_CTX_FALHAS 0x00492490u         /* *_PROTECTION_FAULT_ENABLE_DEFAULT: range, dummy, pde0,
+                                             valid, read, write, execute */
+/* PTE (amdgpu_vm.h) */
+#define VM_PTE_VALID 0x01ull
+#define VM_PTE_SYSTEM 0x02ull
+#define VM_PTE_SNOOPED 0x04ull
+#define VM_PTE_EXEC 0x10ull
+#define VM_PTE_READ 0x20ull
+#define VM_PTE_WRITE 0x40ull
+#define VM_PTE_RAM (VM_PTE_VALID | VM_PTE_SYSTEM | VM_PTE_SNOOPED | VM_PTE_EXEC | VM_PTE_READ | VM_PTE_WRITE)
+
+#define VM_PTE_VRAM (VM_PTE_VALID | VM_PTE_EXEC | VM_PTE_READ | VM_PTE_WRITE)
+
+static int vm_ligada;
+static int vm_res = 1;                    /* 1 = nao tentou; 0 = traduz; <0 = falhou */
+static void g3_zera(void);                /* segunda parte do G1 (abaixo) */
+static uint32_t vm_l1, vm_l2, vm_l2c3, vm_l2c4, vm_ctx1, vm_ctx1c2;
+static uint32_t* vm_dummy;
+
+static void vm_estado(const char* onde) {
+  k->log("[amdvm] ");
+  k->log(onde);
+  log_kv(": l1 ", pl_r(VM_MC_VM_MX_L1_TLB_CNTL));
+  log_kv(" l2 ", pl_r(VM_L2_CNTL));
+  log_kv(" l2c3 ", pl_r(VM_L2_CNTL3));
+  log_kv(" l2c4 ", pl_r(VM_L2_CNTL4));
+  log_kv(" l2st ", pl_r(VM_L2_STATUS));
+  log_kv(" ctx1 ", pl_r(VM_CONTEXT1_CNTL));
+  log_kv(" ctx1c2 ", pl_r(VM_CONTEXT1_CNTL2));
+  log_kv("\n[amdvm]   pt ", pl_r(VM_CONTEXT0_PT_BASE + 1u));
+  log_kv(" ini ", pl_r(VM_CONTEXT1_PT_START));
+  log_kv(" fim ", pl_r(VM_CONTEXT1_PT_END));
+  log_kv(" falha ", pl_r(VM_CONTEXT1_FAULT_STATUS));
+  log_kv(" em ", pl_r(VM_CONTEXT1_FAULT_ADDR));
+  log_kv(" padrao ", pl_r(VM_CONTEXT1_FAULT_DEFAULT));
+  log_kv(" sys_low ", pl_r(PL_MC_VM_SYS_LOW));
+  log_kv(" sys_high ", pl_r(PL_MC_VM_SYS_HIGH));
+  k->log("\n");
+}
+
+static void vm_pte(uint64_t va, uint64_t fis, uint64_t flags) {
+  uint32_t i = (uint32_t)(va >> 12);
+  uint64_t e = (fis & 0x000000FFFFFFF000ull) | flags;
+  if (i >= VM_PAGINAS) return;
+  *sd_p(VM_TAB + i * 8u) = (uint32_t)e;
+  *sd_p(VM_TAB + i * 8u + 4u) = (uint32_t)(e >> 32);
+}
+
+/* VM_INVALIDATE_REQUEST (gmc_v8_0_flush_gpu_tlb): o Linux so escreve; aqui
+ * le a resposta para o log. 0 = respondeu. */
+static int vm_invalida(uint32_t mask) {
+  uint32_t t0 = k->ms(), voltas = 0;
+  sd_hdp_flush();
+  pl_w(VM_INVALIDATE_REQUEST, mask);
+  while ((pl_r(VM_INVALIDATE_RESPONSE) & mask) != mask)
+    if (k->ms() - t0 > 10u || ++voltas > 1000000u) {
+      log_kv("[amdvm] invalidacao sem resposta: ", pl_r(VM_INVALIDATE_RESPONSE));
+      k->log("\n");
+      return -1;
+    }
+  return 0;
+}
+
+static int vm_liga(void) {
+  uint64_t tab = sd_mc + VM_TAB;
+  uint32_t i;
+  if (sd_mc + VM_TAB + VM_TAB_TAM - 1u > fb_hi) {
+    k->log("[amdvm] VRAM do MC pequena demais para a tabela\n");
+    return -1;
+  }
+  vm_dummy = (uint32_t*)k->alloc(4096, 4096);
+  if (!vm_dummy) return -2;
+  /* NOP de tipo 2: se o CP buscar um IB numa pagina que falhou, le a dummy e
+   * so pula (zeros seriam pacotes de tipo 0, escrita no registrador 0) */
+  for (i = 0; i < 1024; i++) vm_dummy[i] = 0x80000000u;
+  vm_estado("antes");
+  vm_l1 = pl_r(VM_MC_VM_MX_L1_TLB_CNTL);
+  vm_l2 = pl_r(VM_L2_CNTL);
+  vm_l2c3 = pl_r(VM_L2_CNTL3);
+  vm_l2c4 = pl_r(VM_L2_CNTL4);
+  vm_ctx1 = pl_r(VM_CONTEXT1_CNTL);
+  vm_ctx1c2 = pl_r(VM_CONTEXT1_CNTL2);
+  /* tabela zerada: entrada invalida = falha -> pagina dummy */
+  for (i = 0; i < VM_TAB_TAM; i += 4) *sd_p(VM_TAB + i) = 0;
+  sd_hdp_flush();
+  gx_salva();
+  vm_ligada = 1;   /* daqui em diante o fim devolve os registradores */
+  pl_w(VM_MC_VM_MX_L1_TLB_CNTL,
+       ((vm_l1 & ~VM_L1_UNMAPPED) | VM_L1_ENABLE | VM_L1_FRAG | VM_L1_ADV_DRIVER));
+  pl_w(VM_L2_CNTL, (vm_l2 & ~VM_L2_LIMPA) | VM_L2_SETA);
+  pl_w(VM_L2_CNTL2, VM_L2_INVALIDA);
+  pl_w(VM_L2_CNTL3, (vm_l2c3 & ~VM_L2_CNTL3_MASK) | VM_L2_CNTL3_VAL);
+  pl_w(VM_L2_CNTL4, vm_l2c4 & ~VM_L2_CNTL4_MASK);
+  pl_w(VM_L2_CTX1_IDENT_LOW, 0);
+  pl_w(VM_L2_CTX1_IDENT_HIGH, 0);
+  pl_w(VM_L2_IDENT_PHYS_OFFSET, 0);
+  if (!gx_vivo("L1/L2 da VM")) return -3;
+  pl_w(VM_CONTEXT1_PT_START, 0);
+  pl_w(VM_CONTEXT1_PT_END, VM_PAGINAS - 1u);
+  for (i = 1; i < 16; i++)
+    pl_w(i < 8 ? VM_CONTEXT0_PT_BASE + i : VM_CONTEXT8_PT_BASE + i - 8u, (uint32_t)(tab >> 12));
+  pl_w(VM_CONTEXT1_FAULT_DEFAULT, (uint32_t)((uint64_t)(uintptr_t)vm_dummy >> 12));
+  pl_w(VM_CONTEXT1_CNTL2, 4);
+  pl_w(VM_CONTEXT1_CNTL, (vm_ctx1 & ~0x0FFFFFFFu) | VM_CTX_LIGA | VM_CTX_FALHAS);
+  (void)vm_invalida(0xFFFEu);
+  vm_estado("ligada");
+  if (!gx_vivo("contexto 1 ligado")) return -4;
+  return 0;
+}
+
+static void vm_desliga(void) {
+  if (!vm_ligada) return;
+  vm_ligada = 0;
+  g3_zera();
+  if (gx_morta) return;
+  pl_w(VM_CONTEXT1_CNTL, vm_ctx1);
+  pl_w(VM_CONTEXT1_CNTL2, vm_ctx1c2);
+  pl_w(VM_L2_CNTL4, vm_l2c4);
+  pl_w(VM_L2_CNTL3, vm_l2c3);
+  pl_w(VM_L2_CNTL, vm_l2);
+  pl_w(VM_L2_CNTL2, VM_L2_INVALIDA);
+  pl_w(VM_MC_VM_MX_L1_TLB_CNTL, vm_l1);
+  k->log("[amdvm] VM devolvida como estava\n");
+}
+
+/* A placa escreveu na RAM: tira a linha da cache da CPU antes de ler (se a
+ * escrita nao foi "snooped", a CPU leria o valor velho da cache). */
+static uint32_t vm_le_ram(volatile uint32_t* p) {
+  __asm__ volatile ("clflush (%0)\n\tmfence" : : "r"(p) : "memory");
+  return *p;
+}
+
+/* WRITE_DATA de v para o endereco a, no anel (VMID 0) ou num IB */
+static void vm_wd(volatile uint32_t* p, uint64_t a, uint32_t v) {
+  p[0] = GX_PKT3(GX_OP_WRITE_DATA, 3);
+  p[1] = GX_WD_DST_MEM | GX_WR_CONFIRM;
+  p[2] = (uint32_t)a & 0xFFFFFFFCu;
+  p[3] = (uint32_t)(a >> 32);
+  p[4] = v;
+}
+
+static int vm_testes(void) {
+  uint32_t* ib = (uint32_t*)k->alloc(4096, 4096);
+  uint32_t* a = (uint32_t*)k->alloc(4096, 4096);
+  uint32_t* b = (uint32_t*)k->alloc(4096, 4096);
+  uint64_t ib_f, a_f, b_f;
+  uint32_t seq, anel[5], i, va, vb, vd;
+  int r = 0;
+  if (!ib || !a || !b) return -1;
+  ib_f = (uint64_t)(uintptr_t)ib;
+  a_f = (uint64_t)(uintptr_t)a;
+  b_f = (uint64_t)(uintptr_t)b;
+  if (ib_f >= 0x100000000ull || a_f >= 0x100000000ull || b_f >= 0x100000000ull) {
+    k->log("[amdvm] paginas de teste acima de 4 GB: sem teste\n");
+    return -2;
+  }
+  for (i = 0; i < 1024; i++) {
+    ib[i] = 0;   /* o CP so le as 5 palavras do tamanho do IB */
+    a[i] = 0x11111111u;
+    b[i] = 0x22222222u;
+  }
+  /* 1. o VMID 0 ainda acessa a RAM pelo endereco fisico (o present depende disso) */
+  vm_wd((volatile uint32_t*)anel, b_f + 64u, 0x0B0B0B0Bu);
+  for (i = 0; i < 5; i++) gx_put(anel[i]);
+  seq = gx_fence();
+  if (gx_espera(seq, 1000, "VMID 0 na RAM")) return -3;
+  if (vm_le_ram(b + 16) != 0x0B0B0B0Bu) {
+    log_kv("[amdvm] VMID 0 nao escreveu na RAM: lido ", b[16]);
+    k->log("\n");
+    return -4;
+  }
+  k->log("[amdvm] VMID 0 continua escrevendo na RAM pelo fisico\n");
+  gx_salva();
+  /* 2. IB no VMID 1 */
+  vm_pte(ib_f, ib_f, VM_PTE_RAM);
+  vm_pte(a_f, b_f, VM_PTE_RAM);
+  if (vm_invalida(1u << 1)) r = -5;
+  vm_wd(ib, a_f, 0x51515151u);
+  __asm__ volatile ("mfence" ::: "memory");
+  gx_put(GX_PKT3(GX_OP_INDIRECT_BUFFER, 2));
+  gx_put((uint32_t)ib_f & 0xFFFFFFFCu);
+  gx_put((uint32_t)(ib_f >> 32) & 0xFFFFu);
+  gx_put(5u | 1u << 24);   /* 5 palavras, VMID 1 */
+  seq = gx_fence();
+  if (gx_espera(seq, 1000, "IB no VMID 1")) {
+    vm_estado("sem fence");
+    return -6;
+  }
+  va = vm_le_ram(a);
+  vb = vm_le_ram(b);
+  vd = vm_le_ram(vm_dummy);
+  log_kv("[amdvm] depois do IB no VMID 1: pagina A ", va);
+  log_kv(" pagina B ", vb);
+  log_kv(" dummy ", vd);
+  log_kv(" falha ", pl_r(VM_CONTEXT1_FAULT_STATUS));
+  log_kv(" em ", pl_r(VM_CONTEXT1_FAULT_ADDR));
+  k->log("\n");
+  if (vb == 0x51515151u && va == 0x11111111u) {
+    k->log("[amdvm] VMID 1 TRADUZ: o VA da pagina A foi para a pagina B\n");
+  } else if (va == 0x51515151u) {
+    k->log("[amdvm] VMID 1 NAO traduz: escreveu no fisico do VA (pagina A)\n");
+    r = -7;
+  } else {
+    k->log("[amdvm] o WRITE_DATA do VMID 1 nao apareceu em A nem em B\n");
+    r = -8;
+  }
+  /* as paginas ficam (o driver nao devolve memoria no meio); so desmapeia */
+  vm_pte(ib_f, 0, 0);
+  vm_pte(a_f, 0, 0);
+  (void)vm_invalida(1u << 1);
+  return r;
+}
+
+/* ---------------------------------------------------------------------------
+ * Etapa G1, segunda parte: BOs e IBs dos programas (k_gpu; GPU3D_* no gpu.h).
+ *
+ * - Uma tabela so (a do contexto 1) para todos os programas, com os VAs
+ *   distribuidos sem sobrepor. No SODOS os programas ja dividem a memoria da
+ *   CPU (endereco = fisico); uma tabela por processo so serviria para VAs
+ *   iguais em programas diferentes. Todo IB vai no VMID 1.
+ * - BO na VRAM: so a placa enxerga (de 64 MB ao fim da VRAM) ou, com
+ *   GPU3D_CPU, nos 8 MB de 56 a 64 MB, que a CPU ve pelo BAR0 (o kernel mapeia
+ *   64 MB). PTE da VRAM = deslocamento na VRAM, sem SYSTEM (vram_base_offset
+ *   e 0 numa placa dedicada, gmc_v8_0_sw_init).
+ * - BO na RAM: paginas do proprio programa (endereco da CPU = fisico), como o
+ *   userptr do Linux. A memoria continua do programa; no fim dele o kernel
+ *   chama GPU3D_FIM_PID antes do ufree_owner: espera a placa e desmapeia.
+ * - Envio: INDIRECT_BUFFER com VMID 1 no anel GFX 0 e fence EOP; o programa
+ *   consulta o fence (GPU3D_FEITO) em vez de o kernel ficar esperando.
+ * ------------------------------------------------------------------------- */
+#define G3_VA_INI 0x00100000ull
+#define G3_VA_FIM 0x100000000ull           /* a tabela plana cobre 4 GB */
+#define G3_VIS_INI 0x03800000ull
+#define G3_VIS_FIM 0x04000000ull
+#define G3_VRAM_INI 0x04000000ull
+#define G3_MAX 512
+#define G3_RAM 1u
+#define G3_VIS 2u
+#define G3_VRAM 3u
+#define G3_IB_MAX 0xFFFFFu                 /* palavras: campo de 20 bits */
+#define G3_RAM_MIN 0x01000000ull           /* abaixo: kernel e a janela das bases fixas */
+#define G3_RAM_MAX 0x10000000000ull        /* PTE: endereco de 40 bits */
+#define G3_OP_COPY_DATA 0x40u
+#define G3_CD_SRC_MEM 1u                   /* COPY_DATA: SRC_SEL memoria, DST_SEL 5 memoria */
+
+struct g3_bo {
+  uint32_t pid, tipo;                      /* tipo 0 = entrada livre */
+  uint64_t va, tam;
+  uint64_t fis;                            /* RAM: endereco fisico; VRAM: deslocamento */
+};
+static struct g3_bo g3_bo[G3_MAX];
+static int g3_ok;                          /* 1 = k_gpu atende */
+static uint64_t g3_vram_fim;
+static uint32_t g3_envios;
+
+static void g3_zera(void) {
+  int i;
+  g3_ok = 0;
+  for (i = 0; i < G3_MAX; i++) g3_bo[i].tipo = 0;
+}
+
+static void g3_mapeia(const struct g3_bo* b, int liga) {
+  uint64_t i;
+  for (i = 0; i < b->tam; i += 4096u)
+    if (liga) vm_pte(b->va + i, b->fis + i, b->tipo == G3_RAM ? VM_PTE_RAM : VM_PTE_VRAM);
+    else vm_pte(b->va + i, 0, 0);
+}
+
+/* Primeiro lugar livre de tam bytes em [ini, fim), alinhado em al. va = 1:
+ * no espaco de VA (todos os BOs); 0: na faixa da VRAM do tipo. 0 = nao ha. */
+static uint64_t g3_faixa(int va, uint32_t tipo, uint64_t ini, uint64_t fim, uint64_t tam, uint64_t al) {
+  uint64_t c = (ini + al - 1u) & ~(al - 1u), bi, bf;
+  int i, mexeu;
+  do {
+    mexeu = 0;
+    for (i = 0; i < G3_MAX; i++) {
+      const struct g3_bo* b = &g3_bo[i];
+      if (!b->tipo || (!va && b->tipo != tipo)) continue;
+      bi = va ? b->va : b->fis;
+      bf = bi + b->tam;
+      if (c < bf && bi < c + tam) {
+        c = (bf + al - 1u) & ~(al - 1u);
+        mexeu = 1;
+      }
+    }
+    if (c + tam > fim || c + tam < c) return 0;
+  } while (mexeu);
+  return c;
+}
+
+static uint64_t g3_usado(uint32_t tipo) {
+  uint64_t s = 0;
+  int i;
+  for (i = 0; i < G3_MAX; i++)
+    if (g3_bo[i].tipo == tipo) s += g3_bo[i].tam;
+  return s;
+}
+
+/* tam ja em paginas inteiras; fis so para G3_RAM */
+static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, struct gpu3d* p) {
+  uint64_t al = tam >= 0x10000u ? 0x10000u : 0x1000u, va, i;
+  int n;
+  for (n = 0; n < G3_MAX && g3_bo[n].tipo; n++) {}
+  if (n == G3_MAX) return -3;
+  if (tipo == G3_VIS) fis = g3_faixa(0, tipo, G3_VIS_INI, G3_VIS_FIM, tam, 0x1000u);
+  else if (tipo == G3_VRAM) fis = g3_faixa(0, tipo, G3_VRAM_INI, g3_vram_fim, tam, al);
+  if (!fis) return -3;
+  va = g3_faixa(1, 0, G3_VA_INI, G3_VA_FIM, tam, al);
+  if (!va) return -3;
+  if (tipo == G3_VIS)
+    for (i = 0; i < tam; i += 4) *sd_p((uint32_t)(fis + i)) = 0;
+  g3_bo[n].pid = pid;
+  g3_bo[n].va = va;
+  g3_bo[n].tam = tam;
+  g3_bo[n].fis = fis;
+  g3_bo[n].tipo = tipo;
+  g3_mapeia(&g3_bo[n], 1);
+  if (vm_invalida(1u << 1)) {
+    g3_mapeia(&g3_bo[n], 0);
+    g3_bo[n].tipo = 0;
+    return -4;
+  }
+  p->va = va;
+  p->cpu = tipo == G3_VIS ? (uint64_t)(uintptr_t)sd_p((uint32_t)fis) : tipo == G3_RAM ? fis : 0;
+  p->tam = tam;
+  p->id = n + 1;
+  return 0;
+}
+
+static int g3_solta(uint32_t pid, int32_t id) {
+  struct g3_bo* b;
+  if (id < 1 || id > G3_MAX) return -2;
+  b = &g3_bo[id - 1];
+  if (!b->tipo || b->pid != pid) return -2;
+  g3_mapeia(b, 0);
+  b->tipo = 0;
+  return vm_invalida(1u << 1) ? -4 : 0;
+}
+
+/* lugar para n palavras no anel (o CP escreve o rptr, em palavras, em GX_WB) */
+static int g3_espaco(uint32_t n) {
+  uint32_t t0 = k->ms(), voltas = 0, rptr, usado;
+  for (;;) {
+    rptr = sd_le(GX_WB) % GX_RING_DW;
+    usado = (gx_wptr % GX_RING_DW + GX_RING_DW - rptr) % GX_RING_DW;
+    if (GX_RING_DW - 1u - usado >= n) return 0;
+    if (k->ms() - t0 > 200u || ++voltas > 5000000u) return -4;
+  }
+}
+
+static int g3_envia(struct gpu3d* p) {
+  if (!p->tam || p->tam > G3_IB_MAX || (p->va & 3u) || p->va < G3_VA_INI ||
+      p->va + p->tam * 4u > G3_VA_FIM)
+    return -2;
+  if (g3_espaco(4u + 12u)) return -4;
+  __asm__ volatile ("mfence" ::: "memory");   /* o IB que a CPU escreveu, antes do wptr */
+  gx_put(GX_PKT3(GX_OP_INDIRECT_BUFFER, 2));
+  gx_put((uint32_t)p->va & 0xFFFFFFFCu);
+  gx_put((uint32_t)(p->va >> 32) & 0xFFFFu);
+  gx_put((uint32_t)p->tam | 1u << 24);        /* VMID 1 */
+  p->seq = gx_fence();
+  g3_envios++;
+  return 0;
+}
+
+/* Fim de um programa: espera o que ja foi enviado (ate 500 ms) e desmapeia. */
+static int g3_fim_pid(uint32_t pid) {
+  uint32_t t0, voltas = 0;
+  int i, n = 0;
+  for (i = 0; i < G3_MAX; i++)
+    if (g3_bo[i].tipo && g3_bo[i].pid == pid) n++;
+  if (!n) return 0;
+  if (vm_ligada && gx_ligado && !gx_morta) {
+    t0 = k->ms();
+    while (sd_le(GX_FENCE) != gx_seq && k->ms() - t0 < 500u && ++voltas < 20000000u) {}
+  }
+  for (i = 0; i < G3_MAX; i++)
+    if (g3_bo[i].tipo && g3_bo[i].pid == pid) {
+      if (vm_ligada && !gx_morta) g3_mapeia(&g3_bo[i], 0);
+      g3_bo[i].tipo = 0;
+    }
+  if (vm_ligada && !gx_morta) (void)vm_invalida(1u << 1);
+  log_kv("[amdg3] fim do pid ", pid);
+  log_kv(": BOs soltos ", (uint32_t)n);
+  k->log("\n");
+  return n;
+}
+
+static int a_g3d(int op, void* arg, uint32_t pid) {
+  struct gpu3d* p = (struct gpu3d*)arg;
+  struct gpu3d_info* in = (struct gpu3d_info*)arg;
+  uint32_t i;
+  if (op == GPU3D_FIM_PID) return g3_fim_pid(pid);
+  if (!g3_ok || !gx_ligado || !vm_ligada || gx_morta || !arg) return -1;
+  if (!gx_vivo("k_gpu")) return -1;
+  switch (op) {
+  case GPU3D_INFO:
+    in->versao = 1;
+    in->vram_mb = (uint32_t)(g3_vram_fim >> 20);
+    in->va_ini = G3_VA_INI;
+    in->va_fim = G3_VA_FIM;
+    in->vram_livre = g3_vram_fim - G3_VRAM_INI - g3_usado(G3_VRAM);
+    in->vis_livre = G3_VIS_FIM - G3_VIS_INI - g3_usado(G3_VIS);
+    in->seq_enviado = gx_seq;
+    in->seq_feito = sd_le(GX_FENCE);
+    in->bos = 0;
+    for (i = 0; i < G3_MAX; i++)
+      if (g3_bo[i].tipo) in->bos++;
+    return 0;
+  case GPU3D_VRAM:
+    if (!p->tam || p->tam > 0x40000000ull) return -2;
+    return g3_novo(pid, (p->flags & GPU3D_CPU) ? G3_VIS : G3_VRAM, 0, (p->tam + 4095u) & ~4095ull, p);
+  case GPU3D_RAM:
+    if (!p->tam || p->tam > 0x40000000ull || (p->cpu & 4095u) || p->cpu < G3_RAM_MIN ||
+        p->cpu + p->tam > G3_RAM_MAX)
+      return -2;
+    return g3_novo(pid, G3_RAM, p->cpu, (p->tam + 4095u) & ~4095ull, p);
+  case GPU3D_SOLTA:
+    return g3_solta(pid, p->id);
+  case GPU3D_ENVIA:
+    return g3_envia(p);
+  case GPU3D_FEITO:
+    p->seq = sd_le(GX_FENCE);
+    return 0;
+  }
+  return -2;
+}
+
+static void g3_wd(uint32_t* p, uint64_t a, uint32_t v) { vm_wd((volatile uint32_t*)p, a, v); }
+
+static void g3_cd(uint32_t* p, uint64_t de, uint64_t para) {
+  p[0] = GX_PKT3(G3_OP_COPY_DATA, 4);
+  p[1] = G3_CD_SRC_MEM | GX_WD_DST_MEM | GX_WR_CONFIRM;
+  p[2] = (uint32_t)de & 0xFFFFFFFCu;
+  p[3] = (uint32_t)(de >> 32);
+  p[4] = (uint32_t)para & 0xFFFFFFFCu;
+  p[5] = (uint32_t)(para >> 32);
+}
+
+/* Os BOs pelo mesmo caminho do k_gpu (pid 0): VRAM que a CPU ve, VRAM so da
+ * placa e RAM, com um IB na RAM no VMID 1. Exigidos: a escrita na VRAM e na
+ * RAM. As copias (COPY_DATA lendo a VRAM) vao so para o log. */
+static int g3_teste(void) {
+  uint32_t* ib = (uint32_t*)k->alloc(4096, 4096);
+  uint32_t* dst = (uint32_t*)k->alloc(4096, 4096);
+  struct gpu3d bib, bdst, bvis, bvr, e;
+  uint32_t i, n = 0, v_vis, d0, d1, d2;
+  int r = 0;
+  g3_vram_fim = (uint64_t)pl_r(PL_CONFIG_MEMSIZE) << 20;
+  if (g3_vram_fim > fb_hi - fb_lo + 1u) g3_vram_fim = fb_hi - fb_lo + 1u;
+  if (!ib || !dst) return -1;
+  if (sd_mc + G3_VIS_FIM - 1u > fb_hi || g3_vram_fim <= G3_VRAM_INI) return -2;
+  for (i = 0; i < 1024; i++) {
+    ib[i] = 0x80000000u;   /* NOP tipo 2 */
+    dst[i] = 0x11111111u;
+  }
+  if (g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)ib, 4096, &bib) ||
+      g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)dst, 4096, &bdst) ||
+      g3_novo(0, G3_VIS, 0, 8192, &bvis) || g3_novo(0, G3_VRAM, 0, 0x10000, &bvr)) {
+    k->log("[amdg3] BOs do teste nao couberam\n");
+    r = -3;
+    goto fim;
+  }
+  log_kv("[amdg3] VAs: ib ", (uint32_t)bib.va);
+  log_kv(" ram ", (uint32_t)bdst.va);
+  log_kv(" vram vista ", (uint32_t)bvis.va);
+  log_kv(" vram ", (uint32_t)bvr.va);
+  log_kv(" (fim da VRAM em MB ", (uint32_t)(g3_vram_fim >> 20));
+  k->log(")\n");
+  ((volatile uint32_t*)(uintptr_t)bvis.cpu)[1024] = 0x44444444u;
+  g3_wd(ib + n, bvis.va, 0x52525252u);            /* VRAM vista: escrita */
+  n += 5;
+  g3_cd(ib + n, bvis.va + 4096u, bdst.va);        /* VRAM vista -> RAM */
+  n += 6;
+  g3_wd(ib + n, bvr.va, 0x53535353u);             /* VRAM so da placa: escrita */
+  n += 5;
+  g3_cd(ib + n, bvr.va, bdst.va + 4u);            /* ... e leitura */
+  n += 6;
+  g3_wd(ib + n, bdst.va + 8u, 0x55555555u);       /* RAM pelo VMID 1 */
+  n += 5;
+  e.va = bib.va;
+  e.tam = n;
+  if (g3_envia(&e) || gx_espera(e.seq, 1000, "IB do k_gpu")) {
+    vm_estado("sem fence");
+    r = -4;
+    goto fim;
+  }
+  v_vis = sd_le((uint32_t)(((uintptr_t)bvis.cpu) - (uintptr_t)sd_cpu));
+  d0 = vm_le_ram(dst);
+  d1 = vm_le_ram(dst + 1);
+  d2 = vm_le_ram(dst + 2);
+  log_kv("[amdg3] depois do IB: vram vista ", v_vis);
+  log_kv(" copia dela ", d0);
+  log_kv(" copia da vram ", d1);
+  log_kv(" ram ", d2);
+  log_kv(" falha ", pl_r(VM_CONTEXT1_FAULT_STATUS));
+  log_kv(" em ", pl_r(VM_CONTEXT1_FAULT_ADDR));
+  k->log("\n");
+  if (v_vis != 0x52525252u) {
+    k->log("[amdg3] a escrita no VA da VRAM nao chegou (PTE da VRAM errada?)\n");
+    r = -5;
+  }
+  if (d2 != 0x55555555u) {
+    k->log("[amdg3] a escrita no VA da RAM nao chegou\n");
+    r = -6;
+  }
+  k->log(d0 == 0x44444444u ? "[amdg3] COPY_DATA leu a VRAM vista\n"
+                           : "[amdg3] COPY_DATA NAO leu a VRAM vista (so no log)\n");
+  k->log(d1 == 0x53535353u ? "[amdg3] VRAM so da placa: escrita e leitura ok\n"
+                           : "[amdg3] VRAM so da placa: a copia nao voltou (so no log)\n");
+fim:
+  /* os BOs do teste saem; as paginas da RAM ficam (o driver nao devolve memoria no meio) */
+  for (i = 0; i < G3_MAX; i++)
+    if (g3_bo[i].tipo && g3_bo[i].pid == 0) {
+      g3_mapeia(&g3_bo[i], 0);
+      g3_bo[i].tipo = 0;
+    }
+  (void)vm_invalida(1u << 1);
+  return r;
+}
+
+static int polaris_vm(void) {
+  int r;
+  if (gx_passo(9, "G1: VM do GMC 8 no contexto 1 (tabela plana de 4 GB) e teste no VMID 1"))
+    return 1;
+  r = vm_liga();
+  if (r == 0) r = vm_testes();
+  vm_estado("depois");
+  if (!gx_vivo("teste da VM")) return -30;
+  vm_res = r;
+  if (r) {
+    log_kv("[amdvm] VM falhou: ", (uint32_t)(-r));
+    k->log(" (VM devolvida; o resto segue)\n");
+    vm_desliga();
+  } else {
+    k->log("[amdvm] VM FUNCIONANDO (contexto 1, tabela plana, IB no VMID 1)\n");
+    gx_salva();
+    /* segunda parte: BOs para os programas; falhar so deixa o k_gpu de fora */
+    r = g3_teste();
+    if (!gx_vivo("teste do k_gpu")) return -30;
+    if (r) {
+      log_kv("[amdg3] teste dos BOs falhou: ", (uint32_t)(-r));
+      k->log(" (k_gpu desligado; VM e GFX seguem)\n");
+      r = 0;
+    } else {
+      g3_ok = 1;
+      k->log("[amdg3] k_gpu PRONTO (BOs na VRAM e na RAM, IB no VMID 1)\n");
+    }
+  }
+  gx_salva();
+  return r;
+}
+
+static void gx_para(void) {
+  gx_ligado = 0;
+  if (gx_morta) return;
+  vm_desliga();
+  gx_cp_para();
+  (void)gx_rlc_para();
+}
+
+static int polaris_gfx(void) {
+  int r;
+  /* Enquanto a etapa F e nova: so com a chave \SODOS\FW\GFXTESTE. O
+   * AUTOEXEC.BAT a apaga antes do WIN, entao um boot depois de um travamento
+   * volta sem o GFX; o teste e sair do WIN e digitar WIN. */
+  {
+    /* 1o byte da chave: '1'..'9' = ultimo passo; outro = todos */
+    char c[4] = { 0, 0, 0, 0 };
+    if (k->fw_size("GFXTESTE") < 0) {
+      k->log("[amdgfx] sem \\SODOS\\FW\\GFXTESTE: GFX nao liga (resto igual ao AMDDUAL)\n");
+      return 1;
+    }
+    (void)k->fw_read("GFXTESTE", c, 1);
+    gx_max = c[0] >= '1' && c[0] <= '9' ? (uint32_t)(c[0] - '0') : 99u;
+  }
+  if (k->ext2 != GPU_KAPI_EXT2)
+    k->log("[amdgfx] kernel sem log_save: o GPU.LOG so vai ao disco no fim\n");
+  if (sd_mc + GX_FIM - 1u > fb_hi) {
+    k->log("[amdgfx] VRAM do MC pequena demais: GFX nao liga\n");
+    return -1;
+  }
+  if (gx_passo(1, "estado antes (so leitura)")) return 1;
+  gx_estado("antes");
+  if (gx_passo(2, "golden registers da Polaris 10 (clock gating desligado)")) return 1;
+  gx_golden_aplica();
+  gx_estado("golden");
+  if (!gx_vivo("golden registers")) return -20;
+  /* parados enquanto o SMU troca os microcodigos */
+  if (gx_passo(3, "para CP, MEC e RLC")) return 1;
+  gx_cp_para();
+  if (gx_rlc_para() != 0) {
+    k->log("[amdgfx] RLC nao parou limpo: para aqui\n");
+    return -21;
+  }
+  if (gx_passo(4, "microcodigos pelo SMU")) return 1;
+  r = gx_carrega_ucode();
+  if (r) return r;
+  gx_estado("carregado");
+  if (!gx_vivo("carga pelo SMU")) return -22;
+  if (gx_passo(5, "RLC: para e reset (so com os serdes livres)")) return 1;
+  if (gx_rlc_reset() != 0) return -23;
+  gx_estado("RLC resetado");
+  if (!gx_vivo("reset do RLC")) return -24;
+  if (gx_passo(6, "RLC liga")) return 1;
+  gx_rlc_liga();
+  gx_estado("RLC ligado");
+  if (!gx_vivo("RLC ligado")) return -25;
+  if (gx_passo(7, "anel GFX 0, CP sai do halt, clear state")) {
+    (void)gx_rlc_para();
+    return 1;
+  }
+  gx_anel_liga();
+  if (!gx_vivo("anel e clear state")) return -26;
+  if (gx_passo(8, "testes (registrador, fence, IB)")) {
+    gx_para();
+    return 1;
+  }
+  r = gx_testes();
+  if (r) {
+    log_kv("[amdgfx] testes falharam: ", (uint32_t)(-r));
+    k->log(" (CP e RLC parados)\n");
+    gx_para();
+    return -10 + r;
+  }
+  gx_estado("depois");
+  k->log("[amdgfx] GFX FUNCIONANDO (anel 0, fence EOP, IB)\n");
+  /* G1: a VM falhar nao derruba o GFX (ela se desliga sozinha) */
+  if (polaris_vm() <= -30) return -30;
+  return 0;
+}
+
+static void polaris_gfx_fim(void) {
+  if (!gx_ligado) return;
+  gx_para();
+  log_kv("[amdgfx] CP e RLC parados (fim); fences ", gx_seq);
+  k->log("\n");
+  gx_seq = 0;
+}

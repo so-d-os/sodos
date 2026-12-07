@@ -25,6 +25,11 @@
  * o motor de copia SDMA0 e o testa). AMDGOP_SIM: teste no host (drivers/amdgop/smcsim.c), os
  * registradores da Polaris passam por sim_r/sim_w em vez do BAR5. */
 /* AMDDUAL.DLL (-DAMD_TELA2): o AMDSDMA mais a segunda tela em espelho (etapa M). */
+#ifdef AMD_GFX
+#ifndef AMD_SDMA
+#define AMD_SDMA
+#endif
+#endif
 #ifdef AMD_TELA2
 #ifndef AMD_SDMA
 #define AMD_SDMA
@@ -1320,6 +1325,9 @@ static void polaris_diag(void) {
 #ifdef AMD_TELA2
 #include "tela2.c"   /* etapa M, parte 2: CRTC 1 em espelho pelo AtomBIOS */
 #endif
+#ifdef AMD_GFX
+#include "gfx8.c"    /* etapa F: motor grafico (RLC, CP, anel GFX 0) */
+#endif
 
 static int a_init(const struct gpu_kapi* kapi, const struct gpu_mode* mode) {
   uint32_t b;
@@ -1349,6 +1357,10 @@ static int a_init(const struct gpu_kapi* kapi, const struct gpu_mode* mode) {
     smc_res = polaris_smc_carrega();
 #ifdef AMD_SDMA
     if (smc_res == 0) sd_res = polaris_sdma();
+#endif
+#ifdef AMD_GFX
+    if (smc_res == 0 && sd_res == 0) gx_res = polaris_gfx();
+    if (gx_morta) return -1;   /* placa fora do barramento: nada mais nela */
 #endif
     polaris_saidas();   /* por ultimo: a copia do VBIOS enche o log */
 #ifdef AMD_TELA2
@@ -1665,6 +1677,13 @@ static int a_resume(const struct gpu_mode* mode) {
 
 static void a_fini(void) {
   if (!k) return;
+#ifdef AMD_GFX
+  if (gx_morta) {
+    k->log("[amdgfx] fim sem tocar na placa (nao responde)\n");
+    return;
+  }
+  polaris_gfx_fim();
+#endif
 #ifdef AMD_SDMA
   if (sd_ligada) {
     sd_para();
@@ -1719,7 +1738,10 @@ static void a_fini(void) {
 
 static const struct gpu_drv drv = {
   GPU_ABI,
-#if defined(AMD_TELA2)
+#if defined(AMD_GFX) && defined(AMD_TELA2)
+  "amdgfx (Radeon, GOP, cursor, SMU, SDMA, GFX, 2 telas)",
+  GPU_CAP_PRESENT | GPU_CAP_DAMAGE | GPU_CAP_CURSOR | GPU_CAP_TELAS | GPU_CAP_3D,
+#elif defined(AMD_TELA2)
   "amddual (Radeon, GOP, cursor, SMU, SDMA, 2 telas)",
   GPU_CAP_PRESENT | GPU_CAP_DAMAGE | GPU_CAP_CURSOR | GPU_CAP_TELAS,
 #elif defined(AMD_SDMA)
@@ -1750,6 +1772,11 @@ static const struct gpu_drv drv = {
 #endif
 #ifdef AMD_TELA2
   a_telas,
+#elif defined(AMD_GFX)
+  0,
+#endif
+#ifdef AMD_GFX
+  a_g3d,   /* GPU_CAP_3D: so no nome com GFX e 2 telas; sem a marca o kernel nao olha */
 #endif
 };
 

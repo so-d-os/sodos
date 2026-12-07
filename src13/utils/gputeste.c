@@ -1,0 +1,161 @@
+/* gputeste.c - GPUTESTE.EXE: confere o k_gpu (placa 3D para os programas,
+ * etapa G1 de docs/GPU.md). Precisa do WIN com o AMDGFX.DLL e o passo 9
+ * (WINGFX.BAT); com outro driver o k_gpu responde -1.
+ *
+ * 1. KG_INFO;
+ * 2. BOs: 2 paginas da RAM do programa (IB e destino), 64 KB de VRAM que a
+ *    CPU enxerga e 16 MB de VRAM so da placa;
+ * 3. um IB na RAM, no VMID 1: escreve na VRAM vista, copia dela para a RAM,
+ *    escreve e le a VRAM so da placa, escreve na RAM; confere tudo pela CPU;
+ * 4. 1000 envios seguidos de um IB pequeno: envios por segundo;
+ * 5. solta os BOs, menos os 16 MB: o fim do programa (gpu_pid_gone) solta.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <so.h>
+
+#define PKT3(op, n) (3u << 30 | ((unsigned)(op) & 0xFFu) << 8 | ((unsigned)(n) & 0x3FFFu) << 16)
+#define OP_WRITE_DATA 0x37u
+#define OP_COPY_DATA 0x40u
+#define DST_MEM (5u << 8)
+#define SRC_MEM 1u
+#define WR_CONFIRM (1u << 20)
+
+static unsigned* wd(unsigned* p, unsigned long long a, unsigned v) {
+  p[0] = PKT3(OP_WRITE_DATA, 3);
+  p[1] = DST_MEM | WR_CONFIRM;
+  p[2] = (unsigned)a & 0xFFFFFFFCu;
+  p[3] = (unsigned)(a >> 32);
+  p[4] = v;
+  return p + 5;
+}
+
+static unsigned* cd(unsigned* p, unsigned long long de, unsigned long long para) {
+  p[0] = PKT3(OP_COPY_DATA, 4);
+  p[1] = SRC_MEM | DST_MEM | WR_CONFIRM;
+  p[2] = (unsigned)de & 0xFFFFFFFCu;
+  p[3] = (unsigned)(de >> 32);
+  p[4] = (unsigned)para & 0xFFFFFFFCu;
+  p[5] = (unsigned)(para >> 32);
+  return p + 6;
+}
+
+static int espera(unsigned seq, unsigned ms) {
+  struct k_gpu g;
+  unsigned t0 = k_ms();
+  for (;;) {
+    g.seq = 0;
+    if (k_gpu(KG_FEITO, &g) < 0) return -1;
+    if ((int)(g.seq - seq) >= 0) return 0;
+    if (k_ms() - t0 > ms) return -2;
+    k_yield();
+  }
+}
+
+static int confere(const char* o_que, unsigned lido, unsigned certo) {
+  printf("  %-34s %08X %s\n", o_que, lido, lido == certo ? "ok" : "ERRADO");
+  return lido == certo ? 0 : 1;
+}
+
+int main(void) {
+  struct k_gpu_info in;
+  struct k_gpu bib, bdst, bvis, bvr, e;
+  char* mem;
+  unsigned *ib, *p, t0, i, ms;
+  volatile unsigned *dst, *vis;
+  unsigned long long a;
+  int r, erros = 0;
+
+  r = k_gpu(KG_INFO, &in);
+  if (r < 0) {
+    printf("k_gpu: %d (placa sem 3D: precisa do WIN aberto pelo WINGFX, com o AMDGFX.DLL)\n", r);
+    return 1;
+  }
+  printf("k_gpu versao %u: VRAM %u MB, VA %llX..%llX\n", in.versao, in.vram_mb, in.va_ini, in.va_fim);
+  printf("  livre: VRAM %llu MB, VRAM vista %llu KB; fences %u/%u; BOs %u\n", in.vram_livre >> 20,
+         in.vis_livre >> 10, in.seq_feito, in.seq_enviado, in.bos);
+
+  /* duas paginas da RAM do programa, alinhadas em 4 KB */
+  mem = (char*)malloc(3 * 4096);
+  if (!mem) {
+    printf("sem memoria\n");
+    return 1;
+  }
+  a = ((unsigned long long)mem + 4095u) & ~4095ull;
+  ib = (unsigned*)a;
+  dst = (volatile unsigned*)(a + 4096u);
+  for (i = 0; i < 1024; i++) {
+    ib[i] = 0x80000000u;
+    dst[i] = 0x11111111u;
+  }
+  memset(&bib, 0, sizeof(bib));
+  bib.cpu = a;
+  bib.tam = 4096;
+  bdst = bib;
+  bdst.cpu = a + 4096u;
+  memset(&bvis, 0, sizeof(bvis));
+  bvis.tam = 65536;
+  bvis.flags = KG_CPU;
+  memset(&bvr, 0, sizeof(bvr));
+  bvr.tam = 16u << 20;
+  if ((r = k_gpu(KG_RAM, &bib)) < 0 || (r = k_gpu(KG_RAM, &bdst)) < 0 ||
+      (r = k_gpu(KG_VRAM, &bvis)) < 0 || (r = k_gpu(KG_VRAM, &bvr)) < 0) {
+    printf("BO: %d\n", r);
+    return 1;
+  }
+  printf("BOs: IB va %llX (cpu %llX), RAM va %llX, VRAM vista va %llX (cpu %llX), VRAM va %llX\n", bib.va,
+         bib.cpu, bdst.va, bvis.va, bvis.cpu, bvr.va);
+  vis = (volatile unsigned*)bvis.cpu;
+  vis[1024] = 0x44444444u;
+
+  /* um IB com tudo */
+  p = ib;
+  p = wd(p, bvis.va, 0xA1A1A1A1u);
+  p = cd(p, bvis.va + 4096u, bdst.va);
+  p = wd(p, bvr.va + (8u << 20), 0xA3A3A3A3u);
+  p = cd(p, bvr.va + (8u << 20), bdst.va + 4u);
+  p = wd(p, bdst.va + 8u, 0xA5A5A5A5u);
+  memset(&e, 0, sizeof(e));
+  e.va = bib.va;
+  e.tam = (unsigned long long)(p - ib);
+  if ((r = k_gpu(KG_ENVIA, &e)) < 0) {
+    printf("KG_ENVIA: %d\n", r);
+    return 1;
+  }
+  if (espera(e.seq, 2000)) {
+    printf("o fence %u nao chegou em 2 s\n", e.seq);
+    return 1;
+  }
+  printf("IB de %llu palavras, fence %u:\n", e.tam, e.seq);
+  erros += confere("escrita na VRAM vista (CPU le)", vis[0], 0xA1A1A1A1u);
+  erros += confere("VRAM vista -> RAM (COPY_DATA)", dst[0], 0x44444444u);
+  erros += confere("VRAM so da placa -> RAM", dst[1], 0xA3A3A3A3u);
+  erros += confere("escrita na RAM", dst[2], 0xA5A5A5A5u);
+
+  /* envios seguidos: o IB so escreve o numero do envio */
+  t0 = k_ms();
+  for (i = 0; i < 1000; i++) {
+    wd(ib, bdst.va + 12u, i);
+    e.tam = 5;
+    if ((r = k_gpu(KG_ENVIA, &e)) < 0) {
+      printf("KG_ENVIA %u: %d\n", i, r);
+      return 1;
+    }
+    /* o mesmo IB e reescrito: espera o anterior antes */
+    if (espera(e.seq, 1000)) {
+      printf("envio %u: sem fence\n", i);
+      return 1;
+    }
+  }
+  ms = k_ms() - t0;
+  erros += confere("ultimo dos 1000 envios", dst[3], 999u);
+  printf("1000 envios com espera: %u ms (%u por segundo)\n", ms, ms ? 1000000u / ms : 0);
+
+  k_gpu(KG_SOLTA, &bib);
+  k_gpu(KG_SOLTA, &bdst);
+  k_gpu(KG_SOLTA, &bvis);
+  printf("os 16 MB da VRAM ficam: o fim do programa solta (veja [amdg3] no GPU.LOG)\n");
+  printf(erros ? "GPUTESTE: %d ERRO(S)\n" : "GPUTESTE: TUDO CERTO\n", erros);
+  return erros ? 1 : 0;
+}

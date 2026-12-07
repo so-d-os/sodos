@@ -1739,6 +1739,10 @@ static void map_walk(void* arg, int area, uint64_t addr, uint64_t size, int used
  * que esse programa ocupa. Devolve quantas celulas usou. */
 static int k_vram(struct k_vram* v) { return win_vram_info(v); }
 
+/* Placa 3D para os programas (etapa G1, docs/GPU.md; GPU3D_* no video/gpu.h). */
+int gpu_3d(int op, void* arg, uint32_t pid);   /* video/gpu.c */
+static int k_gpu(int op, void* arg) { return gpu_3d(op, arg, exp_owner()); }
+
 /* CPUs (SMP): quantas o kernel acordou e o estado de cada uma (TOP, aba CPU). */
 static int k_cpu_count(void) { return smp_cpu_count(); }
 static int k_cpu_stat(int i, struct k_cpu_stat* out) { return smp_cpu_stat(i, out); }
@@ -2007,6 +2011,7 @@ static const struct kexp table[] = {
   EXP(k_kill),
   EXP(k_memmap),
   EXP(k_vram),
+  EXP(k_gpu),
   EXP(k_cpu_count),
   EXP(k_cpu_stat),
   EXP(k_hwstat),
