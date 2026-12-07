@@ -1,0 +1,119 @@
+// __config do SODOS: fica na frente do __config da libc++ no caminho de
+// include (-I sodos/cxx -I llvm/libcxx/include) e diz a ela com que
+// compilador e sistema esta lidando. Depois passa a vez ao original.
+#ifndef _SODOS_CXX_CONFIG
+#define _SODOS_CXX_CONFIG
+
+// O cc se apresenta como clang: a libc++ foi escrita para ele e assim usa
+// as perguntas de tipo (__is_class...) em vez dos caminhos de reserva.
+#ifndef __clang__
+#define __clang__ 1
+#define __clang_major__ 11
+#define __clang_minor__ 1
+#define __clang_patchlevel__ 0
+#endif
+#ifndef __GNUC__
+#define __GNUC__ 4
+#define __GNUC_MINOR__ 2
+#endif
+
+// formato do objeto e ordem dos bytes
+#ifndef __ELF__
+#define __ELF__ 1
+#endif
+#ifndef __LITTLE_ENDIAN__
+#define __LITTLE_ENDIAN__ 1
+#endif
+
+// o que o SODOS/cc ainda nao tem
+#define _LIBCPP_HAS_NO_THREADS
+#define _LIBCPP_NO_EXCEPTIONS
+#define _LIBCPP_NO_RTTI
+#define _LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS
+#define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS
+
+#endif
+
+// Funcoes embutidas do gcc/clang que a libc++ chama pelo nome __builtin_*.
+// As que tem irma na libc do SODOS viram essa irma; as de bits sao escritas aqui.
+#ifndef _SODOS_CXX_BUILTINS
+#define _SODOS_CXX_BUILTINS
+#define __builtin_expect(x, y) (x)
+#define __builtin_abs abs
+#define __builtin_labs labs
+#define __builtin_llabs llabs
+#define __builtin_strlen strlen
+#define __builtin_memcmp memcmp
+#define __builtin_memchr memchr
+#define __builtin_char_memchr memchr
+#define __builtin_memcpy memcpy
+#define __builtin_memmove memmove
+#define __builtin_memset memset
+#define __builtin_strcmp strcmp
+#define __builtin_strncmp strncmp
+#define __builtin_strchr strchr
+#define __builtin_fabs fabs
+#define __builtin_fabsf fabsf
+#define __builtin_fabsl fabs
+#define __builtin_wcslen wcslen
+#define __builtin_wmemcmp wmemcmp
+#define __builtin_wmemchr wmemchr
+#define __builtin_unreachable() ((void)0)
+#define __builtin_trap() ((void)0)
+// operator new e delete: o malloc e o free da libc
+extern "C" {
+void* malloc(unsigned);
+void free(void*);
+}
+static inline void* operator new(unsigned n) { return malloc(n ? n : 1); }
+static inline void* operator new[](unsigned n) { return malloc(n ? n : 1); }
+static inline void operator delete(void* p) { free(p); }
+static inline void operator delete[](void* p) { free(p); }
+static inline void operator delete(void* p, unsigned) { free(p); }
+static inline void operator delete[](void* p, unsigned) { free(p); }
+static inline int __builtin_ctzll(unsigned long long x) {
+  int n = 0;
+  if (!x) return 64;
+  while (!(x & 1)) { x >>= 1; n++; }
+  return n;
+}
+static inline int __builtin_clzll(unsigned long long x) {
+  int n = 0;
+  if (!x) return 64;
+  while (!(x >> 63)) { x <<= 1; n++; }
+  return n;
+}
+static inline int __builtin_popcountll(unsigned long long x) {
+  int n = 0;
+  while (x) { n += (int)(x & 1); x >>= 1; }
+  return n;
+}
+static inline int __builtin_ctz(unsigned x) { return x ? __builtin_ctzll(x) : 32; }
+static inline int __builtin_clz(unsigned x) { return __builtin_clzll(x) - 32; }
+static inline int __builtin_popcount(unsigned x) { return __builtin_popcountll(x); }
+static inline int __builtin_ctzl(unsigned long x) { return x ? __builtin_ctzll(x) : (int)(sizeof(long) * 8); }
+static inline int __builtin_clzl(unsigned long x) { return __builtin_clzll(x) - (64 - (int)(sizeof(long) * 8)); }
+static inline int __builtin_popcountl(unsigned long x) { return __builtin_popcountll(x); }
+// a * b em *r; devolve se passou do limite (so para tipos sem sinal, que e o que a libc++ usa)
+template <class _SodosT> inline bool __builtin_mul_overflow(_SodosT a, _SodosT b, _SodosT* r) {
+  *r = a * b;
+  return a != 0 && *r / a != b;
+}
+template <class _SodosT> inline bool __builtin_add_overflow(_SodosT a, _SodosT b, _SodosT* r) {
+  *r = a + b;
+  return *r < a;
+}
+#endif
+
+// Com os headers do Windows (windows.h do mingw-w64) o _WIN32 fica definido, mas
+// a biblioteca de C por baixo continua sendo a do SODOS: a libc++ nao pode
+// se configurar para o Windows (locale_win32.h, msvcrt...).
+#ifdef _WIN32
+#define _SODOS_CXX_HAD_WIN32 1
+#undef _WIN32
+#endif
+#include_next <__config>
+#ifdef _SODOS_CXX_HAD_WIN32
+#undef _SODOS_CXX_HAD_WIN32
+#define _WIN32 1
+#endif

@@ -26,6 +26,12 @@ void guard_start(void);
  * No WIN o aviso nao e registrado: la Ctrl+C e tecla comum. */
 int kbd_break_take(void);
 
+/* Ctrl+C do boot. kbd_boot_phase(1) no inicio do kmain, (0) quando o
+ * AUTOEXEC.BAT acaba ou o WIN abre. kbd_boot_break: 1 se houve Ctrl+C nessa
+ * fase; fica em 1 ate a fase acabar (para o lote e cada programa dele). */
+void kbd_boot_phase(int on);
+int kbd_boot_break(void);
+
 /* on = 1 enquanto um comando do prompt roda: ai Ctrl+C vale tambem no WIN. */
 void kbd_break_arm(int on);
 

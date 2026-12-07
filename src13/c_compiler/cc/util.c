@@ -3,6 +3,7 @@
 
 int opt_warn = 1;
 int opt_c_only;
+int opt_cpp;
 int opt_lp64;
 int opt_no_sse;
 
@@ -62,8 +63,18 @@ char* format(const char* fmt, ...) {
   return xstrdup(tmp);
 }
 
+SoftBuf* err_soft;
+
 void error(const char* fmt, ...) {
   va_list ap;
+  if (err_soft && opt_trace_soft) {
+    fprintf(stderr, "tentativa (sem linha): ");
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "\n");
+  }
+  if (err_soft) longjmp((void*)err_soft->w, 1);
   fprintf(stderr, "cc: ");
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
@@ -99,11 +110,69 @@ static void show_line(Token* t, const char* kind, const char* fmt, va_list ap) {
   }
 }
 
+int opt_trace_soft;   /* -vsoft: mostra tambem os erros das tentativas descartadas */
+
+static int in_list(const char* name, const char** list) {
+  int i;
+  for (i = 0; list[i]; i++)
+    if (strcmp(list[i], name) == 0) return 1;
+  return 0;
+}
+
+int cc_type_builtin(const char* name) {
+  static const char* names[] = {
+    "__is_class", "__is_union", "__is_enum", "__is_empty", "__is_polymorphic", "__has_virtual_destructor",
+    "__is_abstract", "__is_final", "__is_same", "__is_same_as", "__is_base_of", "__is_convertible_to",
+    "__is_convertible", "__is_constructible", "__is_nothrow_constructible", "__is_trivially_constructible",
+    "__is_assignable", "__is_nothrow_assignable", "__is_trivially_assignable", "__is_trivially_copyable",
+    "__is_trivial", "__is_pod", "__is_standard_layout", "__is_literal_type", "__is_literal", "__is_aggregate",
+    "__has_trivial_constructor", "__has_trivial_copy", "__has_trivial_assign", "__has_trivial_destructor",
+    "__is_trivially_destructible", "__has_nothrow_constructor", "__has_nothrow_copy", "__has_nothrow_assign",
+    "__is_nothrow_destructible", "__has_unique_object_representations", "__is_destructible", "__is_function", "__is_integral", NULL
+  };
+  return in_list(name, names);
+}
+
+int cc_has_feature(const char* name) {
+  static const char* feats[] = {
+    /* a linguagem */
+    "cxx_rvalue_references", "cxx_variable_templates", "cxx_variadic_templates", "cxx_alias_templates", "cxx_decltype",
+    "cxx_static_assert", "cxx_nullptr", "cxx_constexpr", "cxx_strong_enums", "cxx_auto_type",
+    "cxx_defaulted_functions", "cxx_deleted_functions", "cxx_explicit_conversions", "cxx_noexcept",
+    "cxx_override_control", "cxx_range_for", "cxx_reference_qualified_functions",
+    "cxx_default_function_template_args", "cxx_alignas", "cxx_alignof", "cxx_trailing_return",
+    "cxx_inline_namespaces", "cxx_access_control_sfinae", "cxx_delegating_constructors",
+    /* as perguntas sobre tipos */
+    "is_constructible", "is_convertible_to", "is_base_of", "is_class", "is_union", "is_enum", "is_empty",
+    "is_polymorphic", "is_abstract", "is_final", "is_pod", "is_standard_layout", "is_trivial",
+    "is_trivially_copyable", "is_literal", "is_trivially_constructible", "is_trivially_assignable",
+    "is_nothrow_constructible", "is_nothrow_assignable", "has_virtual_destructor", "has_trivial_constructor",
+    "has_trivial_destructor", "has_nothrow_constructor", "has_nothrow_copy", "has_nothrow_assign",
+    "has_trivial_copy", "has_trivial_assign", "underlying_type", "is_trivially_destructible",
+    "is_nothrow_destructible", "is_assignable", "is_destructible", NULL
+  };
+  return in_list(name, feats);
+}
+
 void error_tok(Token* t, const char* fmt, ...) {
   va_list ap;
+  if (err_soft && opt_trace_soft) {
+    va_start(ap, fmt);
+    show_line(t, "tentativa", fmt, ap);
+    va_end(ap);
+  }
+  if (err_soft) longjmp((void*)err_soft->w, 1);
   va_start(ap, fmt);
   show_line(t, "erro", fmt, ap);
   va_end(ap);
+#ifdef __GLIBC__
+  if (opt_trace_soft) {   /* na VM: de onde veio o erro (addr2line -f -e build/cc) */
+    extern int backtrace(void**, int);
+    extern void backtrace_symbols_fd(void* const*, int, int);
+    void* bt[30];
+    backtrace_symbols_fd(bt, backtrace(bt, 30), 2);
+  }
+#endif
   exit(1);
 }
 

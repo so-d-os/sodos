@@ -8,6 +8,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <setjmp.h>
 
 typedef struct Token Token;
 typedef struct Hideset Hideset;
@@ -16,6 +17,8 @@ typedef struct Member Member;
 typedef struct Obj Obj;
 typedef struct Node Node;
 typedef struct Reloc Reloc;
+typedef struct VSlot VSlot;
+typedef struct EnumVal EnumVal;
 
 /* ---------- util.c ---------- */
 void* xalloc(int n);
@@ -23,6 +26,19 @@ char* xstrndup(const char* s, int n);
 char* xstrdup(const char* s);
 char* intern(const char* s, int n);
 char* format(const char* fmt, ...);
+/* Erro que nao encerra: com err_soft apontando para um ponto de volta, error
+ * e error_tok pulam para la sem escrever nada (uma tentativa de instanciar um
+ * template que nao serve). O buffer e maior que qualquer jmp_buf. */
+typedef struct {
+  long long w[40];
+} SoftBuf;
+extern SoftBuf* err_soft;
+extern int opt_trace_soft;
+/* nomes como __is_class e __is_base_of: 1 se o cc responde a pergunta */
+int cc_type_builtin(const char* name);
+/* recurso de C++ pelo nome que o clang da (cxx_decltype, is_constructible...) */
+int cc_has_feature(const char* name);
+#define SOFT_SET(b) setjmp((void*)(b)->w)
 void error(const char* fmt, ...);
 void error_tok(Token* t, const char* fmt, ...);
 void warn_tok(Token* t, const char* fmt, ...);
@@ -122,6 +138,60 @@ struct Type {
   Type* parent;      /* classe base; subobjeto no offset 0 */
   char* tag_name;    /* nome internado da classe */
   int is_msabi;      /* funcao __attribute__((ms_abi)): rcx, rdx, r8, r9 (UEFI) */
+  Token* def_tok;    /* parametro: comeco do valor padrao (C++), ou NULL */
+  int is_ppack;      /* parametro "Args... a" num molde: casa com todos os argumentos que sobram */
+  char* pack_base;   /* parametro a#i de um pacote ja aberto: o nome do pacote (a) */
+  Type* outer;       /* classe declarada dentro de outra: a de fora (ve os membros dela) */
+  void* xvuses;      /* vtables das bases extras dentro desta classe (o construtor poe os ponteiros) */
+  char* cns;         /* namespace onde a classe foi declarada (entra no nome dos simbolos) */
+  int is_lambda;     /* classe gerada para uma lambda: os corpos sao compilados na hora */
+  int user_ctor;     /* a classe tem construtor escrito pelo usuario (nao e um agregado) */
+  int has_friends;   /* a classe declarou algum friend: o acesso de fora nao e conferido */
+  char* link_tag;    /* nome para simbolos e assinaturas: Fora_Dentro (feito por link_name) */
+  void* epacks;      /* funcao: nomes dos pacotes de parametros que ficaram vazios */
+  int is_const_fn;   /* funcao: metodo "const" (C++); entra na assinatura */
+  /* classe com metodo virtual */
+  VSlot* vslots;     /* entradas da vtable, as da base primeiro */
+  int nvslots;
+  int has_vptr;      /* tem o ponteiro da vtable (proprio ou herdado) */
+  int vptr_off;      /* onde ele fica no objeto */
+  Obj* vtbl;         /* a tabela neste arquivo, criada quando um construtor precisa */
+  EnumVal* evals;    /* enum: os nomes, para Tipo::NOME (C++) */
+  /* templates (as estruturas ficam no parse.c) */
+  void* tmpl;        /* classe: o template de onde saiu */
+  void* targs;       /* e com quais argumentos */
+  int tparam;        /* parametro de template ainda sem valor (deducao): indice + 1 */
+  void* scoped;      /* classe: tipos declarados dentro dela (Classe::Tipo) */
+  void* mtmpls;      /* classe: templates declarados dentro dela */
+  void* cscope;      /* classe: o escopo do corpo dela (tipos, static e enums de dentro) */
+  Obj* tctor;        /* classe com construtor que e template: o nome pendente para as chamadas */
+  /* C++: qualificadores e tipos que so diferem no nome (so em .cpp) */
+  int is_const;      /* copia const do tipo em origin */
+  int is_volatile;
+  int sigc;          /* letra propria na assinatura: signed char, wchar_t, long double... */
+  Type** xbl;        /* classe: as bases alem da primeira, ja durante a leitura do corpo */
+  int nxbl;
+  Type* mp_cls;      /* ponteiro para membro (M T::*): a classe T; o valor e o deslocamento + 1 */
+  Type* mp_ty;       /* ...e o tipo M do campo */
+  Type* copies;      /* struct/classe: as copias (const, alinhadas, parametros)... */
+  Type* copy_next;   /* ...que o sync_struct poe em dia quando a classe fica completa */
+  int keep_align;    /* copia com alinhamento proprio: o sync nao mexe */
+};
+
+struct EnumVal {
+  EnumVal* next;
+  char* name;
+  int val;
+};
+
+/* Uma entrada da vtable: metodo virtual pelo nome e pela assinatura. */
+struct VSlot {
+  VSlot* next;
+  char* name;        /* nome internado; "~" e o destrutor */
+  char* sig;         /* assinatura dos parametros (sem o this) */
+  Obj* fn;           /* quem atende nesta classe; NULL = virtual puro */
+  Type* fty;         /* tipo da funcao como foi declarada */
+  int idx;
 };
 
 struct Member {
@@ -132,6 +202,10 @@ struct Member {
   int is_method;
   int is_ctor;
   int is_dtor;
+  int is_static;     /* membro static: funcao sem this, ou variavel global Classe_nome */
+  int is_base;       /* subobjeto de uma classe base (sem nome); a primeira base fica no offset 0 */
+  Token* init_tok;   /* C++: valor inicial escrito no campo (int x = 5; / int x{5};): comeco da expressao */
+  int init_zero;     /* idem, quando o valor e "{}": o campo comeca zerado */
   int access;        /* 0 public, 1 private, 2 protected */
   char* mangle;      /* funcao global do metodo */
   Type* owner;
@@ -160,6 +234,7 @@ int is_flonum(Type* t);     /* float ou double */
 int is_numeric(Type* t);    /* inteiro ou flonum */
 int is_struct(Type* t);
 Type* copy_type(Type* t);
+void sync_struct(Type* root);   /* a struct mudou: atualiza as copias dela */
 Type* pointer_to(Type* base);
 Type* array_of(Type* base, int len);
 Type* func_type(Type* ret);
@@ -222,6 +297,7 @@ struct Node {
   int cont;
   char* label;
   int label_id;
+  int sdepth;        /* laco/switch: a profundidade do escopo na entrada (destrutores no break/continue) */
   Node* goto_next;
   Node* label_next;
   Node* case_next;
@@ -244,6 +320,8 @@ struct Obj {
   Type* ty;
   Token* tok;
   int is_local;
+  int has_lconst;      /* C++: const inteiro local com valor constante (serve de tamanho de array) */
+  long long lconst;
   int offset;          /* local: relativo a ebp */
   int is_function;
   int is_definition;
@@ -274,6 +352,18 @@ struct Obj {
   int used;
   int method_kind;   /* 0 funcao, 1 metodo, 2 construtor, 3 destrutor */
   Type* method_cls;
+  Obj* ovl_next;     /* C++: outra funcao com o mesmo nome e outros parametros */
+  int is_copy_impl;  /* construtor de copia escrito pelo cc: copia os bytes e refaz os membros */
+  void* tmpl;        /* nome de template de funcao numa chamada: resolvido pelos argumentos */
+  void* targs;       /* argumentos dados entre < > */
+  Obj* tplain;       /* funcao comum de mesmo nome, que tem a preferencia */
+  Obj* try_next;     /* instancia de template sendo compilada (pilha) */
+  int dead;          /* a tentativa de instanciar deu erro: e como se nao existisse */
+  int is_trivial;    /* construtor sem argumentos que nao faz nada (= default) */
+  int has_lazy;      /* o corpo ja esta na fila dos que esperam uso */
+  int vslot;         /* metodo virtual: indice na vtable + 1; 0 = chamada direta */
+  int cstr_len;      /* constexpr Tipo x("texto"): tamanho do texto + 1 (x.size() vira constante) */
+  int live;          /* C++: alcancado a partir do que o arquivo exporta (o resto nao e emitido) */
 };
 
 Obj* parse(Token* tok);
@@ -288,6 +378,7 @@ void codegen64(Obj* globals, FILE* out);
 /* ---------- main.c ---------- */
 extern int opt_warn;
 extern int opt_c_only;
+extern int opt_cpp;     /* arquivo .cpp/.cc/.cxx: sobrecarga de funcoes ligada */
 extern int opt_lp64;    /* -m64: LP64, gen64.c (texto NASM -> ELF64) */
 extern int opt_no_sse;  /* -mno-sse: sem xmm (kernel); float vira erro */
 extern Type* ty_size_t; /* unsigned int (x32) / unsigned long (LP64) */

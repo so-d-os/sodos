@@ -948,7 +948,10 @@ static int break_applies(void) {
 }
 
 static void break_fire(void) {
-  if (!break_applies() || !kbd_break_take()) return;
+  if (!break_applies()) return;
+  /* Ctrl+C do boot: vale para cada programa da cadeia (BAT.EXE e o que ele
+   * abriu), nao so para o primeiro que olhar. */
+  if (!kbd_break_take() && !kbd_boot_break()) return;
   kb_head = kb_tail = 0;
   serial_puts("[break] Ctrl+C\n");
   puts_k("^C\n");
@@ -986,6 +989,12 @@ void con_break_poll(void) {
 int shell_break(void) {
   uint8_t sc;
   if (brk_hit) return 1;
+  /* Ctrl+C do boot: tambem para o comando interno chamado pelo BAT.EXE
+   * (mod_depth > 0), que o Ctrl+C comum nao alcanca. */
+  if (brk_depth && !brk_in && kbd_boot_break()) {
+    brk_hit = 1;
+    return 1;
+  }
   if (!brk_depth || mod_depth || brk_in) return 0;
   brk_in = 1;
   if (!vt_bg()) {
@@ -1026,7 +1035,10 @@ static int run_builtin(int (*fn)(int, char**), int argc, char** argv) {
    * no Notepad, 01/12/2026 15:40) virava brk_hit = 1 e o putc descartava toda
    * a saida (janelas Command, API, telas de texto) ate o WIN fechar. Os
    * comandos rodados nas janelas Command contam sozinhos. */
-  if (fn == cmd_win) return fn(argc, argv);
+  if (fn == cmd_win) {
+    kbd_boot_phase(0);   /* WIN aberto: o boot acabou, Ctrl+C e tecla comum */
+    return fn(argc, argv);
+  }
   if (brk_depth++ == 0) {
     brk_hit = 0;
     kbd_break_take();   /* Ctrl+C antigo nao para o novo */
@@ -2179,6 +2191,8 @@ static int exec_line(char* line, int history) {
   char letter = 0;
   int k = 0;
   if (!line) return 0;
+  /* Ctrl+C no boot: nenhuma linha do AUTOEXEC.BAT roda mais. */
+  if (kbd_boot_break()) return MOD_EXIT_BREAK;
   if (history) {
     while (line[k] && k < (int)sizeof(raw) - 1) {
       raw[k] = line[k];
@@ -2279,6 +2293,7 @@ static void run_autoexec(void) {
   int n, i;
   if (!drives_is_mounted('D')) path[0] = 'U';
   if (!drives_is_mounted(path[0]) || file_size(path) < 0) return;
+  if (kbd_boot_break()) return;   /* Ctrl+C antes de comecar */
   serial_puts("[kernel] ");
   serial_puts(path);
   serial_puts("\n");
@@ -2290,7 +2305,7 @@ static void run_autoexec(void) {
   buf = (char*)kmalloc(8192);
   if (!buf) return;
   n = file_load(path, buf, 8192);
-  for (i = 0; n > 0 && i < n;) {
+  for (i = 0; n > 0 && i < n && !kbd_boot_break();) {
     char line[256];
     char* l = line;
     int k = 0;
@@ -2317,10 +2332,23 @@ static int boot_again;
 int kernel_boot_again(void) { return boot_again; }
 void kernel_boot_programs(int again) {
   char path[DRV_PATH];
+  int brk;
   if (!again) limpa_env_snapshot();   /* so o que o kernel pos */
   boot_again = again;
   run_autoexec();
-  if (mod_find_exe("HTTPD.EXE", path, (int)sizeof(path)) == 0) mod_exec(path, 0, 0);
+  /* Ctrl+C no boot (reboot.c, guardado desde o inicio do kmain): o AUTOEXEC
+   * nao rodou ou parou no meio, e o HTTPD.EXE tambem nao sobe. */
+  brk = kbd_boot_break();
+  kbd_boot_phase(0);
+  if (brk) {
+    shell_break_reset();
+    kb_head = kb_tail = 0;
+    if (col != 0) putc('\n');
+    puts_k("^C  AUTOEXEC.BAT interrompido (Ctrl+C). HTTPD.EXE nao foi iniciado.\n");
+    serial_puts("[kernel] AUTOEXEC.BAT interrompido por Ctrl+C\n");
+  } else if (mod_find_exe("HTTPD.EXE", path, (int)sizeof(path)) == 0) {
+    mod_exec(path, 0, 0);
+  }
   boot_again = 0;
 }
 int shell_exec_quiet(char* line) { return exec_line(line, 0); }
@@ -2473,7 +2501,9 @@ void kmain(const struct BootInfo* bi) {
   pic_unmask(0);
   __asm__ volatile ("sti");
   /* Teclado e mouse por IRQ1/IRQ12 numa fila (ps2in.c); a leitura por
-   * polling continua valendo se a IRQ nao vier. */
+   * polling continua valendo se a IRQ nao vier. Daqui ate o fim do
+   * AUTOEXEC.BAT um Ctrl+C fica guardado (kbd_boot_break). */
+  kbd_boot_phase(1);
   ps2in_init();
 
   vga_capture_bios_font();
@@ -2482,6 +2512,7 @@ void kmain(const struct BootInfo* bi) {
   puts_k(sodos_version());
   puts_k("\n");
   puts_k("64-bit kernel. Type HELP or WIN.\n");
+  puts_k("Ctrl+C durante o boot: nao roda (ou para) o AUTOEXEC.BAT.\n");
   {
     char vid[80];
     fbcon_mode_str(vid, (int)sizeof(vid));

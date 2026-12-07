@@ -52,7 +52,7 @@ struct Once {
 static Macro* macros[MHASH];
 static Cond* conds;
 static Once* onces;
-static char* inc_dirs[32];
+static char* inc_dirs[192];
 static int ninc;
 char* pp_main_file;
 static int include_depth;
@@ -168,6 +168,69 @@ static Token* new_str_token(const char* s, Token* ref) {
 
 /* ---------- macros ---------- */
 static unsigned mhash(char* name) { return (unsigned)(((unsigned long)name >> 3) & (MHASH - 1)); }
+
+/* Perguntas ao compilador que so valem dentro de #if (as do clang):
+ * __has_feature(x), __has_builtin(x), __is_identifier(x), __has_include(<x>)... */
+static int pp_question(Token* t) {
+  static const char* qs[] = {
+    "__has_feature", "__has_extension", "__has_builtin", "__has_attribute", "__has_cpp_attribute",
+    "__has_declspec_attribute", "__is_identifier", "__has_include", "__has_include_next", "__has_warning",
+    "__has_c_attribute", NULL
+  };
+  int i;
+  if (t->kind != TK_IDENT) return 0;
+  for (i = 0; qs[i]; i++)
+    if (tok_is(t, qs[i])) return i + 1;
+  return 0;
+}
+
+static char* search_include(char* name, int quoted, Token* from);
+
+/* t no nome da pergunta; devolve o valor e, em *rest, o token depois do ')' */
+static int pp_answer(Token** rest, Token* t) {
+  int q = pp_question(t);
+  Token* a = t->next;
+  Token* end;
+  char name[128];
+  int d = 0;
+  int n = 0;
+  int v = 0;
+  if (!tok_punct(a, '(')) error_tok(t, "esperava '('");
+  for (end = a;; end = end->next) {
+    if (end->bol && end != a) error_tok(t, "falta ')'");
+    if (end->kind == TK_EOF) error_tok(t, "falta ')'");
+    if (tok_punct(end, '(')) d++;
+    else if (tok_punct(end, ')') && --d == 0) break;
+  }
+  a = a->next;
+  name[0] = 0;
+  if (a != end && a->kind == TK_IDENT) {
+    n = a->len < 127 ? a->len : 127;
+    memcpy(name, a->loc, (size_t)n);
+    name[n] = 0;
+  }
+  if (q == 1 || q == 2) {
+    v = cc_has_feature(name);
+  } else if (q == 3) {
+    v = strcmp(name, "__builtin_is_constant_evaluated") == 0;
+  } else if (q == 7) {
+    /* e um nome livre? Nao, se o cc o trata como pergunta sobre tipos */
+    v = !(cc_type_builtin(name) || strcmp(name, "__underlying_type") == 0);
+  } else if (q == 8 || q == 9) {
+    if (a->kind == TK_STR) {
+      v = search_include(xstrndup(a->loc + 1, a->len - 2), 1, t) != NULL;
+    } else if (tok_punct(a, '<')) {
+      Token* e2 = a->next;
+      Buf b;
+      memset(&b, 0, sizeof(b));
+      for (; e2 != end && !tok_punct(e2, '>'); e2 = e2->next) buf_add(&b, e2->loc, e2->len);
+      buf_byte(&b, 0);
+      v = search_include(b.p, 0, t) != NULL;
+    }
+  }
+  *rest = end->next;
+  return v;
+}
 
 static Macro* find_macro(Token* t) {
   Macro* m;
@@ -427,8 +490,12 @@ static int expand_macro(Token** rest, Token* tok) {
     body = add_hideset(m->body, hs);
     for (t = body; t->kind != TK_EOF; t = t->next) t->origin = tok;
     *rest = append(body, tok->next);
-    (*rest)->bol = tok->bol;
-    (*rest)->space = tok->space;
+    /* macro vazia: o que vem depois e o proprio token seguinte, que fica
+     * com a sua marca de comeco de linha (pode ser o '#' de uma diretiva) */
+    if (body->kind != TK_EOF) {
+      (*rest)->bol = tok->bol;
+      (*rest)->space = tok->space;
+    }
     return 1;
   }
   if (!tok_punct(tok->next, '(')) return 0;
@@ -439,8 +506,10 @@ static int expand_macro(Token** rest, Token* tok) {
   body = add_hideset(body, hs);
   for (t = body; t->kind != TK_EOF; t = t->next) t->origin = tok;
   *rest = append(body, rparen->next);
-  (*rest)->bol = tok->bol;
-  (*rest)->space = tok->space;
+  if (body->kind != TK_EOF) {
+    (*rest)->bol = tok->bol;
+    (*rest)->space = tok->space;
+  }
   return 1;
 }
 
@@ -552,6 +621,12 @@ static long long eval_if(Token** rest, Token* tok) {
   head.next = NULL;
   /* defined X / defined(X) antes de expandir */
   for (t = line; t->kind != TK_EOF;) {
+    if (pp_question(t) && tok_punct(t->next, '(')) {
+      Token* s = t;
+      int v = pp_answer(&t, t);
+      cur = cur->next = new_num_token(v, s);
+      continue;
+    }
     if (t->kind == TK_IDENT && t->name == kw_defined) {
       Token* s = t;
       int paren = 0;
@@ -562,7 +637,7 @@ static long long eval_if(Token** rest, Token* tok) {
         t = t->next;
       }
       if (t->kind != TK_IDENT) error_tok(s, "defined precisa de um nome");
-      def = find_macro(t) != NULL;
+      def = find_macro(t) != NULL || pp_question(t);
       t = t->next;
       if (paren) {
         if (!tok_punct(t, ')')) error_tok(t, "esperava ')'");
@@ -576,6 +651,17 @@ static long long eval_if(Token** rest, Token* tok) {
   }
   cur->next = t;
   line = preprocess2(head.next);
+  /* perguntas que so apareceram depois de expandir as macros (__has_keyword(x)
+   * da libc++ vira !(__is_identifier(x))) */
+  for (t = line; t->kind != TK_EOF; t = t->next) {
+    if (pp_question(t) && tok_punct(t->next, '(')) {
+      Token* after;
+      int v = pp_answer(&after, t);
+      Token* z = new_num_token(v, t);
+      *t = *z;
+      t->next = after;
+    }
+  }
   for (t = line; t->kind != TK_EOF; t = t->next) {
     if (t->kind == TK_IDENT) {
       Token* z = new_num_token(0, t);
@@ -643,6 +729,24 @@ static int file_exists(const char* p) {
   return 1;
 }
 
+/* #include_next <x>: o x da proxima pasta de include depois daquela onde
+ * esta o arquivo atual (a libc++ embrulha assim os headers do C). */
+static char* search_include_next(char* name, Token* from) {
+  int i;
+  int at = -1;
+  char* here = from && from->file ? dir_of(from->file->name) : NULL;
+  for (i = 0; here && i < ninc; i++)
+    if (strcmp(inc_dirs[i], here) == 0) {
+      at = i;
+      break;
+    }
+  for (i = at + 1; i < ninc; i++) {
+    char* p = format("%s%s", inc_dirs[i], name);
+    if (file_exists(p)) return p;
+  }
+  return NULL;
+}
+
 static char* search_include(char* name, int quoted, Token* from) {
   int i;
   if (name[0] == '/' || (name[0] && name[1] == ':')) return file_exists(name) ? name : NULL;
@@ -706,6 +810,18 @@ static Token* preprocess2(Token* tok) {
   head.next = NULL;
   while (tok->kind != TK_EOF) {
     Token* start;
+    if (tok->kind == TK_IDENT && tok_punct(tok->next, '(') && tok_is(tok, "_Pragma")) {
+      /* _Pragma("..."): o mesmo que um #pragma, que o cc ignora */
+      int d = 0;
+      tok = tok->next;
+      do {
+        if (tok_punct(tok, '(')) d++;
+        else if (tok_punct(tok, ')')) d--;
+        else if (tok->kind == TK_EOF) break;
+        tok = tok->next;
+      } while (d > 0);
+      continue;
+    }
     if (tok->kind == TK_IDENT && expand_macro(&tok, tok)) continue;
     if (!is_hash(tok)) {
       cur = cur->next = tok;
@@ -715,6 +831,14 @@ static Token* preprocess2(Token* tok) {
     start = tok;
     tok = tok->next;
     if (tok->bol) continue; /* '#' sozinho */
+    if (tok_is(tok, "include_next")) {
+      int quoted;
+      char* name = read_include_name(&tok, tok->next, &quoted);
+      char* path = search_include_next(name, start);
+      if (!path) error_tok(start, "nao achei o proximo include '%s'", name);
+      tok = include_file(tok, path, start);
+      continue;
+    }
     if (tok_is(tok, "include")) {
       int quoted;
       char* name = read_include_name(&tok, tok->next, &quoted);
@@ -745,7 +869,7 @@ static Token* preprocess2(Token* tok) {
       int def;
       tok = tok->next;
       if (tok->kind != TK_IDENT) error_tok(tok, "esperava nome de macro");
-      def = find_macro(tok) != NULL;
+      def = find_macro(tok) != NULL || pp_question(tok);
       if (neg) def = !def;
       push_cond(tok, def);
       tok = skip_line(tok->next);
@@ -844,7 +968,7 @@ void pp_define(char* def) {
 
 void pp_add_include(char* dir) {
   int n = (int)strlen(dir);
-  if (ninc >= 32) error("-I demais");
+  if (ninc >= 192) error("-I demais");
   if (n > 0 && dir[n - 1] != '/' && dir[n - 1] != '\\' && dir[n - 1] != ':')
     dir = format("%s/", dir);
   inc_dirs[ninc++] = dir;

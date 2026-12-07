@@ -1,0 +1,120 @@
+diff --git a/include/hbdefs.h b/include/hbdefs.h
+index 41d6957..ad51e52 100644
+--- a/include/hbdefs.h
++++ b/include/hbdefs.h
+@@ -56,7 +56,7 @@
+ #include "hbsetup.h"
+ #include "hbver.h"
+ 
+-#if defined( __XCC__ ) || defined( __POCC__ ) || defined( __LCC__ ) || \
++#if defined( HB_OS_SODOS ) || defined( __XCC__ ) || defined( __POCC__ ) || defined( __LCC__ ) || \
+     defined( __MINGW32__ ) || defined( __DMC__ ) || defined( __TINYC__ ) || \
+     ( defined( _MSC_VER ) && _MSC_VER >= 1600 ) || \
+     ( defined( __BORLANDC__ ) && __BORLANDC__ >= 0x0582 ) || \
+diff --git a/include/hbinit.h b/include/hbinit.h
+index ca76962..a74904f 100644
+--- a/include/hbinit.h
++++ b/include/hbinit.h
+@@ -67,7 +67,48 @@ extern HB_EXPORT PHB_SYMB hb_vmProcessSymbols( PHB_SYMB pSymbols, HB_USHORT uiSy
+ 
+ #define HB_INIT_SYMBOLS_COUNT ( sizeof( symbols_table ) / sizeof( HB_SYMB ) )
+ 
+-#if defined( HB_STRICT_ANSI_C )
++#if defined( HB_OS_SODOS )
++
++   /* SODOS: o cc nao tem construtores nem secoes com nome. Cada funcao de
++      inicializacao deixa um registro marcado na area de dados e
++      hb_sodos_init() (src/vm/hbsodos.c, chamada no main) percorre a
++      area de dados do programa e chama as que entraram no .EXE. */
++   #define HB_SODOS_CTOR_M1 0x4F534248u
++   #define HB_SODOS_CTOR_M2 0x524F5443u
++   #define HB_SODOS_CTOR_M3 0x21444E45u
++   typedef struct
++   {
++      unsigned int m1, m2;
++      void ( * fn )( void );
++      unsigned int m3;
++   } HB_SODOS_CTOR;
++
++   #define HB_SODOS_CTOR_REC( func ) _HB_SODOS_CTOR_REC( func )
++   #define _HB_SODOS_CTOR_REC( func ) \
++      static HB_SODOS_CTOR hb_sodos_ctor_##func = \
++         { HB_SODOS_CTOR_M1, HB_SODOS_CTOR_M2, func, HB_SODOS_CTOR_M3 };
++
++   #define HB_INIT_SYMBOLS_BEGIN( func ) \
++      static HB_SYMB symbols_table[] = {
++
++   #define HB_INIT_SYMBOLS_EX_END( func, module, id, vpcode ) \
++      }; \
++      static PHB_SYMB symbols = symbols_table; \
++      static void func( void ) \
++      { \
++         symbols = hb_vmProcessSymbols( symbols_table, ( HB_USHORT ) HB_INIT_SYMBOLS_COUNT, (module), (id), (vpcode) ); \
++      } \
++      HB_SODOS_CTOR_REC( func )
++
++   #define HB_CALL_ON_STARTUP_BEGIN( func ) \
++      static void func( void ) \
++      {
++
++   #define HB_CALL_ON_STARTUP_END( func ) \
++      } \
++      HB_SODOS_CTOR_REC( func )
++
++#elif defined( HB_STRICT_ANSI_C )
+ 
+    #define HB_INIT_SYMBOLS_BEGIN( func ) \
+       static HB_SYMB symbols_table[] = {
+diff --git a/src/rtl/gtsys.c b/src/rtl/gtsys.c
+index c0a44da..f4c87aa 100644
+--- a/src/rtl/gtsys.c
++++ b/src/rtl/gtsys.c
+@@ -54,6 +54,9 @@
+ /* NOTE: Must be in sync with hbgtcore.c */
+ #if defined( HB_GT_LIB )
+    HB_GT_REQUEST( HB_GT_LIB )
++#elif defined( HB_OS_SODOS )
++   HB_GT_REQUEST( SODOS )
++   HB_GT_REQUEST( STD )  /* saida desviada: ver hb_sodos_init() */
+ #elif defined( HB_OS_WIN_CE )
+    HB_GT_REQUEST( WVT )
+ #elif defined( HB_OS_WIN )
+diff --git a/src/rtl/hbgtcore.c b/src/rtl/hbgtcore.c
+index 6e8f7b0..a770859 100644
+--- a/src/rtl/hbgtcore.c
++++ b/src/rtl/hbgtcore.c
+@@ -3703,6 +3703,8 @@ static char s_gtNameBuf[ HB_GT_NAME_MAX_ + 1 ];
+ /* NOTE: Must be in sync with gtsys.c */
+ #if defined( HB_GT_LIB )
+    static const char * s_szNameDefault = HB_GT_DRVNAME( HB_GT_LIB );
++#elif defined( HB_OS_SODOS )
++   static const char * s_szNameDefault = "sodos";
+ #elif defined( HB_OS_WIN_CE )
+    static const char * s_szNameDefault = "wvt";
+ #elif defined( HB_OS_WIN )
+diff --git a/src/vm/mainstd.c b/src/vm/mainstd.c
+index abbfcb4..96ffe9e 100644
+--- a/src/vm/mainstd.c
++++ b/src/vm/mainstd.c
+@@ -74,6 +74,10 @@ void hb_forceLinkMainStd( void ) {}
+ 
+ HB_EXTERN_END
+ 
++#if defined( HB_OS_SODOS )
++extern void hb_sodos_init( void );
++#endif
++
+ int main( int argc, char * argv[] )
+ {
+    HB_TRACE( HB_TR_DEBUG, ( "main(%d, %p)", argc, ( void * ) argv ) );
+@@ -87,6 +91,10 @@ int main( int argc, char * argv[] )
+       __system_emulate_chdir;
+ #endif
+ 
++#if defined( HB_OS_SODOS )
++   hb_sodos_init();  /* inicializadores dos modulos: ver hbinit.h */
++#endif
++
+    hb_cmdargInit( argc, argv );
+    hb_vmInit( HB_TRUE );
+    return hb_vmQuit();

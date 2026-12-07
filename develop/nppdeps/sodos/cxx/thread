@@ -1,0 +1,39 @@
+// -*- C++ -*-
+// <thread> do SODOS para o cc: uma thread so. std::thread roda a funcao na
+// hora, no construtor; hardware_concurrency() diz 1. Fica na frente do
+// <thread> da libc++, que nao compila sem threads.
+#ifndef _SODOS_THREAD
+#define _SODOS_THREAD
+
+#include <__config>
+#include <chrono>
+#include <utility>
+
+namespace std {
+
+class thread {
+  bool __ran_;
+public:
+  typedef unsigned id;
+  thread() noexcept : __ran_(false) {}
+  template <class _Fn>
+  explicit thread(_Fn&& __f) : __ran_(true) { __f(); }
+  thread(const thread&) = delete;
+  thread& operator=(const thread&) = delete;
+  bool joinable() const noexcept { return __ran_; }
+  void join() { __ran_ = false; }
+  void detach() { __ran_ = false; }
+  id get_id() const noexcept { return 1; }
+  static unsigned hardware_concurrency() noexcept { return 1; }
+};
+
+namespace this_thread {
+inline thread::id get_id() noexcept { return 1; }
+inline void yield() noexcept {}
+template <class _Rep, class _Period>
+void sleep_for(const chrono::duration<_Rep, _Period>&) {}
+}  // namespace this_thread
+
+}  // namespace std
+
+#endif

@@ -91,9 +91,22 @@ static int from_hex(int c) {
   return c - 'A' + 10;
 }
 
+static int esc_uni;   /* o ultimo escape foi \\u ou \\U (numa string comum vira UTF-8) */
+
 static int read_escape(char** pp) {
   char* p = *pp;
   int c;
+  esc_uni = 0;
+  if (*p == 'u' || *p == 'U') {
+    /* \\uXXXX e \\UXXXXXXXX: um caractere Unicode */
+    int n = *p == 'u' ? 4 : 8;
+    p++;
+    c = 0;
+    while (n-- > 0 && isxdigit((unsigned char)*p)) c = (c << 4) + from_hex(*p++);
+    *pp = p;
+    esc_uni = 1;
+    return c;
+  }
   if (*p >= '0' && *p <= '7') {
     c = *p++ - '0';
     if (*p >= '0' && *p <= '7') {
@@ -125,7 +138,31 @@ static int read_escape(char** pp) {
   }
 }
 
-static Token* read_string(char* start) {
+/* Proximo caractere de um fonte UTF-8, como codigo Unicode. */
+static unsigned read_utf8(char** pp) {
+  unsigned char* p = (unsigned char*)*pp;
+  unsigned c = *p++;
+  int more = 0;
+  if (c >= 0xF0) { c &= 7; more = 3; }
+  else if (c >= 0xE0) { c &= 15; more = 2; }
+  else if (c >= 0xC0) { c &= 31; more = 1; }
+  while (more-- > 0 && (*p & 0xC0) == 0x80) c = (c << 6) | (*p++ & 0x3F);
+  *pp = (char*)p;
+  return c;
+}
+
+/* wide = bytes por caractere de L"..." (2 no x32: UTF-16; 4 no LP64); 0 = char */
+static void put_wide(Buf* b, unsigned c, int wide) {
+  int i;
+  if (wide == 2 && c > 0xFFFF) {   /* par substituto do UTF-16 */
+    c -= 0x10000;
+    put_wide(b, 0xD800 + (c >> 10), 2);
+    c = 0xDC00 + (c & 0x3FF);
+  }
+  for (i = 0; i < wide; i++) buf_byte(b, (int)((c >> (8 * i)) & 0xFF));
+}
+
+static Token* read_string(char* start, int wide) {
   char* p = start + 1;
   Buf b;
   Token* t;
@@ -134,16 +171,36 @@ static Token* read_string(char* start) {
     if (*p == '\n' || *p == 0) lex_error(start, "string sem fim");
     if (*p == '"') break;
     if (*p == '\\') {
+      int c;
       p++;
-      buf_byte(&b, read_escape(&p));
+      c = read_escape(&p);
+      if (wide) put_wide(&b, (unsigned)c, wide);
+      else if (esc_uni && c >= 0x80) {
+        unsigned u = (unsigned)c;
+        if (u < 0x800) {
+          buf_byte(&b, (int)(0xC0 | (u >> 6)));
+        } else if (u < 0x10000) {
+          buf_byte(&b, (int)(0xE0 | (u >> 12)));
+          buf_byte(&b, (int)(0x80 | ((u >> 6) & 0x3F)));
+        } else {
+          buf_byte(&b, (int)(0xF0 | (u >> 18)));
+          buf_byte(&b, (int)(0x80 | ((u >> 12) & 0x3F)));
+          buf_byte(&b, (int)(0x80 | ((u >> 6) & 0x3F)));
+        }
+        buf_byte(&b, (int)(0x80 | (u & 0x3F)));
+      } else buf_byte(&b, c);
+    } else if (wide) {
+      put_wide(&b, read_utf8(&p), wide);
     } else {
       buf_byte(&b, *p++);
     }
   }
-  buf_byte(&b, 0);
+  if (wide) put_wide(&b, 0, wide);
+  else buf_byte(&b, 0);
   t = new_token(TK_STR, start, p + 1);
   t->str = b.p;
   t->slen = b.len;
+  t->ival = wide;
   return t;
 }
 
@@ -195,6 +252,8 @@ static Token* lex(char* p) {
   head.next = NULL;
   at_bol = 1;
   has_space = 0;
+  /* marca de UTF-8 (BOM) no comeco do arquivo */
+  if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
   while (*p) {
     int code, n;
     if (p[0] == '/' && p[1] == '/') {
@@ -232,19 +291,73 @@ static Token* lex(char* p) {
       for (;;) {
         if (p[0] && p[1] && strchr("eEpP", p[0]) && strchr("+-", p[1])) p += 2;
         else if (is_ident2((unsigned char)*p) || *p == '.') p++;
+        else if (*p == '\'' && isalnum((unsigned char)p[-1]) && isalnum((unsigned char)p[1])) p++;   /* 60'000 (C++14) */
         else break;
       }
       cur = cur->next = new_token(TK_NUM, q, p);
       continue;
     }
+    if (opt_cpp && (p[0] == 'R' || (p[0] == 'L' && p[1] == 'R') || (p[0] == 'u' && p[1] == '8' && p[2] == 'R')) &&
+        p[p[0] == 'R' ? 1 : p[0] == 'L' ? 2 : 3] == '"') {
+      /* R"delim(texto)delim": string crua, sem escapes, pode ter varias linhas */
+      char* start = p;
+      int wide = p[0] == 'L' ? (opt_lp64 ? 4 : 2) : 0;
+      char* d = p + (p[0] == 'R' ? 2 : p[0] == 'L' ? 3 : 4);
+      char* q = d;
+      int dl;
+      Buf b;
+      while (*q && *q != '(' && *q != '\n' && q - d < 16) q++;
+      if (*q != '(') lex_error(start, "string crua sem '('");
+      dl = (int)(q - d);
+      q++;
+      memset(&b, 0, sizeof(b));
+      for (;;) {
+        if (!*q) lex_error(start, "string sem fim");
+        if (*q == ')' && memcmp(q + 1, d, (size_t)dl) == 0 && q[1 + dl] == '"') break;
+        if (wide) put_wide(&b, read_utf8(&q), wide);
+        else buf_byte(&b, *q++);
+      }
+      if (wide) put_wide(&b, 0, wide);
+      else buf_byte(&b, 0);
+      q += dl + 2;
+      cur = cur->next = new_token(TK_STR, start, q);
+      cur->str = b.p;
+      cur->slen = b.len;
+      cur->ival = wide;
+      for (; p < q; p++)
+        if (*p == '\n') cur_line++;
+      continue;
+    }
+    if (p[0] == 'u' && p[1] == '8' && p[2] == '"') {
+      cur = cur->next = read_string(p + 2, 0);
+      p += cur->len + 2;
+      continue;
+    }
     if (*p == '"') {
-      cur = cur->next = read_string(p);
+      cur = cur->next = read_string(p, 0);
       p += cur->len;
       continue;
     }
     if ((p[0] == 'L' || p[0] == 'u' || p[0] == 'U') && p[1] == '"') {
-      cur = cur->next = read_string(p + 1);
+      /* L"...": string de wchar_t */
+      cur = cur->next = read_string(p + 1, p[0] == 'L' ? (opt_lp64 ? 4 : 2) : 0);
       p += cur->len + 1;
+      continue;
+    }
+    if (p[0] == 'L' && p[1] == '\'') {
+      char* q = p + 2;
+      unsigned c;
+      if (*q == '\\') {
+        q++;
+        c = (unsigned)read_escape(&q);
+      } else {
+        c = read_utf8(&q);
+      }
+      if (*q != '\'') lex_error(p, "caractere sem fim");
+      cur = cur->next = new_token(TK_CHAR, p, q + 1);
+      cur->ival = (long long)c;
+      cur->ty = ty_int;
+      p = q + 1;
       continue;
     }
     if (*p == '\'') {
@@ -309,8 +422,13 @@ static int convert_float(Token* t) {
   }
   if (!is_f) return 0;
   if (t->len >= (int)sizeof(tmp)) error_tok(t, "numero longo demais");
-  memcpy(tmp, p, (size_t)t->len);
-  tmp[t->len] = 0;
+  {
+    int k;
+    int n = 0;
+    for (k = 0; k < t->len; k++)
+      if (p[k] != '\'') tmp[n++] = p[k];   /* sem os separadores de digitos */
+    tmp[n] = 0;
+  }
   t->fval = strtod(tmp, &q);
   t->ty = ty_double;
   if (*q == 'f' || *q == 'F') {
@@ -343,6 +461,7 @@ void convert_number(Token* t) {
   }
   for (; p < end; p++) {
     int d;
+    if (*p == '\'') continue;   /* separador de digitos */
     if (isdigit((unsigned char)*p)) d = *p - '0';
     else if (base == 16 && isxdigit((unsigned char)*p)) d = from_hex(*p);
     else break;

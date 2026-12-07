@@ -6673,6 +6673,14 @@ struct gui_win {
 #define GUI_EST_MODELO 0x100
 static void gui_modelo_acima(void);
 
+/* Tela cheia (F11): onde a janela estava antes, para o F11 seguinte devolver.
+ * w = 0: nada guardado. Tabelas a parte, para nao mudar o layout de gui_win e
+ * wm_win. */
+struct fs_rect {
+  int x, y, w, h, maxed;
+};
+static struct fs_rect fs_g[GUI_MAX], fs_w[WM_MAX];
+
 static void menu_fora(int x, int y);   /* clique fora do painel de menu */
 static int (*task_pending_cmd)(int, char**); /* proximo task_spawn roda isto */
 
@@ -7308,6 +7316,7 @@ int gui_open(const char* title) {
   gui.drag = 0;
   gui.clip = 0;
   gui.maxed = 0;
+  fs_g[gui_ix].w = 0;
   gui.panel = 0;
   gui.min = 0;
   gui.transp = 0;
@@ -11629,6 +11638,81 @@ static void wm_toggle_max(struct wm_win* w, int scale) {
   win_api_dirty = 1;
 }
 
+/* ---- tela cheia (F11): a janela ocupa o monitor inteiro, tambem a faixa da
+ * barra de tarefas. Enquanto a janela em foco esta assim (fs_ativa) a barra
+ * nao e desenhada nem recebe clique; trocar de janela (Alt+Tab) traz a barra
+ * de volta. O titulo fica: o X e o restaurar continuam a mao. */
+static int gw_is_full(struct gui_win* g) {
+  int x0, tw;
+  if (g->panel) return 0;
+  gfx_tela_de(g->ox + g->cw / 2, &x0, &tw);
+  return g->ox <= x0 && g->oy <= 0 && g->cw >= tw && g->oy + g->title_h + g->ch >= (int)gfx_h;
+}
+
+static int wm_is_full(struct wm_win* w) {
+  return wm_is_max(w) && w->y + w->h >= (int)gfx_h;
+}
+
+static int fs_ativa(void) {
+  if (gwins && gui_focus >= 0 && gui_focus < GUI_MAX && gwins[gui_focus].open)
+    return !gwins[gui_focus].min && gw_is_full(&gwins[gui_focus]);
+  if (c_wins && c_focus && *c_focus >= 0 && *c_focus < WM_MAX && c_wins[*c_focus].used &&
+      !c_wins[*c_focus].min)
+    return wm_is_full(&c_wins[*c_focus]);
+  return 0;
+}
+
+static void gw_toggle_full(int i) {
+  struct gui_win* g = &gwins[i];
+  int scale = g->scale > 0 ? g->scale : 1, x0, tw;
+  gfx_tela_de(g->ox + g->cw / 2, &x0, &tw);
+  if (gw_is_full(g)) {
+    struct fs_rect r = fs_g[i];
+    fs_g[i].w = 0;
+    if (r.w > 0) {
+      if (gw_set_rect(g, r.x, r.y, r.w, r.h) == 0) g->maxed = r.maxed;
+    } else if (gw_set_rect(g, x0, 0, tw, (int)gfx_h - max_bar_h(scale) - g->title_h) == 0) {
+      g->maxed = 1;
+    }
+  } else {
+    if (g->estilo & GUI_EST_SEM_MAX) return;   /* dialogo de tamanho fixo */
+    fs_g[i].x = g->ox;
+    fs_g[i].y = g->oy;
+    fs_g[i].w = g->cw;
+    fs_g[i].h = g->ch;
+    fs_g[i].maxed = g->maxed;
+    if (gw_set_rect(g, x0, 0, tw, (int)gfx_h - g->title_h) == 0) g->maxed = 1;
+    else fs_g[i].w = 0;
+  }
+}
+
+static void wm_toggle_full(struct wm_win* wins, int i, int scale) {
+  struct wm_win* w = &wins[i];
+  int x0, tw;
+  gfx_tela_de(w->x + w->w / 2, &x0, &tw);
+  if (wm_is_full(w)) {
+    if (fs_w[i].w > 0) {
+      w->x = fs_w[i].x;
+      w->y = fs_w[i].y;
+      w->w = fs_w[i].w;
+      w->h = fs_w[i].h;
+    } else {
+      w->h = (int)gfx_h - max_bar_h(scale);
+    }
+    fs_w[i].w = 0;
+  } else {
+    fs_w[i].x = w->x;
+    fs_w[i].y = w->y;
+    fs_w[i].w = w->w;
+    fs_w[i].h = w->h;
+    w->x = x0;
+    w->y = 0;
+    w->w = tw;
+    w->h = (int)gfx_h;
+  }
+  win_api_dirty = 1;
+}
+
 /* x do botao da barra de titulo: 0 fechar, 1 maximizar, 2 minimizar; -1 = a
  * janela nao tem. Os que existem ficam encostados a direita, como no Windows. */
 static int gw_btn_x(const struct gui_win* g, int which) {
@@ -12254,7 +12338,7 @@ static int z_top(struct wm_win* wins, int x, int y, int* kind) {
   int i, best = -1, bk = HIT_NONE, bz = -1;
   /* A barra de tarefas fica na frente: a parte de uma janela arrastada para
    * baixo dela nao recebe clique nem roda. */
-  if (c_wins && c_bar_h > 0 && y >= (int)gfx_h - c_bar_h) {
+  if (c_wins && c_bar_h > 0 && y >= (int)gfx_h - c_bar_h && !fs_ativa()) {
     if (kind) *kind = HIT_NONE;
     return -1;
   }
@@ -12682,7 +12766,7 @@ static int tb_lim(int w) {
 /* botao sob (x, y); -1 = nenhum */
 static int tb_em(int x, int y) {
   int w = (int)gfx_w, h = (int)gfx_h, bh = c_bar_h, s, i, x0;
-  if (!c_wins || bh <= 0 || y < h - bh || y >= h) return -1;
+  if (!c_wins || bh <= 0 || y < h - bh || y >= h || fs_ativa()) return -1;
   tb_monta();
   s = tb_lado(bh);
   x0 = tb_x0(w, c_scale > 0 ? c_scale : 1);
@@ -13177,7 +13261,7 @@ static int bj_desenha(int xr, int xmin, int by, int bar_h, int scale, int tela) 
 /* Clique na bandeja: botao 1 = esquerdo, 2 = direito. 1 = era um icone. */
 static int bj_clique(int x, int y, int botao) {
   int i, bh = c_bar_h, s = bj_lado_px;
-  if (bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h) return 0;
+  if (bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h || fs_ativa()) return 0;
   for (i = 0; i < BJ_MAX; i++) {
     int k, em = 0;
     if (!bj[i].usado) continue;
@@ -13267,6 +13351,7 @@ static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w
   int ba = ui_th.modern && gfx_bochs && UI_BAR_A < 255 ? UI_BAR_A : 255;
   uint32_t stc = ui_th.start_text_on ? ui_th.start_text
                                      : ui_th.modern ? 0xFFFFFFu : UI_TEXT;
+  if (fs_ativa()) return;   /* janela em tela cheia (F11) em foco: sem barra */
   if (ui_th.bar_g && gfx_bochs) {
     int j;   /* barra2: degrade de cima para baixo, como a do XP */
     for (j = 0; j < bar_h; j++)
@@ -13685,7 +13770,7 @@ static void sd_alterna(void) {
 static int sd_clique(int x, int y) {
   int bh = c_bar_h;
   int x2 = tela2_x();
-  if (!c_wins || bh <= 0 || y < (int)gfx_h - bh) return 0;
+  if (!c_wins || bh <= 0 || y < (int)gfx_h - bh || fs_ativa()) return 0;
   if (x < (int)gfx_w - sd_larg(bh) && !(x2 && x >= x2 - sd_larg(bh) && x < x2)) return 0;
   sd_alterna();
   return 1;
@@ -14051,7 +14136,7 @@ static int chrome_on_click(int x, int y) {
     }
     return 1;
   }
-  if (wm_pt(x, y, ui_logo_x(w, c_start_w), h - c_bar_h + 2, c_start_w, c_bar_h - 4)) {
+  if (!fs_ativa() && wm_pt(x, y, ui_logo_x(w, c_start_w), h - c_bar_h + 2, c_start_w, c_bar_h - 4)) {
     *chrome_menu = !*chrome_menu;
     *c_cfg = 0;
     *c_tela = 0;
@@ -15379,7 +15464,8 @@ static int win_wm_run_u(void) {
           }
           if (handled) {
             /* ja tratado */
-          } else if (wm_pt((int)mx, (int)my, ui_logo_x(w, start_w), h - bar_h + 2, start_w, bar_h - 4)) {
+          } else if (!fs_ativa() &&
+                     wm_pt((int)mx, (int)my, ui_logo_x(w, start_w), h - bar_h + 2, start_w, bar_h - 4)) {
             menu_open = !menu_open;
             menu_cfg = 0;
             menu_tela = 0;
@@ -16052,6 +16138,47 @@ static int win_wm_run_u(void) {
         continue;
       }
       if (wk_held && !(sc & 0x80) && sc != 0xE0) wk_outra = 1;
+      /* Alt+F4: fecha a janela em foco, como o X do titulo. A de programa
+       * recebe GUI_EV_CLOSE (o WINE faz dele o SC_CLOSE). Sem janela em foco
+       * nao faz nada: o WIN nao fecha por aqui. */
+      if (!(sc & 0x80) && sc == 0x3E && !kbd_e0 && (at_held || kbd_alt_down())) {
+        if (gwins && gui_focus >= 0 && gui_focus < GUI_MAX && gwins[gui_focus].open) {
+          if (!gwins[gui_focus].panel) gq_push(&gwins[gui_focus], GUI_EV_CLOSE, 0, 0, 0);
+        } else if (focus >= 0 && focus < WM_MAX && wins[focus].used && !wins[focus].min) {
+          int was_note = wins[focus].kind == WM_KIND_NOTE;
+          task_forget_win(&wins[focus]);
+          if (wins[focus].st) {
+            kfree(wins[focus].st);
+            wins[focus].st = 0;
+          }
+          if (app_win == &wins[focus]) app_win = 0;
+          wins[focus].used = 0;
+          if (was_note && note_dirty) note_save();
+          note_file_menu = 0;
+          note_dlg = 0;
+          focus = -1;
+          mn_focus_top();   /* o foco vai para a janela de tras */
+          need_draw = 1;
+        }
+        continue;
+      }
+      /* F11 (sem Shift, Ctrl nem Alt): tela cheia na janela em foco, por cima
+       * da barra de tarefas; de novo, volta ao que era. O programa nao recebe
+       * a tecla. Com modificador o F11 segue para o programa, como antes. */
+      if (!(sc & 0x80) && sc == 0x57 && !kbd_e0 && !kbd_alt_down() && !kbd_ctrl_down() &&
+          !keymap_shift() && !note_dlg && !menu_open) {
+        if (gwins && gui_focus >= 0 && gui_focus < GUI_MAX && gwins[gui_focus].open) {
+          if (!gwins[gui_focus].panel && !gwins[gui_focus].min && !gwins[gui_focus].raw) {
+            gw_toggle_full(gui_focus);
+            need_draw = 1;
+            continue;
+          }
+        } else if (focus >= 0 && focus < WM_MAX && wins[focus].used && !wins[focus].min) {
+          wm_toggle_full(wins, focus, scale);
+          need_draw = 1;
+          continue;
+        }
+      }
       if (keymap_kp_nav(sc)) kbd_e0 = 1; /* NumLock desligado: vira seta, Home... */
       if (kbd_e0 && !(sc & 0x80)) kp = keymap_ext_char(sc);
       if (desk_ren >= 0) {
@@ -16267,7 +16394,9 @@ static int win_wm_run_u(void) {
            * letra (0x148 = Ctrl+H, Substituir no NOTEPAD). Com o Ctrl, ev[1]
            * leva os modificadores (bit 0 Shift, 1 Ctrl): Ctrl+Shift+S. */
           {
-            int mods = 0;
+            /* Enter, Tab e Backspace levam o Shift no ev[1] (bit 0), como as
+             * setas: Shift+Enter quebra a linha nos programas do Windows. */
+            int mods = (k == '\r' || k == '\t' || k == '\b') && keymap_shift() ? 1 : 0;
             if (kbd_ctrl_down()) {
               int l = (unsigned char)c | 0x20;
               if (l >= 'a' && l <= 'z') {

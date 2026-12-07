@@ -1,0 +1,119 @@
+// -*- C++ -*-
+// <atomic> do SODOS para o cc: fica na frente do <atomic> da libc++, que se
+// recusa a compilar sem threads (_LIBCPP_HAS_NO_THREADS). Aqui cada operacao
+// e a operacao comum: serve enquanto o programa roda numa thread so.
+#ifndef _SODOS_ATOMIC
+#define _SODOS_ATOMIC
+
+#include <__config>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace std {
+
+enum memory_order {
+  memory_order_relaxed, memory_order_consume, memory_order_acquire,
+  memory_order_release, memory_order_acq_rel, memory_order_seq_cst
+};
+
+template <class _Tp>
+struct atomic {
+  _Tp __v_;
+
+  atomic() noexcept : __v_() {}
+  constexpr atomic(_Tp __d) noexcept : __v_(__d) {}
+  atomic(const atomic&) = delete;
+  atomic& operator=(const atomic&) = delete;
+
+  bool is_lock_free() const noexcept { return true; }
+  void store(_Tp __d, memory_order = memory_order_seq_cst) noexcept { __v_ = __d; }
+  _Tp load(memory_order = memory_order_seq_cst) const noexcept { return __v_; }
+  operator _Tp() const noexcept { return __v_; }
+  _Tp exchange(_Tp __d, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __d;
+    return __o;
+  }
+  bool compare_exchange_weak(_Tp& __e, _Tp __d, memory_order = memory_order_seq_cst,
+                             memory_order = memory_order_seq_cst) noexcept {
+    if (__v_ == __e) {
+      __v_ = __d;
+      return true;
+    }
+    __e = __v_;
+    return false;
+  }
+  bool compare_exchange_strong(_Tp& __e, _Tp __d, memory_order = memory_order_seq_cst,
+                               memory_order = memory_order_seq_cst) noexcept {
+    return compare_exchange_weak(__e, __d);
+  }
+  _Tp operator=(_Tp __d) noexcept {
+    __v_ = __d;
+    return __d;
+  }
+
+  _Tp fetch_add(_Tp __op, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __v_ + __op;
+    return __o;
+  }
+  _Tp fetch_sub(_Tp __op, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __v_ - __op;
+    return __o;
+  }
+  _Tp fetch_and(_Tp __op, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __v_ & __op;
+    return __o;
+  }
+  _Tp fetch_or(_Tp __op, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __v_ | __op;
+    return __o;
+  }
+  _Tp fetch_xor(_Tp __op, memory_order = memory_order_seq_cst) noexcept {
+    _Tp __o = __v_;
+    __v_ = __v_ ^ __op;
+    return __o;
+  }
+  _Tp operator++(int) noexcept { return fetch_add(_Tp(1)); }
+  _Tp operator--(int) noexcept { return fetch_sub(_Tp(1)); }
+  _Tp operator++() noexcept { return fetch_add(_Tp(1)) + _Tp(1); }
+  _Tp operator--() noexcept { return fetch_sub(_Tp(1)) - _Tp(1); }
+  _Tp operator+=(_Tp __op) noexcept { return fetch_add(__op) + __op; }
+  _Tp operator-=(_Tp __op) noexcept { return fetch_sub(__op) - __op; }
+  _Tp operator&=(_Tp __op) noexcept { return fetch_and(__op) & __op; }
+  _Tp operator|=(_Tp __op) noexcept { return fetch_or(__op) | __op; }
+  _Tp operator^=(_Tp __op) noexcept { return fetch_xor(__op) ^ __op; }
+};
+
+struct atomic_flag {
+  bool __b_;
+  atomic_flag() noexcept : __b_(false) {}
+  constexpr atomic_flag(bool __b) noexcept : __b_(__b) {}
+  bool test_and_set(memory_order = memory_order_seq_cst) noexcept {
+    bool __o = __b_;
+    __b_ = true;
+    return __o;
+  }
+  void clear(memory_order = memory_order_seq_cst) noexcept { __b_ = false; }
+};
+
+#define ATOMIC_FLAG_INIT {false}
+#define ATOMIC_VAR_INIT(__v) {__v}
+
+typedef atomic<bool> atomic_bool;
+typedef atomic<char> atomic_char;
+typedef atomic<int> atomic_int;
+typedef atomic<unsigned> atomic_uint;
+typedef atomic<long> atomic_long;
+typedef atomic<unsigned long> atomic_ulong;
+typedef atomic<long long> atomic_llong;
+typedef atomic<unsigned long long> atomic_ullong;
+typedef atomic<size_t> atomic_size_t;
+
+}  // namespace std
+
+#endif

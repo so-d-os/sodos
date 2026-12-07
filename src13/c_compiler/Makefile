@@ -560,9 +560,14 @@ selfhost: $(O)/CC.EXE $(O)/LINK.EXE $(SOXRUN)
 	@echo "selfhost ok: CC.EXE compila a si mesmo e gera o mesmo binario"
 
 # tests/t_*.c: compilados pelo cc, linkados e rodados no soxrun
-TESTS = $(patsubst tests/%.c,$(B)/%.exe,$(wildcard tests/t_*.c))
+TESTS = $(patsubst tests/%.c,$(B)/%.exe,$(wildcard tests/t_*.c)) \
+	$(patsubst tests/%.cpp,$(B)/%.exe,$(wildcard tests/t_*.cpp))
 
 $(B)/%.obj: tests/%.c $(HCC) $(HEADERS)
+	$(HCC) -c $< -o $@
+
+# .cpp: o cc liga a sobrecarga pela extensao do fonte
+$(B)/%.obj: tests/%.cpp $(HCC) $(HEADERS)
 	$(HCC) -c $< -o $@
 
 $(B)/%.exe: $(B)/%.obj $(O)/CRT0.OBJ $(O)/LIBC.DLL $(LINK)

@@ -77,7 +77,34 @@ Type* copy_type(Type* t) {
   *c = *t;
   c->origin = t;
   c->next = NULL;
+  c->copies = NULL;
+  c->copy_next = NULL;
+  if (is_struct(t)) {
+    /* a copia de uma struct ainda incompleta tem que ver os membros depois */
+    Type* r = t;
+    while (r->origin && is_struct(r->origin)) r = r->origin;
+    c->copy_next = r->copies;
+    r->copies = c;
+  }
   return c;
+}
+
+void sync_struct(Type* root) {
+  Type* c;
+  for (c = root->copies; c; c = c->copy_next) {
+    Type keep = *c;
+    *c = *root;
+    c->origin = keep.origin;
+    c->is_const = keep.is_const;
+    c->is_volatile = keep.is_volatile;
+    c->name = keep.name;
+    c->next = keep.next;
+    c->def_tok = keep.def_tok;
+    c->copies = NULL;
+    c->copy_next = keep.copy_next;
+    c->keep_align = keep.keep_align;
+    if (keep.keep_align) c->align = keep.align;
+  }
 }
 
 Type* pointer_to(Type* base) {

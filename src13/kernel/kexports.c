@@ -906,6 +906,9 @@ static int k_shell(char* line) {
   if (!prev && con_hook) shell_set_out(con_hook);
   rc = shell_exec_quiet(buf);
   shell_set_out(prev);
+  /* Ctrl+C do boot: o lote (BAT.EXE) que chamou tambem para aqui, mesmo
+   * sem escrever nada na tela. */
+  if (kbd_boot_break()) con_break_poll();
   if (rc < 0) return 1;
   return rc;
 }

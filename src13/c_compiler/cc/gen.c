@@ -537,9 +537,20 @@ static void gen_addr(Node* n) {
         gen_expr(n);
         return;
       }
+      if (n->kind == ND_ASSIGN) {
+        /* C++: (a = b) e um lvalue -- faz a atribuicao e da o endereco do destino */
+        gen_expr(n);
+        gen_addr(n->lhs);
+        return;
+      }
       break;
     case ND_CAST:
       if (is_struct(n->ty)) {
+        gen_addr(n->lhs);
+        return;
+      }
+      if (n->lhs->ty && n->lhs->ty->size == n->ty->size && is_flonum(n->lhs->ty) == is_flonum(n->ty)) {
+        /* cast de mesmo tamanho (enum/int, com e sem sinal): o endereco e o do que esta dentro */
         gen_addr(n->lhs);
         return;
       }

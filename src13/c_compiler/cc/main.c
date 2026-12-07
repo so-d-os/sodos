@@ -14,6 +14,7 @@ static char* inputs[256];
 static int ninputs;
 static char* out_path;
 static char* lib_dir;
+static const char* cpp_std = "__cplusplus=201103L";
 static int opt_c, opt_E, opt_dll, opt_v, opt_nostdlib, opt_S, opt_dump_layout;
 static char* nasm_cmd; /* NASM.EXE ao lado do CC.EXE, ou o do PATH */
 
@@ -160,6 +161,73 @@ static void compile(char* src, char* obj) {
   Token* tok;
   Obj* prog;
   setup_pp();
+  /* sobrecarga so em fonte C++: num .c, dois prototipos diferentes do mesmo
+   * nome continuam sendo a mesma funcao, como sempre foram */
+  opt_cpp = !opt_c_only && (ext_is(src, ".cpp") || ext_is(src, ".cc") || ext_is(src, ".cxx"));
+  if (opt_cpp) {
+    pp_define((char*)cpp_std);   /* -std=c++14 / c++17 mudam o que os headers oferecem */
+    /* alignof do C++ e as grafias do gcc: o _Alignof que o cc ja tem */
+    pp_define((char*)"alignof=_Alignof");
+    pp_define((char*)"__alignof=_Alignof");
+    pp_define((char*)"__alignof__=_Alignof");
+    pp_define((char*)"static_assert=_Static_assert");
+    /* o que o gcc e o clang ja trazem definido e a biblioteca de C++ consulta */
+    pp_define((char*)"__CHAR_BIT__=8");
+    pp_define((char*)"__SCHAR_MAX__=127");
+    pp_define((char*)"__SHRT_MAX__=32767");
+    pp_define((char*)"__INT_MAX__=2147483647");
+    pp_define((char*)(opt_lp64 ? "__LONG_MAX__=9223372036854775807L" : "__LONG_MAX__=2147483647L"));
+    pp_define((char*)"__LONG_LONG_MAX__=9223372036854775807LL");
+    pp_define((char*)(opt_lp64 ? "__WCHAR_MAX__=2147483647" : "__WCHAR_MAX__=65535"));
+    pp_define((char*)"__SIZEOF_INT__=4");
+    pp_define((char*)(opt_lp64 ? "__SIZEOF_SIZE_T__=8" : "__SIZEOF_SIZE_T__=4"));
+    pp_define((char*)(opt_lp64 ? "__SIZEOF_PTRDIFF_T__=8" : "__SIZEOF_PTRDIFF_T__=4"));
+    pp_define((char*)(opt_lp64 ? "__SIZEOF_LONG__=8" : "__SIZEOF_LONG__=4"));
+    pp_define((char*)"__SIZEOF_LONG_LONG__=8");
+    pp_define((char*)"__SIZEOF_SHORT__=2");
+    pp_define((char*)"__SIZEOF_FLOAT__=4");
+    pp_define((char*)"__SIZEOF_DOUBLE__=8");
+    pp_define((char*)"__SIZEOF_LONG_DOUBLE__=8");
+    pp_define((char*)(opt_lp64 ? "__SIZEOF_WCHAR_T__=4" : "__SIZEOF_WCHAR_T__=2"));
+    pp_define((char*)"__FLT_RADIX__=2");
+    pp_define((char*)"__FLT_MANT_DIG__=24");
+    pp_define((char*)"__FLT_DIG__=6");
+    pp_define((char*)"__FLT_DECIMAL_DIG__=9");
+    pp_define((char*)"__FLT_MIN_EXP__=(-125)");
+    pp_define((char*)"__FLT_MAX_EXP__=128");
+    pp_define((char*)"__FLT_MIN_10_EXP__=(-37)");
+    pp_define((char*)"__FLT_MAX_10_EXP__=38");
+    pp_define((char*)"__FLT_MIN__=1.17549435e-38F");
+    pp_define((char*)"__FLT_MAX__=3.40282347e+38F");
+    pp_define((char*)"__FLT_EPSILON__=1.19209290e-7F");
+    pp_define((char*)"__FLT_DENORM_MIN__=1.40129846e-45F");
+    pp_define((char*)"__FLT_HAS_DENORM__=1");
+    pp_define((char*)"__DBL_MANT_DIG__=53");
+    pp_define((char*)"__DBL_DIG__=15");
+    pp_define((char*)"__DBL_DECIMAL_DIG__=17");
+    pp_define((char*)"__DBL_MIN_EXP__=(-1021)");
+    pp_define((char*)"__DBL_MAX_EXP__=1024");
+    pp_define((char*)"__DBL_MIN_10_EXP__=(-307)");
+    pp_define((char*)"__DBL_MAX_10_EXP__=308");
+    pp_define((char*)"__DBL_MIN__=2.2250738585072014e-308");
+    pp_define((char*)"__DBL_MAX__=1.7976931348623157e+308");
+    pp_define((char*)"__DBL_EPSILON__=2.2204460492503131e-16");
+    pp_define((char*)"__DBL_DENORM_MIN__=4.9406564584124654e-324");
+    pp_define((char*)"__DBL_HAS_DENORM__=1");
+    /* long double aqui e double */
+    pp_define((char*)"__LDBL_MANT_DIG__=53");
+    pp_define((char*)"__LDBL_DIG__=15");
+    pp_define((char*)"__LDBL_DECIMAL_DIG__=17");
+    pp_define((char*)"__LDBL_MIN_EXP__=(-1021)");
+    pp_define((char*)"__LDBL_MAX_EXP__=1024");
+    pp_define((char*)"__LDBL_MIN_10_EXP__=(-307)");
+    pp_define((char*)"__LDBL_MAX_10_EXP__=308");
+    pp_define((char*)"__LDBL_MIN__=2.2250738585072014e-308");
+    pp_define((char*)"__LDBL_MAX__=1.7976931348623157e+308");
+    pp_define((char*)"__LDBL_EPSILON__=2.2204460492503131e-16");
+    pp_define((char*)"__LDBL_DENORM_MIN__=4.9406564584124654e-324");
+    pp_define((char*)"__LDBL_HAS_DENORM__=1");
+  }
   tok = pp_file(src);
   if (opt_E) {
     print_tokens(tok);
@@ -200,7 +268,7 @@ int main(int argc, char** argv) {
   int nobjs = 0;
   int i;
   int extra_inc = 0;
-  char* inc_dirs[32];
+  char* inc_dirs[160];
   for (i = 1; i < argc; i++) {
     char* a = argv[i];
     if (strcmp(a, "-c") == 0) opt_c = 1;
@@ -213,9 +281,12 @@ int main(int argc, char** argv) {
     else if (strcmp(a, "-dump-layout") == 0) opt_dump_layout = opt_c = 1;
     else if (strcmp(a, "-mno-sse") == 0) opt_no_sse = 1;
     else if (strcmp(a, "-S") == 0) opt_S = opt_c = 1;
+    else if (strcmp(a, "-vsoft") == 0) opt_trace_soft = 1;
     else if (strncmp(a, "-std=", 5) == 0) {
       /* -std=c99, c11, gnu99...: C puro (sem class/new/this...); c++ mantem */
       opt_c_only = strstr(a, "++") == NULL;
+      if (strstr(a, "++14")) cpp_std = "__cplusplus=201402L";
+      else if (strstr(a, "++17") || strstr(a, "++1z")) cpp_std = "__cplusplus=201703L";
     }
     else if (strcmp(a, "-o") == 0) {
       if (++i >= argc) usage();
@@ -223,7 +294,7 @@ int main(int argc, char** argv) {
     } else if (strncmp(a, "-I", 2) == 0) {
       char* d = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);
       if (!d) usage();
-      if (extra_inc >= 32) error("-I demais");
+      if (extra_inc >= 160) error("-I demais");
       inc_dirs[extra_inc++] = d;
     } else if (strncmp(a, "-D", 2) == 0) {
       char* d = a[2] ? a + 2 : (++i < argc ? argv[i] : NULL);

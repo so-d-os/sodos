@@ -1,0 +1,74 @@
+// -*- C++ -*-
+// <future> do SODOS para o cc: uma thread so. std::async roda a funcao na
+// hora e devolve um future ja pronto. Fica na frente do <future> da libc++,
+// que nao compila sem threads.
+#ifndef _SODOS_FUTURE
+#define _SODOS_FUTURE
+
+#include <__config>
+#include <utility>
+
+namespace std {
+
+enum class launch { async = 1, deferred = 2, any = 3 };
+enum class future_status { ready, timeout, deferred };
+
+template <class _Rp>
+class future {
+public:
+  _Rp __v_;
+  bool __ok_;
+  future() noexcept : __v_(), __ok_(false) {}
+  bool valid() const noexcept { return __ok_; }
+  void wait() const {}
+  _Rp get() {
+    __ok_ = false;
+    return __v_;
+  }
+};
+
+template <>
+class future<void> {
+public:
+  bool __ok_;
+  future() noexcept : __ok_(false) {}
+  bool valid() const noexcept { return __ok_; }
+  void wait() const {}
+  void get() { __ok_ = false; }
+};
+
+template <class _Rp>
+struct __fut_run {
+  template <class _Fn>
+  static future<_Rp> __go(_Fn& __f) {
+    future<_Rp> __r;
+    __r.__v_ = __f();
+    __r.__ok_ = true;
+    return __r;
+  }
+};
+
+template <>
+struct __fut_run<void> {
+  template <class _Fn>
+  static future<void> __go(_Fn& __f) {
+    future<void> __r;
+    __f();
+    __r.__ok_ = true;
+    return __r;
+  }
+};
+
+template <class _Fn>
+auto async(launch, _Fn&& __f) -> future<decltype(__f())> {
+  return __fut_run<decltype(__f())>::__go(__f);
+}
+
+template <class _Fn>
+auto async(_Fn&& __f) -> future<decltype(__f())> {
+  return __fut_run<decltype(__f())>::__go(__f);
+}
+
+}  // namespace std
+
+#endif

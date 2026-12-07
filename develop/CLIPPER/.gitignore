@@ -1,0 +1,7 @@
+core/
+bin/*.EXE
+lib/
+teste/*.c
+teste/*.obj
+teste/*.EXE
+teste/CLI*

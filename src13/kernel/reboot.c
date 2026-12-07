@@ -238,6 +238,21 @@ static int kw_break;
 static int kw_armed;   /* comando do prompt rodando: no WIN Ctrl+C tambem para */
 static int kw_raw;     /* k_kbd_raw: Ctrl+C e tecla comum */
 
+/* Boot: do inicio do kmain ate o AUTOEXEC.BAT acabar (ou o WIN abrir). Um
+ * Ctrl+C nesse tempo fica guardado (kbd_break_take nao o apaga): o AUTOEXEC
+ * nao comeca ou para, com tudo o que ele estiver rodando. */
+static int kw_boot;
+static volatile int kw_boot_brk;
+
+void kbd_boot_phase(int on) {
+  kw_boot = on;
+  if (on) kw_boot_brk = 0;
+}
+
+int kbd_boot_break(void) {
+  return kw_boot && kw_boot_brk;
+}
+
 void kbd_raw_set(int on) {
   kw_raw = on;
   kw_break = 0;
@@ -323,6 +338,7 @@ int kbd_watch(uint8_t sc) {
   /* 0x2E: C. E0 46: Break (Ctrl+Pause). O WIN trata Ctrl+C como tecla. */
   if (!up && kw_ctrl && ((key == 0x2E && !ext) || (key == 0x46 && ext))) {
     if (!kw_raw && (kw_armed || !win_screen_size(0, 0))) kw_break = 1;
+    if (kw_boot && !kw_raw && !win_screen_size(0, 0)) kw_boot_brk = 1;
     return KBW_PASS;
   }
   /* Ctrl+F1: troca de tela pelo mundo; se o mundo estiver parado, o
