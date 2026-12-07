@@ -235,6 +235,25 @@ int pipe2(int fds[2], int flags) {
 
 int pipe(int fds[2]) { return pipe2(fds, 0); }
 
+/* dup de uma ponta (o dup da posix-lite manda 2000..2999 para ca): outra ponta
+ * nos mesmos aneis, com leitores/escritores contados como num fork; o anel so
+ * sai quando a ultima ponta fecha. */
+int sodos_pipe_dup(int fd) {
+  SODOS_BIG_GUARD;
+  struct pipe_end* e = get_end(fd);
+  int n;
+  if (!e) {
+    errno = EBADF;
+    return -1;
+  }
+  n = new_end(e->rx, e->tx, e->flags);
+  if (n < 0) {
+    errno = EMFILE;
+    return -1;
+  }
+  return n;
+}
+
 int socketpair(int domain, int type, int protocol, int sv[2]) {
   SODOS_BIG_GUARD;
   struct ring* r1;

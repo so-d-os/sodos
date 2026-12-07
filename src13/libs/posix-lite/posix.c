@@ -759,6 +759,7 @@ __export int creat(const char* path, mode_t mode) {
 extern int sodos_pipe_close(int fd);
 extern ssize_t sodos_pipe_read(int fd, void* buf, size_t n);
 extern ssize_t sodos_pipe_write(int fd, const void* buf, size_t n);
+extern int sodos_pipe_dup(int fd);
 #define PIPE_FD(fd) ((fd) >= 2000)
 /* sodos_shm.c: memoria compartilhada (shm_open), descritores a partir de 3000. */
 extern int sodos_shm_ftruncate(int fd, off_t len);
@@ -776,6 +777,7 @@ extern int sodos_shm_dup(int fd);
 #define sodos_pipe_close(fd) (-1)
 #define sodos_pipe_read(fd, buf, n) (-1)
 #define sodos_pipe_write(fd, buf, n) (-1)
+#define sodos_pipe_dup(fd) (-1)
 #endif
 
 __export int close(int fd) {
@@ -1046,6 +1048,10 @@ __export int dup(int fd) {
   int nfd;
   struct fd_ent* e;
   if (SHM_FD(fd)) return sodos_shm_dup(fd);
+  /* pipe (2000..2999): o loader do Mesa duplica o fd do render node da RX 570
+   * (fcntl F_DUPFD no os_dupfd_cloexec); antes dava EBADF e o radeonsi nao
+   * criava a tela */
+  if (PIPE_FD(fd)) return sodos_pipe_dup(fd);
   if (fd < 3 || fd >= FD_MAX || !fds[fd].used) {
     errno = EBADF;
     return -1;
