@@ -19,6 +19,11 @@ def libs():
     return sorted(glob.glob(os.path.join(B, "lib", "libLLVM*.a")))
 
 
+def tem_amdgpu():
+    """O build tem o alvo AMDGPU (radeonsi; docs/GPU.md, etapa G3)?"""
+    return os.path.exists(os.path.join(B, "lib", "libLLVMAMDGPUCodeGen.a"))
+
+
 def components():
     names = set()
     for p in libs():
@@ -26,6 +31,8 @@ def components():
         names.add(n)
     # Componentes "virtuais" do LLVMBuild.
     names |= {"all", "all-targets", "engine", "native", "nativecodegen", "x86"}
+    if tem_amdgpu():
+        names.add("amdgpu")
     return sorted(names)
 
 
@@ -47,7 +54,7 @@ def main(args):
         elif a == "--build-mode":
             out.append("Release")
         elif a == "--targets-built":
-            out.append("X86")
+            out.append("X86 AMDGPU" if tem_amdgpu() else "X86")
         elif a == "--components":
             out.append(" ".join(components()))
         elif a == "--libs":

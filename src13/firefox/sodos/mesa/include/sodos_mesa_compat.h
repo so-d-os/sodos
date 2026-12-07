@@ -75,5 +75,11 @@ typedef unsigned long nlink_t;
 #ifndef PRIxMAX
 #define PRIxMAX "jx"
 #endif
+/* libdrm_amdgpu (radeonsi, docs/GPU.md G3) e o Mesa duplicam fds com
+ * F_DUPFD_CLOEXEC. Sem exec no SODOS, e o mesmo que F_DUPFD (0), que o fcntl
+ * do port atende (sodos_pipe.c). */
+#ifndef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 0
+#endif
 #endif /* __ASSEMBLER__ */
 #endif

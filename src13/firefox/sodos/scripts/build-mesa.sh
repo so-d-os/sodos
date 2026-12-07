@@ -50,7 +50,7 @@ cmp -s "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c" 
   cp "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c"
 LLVM_V=18.1.8
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V
-if [ "$DRIVER" = llvmpipe ] && [ ! -d "$F/llvm18/llvm" ]; then
+if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -d "$F/llvm18/llvm" ]; then
   mkdir -p "$F/llvm18"
   for c in llvm cmake third-party; do
     fetch "$LLVM_URL" $c-$LLVM_V.src.tar.xz
@@ -110,8 +110,16 @@ fi
 
 # LLVM so com o necessario ao llvmpipe (MCJIT/ORC + X86), estatico, sem
 # RTTI/excecoes, alvo "linux" (o JIT gera ELF x86-64 na memoria; o SODOS so
-# precisa de mmap executavel, que o JIT do SpiderMonkey ja usa).
-if [ "$DRIVER" = llvmpipe ] && [ ! -f "$B/llvm/lib/libLLVMX86CodeGen.a" ]; then
+# precisa de mmap executavel, que o JIT do SpiderMonkey ja usa). O radeonsi
+# pede tambem o alvo AMDGPU (os shaders viram codigo GCN; docs/GPU.md, G3):
+# o mesmo build, reconfigurado, serve aos dois.
+LLVM_ALVOS=X86
+LLVM_PRONTO=$B/llvm/lib/libLLVMX86CodeGen.a
+if [ "$DRIVER" = radeonsi ]; then
+  LLVM_ALVOS="X86;AMDGPU"
+  LLVM_PRONTO=$B/llvm/lib/libLLVMAMDGPUCodeGen.a
+fi
+if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -f "$LLVM_PRONTO" ]; then
   {
     echo "set(CMAKE_SYSTEM_NAME Linux)"
     echo "set(CMAKE_SYSTEM_PROCESSOR x86_64)"
@@ -127,7 +135,7 @@ if [ "$DRIVER" = llvmpipe ] && [ ! -f "$B/llvm/lib/libLLVMX86CodeGen.a" ]; then
     echo "set(CMAKE_FIND_ROOT_PATH $B/sysroot)"
   } > "$B/llvm-toolchain.cmake"
   cmake -G Ninja -S "$F/llvm18/llvm" -B "$B/llvm" -DCMAKE_TOOLCHAIN_FILE="$B/llvm-toolchain.cmake" \
-    -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD=X86 \
+    -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD="$LLVM_ALVOS" \
     -DLLVM_HOST_TRIPLE=x86_64-unknown-linux-gnu -DLLVM_DEFAULT_TARGET_TRIPLE=x86_64-unknown-linux-gnu \
     -DLLVM_ENABLE_THREADS=ON -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF \
     -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
@@ -142,6 +150,7 @@ fi
 
 LLVM_OPT="-Dllvm=disabled -Ddraw-use-llvm=false"
 [ "$DRIVER" = llvmpipe ] && LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=true"
+[ "$DRIVER" = radeonsi ] && LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=false"
 W=$B/$DRIVER
 if [ ! -f "$W/build.ninja" ]; then
   meson setup "$W" "$F/mesa-src/mesa-$MESA_V" --cross-file "$B/sodos-cross.ini" \
@@ -164,7 +173,8 @@ G=libgallium-$MESA_V.so
 EGLO=$(ninja -t commands src/egl/libEGL.so.1.0.0 | tail -1 | tr ' ' '\n' | grep -E '\.o$')
 GA=$(ninja -t commands src/gallium/targets/dri/$G | tail -1 | tr ' ' '\n' | grep -E '\.a$' | grep -v libdri.a)
 LLVMLIBS=
-[ "$DRIVER" = llvmpipe ] && LLVMLIBS=$(python3 "$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
+{ [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } &&
+  LLVMLIBS=$(python3 "$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
 # Um objeto so, como se fossem libEGL + libGLESv2 + libgallium; o pipe-loader
 # dinamico do libEGL fica de fora (o estatico do libgallium serve aos dois).
 ld -r -o "$OUT.tmp" $EGLO "src/mapi/es2api/libGLESv2.so.2.0.0.p/.._entry.c.o" \
