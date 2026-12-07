@@ -36,6 +36,7 @@
 #include "linkext.h"
 #include "rec.h"
 #include "smp.h"
+#include "thermal.h"
 #include "c_compiler/sox.h"
 const char* sodos_version(void); /* kernel/version.c */
 
@@ -6232,40 +6233,210 @@ static void rs_apply(int mx, int my, int min_w, int min_h, int max_x, int max_y,
   *h = y1 - y0;
 }
 
-/* Gerenciador: versao do kernel (build, data, commit) e as CPUs. */
+/* Gerenciador: tela principal com o basico do PC (versao do SODOS, build,
+ * processador, memoria, video, temperatura, tempo ligado), para identificar
+ * de relance qual kernel esta rodando e em que maquina. */
+const char* version_boot_note(void); /* kernel/version.c */
+int sodos_build(void);                /* kernel/version.c */
+#define MGR_LINES 12  /* linhas que mgr_draw_info desenha (altura da janela) */
+
+static char mgr_cpu_name[49];
+static struct k_hwstat mgr_hw;
+static int mgr_hw_ok = -2;      /* -2 nunca leu; 0 ok; -1 sem historico ainda */
+static uint32_t mgr_hw_ms;
+
+static void mgr_cat(char* d, int max, const char* s) {
+  int n = 0;
+  while (d[n]) n++;
+  while (*s && n < max - 1) d[n++] = *s++;
+  d[n] = 0;
+}
+
+static void mgr_cat_u(char* d, int max, uint32_t v) {
+  char t[12];
+  int n = 0;
+  do {
+    t[n++] = (char)('0' + v % 10u);
+    v /= 10u;
+  } while (v && n < 11);
+  {
+    char r[12];
+    int i;
+    for (i = 0; i < n; i++) r[i] = t[n - 1 - i];
+    r[n] = 0;
+    mgr_cat(d, max, r);
+  }
+}
+
+/* Nome do processador pelo CPUID (0x80000002..4), sem os espacos da frente. */
+static const char* mgr_cpu(void) {
+  if (!mgr_cpu_name[0]) {
+    uint32_t a, b, c, d, r[12], i;
+    const char* s;
+    int k = 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0));
+    if (a < 0x80000004u) {
+      mgr_cat(mgr_cpu_name, (int)sizeof mgr_cpu_name, "(CPUID sem nome)");
+      return mgr_cpu_name;
+    }
+    for (i = 0; i < 3; i++)
+      __asm__ volatile("cpuid"
+                       : "=a"(r[i * 4]), "=b"(r[i * 4 + 1]), "=c"(r[i * 4 + 2]), "=d"(r[i * 4 + 3])
+                       : "a"(0x80000002u + i), "c"(0));
+    s = (const char*)r;
+    while (*s == ' ') s++;
+    while (s < (const char*)r + 48 && *s && k < 48) {
+      if (*s == ' ' && k && mgr_cpu_name[k - 1] == ' ') { s++; continue; }
+      mgr_cpu_name[k++] = *s++;
+    }
+    while (k && mgr_cpu_name[k - 1] == ' ') k--;
+    mgr_cpu_name[k] = 0;
+  }
+  return mgr_cpu_name;
+}
+
+/* "Rotulo: valor", cortado na largura da janela. */
+static void mgr_row(struct wm_win* w, int y, int scale, const char* label, const char* val,
+                    uint32_t fg, uint32_t bg) {
+  char b[128];
+  int max = (w->w - 16) / (FONT_W * scale);
+  b[0] = 0;
+  mgr_cat(b, (int)sizeof b, label);
+  {
+    /* alinha os valores numa coluna (rotulos com ate 12 letras) */
+    int n = 0;
+    while (b[n]) n++;
+    while (n < 13) b[n++] = ' ';
+    b[n] = 0;
+  }
+  mgr_cat(b, (int)sizeof b, val);
+  if (max < 1) return;
+  if (max < (int)sizeof b) b[max] = 0;
+  draw_string_scaled(w->x + 8, y, b, fg, bg, scale);
+}
+
 static void mgr_draw_info(struct wm_win* w, int title_h, int scale, uint32_t fg, uint32_t bg) {
   int ch = (vga_bios_font_ok ? FONT_H : 8) * scale;
+  int lh = ch + 2 * scale;
   int y = w->y + title_h + 8;
   int n = smp_cpu_count(), on = 0, busy = 0, i;
-  char b[64];
-  int k = 0;
+  uint32_t now = net_ms();
+  char b[96];
   struct k_cpu_stat st;
   for (i = 0; i < n; i++)
     if (smp_cpu_stat(i, &st) == 0 && st.online) {
       on++;
       if (st.state) busy++;
     }
-  draw_string_scaled(w->x + 8, y, sodos_version(), fg, bg, scale);
-  y += ch + 2;
-  {
-    const char* p = "CPUs online: ";
-    while (*p) b[k++] = *p++;
-    b[k++] = (char)('0' + on / 10 % 10);
-    if (b[k - 1] == '0') k--;
-    b[k++] = (char)('0' + on % 10);
-    b[k++] = '/';
-    if (n >= 10) b[k++] = (char)('0' + n / 10 % 10);
-    b[k++] = (char)('0' + n % 10);
-    p = "  ativas agora: ";
-    while (*p) b[k++] = *p++;
-    if (busy >= 10) b[k++] = (char)('0' + busy / 10 % 10);
-    b[k++] = (char)('0' + busy % 10);
-    b[k] = 0;
+  /* sensores e memoria: no maximo uma leitura por segundo */
+  if (mgr_hw_ok == -2 || now - mgr_hw_ms >= 1000u) {
+    mgr_hw_ok = thermal_stat(&mgr_hw);
+    mgr_hw_ms = now;
   }
-  draw_string_scaled(w->x + 8, y, b, fg, bg, scale);
-  y += ch + 2;
+
+  draw_string_scaled(w->x + 8, y, sodos_version(), fg, bg, scale);
+  y += lh;
+  if (version_boot_note()[0]) draw_string_scaled(w->x + 8, y, version_boot_note(), fg, bg, scale);
+  y += lh + 4 * scale;
+
+  b[0] = 0;
+  mgr_cat(b, (int)sizeof b, "build ");
+  mgr_cat_u(b, (int)sizeof b, (uint32_t)sodos_build());
+  mgr_row(w, y, scale, "Kernel:", b, fg, bg);
+  y += lh;
+  mgr_row(w, y, scale, "Processador:", mgr_cpu(), fg, bg);
+  y += lh;
+
+  b[0] = 0;
+  mgr_cat_u(b, (int)sizeof b, (uint32_t)on);
+  mgr_cat(b, (int)sizeof b, "/");
+  mgr_cat_u(b, (int)sizeof b, (uint32_t)n);
+  mgr_cat(b, (int)sizeof b, " online, ");
+  mgr_cat_u(b, (int)sizeof b, (uint32_t)busy);
+  mgr_cat(b, (int)sizeof b, " ativas");
+  if (mgr_hw_ok == 0) {
+    mgr_cat(b, (int)sizeof b, ", carga ");
+    mgr_cat_u(b, (int)sizeof b, (uint32_t)(mgr_hw.load_pct < 0 ? 0 : mgr_hw.load_pct));
+    mgr_cat(b, (int)sizeof b, "%");
+  }
+  mgr_row(w, y, scale, "CPUs:", b, fg, bg);
+  y += lh;
+
+  b[0] = 0;
+  if (mgr_hw_ok != -2 && mgr_hw.mem_total_mb) {
+    mgr_cat_u(b, (int)sizeof b, mgr_hw.mem_total_mb);
+    mgr_cat(b, (int)sizeof b, " MB, livre ");
+    mgr_cat_u(b, (int)sizeof b, mgr_hw.mem_free_mb);
+    mgr_cat(b, (int)sizeof b, " MB");
+  } else {
+    mgr_cat(b, (int)sizeof b, "(sem leitura)");
+  }
+  mgr_row(w, y, scale, "Memoria:", b, fg, bg);
+  y += lh;
+
+  b[0] = 0;
+  mgr_cat_u(b, (int)sizeof b, gfx_w);
+  mgr_cat(b, (int)sizeof b, "x");
+  mgr_cat_u(b, (int)sizeof b, gfx_h);
+  if (gfx_wide && gfx_wide_x2) {
+    mgr_cat(b, (int)sizeof b, " (2 monitores: ");
+    mgr_cat_u(b, (int)sizeof b, gfx_wide_x2);
+    mgr_cat(b, (int)sizeof b, " + ");
+    mgr_cat_u(b, (int)sizeof b, gfx_w - gfx_wide_x2);
+    mgr_cat(b, (int)sizeof b, ")");
+  }
+  mgr_row(w, y, scale, "Video:", b, fg, bg);
+  y += lh;
+
+  b[0] = 0;
+  if (mgr_hw_ok != -2 && mgr_hw.gpu_n > 0) {
+    for (i = 0; i < mgr_hw.gpu_n && i < HW_GPUS; i++) {
+      char nm[17];
+      int j;
+      for (j = 0; j < 16 && mgr_hw.gpu_name[i][j]; j++) nm[j] = mgr_hw.gpu_name[i][j];
+      nm[j] = 0;
+      if (i) mgr_cat(b, (int)sizeof b, ", ");
+      mgr_cat(b, (int)sizeof b, nm[0] ? nm : "?");
+    }
+  } else {
+    mgr_cat(b, (int)sizeof b, gfx_bochs ? "Bochs/QEMU (VBE)" : "framebuffer do boot");
+  }
+  mgr_row(w, y, scale, "Placa video:", b, fg, bg);
+  y += lh;
+
+  b[0] = 0;
+  if (mgr_hw_ok != -2 && mgr_hw.sensor && mgr_hw.cpu_c != HW_NONE) {
+    mgr_cat(b, (int)sizeof b, "CPU ");
+    mgr_cat_u(b, (int)sizeof b, (uint32_t)(mgr_hw.cpu_c < 0 ? 0 : mgr_hw.cpu_c));
+    mgr_cat(b, (int)sizeof b, " C");
+    if (mgr_hw.ssd_c != HW_NONE) {
+      mgr_cat(b, (int)sizeof b, ", SSD ");
+      mgr_cat_u(b, (int)sizeof b, (uint32_t)(mgr_hw.ssd_c < 0 ? 0 : mgr_hw.ssd_c));
+      mgr_cat(b, (int)sizeof b, " C");
+    }
+  } else {
+    mgr_cat(b, (int)sizeof b, "(sem sensor)");
+  }
+  mgr_row(w, y, scale, "Temperatura:", b, fg, bg);
+  y += lh;
+
+  {
+    uint32_t s = now / 1000u, d = s / 86400u;
+    b[0] = 0;
+    if (d) {
+      mgr_cat_u(b, (int)sizeof b, d);
+      mgr_cat(b, (int)sizeof b, "d ");
+    }
+    mgr_cat_u(b, (int)sizeof b, s / 3600u % 24u);
+    mgr_cat(b, (int)sizeof b, "h ");
+    mgr_cat_u(b, (int)sizeof b, s / 60u % 60u);
+    mgr_cat(b, (int)sizeof b, "min");
+  }
+  mgr_row(w, y, scale, "Ligado ha:", b, fg, bg);
+  y += lh + 4 * scale;
+
   draw_string_scaled(w->x + 8, y, "Arraste a barra. Canto = tamanho.", fg, bg, scale);
-  y += ch + 2;
+  y += lh;
   draw_string_scaled(w->x + 8, y, "X fecha. Iniciar: Bloco de notas.", fg, bg, scale);
 }
 
@@ -6278,20 +6449,26 @@ static void wm_draw_inner(struct wm_win* w, int focus, int title_h, int scale,
   uint32_t tc = focus ? col_title : col_inactive;
   int ty = w->y + (title_h - ch) / 2;
   /* barra de titulo de vidro, cantos de cima arredondados; nos cantos aparece
-     o que esta atras da janela */
-  glass_title_frame(w->x, w->y, w->w, w->h, title_h, focus, wm_is_max(w));
+     o que esta atras da janela. Tela cheia (F11): o titulo fica acima da
+     tela e nao e desenhado. */
+  int sem_titulo = w->y + title_h <= 0;
+  if (!sem_titulo) glass_title_frame(w->x, w->y, w->w, w->h, title_h, focus, wm_is_max(w));
   fill_rect(w->x, w->y + title_h, w->w, w->h - title_h, col_win);
-  if (wf_on())
+  if (sem_titulo)
+    ;
+  else if (wf_on())
     wf_text(w->x + 12, w->y + (title_h - wfont_height()) / 2, w->title, gui_col(UI_TTEXT),
             close_x - 2 * close_s - 14);
   else
     draw_text_t(w->x + 12, ty, w->title, gui_col(UI_TTEXT), scale);
-  fill_round(close_x, w->y + 3, close_s, close_s, ui_th.modern ? close_s / 2 : 5,
-             gui_col(ui_th.close));
-  draw_text_t(close_x + (close_s > FONT_W * scale ? (close_s - FONT_W * scale) / 2 : 0),
-              ty, "x", gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
-  title_max_btn(close_x - close_s - 4, w->y + 3, close_s, wm_is_max(w));
-  title_min_btn(close_x - 2 * close_s - 8, w->y + 3, close_s);
+  if (!sem_titulo) {
+    fill_round(close_x, w->y + 3, close_s, close_s, ui_th.modern ? close_s / 2 : 5,
+               gui_col(ui_th.close));
+    draw_text_t(close_x + (close_s > FONT_W * scale ? (close_s - FONT_W * scale) / 2 : 0),
+                ty, "x", gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT), scale);
+    title_max_btn(close_x - close_s - 4, w->y + 3, close_s, wm_is_max(w));
+    title_min_btn(close_x - 2 * close_s - 8, w->y + 3, close_s);
+  }
   fill_rect(w->x + w->w - 12, w->y + w->h - 12, 10, 10, col_black);
   fill_rect(w->x + w->w - 11, w->y + w->h - 11, 8, 8, col_btn);
   if (w->kind == WM_KIND_NOTE) {
@@ -6341,7 +6518,7 @@ static void wm_draw_window(struct wm_win* w, int focus, int title_h, int scale,
                            uint32_t col_black, uint32_t col_btn, uint32_t col_inactive) {
   wm_draw_inner(w, focus, title_h, scale, col_win, col_title, col_white, col_black, col_btn,
                 col_inactive);
-  glass_outline(w->x, w->y, w->w, w->h, title_h, wm_is_max(w));
+  if (w->y + title_h > 0) glass_outline(w->x, w->y, w->w, w->h, title_h, wm_is_max(w));
 }
 
 static int disp_row_h(int scale) {
@@ -10813,10 +10990,17 @@ static void wm_open_mgr(struct wm_win* wins, int* focus, int big) {
   if (!wins[i].used) {
     wins[i].used = 1;
     wins[i].kind = WM_KIND_MGR;
+    int scale = big ? 2 : 1;
+    int ch = (vga_bios_font_ok ? FONT_H : 8) * scale;
+    int title_h = ch + (big ? 4 : 2);
+    int mx0, mw;
     wins[i].x = big ? gfx_sx(80) : 36;
     wins[i].y = big ? gfx_sy(56) : 8;
-    wins[i].w = big ? gfx_sx(480) : 220;
-    wins[i].h = big ? gfx_sy(280) : 120;
+    /* largura: metade do monitor da esquerda (com dois monitores, so o 1o) */
+    gfx_tela_de(0, &mx0, &mw);
+    wins[i].w = big ? mw / 2 : 220;
+    /* altura: as MGR_LINES linhas da tela principal, mais os dois respiros */
+    wins[i].h = title_h + 8 + MGR_LINES * (ch + 2 * scale) + 8 * scale + 8;
     wm_clamp_rect(&wins[i].x, &wins[i].y, &wins[i].w, &wins[i].h, big);
     wm_copy_str(wins[i].title, (int)sizeof(wins[i].title), "Gerenciador");
   }
@@ -11226,8 +11410,18 @@ static int stack_top_z(struct wm_win* wins) {
  * normal guarda a tela sem a janela (bg) e a imagem da janela (win); depois so
  * se escreve a regiao que mudou, uma copia por pixel. O que esta atras fica
  * congelado ate soltar: o quadro inteiro pendente sai quando o arraste termina.
+ *
+ * Transparencia (2026-12-07): a janela e desenhada duas vezes na captura, sobre
+ * preto e sobre branco. Sobre preto sai a cor ja multiplicada pelo alfa; a
+ * diferenca para o branco da quanto do fundo passa. Assim win guarda cor e
+ * alfa (byte alto, 255 = opaco) e a cada movimento as partes translucidas
+ * (titulo, moldura de vidro, cantos, janelas k_gui_transp) misturam com o
+ * fundo do lugar novo. As linhas guardam o maior trecho opaco, que continua
+ * indo por copia direta. Vidro fosco: o fundo atras dos pixels meio
+ * transparentes do conteudo e borrado de novo a cada posicao (como no quadro
+ * normal, gv_blur).
  * ------------------------------------------------------------------------- */
-#define DC_CLEAR 0x01010101u   /* canto arredondado: pixel que e do fundo */
+#define DC_CLEAR 0x01010101u   /* canto arredondado: pixel que e do fundo (mn_*) */
 
 static struct {
   int on;        /* bg e win prontos: use dc_present */
@@ -11235,11 +11429,20 @@ static struct {
   int moved;     /* ha posicao nova para mostrar */
   int wm, gw;    /* janela arrastada: indice em wins ou em gwins (-1 = nao e) */
   int x, y, w, h;
+  int ib;        /* moldura de vidro (bordavidro) por fora: esquerda, direita e base */
+  int iw, ih;    /* imagem guardada: (x - ib, y), iw x ih */
   int cx, cy;    /* ultima posicao do cursor */
   int ylim;      /* linhas daqui para baixo sao da barra de tarefas: a janela fica atras */
   uint32_t* bg;
-  uint32_t* win;
-  uint32_t* line; /* linha com cursor ou canto: compoe aqui para nao piscar */
+  uint32_t* win;  /* cor sobre preto | alfa << 24 */
+  uint16_t* run;  /* por linha da imagem: [ini, fim) do maior trecho opaco */
+  uint32_t* line; /* linha com cursor ou sombra: compoe aqui para nao piscar */
+  /* vidro fosco: retangulo dos pixels meio transparentes do conteudo (na
+   * imagem) e o fundo borrado dele na ultima posicao (na tela) */
+  int gl, gx0, gy0, gx1, gy1;
+  uint32_t* gb_a;
+  uint32_t* gb_b;
+  int bn, blx, bly, bx0, by0, bw, bh;
 } dc = { .wm = -1, .gw = -1 };
 
 static void dc_copy(volatile uint32_t* dst, const volatile uint32_t* src, uint32_t n) {
@@ -11250,7 +11453,12 @@ static void dc_end(void) {
   if (dc.bg) ufree(dc.bg);
   if (dc.win) ufree(dc.win);
   if (dc.line) ufree(dc.line);
-  dc.bg = dc.win = dc.line = 0;
+  if (dc.run) ufree(dc.run);
+  if (dc.gb_a) ufree(dc.gb_a);
+  if (dc.gb_b) ufree(dc.gb_b);
+  dc.bg = dc.win = dc.line = dc.gb_a = dc.gb_b = 0;
+  dc.run = 0;
+  dc.gl = dc.bn = 0;
   dc.on = dc.capture = dc.moved = 0;
   dc.wm = dc.gw = -1;
 }
@@ -11263,15 +11471,21 @@ static int dc_track(int wm, int gw, int w, int h) {
     dc.moved = 1;
     return 1;
   }
+  int ib = glass_b(0), iw, ih;
   if (dc.capture || !gfx_bochs || !um_ready()) return 0;
-  /* A imagem guardada e a janela inteira (dc_capture_pos a poe toda na tela
-   * para tirar a foto); maior que a tela fica no caminho antigo. */
-  if (w > (int)gfx_w || h > (int)gfx_h) return 0;
+  /* A imagem guardada e a janela inteira com a moldura de vidro
+   * (dc_capture_pos a poe toda na tela para tirar a foto); maior que a tela
+   * fica no caminho antigo. */
+  if (ib < 0) ib = 0;
+  iw = w + 2 * ib;
+  ih = h + ib;
+  if (iw > (int)gfx_w || ih > (int)gfx_h) return 0;
   if (w < 1 || h < 1) return 0;
   dc.bg = (uint32_t*)umalloc_owned(screen, 0);
-  dc.win = (uint32_t*)umalloc_owned((uint32_t)w * (uint32_t)h * 4u, 0);
+  dc.win = (uint32_t*)umalloc_owned((uint32_t)iw * (uint32_t)ih * 4u, 0);
+  dc.run = (uint16_t*)umalloc_owned((uint32_t)ih * 4u, 0);
   dc.line = (uint32_t*)umalloc_owned(gfx_w * 4u, 0);
-  if (!dc.bg || !dc.win || !dc.line) {
+  if (!dc.bg || !dc.win || !dc.run || !dc.line) {
     dc_end();
     return 0;
   }
@@ -11279,6 +11493,9 @@ static int dc_track(int wm, int gw, int w, int h) {
   dc.gw = gw;
   dc.w = w;
   dc.h = h;
+  dc.ib = ib;
+  dc.iw = iw;
+  dc.ih = ih;
   dc.ylim = (int)gfx_h - (c_bar_h > 0 ? c_bar_h : 0);
   dc.capture = 1;
   return 0;
@@ -11287,12 +11504,21 @@ static int dc_track(int wm, int gw, int w, int h) {
 /* Onde desenhar a janela para a foto: a posicao mais perto de (x,y) com a
  * janela toda na tela. Fora dela nao ha pixel para guardar. */
 static void dc_capture_pos(int x, int y, int* sx, int* sy) {
-  if (x + dc.w > (int)gfx_w) x = (int)gfx_w - dc.w;
-  if (y + dc.h > (int)gfx_h) y = (int)gfx_h - dc.h;
-  if (x < 0) x = 0;
+  if (x + dc.w + dc.ib > (int)gfx_w) x = (int)gfx_w - dc.w - dc.ib;
+  if (y + dc.ih > (int)gfx_h) y = (int)gfx_h - dc.ih;
+  if (x < dc.ib) x = dc.ib;
   if (y < 0) y = 0;
   *sx = x;
   *sy = y;
+}
+
+/* Pinta o retangulo da imagem (janela em x,y) de preto ou branco, para a
+ * janela ser desenhada por cima (dc_snap_win). */
+static void dc_fill_img(int x, int y, int white) {
+  int r;
+  for (r = 0; r < dc.ih; r++)
+    fill32((volatile uint32_t*)gfx_at(x - dc.ib, y + r), white ? 0xFFFFFFFFu : 0xFF000000u,
+           (uint32_t)dc.iw);
 }
 
 static void dc_snap_bg(void) {
@@ -11301,23 +11527,65 @@ static void dc_snap_bg(void) {
     dc_copy(dc.bg + y * gfx_w, (const volatile uint32_t*)gfx_at(0, (int)y), gfx_w);
 }
 
-/* A janela ja esta desenhada sobre o fundo guardado em dc_snap_bg. */
-static void dc_snap_win(int x, int y, int cx, int cy) {
+/* A janela esta desenhada em (x,y), toda na tela, sobre o preto (pass 0) ou o
+ * branco (pass 1) de dc_fill_img. pass 0 guarda a cor; pass 1 tira o alfa,
+ * marca os trechos opacos e, com glass_top >= 0 (vidro fosco, conteudo a
+ * partir dessa linha), o retangulo dos pixels meio transparentes dele. */
+static void dc_snap_win(int x, int y, int cx, int cy, int pass, int glass_top) {
   int r, c;
-  for (r = 0; r < dc.h; r++) {
-    int sy = y + r;
-    uint32_t* dst = dc.win + r * dc.w;
-    for (c = 0; c < dc.w; c++) {
-      int sx = x + c;
-      if (sx < 0 || sy < 0 || sx >= (int)gfx_w || sy >= (int)gfx_h) {
-        dst[c] = DC_CLEAR;
-        continue;
-      }
-      dst[c] = *(const volatile uint32_t*)gfx_at(sx, sy);
-      /* A barra de titulo tem cantos redondos: ali o fundo nao anda junto. */
-      if (r < UI_RADIUS && dst[c] == dc.bg[(uint32_t)sy * gfx_w + (uint32_t)sx])
-        dst[c] = DC_CLEAR;
+  int ix = x - dc.ib;
+  if (!pass) {
+    for (r = 0; r < dc.ih; r++) {
+      const volatile uint32_t* s = (const volatile uint32_t*)gfx_at(ix, y + r);
+      uint32_t* dst = dc.win + r * dc.iw;
+      for (c = 0; c < dc.iw; c++) dst[c] = s[c] & 0xFFFFFFu;
     }
+    return;
+  }
+  dc.gx0 = dc.iw;
+  dc.gy0 = dc.ih;
+  dc.gx1 = dc.gy1 = 0;
+  for (r = 0; r < dc.ih; r++) {
+    const volatile uint32_t* s = (const volatile uint32_t*)gfx_at(ix, y + r);
+    uint32_t* dst = dc.win + r * dc.iw;
+    int best0 = 0, best1 = 0, run0 = -1;
+    int gl_row = glass_top >= 0 && r >= glass_top && r < dc.h;
+    for (c = 0; c < dc.iw; c++) {
+      uint32_t b = dst[c], wv = s[c] & 0xFFFFFFu;
+      int t = (int)((wv >> 8) & 0xFFu) - (int)((b >> 8) & 0xFFu);   /* quanto do fundo passa */
+      uint32_t a;
+      if (t < 0) t = 0;
+      if (t > 255) t = 255;
+      a = 255u - (uint32_t)t;
+      dst[c] = a ? (b | a << 24) : 0;
+      if (a == 255u) {
+        if (run0 < 0) run0 = c;
+        if (c + 1 - run0 > best1 - best0) {
+          best0 = run0;
+          best1 = c + 1;
+        }
+      } else {
+        run0 = -1;
+        if (a && gl_row && c >= dc.ib && c < dc.ib + dc.w) {
+          if (c < dc.gx0) dc.gx0 = c;
+          if (c + 1 > dc.gx1) dc.gx1 = c + 1;
+          if (r < dc.gy0) dc.gy0 = r;
+          dc.gy1 = r + 1;
+        }
+      }
+    }
+    dc.run[2 * r] = (uint16_t)best0;
+    dc.run[2 * r + 1] = (uint16_t)best1;
+  }
+  dc.bn = 0;
+  dc.gl = 0;
+  if (glass_top >= 0 && dc.gx0 < dc.gx1 && dc.gy0 < dc.gy1) {
+    uint32_t n = (uint32_t)(dc.gx1 - dc.gx0) * (uint32_t)(dc.gy1 - dc.gy0) * 4u;
+    if (dc.gb_a) ufree(dc.gb_a);
+    if (dc.gb_b) ufree(dc.gb_b);
+    dc.gb_a = (uint32_t*)umalloc_owned(n, 0);
+    dc.gb_b = (uint32_t*)umalloc_owned(n, 0);
+    dc.gl = dc.gb_a && dc.gb_b;   /* sem memoria: mistura com o fundo nitido */
   }
   dc.x = x;
   dc.y = y;
@@ -11337,9 +11605,10 @@ static void dc_grow(int* x0, int* y0, int* x1, int* y1, int x, int y, int w, int
 static void dc_rows(volatile uint8_t* base, uint32_t pitch, int x, int y, int x0, int y0,
                     int x1, int y1, int cx, int cy, int cur_rows);
 
-/* janela arrastada em (x,y) com a sombra em volta */
+/* janela arrastada em (x,y) com a sombra e a moldura de vidro em volta */
 static void dc_grow_sh(int* x0, int* y0, int* x1, int* y1, int x, int y) {
   dc_grow(x0, y0, x1, y1, x - SH_PL, y - SH_PT, dc.w + SH_PL + SH_PR, dc.h + SH_PT + SH_PB);
+  dc_grow(x0, y0, x1, y1, x - dc.ib, y, dc.iw, dc.ih);
 }
 
 /* Logo depois de dc_snap_win: a foto foi tirada com a janela toda na tela em
@@ -11373,54 +11642,146 @@ static void dc_place(int x, int y) {
 /* Compoe as linhas y0..y1 e colunas x0..x1 (ja dentro da tela) em base: fundo
  * guardado, janela em (x,y) cortada nas bordas e atras da barra de tarefas, e
  * cursor em (cx,cy) se cur_rows > 0. */
+/* Pixel s da imagem (cor sobre preto, alfa no byte alto, nao opaco) sobre d:
+ * s + d * (255 - alfa) / 255, saturado (os arredondamentos podem passar 1). */
+static inline uint32_t dc_mix(uint32_t s, uint32_t d) {
+  uint32_t t = 255u - (s >> 24), k = t + (t >> 7);
+  uint32_t rb = (s & 0xFF00FFu) + ((((d & 0xFF00FFu) * k) >> 8) & 0xFF00FFu);
+  uint32_t g = (s & 0x00FF00u) + ((((d & 0x00FF00u) * k) >> 8) & 0x00FF00u);
+  if (rb & 0x01000100u) {
+    if (rb & 0x100u) rb |= 0xFFu;
+    if (rb & 0x1000000u) rb |= 0xFF0000u;
+    rb &= 0xFF00FFu;
+  }
+  if (g & 0x10000u) g = 0xFF00u;
+  return (d & 0xFF000000u) | rb | g;
+}
+
+/* Vidro fosco: borra o fundo guardado atras do retangulo de vidro da janela em
+ * (x,y), como o gv_blur faz com a tela no quadro normal. So refaz se a janela
+ * mudou de lugar. */
+static void dc_glass(int x, int y) {
+  int gx0 = x - dc.ib + dc.gx0, gx1 = x - dc.ib + dc.gx1;
+  int gy0 = y + dc.gy0, gy1 = y + dc.gy1;
+  int r, k, bw, bh;
+  if (dc.bn && dc.blx == x && dc.bly == y) return;
+  dc.bn = 0;
+  dc.blx = x;
+  dc.bly = y;
+  if (gx0 < 0) gx0 = 0;
+  if (gy0 < 0) gy0 = 0;
+  if (gx1 > (int)gfx_w) gx1 = (int)gfx_w;
+  if (gy1 > (int)gfx_h) gy1 = (int)gfx_h;
+  if (gx0 >= gx1 || gy0 >= gy1) return;
+  bw = gx1 - gx0;
+  bh = gy1 - gy0;
+  for (r = 0; r < bh; r++) {
+    const uint32_t* s = dc.bg + (uint32_t)(gy0 + r) * gfx_w + (uint32_t)gx0;
+    uint32_t* d = dc.gb_a + r * bw;
+    int c;
+    for (c = 0; c < bw; c++) d[c] = s[c] & 0xFFFFFFu;
+  }
+  for (k = 0; k < 2; k++) {
+    pg_box(dc.gb_a, dc.gb_b, bw, 1, bh, bw, GV_R);   /* na linha */
+    pg_box(dc.gb_b, dc.gb_a, bh, bw, bw, 1, GV_R);   /* na coluna */
+  }
+  dc.bx0 = gx0;
+  dc.by0 = gy0;
+  dc.bw = bw;
+  dc.bh = bh;
+  dc.bn = 1;
+}
+
+/* Colunas [c0,c1) da linha r da tela: imagem (src, indexada pela coluna da
+ * tela) sobre o fundo bgr, em dst. dst pode ser o proprio bgr (dc.line). */
+static void dc_mix_span(volatile uint32_t* dst, const uint32_t* src, const uint32_t* bgr, int r,
+                        int c0, int c1) {
+  int c;
+  const uint32_t* gb = 0;
+  int g0 = 0, g1 = 0;
+  if (dc.bn && r >= dc.by0 && r < dc.by0 + dc.bh) {
+    gb = dc.gb_a + (r - dc.by0) * dc.bw - dc.bx0;
+    g0 = dc.bx0;
+    g1 = dc.bx0 + dc.bw;
+  }
+  for (c = c0; c < c1; c++) {
+    uint32_t s = src[c], a = s >> 24, d;
+    if (a == 255u) {
+      dst[c] = s;
+      continue;
+    }
+    d = bgr[c];
+    if (!a) {
+      dst[c] = d;
+      continue;
+    }
+    /* vidro: o retangulo so tem conteudo; ali todo meio transparente e vidro */
+    if (gb && c >= g0 && c < g1) d = (d & 0xFF000000u) | gb[c];
+    dst[c] = dc_mix(s, d);
+  }
+}
+
 static void dc_rows(volatile uint8_t* base, uint32_t pitch, int x, int y, int x0, int y0,
                     int x1, int y1, int cx, int cy, int cur_rows) {
   int scale = cur_scale();
-  int wx0 = x < x0 ? x0 : x;
-  int wx1 = x + dc.w > x1 ? x1 : x + dc.w;
+  int ix = x - dc.ib;   /* a imagem comeca na moldura de vidro */
+  int wx0 = ix < x0 ? x0 : ix;
+  int wx1 = ix + dc.iw > x1 ? x1 : ix + dc.iw;
   uint32_t black = pix32(PIXA(0, 0, 0)), white = pix32(PIXA(255, 255, 255));
   int sh_on = gfx_bochs && dc.w >= 2 * UI_RADIUS && dc.h >= 2 * UI_RADIUS &&
               !(x <= 0 && y <= 0 && x + dc.w >= (int)gfx_w);
   int r;
   if (sh_on && !sh_ready) sh_init();
+  if (dc.gl) dc_glass(x, y);
   for (r = y0; r < y1; r++) {
     const uint32_t* bg = dc.bg + (uint32_t)r * gfx_w;
     volatile uint32_t* out = (volatile uint32_t*)(base + (uint32_t)r * pitch);
-    int in_win = r >= y && r < y + dc.h && r < dc.ylim && wx0 < wx1;
-    const uint32_t* src = in_win ? dc.win + (r - y) * dc.w : 0;
-    int corner = in_win && r - y < UI_RADIUS;
+    int in_win = r >= y && r < y + dc.ih && r < dc.ylim && wx0 < wx1;
+    const uint32_t* src = 0;      /* indexado pela coluna da tela */
+    int o0 = 0, o1 = 0;           /* trecho opaco visivel */
     int in_cur = r >= cy && r < cy + cur_rows;
     uint32_t ay = sh_on && r >= y - SH_PT && r < y + dc.h + SH_PB && r < dc.ylim
                     ? sh_row_a(r, y, dc.h) : 0;
-    if (ay) {
-      /* sombra: fundo escurecido, depois a janela por cima */
-      int s0 = x - SH_PL > x0 ? x - SH_PL : x0;
-      int s1 = x + dc.w + SH_PR < x1 ? x + dc.w + SH_PR : x1;
-      dc_copy(dc.line + x0, bg + x0, (uint32_t)(x1 - x0));
-      if (in_win && !corner) {
-        sh_span(dc.line, s0, wx0 > s0 ? wx0 : s0, ay, x, x + dc.w);
-        sh_span(dc.line, wx1 < s1 ? wx1 : s1, s1, ay, x, x + dc.w);
-      } else if (s0 < s1) {
-        sh_span(dc.line, s0, s1, ay, x, x + dc.w);
-      }
-    } else if (!in_cur && !corner) {
+    if (in_win) {
+      src = dc.win + (r - y) * dc.iw - ix;
+      o0 = ix + dc.run[2 * (r - y)];
+      o1 = ix + dc.run[2 * (r - y) + 1];
+      if (o0 < wx0) o0 = wx0;
+      if (o1 > wx1) o1 = wx1;
+      if (o0 > o1) o0 = o1 = wx0;
+    }
+    if (!ay && !in_cur) {
       /* Caso comum: cada pedaco vai direto, sem copia intermediaria. */
       if (!in_win) {
         dc_copy(out + x0, bg + x0, (uint32_t)(x1 - x0));
         continue;
       }
       if (x0 < wx0) dc_copy(out + x0, bg + x0, (uint32_t)(wx0 - x0));
-      dc_copy(out + wx0, src + (wx0 - x), (uint32_t)(wx1 - wx0));
+      if (wx0 < o0) dc_mix_span(out, src, bg, r, wx0, o0);
+      if (o0 < o1) dc_copy(out + o0, src + o0, (uint32_t)(o1 - o0));
+      if (o1 < wx1) dc_mix_span(out, src, bg, r, o1, wx1);
       if (wx1 < x1) dc_copy(out + wx1, bg + wx1, (uint32_t)(x1 - wx1));
       continue;
     }
-    if (!ay) dc_copy(dc.line + x0, bg + x0, (uint32_t)(x1 - x0));
-    if (corner) {
-      int c;
-      for (c = wx0; c < wx1; c++)
-        if (src[c - x] != DC_CLEAR) dc.line[c] = src[c - x];
-    } else if (in_win) {
-      dc_copy(dc.line + wx0, src + (wx0 - x), (uint32_t)(wx1 - wx0));
+    dc_copy(dc.line + x0, bg + x0, (uint32_t)(x1 - x0));
+    if (ay) {
+      /* sombra: fundo escurecido, depois a janela por cima; o miolo abaixo
+       * dos cantos redondos fica de fora (como em win_shadow) */
+      int s0 = x - SH_PL > x0 ? x - SH_PL : x0;
+      int s1 = x + dc.w + SH_PR < x1 ? x + dc.w + SH_PR : x1;
+      if (r >= y + UI_RADIUS && r < y + dc.h) {
+        int m0 = x < s0 ? s0 : x > s1 ? s1 : x;
+        int m1 = x + dc.w < s0 ? s0 : x + dc.w > s1 ? s1 : x + dc.w;
+        sh_span(dc.line, s0, m0, ay, x, x + dc.w);
+        sh_span(dc.line, m1, s1, ay, x, x + dc.w);
+      } else if (s0 < s1) {
+        sh_span(dc.line, s0, s1, ay, x, x + dc.w);
+      }
+    }
+    if (in_win) {
+      if (wx0 < o0) dc_mix_span(dc.line, src, dc.line, r, wx0, o0);
+      if (o0 < o1) dc_copy(dc.line + o0, src + o0, (uint32_t)(o1 - o0));
+      if (o1 < wx1) dc_mix_span(dc.line, src, dc.line, r, o1, wx1);
     }
     if (in_cur) {
       const char* row = cur_row[(r - cy) / scale];
@@ -11603,6 +11964,20 @@ int gui_max_set(int op) {
   return gw_is_max(&gui);
 }
 
+/* k_gui_full (o Firefox chama): tela cheia do F11 na janela do programa. Pede
+ * pela mesma fila do gui_max_set (op 3 sai, 4 entra). op: 0 sai, 1 entra;
+ * < 0 so consulta. Devolve 1 em tela cheia, 0 nao, -1 sem janela. */
+static int gw_is_full(struct gui_win* g);
+static void gw_toggle_full(int i);
+int gui_full_set(int op) {
+  if (!gui_ok()) return -1;
+  if (op >= 0 && op <= 1 && !gui.panel) {
+    gui_max_req[gui_ix] = (uint8_t)(op + 4);
+    win_api_dirty = 1;
+  }
+  return gw_is_full(&gui);
+}
+
 static void gui_max_pump(void) {
   int i;
   if (!gwins) return;
@@ -11612,6 +11987,10 @@ static void gui_max_pump(void) {
     gui_max_req[i] = 0;
     op--;
     if (!gwins[i].open || gwins[i].panel || gwins[i].min) continue;
+    if (op >= 3) {   /* tela cheia: 3 sai, 4 entra */
+      if ((op == 4) != gw_is_full(&gwins[i]) && !gwins[i].raw) gw_toggle_full(i);
+      continue;
+    }
     if ((gwins[i].estilo & GUI_EST_SEM_MAX) && !gw_is_max(&gwins[i])) continue; /* sem maximizar */
     if (op == 2 || op != gw_is_max(&gwins[i])) gw_toggle_max(&gwins[i]);
   }
@@ -11641,7 +12020,8 @@ static void wm_toggle_max(struct wm_win* w, int scale) {
 /* ---- tela cheia (F11): a janela ocupa o monitor inteiro, tambem a faixa da
  * barra de tarefas. Enquanto a janela em foco esta assim (fs_ativa) a barra
  * nao e desenhada nem recebe clique; trocar de janela (Alt+Tab) traz a barra
- * de volta. O titulo fica: o X e o restaurar continuam a mao. */
+ * de volta. A barra de titulo fica acima da tela (oy = -title_h): so o
+ * conteudo aparece, e o F11 de novo devolve a janela com titulo. */
 static int gw_is_full(struct gui_win* g) {
   int x0, tw;
   if (g->panel) return 0;
@@ -11681,12 +12061,12 @@ static void gw_toggle_full(int i) {
     fs_g[i].w = g->cw;
     fs_g[i].h = g->ch;
     fs_g[i].maxed = g->maxed;
-    if (gw_set_rect(g, x0, 0, tw, (int)gfx_h - g->title_h) == 0) g->maxed = 1;
+    if (gw_set_rect(g, x0, -g->title_h, tw, (int)gfx_h) == 0) g->maxed = 1;
     else fs_g[i].w = 0;
   }
 }
 
-static void wm_toggle_full(struct wm_win* wins, int i, int scale) {
+static void wm_toggle_full(struct wm_win* wins, int i, int scale, int title_h) {
   struct wm_win* w = &wins[i];
   int x0, tw;
   gfx_tela_de(w->x + w->w / 2, &x0, &tw);
@@ -11697,6 +12077,7 @@ static void wm_toggle_full(struct wm_win* wins, int i, int scale) {
       w->w = fs_w[i].w;
       w->h = fs_w[i].h;
     } else {
+      w->y = 0;
       w->h = (int)gfx_h - max_bar_h(scale);
     }
     fs_w[i].w = 0;
@@ -11706,9 +12087,9 @@ static void wm_toggle_full(struct wm_win* wins, int i, int scale) {
     fs_w[i].w = w->w;
     fs_w[i].h = w->h;
     w->x = x0;
-    w->y = 0;
+    w->y = -title_h;   /* titulo acima da tela */
     w->w = tw;
-    w->h = (int)gfx_h;
+    w->h = (int)gfx_h + title_h;
   }
   win_api_dirty = 1;
 }
@@ -11739,7 +12120,7 @@ static void gui_draw_frame(struct gui_win* w, int active, uint32_t col_title, ui
   int hh = w->title_h + w->ch;
   (void)col_title;
   (void)col_inactive;
-  if (w->panel) {
+  if (w->panel || w->oy + w->title_h <= 0) {   /* tela cheia: titulo fora da tela */
     gui_blit_win(w);
     return;
   }
@@ -15061,29 +15442,38 @@ static int win_wm_run_u(void) {
       if (dc.capture) {
         /* A janela pode estar meio fora da tela: a foto e tirada com ela
          * toda dentro (sx,sy) e depois dc_place a poe no lugar certo. */
-        int rx, ry, sx, sy;
+        /* Duas fotos, sobre preto e sobre branco: dao a cor e o alfa. */
+        int rx, ry, sx, sy, pass;
+        /* vidro fosco: o conteudo comeca abaixo do titulo (gui_blit_win) */
+        int gtop = dc.gw >= 0 && gwins[dc.gw].transp == 2 ? gwins[dc.gw].title_h : -1;
         dc_snap_bg();
         if (dc.wm >= 0) {
           rx = wins[dc.wm].x;
           ry = wins[dc.wm].y;
-          dc_capture_pos(rx, ry, &sx, &sy);
-          wins[dc.wm].x = sx;
-          wins[dc.wm].y = sy;
-          wm_draw_window(&wins[dc.wm], 1, title_h, scale, col_win, col_title, col_white,
-                         col_black, col_btn, col_inactive);
-          wins[dc.wm].x = rx;
-          wins[dc.wm].y = ry;
         } else {
           rx = gwins[dc.gw].ox;
           ry = gwins[dc.gw].oy;
-          dc_capture_pos(rx, ry, &sx, &sy);
-          gwins[dc.gw].ox = sx;
-          gwins[dc.gw].oy = sy;
-          gui_draw_frame(&gwins[dc.gw], 1, col_title, col_white, col_black, col_btn, col_inactive);
-          gwins[dc.gw].ox = rx;
-          gwins[dc.gw].oy = ry;
         }
-        dc_snap_win(sx, sy, (int)mx, (int)my);
+        dc_capture_pos(rx, ry, &sx, &sy);
+        for (pass = 0; pass < 2; pass++) {
+          dc_fill_img(sx, sy, pass);
+          if (dc.wm >= 0) {
+            wins[dc.wm].x = sx;
+            wins[dc.wm].y = sy;
+            wm_draw_window(&wins[dc.wm], 1, title_h, scale, col_win, col_title, col_white,
+                           col_black, col_btn, col_inactive);
+            wins[dc.wm].x = rx;
+            wins[dc.wm].y = ry;
+          } else {
+            gwins[dc.gw].ox = sx;
+            gwins[dc.gw].oy = sy;
+            gui_draw_frame(&gwins[dc.gw], 1, col_title, col_white, col_black, col_btn,
+                           col_inactive);
+            gwins[dc.gw].ox = rx;
+            gwins[dc.gw].oy = ry;
+          }
+          dc_snap_win(sx, sy, (int)mx, (int)my, pass, gtop);
+        }
         dc_place(rx, ry);
       }
       if (mn.pede) {
@@ -16174,7 +16564,7 @@ static int win_wm_run_u(void) {
             continue;
           }
         } else if (focus >= 0 && focus < WM_MAX && wins[focus].used && !wins[focus].min) {
-          wm_toggle_full(wins, focus, scale);
+          wm_toggle_full(wins, focus, scale, title_h);
           need_draw = 1;
           continue;
         }

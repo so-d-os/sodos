@@ -28,6 +28,8 @@ int sodos_build(void) { return SODOS_VER_BUILD; }
 static char log_path[32];
 /* Mensagem do boot: "kernel ATUALIZADO (build 12 -> 13)" ou "mesmo kernel". */
 static char boot_note[96];
+/* Para o Gerenciador do WIN: a mesma frase do VER ("" antes do log). */
+const char* version_boot_note(void) { return boot_note; }
 
 static int slen(const char* s) {
   int n = 0;

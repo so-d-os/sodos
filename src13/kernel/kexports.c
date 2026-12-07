@@ -1423,6 +1423,24 @@ static int k_gui_max(int op) {
   gui_thread_leave(g);
   return r;
 }
+/* Tela cheia (F11) da janela do programa: id < 0 a principal (k_gui_open),
+ * senao uma do k_gui_win_open. op < 0 consulta, 0 sai, 1 entra. Devolve 1 em
+ * tela cheia, 0 nao, -1 sem janela. O Firefox acompanha por aqui o F11 do WIN
+ * (esconde as barras dele) e pede a tela cheia do video. */
+static int k_gui_full(int id, int op) {
+  int s, r;
+  if (id < 0) {
+    s = gui_thread_enter();
+    r = gui_full_set(op);
+    gui_thread_leave(s);
+    return r;
+  }
+  s = gui_win_enter(id);
+  if (s == -2) return -1;
+  r = gui_full_set(op);
+  gui_win_leave(s);
+  return r;
+}
 /* Bandeja do WIN (SET BANDEJA=1): o Shell_NotifyIconW do WINE.DLL poe o
  * icone do programa e busca os cliques nele (op BJ_* em visual.c). */
 /* O painel do programa vira menu: clique fora manda GUI_EV_FORA (11). */
@@ -2149,6 +2167,7 @@ static const struct kexp table[] = {
   EXP(k_gui_transp),
   /* ampliar/restaurar a janela do programa (build 76) */
   EXP(k_gui_max),
+  EXP(k_gui_full),
   EXP(k_tray),
   EXP(k_gui_menu),
   /* gravacao de tela: indicador REC e capturas do REC.DLL (kernel/rec.h) */
