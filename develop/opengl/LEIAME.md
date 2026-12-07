@@ -32,6 +32,25 @@ sh build.sh                # GL.LIB pelo cc do SODOS + demos/GEARS.EXE      <- l
 sh build.sh install        # GL.LIB e os .H em D:\GL
 ```
 
+Ou, na VM, `make` (o `GNUmakefile` chama o `build.sh`): `make demos`, `make jogos`,
+`make cosmic`, `make lento`, `make install`, `make clean`.
+
+## Compilar dentro do SODOS
+
+Com o `tinygl/` já clonado e com o patch, o `MAKE.EXE` do SODOS usa o `MAKEFILE` e o `cc`:
+
+```
+cd \source\sodos\develop\opengl
+make                  biblioteca, demos\GEARS.EXE, COSMIC-C.EXE e BLOCOS-C.EXE
+make gears            (ou cosmic, blocos, clean)
+```
+
+É a versão lenta, a do `cc`. Os jogos saem com `-C` no nome para não apagar os da
+VM. A biblioteca sai em quatro partes (`GL1.LIB`, `GL2.LIB`, `GL3.LIB`, `GLUT.LIB`),
+porque o prompt aceita no máximo 255 caracteres e 31 palavras por linha e o `LINK`
+não lê lista de arquivos. O programa liga com as quatro. Os nomes `GNUmakefile` e
+`MAKEFILE` são diferentes porque a FAT não distingue `Makefile` de `makefile`.
+
 São duas versões porque o `cc` não otimiza e usa uma convenção de chamada
 própria. A `GL.LIB` serve para programas do `cc` (`#include <GL/glut.h>` com
 `-I D:\`), e o gears roda a uns 10 FPS em 640x480. A `GLX.LIB` é a mesma lib

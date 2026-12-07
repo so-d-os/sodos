@@ -1,0 +1,77 @@
+# OpenGL do SODOS compilado DENTRO do SODOS, pelo MAKE.EXE e o CC.
+#   cd \source\sodos\develop\opengl
+#   make            biblioteca, demos\GEARS.EXE e os jogos
+#   make gears      so o demo (tambem: make cosmic, make blocos)
+#   make clean      apaga .obj, .LIB e os EXE desta versao
+# Precisa do TinyGL em tinygl\ com o patch (veja LEIAME.md; o clone e o
+# git apply se fazem na VM). Na VM, o make usa o GNUmakefile.
+#
+# E a versao lenta (o cc nao otimiza): uns 10 FPS no gears. Os jogos saem
+# como COSMIC-C.EXE e BLOCOS-C.EXE para nao apagar os da VM (gcc).
+#
+# A biblioteca sai em 4 partes (GL1..GL3.LIB e GLUT.LIB) porque o prompt
+# aceita 255 caracteres e 31 palavras por linha e o LINK nao le lista de
+# arquivo. O LINK acha os simbolos de uma parte nas outras em qualquer ordem.
+# Os .obj ficam ao lado dos fontes (o .c.obj do make faz o resto).
+
+CFLAGS = -std=c99 -w -DNDEBUG -I sodos -I tinygl\src -I tinygl\include -I $(SYSINC) -L $(SYSLIB)
+LINK = link
+T = tinygl\src
+
+OBJ1 = $(T)\accum.obj $(T)\api.obj $(T)\arrays.obj $(T)\clear.obj \
+	$(T)\clip.obj $(T)\get.obj $(T)\image_util.obj $(T)\init.obj \
+	$(T)\light.obj $(T)\list.obj
+OBJ2 = $(T)\matrix.obj $(T)\memory.obj $(T)\misc.obj $(T)\msghandling.obj \
+	$(T)\select.obj $(T)\specbuf.obj $(T)\texture.obj $(T)\vertex.obj \
+	$(T)\zbuffer.obj
+OBJ3 = $(T)\zline.obj $(T)\zmath.obj $(T)\zpostprocess.obj \
+	$(T)\zraster.obj $(T)\ztext.obj $(T)\ztriangle.obj
+OBJG = sodos\glcompat.obj sodos\glu.obj sodos\glut.obj sodos\glutfont.obj \
+	sodos\glutshapes.obj
+
+LIBS = GL1.LIB GL2.LIB GL3.LIB GLUT.LIB
+
+GEARS = demos\GEARS.EXE
+COSMIC = jogos\cosmic\COSMIC-C.EXE
+BLOCOS = jogos\blocos3d\BLOCOS-C.EXE
+
+all: $(GEARS) $(COSMIC) $(BLOCOS)
+
+gears: $(GEARS)
+cosmic: $(COSMIC)
+blocos: $(BLOCOS)
+
+GL1.LIB: $(OBJ1)
+	$(LINK) /lib /out:$@ $(OBJ1)
+GL2.LIB: $(OBJ2)
+	$(LINK) /lib /out:$@ $(OBJ2)
+GL3.LIB: $(OBJ3)
+	$(LINK) /lib /out:$@ $(OBJ3)
+GLUT.LIB: $(OBJG)
+	$(LINK) /lib /out:$@ $(OBJG)
+
+$(GEARS): demos\gears.c $(LIBS)
+	$(CC) $(CFLAGS) -o $@ demos\gears.c $(LIBS)
+$(COSMIC): jogos\cosmic\cosmic.c $(LIBS)
+	$(CC) $(CFLAGS) -o $@ jogos\cosmic\cosmic.c $(LIBS)
+$(BLOCOS): jogos\blocos3d\blocos3d.c $(LIBS)
+	$(CC) $(CFLAGS) -o $@ jogos\blocos3d\blocos3d.c $(LIBS)
+
+$(OBJ1) $(OBJ2) $(OBJ3): $(T)\zgl.h
+$(OBJG): sodos\GL\gl.h sodos\GL\glu.h sodos\GL\glut.h
+
+$(T)\zgl.h:
+	@echo Falta o TinyGL em tinygl\ com o patch: veja LEIAME.md
+
+clean:
+	-del $(T)\*.obj
+	-del sodos\*.obj
+	-del GL1.LIB
+	-del GL2.LIB
+	-del GL3.LIB
+	-del GLUT.LIB
+	-del $(GEARS)
+	-del $(COSMIC)
+	-del $(BLOCOS)
+
+.PHONY: all gears cosmic blocos clean
