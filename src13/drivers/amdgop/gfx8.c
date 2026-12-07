@@ -1058,6 +1058,7 @@ static uint64_t g3_vram_fim;
 static uint64_t g3_cpu_fim = G3_VIS_FIM;
 static int g3_ctx_ok;                      /* 1 = o teste dos contextos (G2b) passou */
 static uint32_t g3_envios;
+static uint32_t g3_ultimo_vmid;            /* VMID do ultimo envio (G2d: troca de contexto) */
 
 static void g3_ctx_zera(void);
 
@@ -1331,7 +1332,76 @@ static int g3_envia(uint32_t pid, struct gpu3d* p) {
   gx_put((uint32_t)p->va & 0xFFFFFFFCu);
   gx_put((uint32_t)(p->va >> 32) & 0xFFFFu);
   gx_put((uint32_t)p->tam | vmid << 24);
+  g3_ultimo_vmid = 0;   /* o proximo KG_ENVIA_CS refaz o CONTEXT_CONTROL completo */
   p->seq = gx_fence();
+  g3_envios++;
+  return 0;
+}
+
+/* G2d: envio no formato do amdgpu_cs (o amdgpu_ib_schedule do Linux no gfx8):
+ * CONTEXT_CONTROL (com VGT flush e os bits de troca de contexto quando o
+ * contexto muda), os IBs no VMID do contexto, o "user fence" (EOP de 64 bits
+ * com o seq no BO do programa, que o Mesa le sem chamar o kernel) e o fence
+ * do anel. O CE nao e usado (o radeonsi atual nao manda IB de CE). */
+#define G3_OP_EVENT_WRITE 0x46u
+#define G3_VS_PARTIAL_FLUSH (0x0Fu | 4u << 8)
+#define G3_VGT_FLUSH 0x24u
+#define G3_DATA_SEL64 (2u << 29)
+#define G3_CC_TROCA (0x80000000u | 0x8001u | 0x01000000u | 0x10002u)   /* gfx_v8_ring_emit_cntxcntl */
+
+static int g3_envia_cs(uint32_t pid, struct gpu3d_cs* c) {
+  uint32_t vmid = 1, i, seq;
+  uint64_t uf = 0;
+  if (c->ctx) {
+    if (!g3_ctx_de(pid, c->ctx)) return -2;
+    vmid = c->ctx;
+  }
+  if (!c->n_ib || c->n_ib > 4u) return -2;
+  for (i = 0; i < c->n_ib; i++)
+    if (!c->ib[i].palavras || c->ib[i].palavras > G3_IB_MAX || (c->ib[i].va & 3u) || c->ib[i].va < G3_VA_INI ||
+        c->ib[i].va + (uint64_t)c->ib[i].palavras * 4u > G3_VA_FIM)
+      return -2;
+  if (c->fence_bo) {
+    struct g3_bo* b;
+    if (c->fence_bo < 1 || c->fence_bo > G3_MAX) return -2;
+    b = &g3_bo[c->fence_bo - 1];
+    if (!b->tipo || b->tipo == G3_TAB || b->pid != pid || (c->fence_desloc & 7u) || c->fence_desloc + 8u > b->tam)
+      return -2;
+    /* o anel roda no VMID 0: endereco fisico (RAM) ou do MC (VRAM) */
+    uf = (b->tipo == G3_RAM ? b->fis : sd_mc + b->fis) + c->fence_desloc;
+  }
+  if (g3_espaco(4u + 3u + 4u * c->n_ib + 6u + 12u)) return -4;
+  __asm__ volatile ("mfence" ::: "memory");   /* os IBs que a CPU escreveu, antes do wptr */
+  if (vmid != g3_ultimo_vmid) {
+    gx_put(GX_PKT3(G3_OP_EVENT_WRITE, 0));
+    gx_put(G3_VS_PARTIAL_FLUSH);
+    gx_put(GX_PKT3(G3_OP_EVENT_WRITE, 0));
+    gx_put(G3_VGT_FLUSH);
+    gx_put(GX_PKT3(GX_OP_CONTEXT_CONTROL, 1));
+    gx_put(G3_CC_TROCA);
+    gx_put(0);
+    g3_ultimo_vmid = vmid;
+  } else {
+    gx_put(GX_PKT3(GX_OP_CONTEXT_CONTROL, 1));
+    gx_put(0x80000000u);
+    gx_put(0);
+  }
+  for (i = 0; i < c->n_ib; i++) {
+    gx_put(GX_PKT3(GX_OP_INDIRECT_BUFFER, 2));
+    gx_put((uint32_t)c->ib[i].va & 0xFFFFFFFCu);
+    gx_put((uint32_t)(c->ib[i].va >> 32) & 0xFFFFu);
+    gx_put(c->ib[i].palavras | vmid << 24);
+  }
+  seq = gx_seq + 1u;   /* o gx_fence abaixo usa este */
+  if (uf) {
+    gx_put(GX_PKT3(GX_OP_EVENT_WRITE_EOP, 4));
+    gx_put(GX_EOP_FLAGS);
+    gx_put((uint32_t)uf & 0xFFFFFFFCu);
+    gx_put(((uint32_t)(uf >> 32) & 0xFFFFu) | G3_DATA_SEL64);
+    gx_put(seq);
+    gx_put(0);
+  }
+  c->seq = gx_fence();
   g3_envios++;
   return 0;
 }
@@ -1442,7 +1512,7 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
   if (!gx_vivo("k_gpu")) return -1;
   switch (op) {
   case GPU3D_INFO:
-    in->versao = 3;
+    in->versao = 4;
     in->ctx_livres = g3_ctx_ok ? g3_ctx_livres() : 0;
     in->vram_mb = (uint32_t)(g3_vram_fim >> 20);
     in->va_ini = G3_VA_INI;
@@ -1487,6 +1557,8 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
     return g3_le_reg((struct gpu3d_reg*)arg);
   case GPU3D_PLACA:
     return g3_placa((struct gpu3d_placa*)arg);
+  case GPU3D_ENVIA_CS:
+    return g3_envia_cs(pid, (struct gpu3d_cs*)arg);
   case GPU3D_FEITO:
     p->seq = sd_le(GX_FENCE);
     return 0;

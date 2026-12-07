@@ -1827,6 +1827,37 @@ Linux, raster `16000012`/`2A` nos 4 SEs, registrador fora da lista
 recusado; firmwares CE 134/46, PFP 235/46, ME 161 (versao/feature). G2c
 feita.
 
+### Etapa G2d: envio no formato do amdgpu_cs (2026-12-07)
+
+O winsys `amdgpu` do Mesa 25 (`amdgpu_cs_submit_ib`) manda: lista de BOs,
+syncobjs de entrada e de saida, o "user fence", um IB de preambulo opcional
+e o IB principal. O CE nao e mais usado. A lista de BOs nao serve aqui (tudo
+fica residente), e com uma fila so os syncobjs viram numeros de fence na
+camada do programa (G2e). Sobra para o driver:
+
+- `KG_ENVIA_CS` (`struct k_gpu_cs`): de 1 a 4 IBs, na ordem, no VMID do
+  contexto, e o user fence: BO e deslocamento onde a placa escreve o seq em
+  64 bits (o Mesa le esse valor direto da memoria para saber se terminou,
+  sem chamar o kernel). Devolve o seq.
+- No anel, como o `amdgpu_ib_schedule` do gfx8: `CONTEXT_CONTROL` (com
+  `VS_PARTIAL_FLUSH` + `VGT_FLUSH` e os bits de troca de contexto quando o
+  VMID muda, como o `gfx_v8_ring_emit_cntxcntl`), os `INDIRECT_BUFFER` com o
+  VMID, o EOP do user fence (`DATA_SEL` 64 bits, endereco fisico da RAM ou do
+  MC na VRAM, porque o anel roda no VMID 0) e o fence do anel.
+- O seq e o mesmo contador global para todos (um anel so); o Mesa so compara
+  o seq do envio com o do user fence e com o `KG_FEITO`.
+- Info versao 4.
+
+`GPUTESTE.EXE`: um envio com preambulo e IB principal (o principal copia o
+que o preambulo escreveu: ordem), o user fence conferido nos 64 bits, e 1000
+envios esperando pelo user fence na memoria, como o Mesa.
+
+**Resultado na placa (2026-12-07, `D:\LOG\GPU\20261207-141959.LOG`):**
+`GPUTESTE.EXE` "TUDO CERTO": no contexto 2, o preambulo escreveu `D1D1D1D1`,
+o principal escreveu `D2D2D2D2` e viu o `D1D1D1D1` do preambulo; o user
+fence trouxe o seq (`0x405` = 1029) com a parte alta 0; os 1000 envios
+esperando pelo user fence levaram 160 ms, todos chegaram. G2d feita.
+
 Nota: `VM_CONTEXT1_PROTECTION_FAULT_STATUS` fica com a ultima falha (ex.: a
 escrita de proposito numa pagina desmapeada do GPUTESTE) ate alguem zerar;
 o teste do contexto da sessao seguinte mostra `falha 05048014` sem que nada

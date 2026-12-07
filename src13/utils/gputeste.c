@@ -328,6 +328,79 @@ int main(void) {
     printf("KG_PLACA/KG_REG: versao %u (precisa do AMDGFX da G2c)\n", in.versao);
   }
 
+  /* G2d: envio no formato do amdgpu_cs: preambulo + IB principal no contexto e
+   * o user fence (seq em 64 bits) num BO da RAM, que o programa le sozinho */
+  if (in.versao >= 4 && in.ctx_livres >= 1) {
+    struct k_gpu c3;
+    struct k_gpu_cs cs;
+    unsigned* ib2 = ib + 64;   /* VA 0x20000100 */
+    unsigned uf_falhas = 0;
+    memset(&c3, 0, sizeof(c3));
+    if ((r = k_gpu(KG_CTX, &c3)) < 0 || (r = mapeia(c3.id, bib.id, 0x20000000ull, 4096)) < 0 ||
+        (r = mapeia(c3.id, bdst.id, 0x20001000ull, 4096)) < 0) {
+      printf("contexto da G2d: %d\n", r);
+      erros++;
+    } else {
+      dst[7] = dst[8] = dst[9] = 0x11111111u;
+      dst[64] = dst[65] = 0x11111111u;
+      wd(ib, 0x20001000ull + 28u, 0xD1D1D1D1u);                  /* preambulo */
+      p = wd(ib2, 0x20001000ull + 32u, 0xD2D2D2D2u);             /* principal */
+      p = cd(p, 0x20001000ull + 28u, 0x20001000ull + 36u);       /* le o que o preambulo escreveu */
+      memset(&cs, 0, sizeof(cs));
+      cs.ctx = (unsigned)c3.id;
+      cs.n_ib = 2;
+      cs.ib[0].va = 0x20000000ull;
+      cs.ib[0].palavras = 5;
+      cs.ib[0].flags = KG_IB_PREAMBULO;
+      cs.ib[1].va = 0x20000100ull;
+      cs.ib[1].palavras = (unsigned)(p - ib2);
+      cs.fence_bo = bdst.id;
+      cs.fence_desloc = 256;   /* dst[64..65] */
+      if ((r = k_gpu(KG_ENVIA_CS, &cs)) < 0 || espera(cs.seq, 1000)) {
+        printf("KG_ENVIA_CS: %d (sem fence?)\n", r);
+        erros++;
+      } else {
+        printf("KG_ENVIA_CS com 2 IBs no contexto %d, seq %u:\n", c3.id, cs.seq);
+        erros += confere("preambulo escreveu", dst[7], 0xD1D1D1D1u);
+        erros += confere("principal escreveu", dst[8], 0xD2D2D2D2u);
+        erros += confere("principal viu o preambulo", dst[9], 0xD1D1D1D1u);
+        erros += confere("user fence (baixo) = seq", dst[64], cs.seq);
+        erros += confere("user fence (alto)", dst[65], 0u);
+      }
+      /* 1000 envios esperando pelo user fence, como o Mesa espera */
+      cs.n_ib = 1;
+      cs.ib[0].va = 0x20000100ull;
+      cs.ib[0].palavras = 5;
+      cs.ib[0].flags = 0;
+      t0 = k_ms();
+      for (i = 0; i < 1000; i++) {
+        unsigned t1;
+        wd(ib2, 0x20001000ull + 40u, i);
+        if ((r = k_gpu(KG_ENVIA_CS, &cs)) < 0) {
+          printf("KG_ENVIA_CS %u: %d\n", i, r);
+          erros++;
+          break;
+        }
+        t1 = k_ms();
+        while ((int)(dst[64] - cs.seq) < 0) {
+          if (k_ms() - t1 > 1000u) {
+            uf_falhas++;
+            break;
+          }
+          k_yield();
+        }
+        if (uf_falhas) break;
+      }
+      ms = k_ms() - t0;
+      erros += confere("user fence chegou em todos", uf_falhas, 0u);
+      erros += confere("ultimo dos 1000 pelo user fence", dst[10], 999u);
+      printf("1000 envios esperando pelo user fence: %u ms\n", ms);
+      k_gpu(KG_CTX_SOLTA, &c3);
+    }
+  } else {
+    printf("KG_ENVIA_CS: versao %u (precisa do AMDGFX da G2d)\n", in.versao);
+  }
+
   k_gpu(KG_SOLTA, &bib);
   k_gpu(KG_SOLTA, &bdst);
   k_gpu(KG_SOLTA, &bvis);

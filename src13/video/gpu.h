@@ -126,6 +126,9 @@ struct gpu_drv {
 /* G2c: o que o Mesa le da placa (amdgpu_query_gpu_info_init, query_info) */
 #define GPU3D_REG 10      /* struct gpu3d_reg: le n registradores da lista do Linux */
 #define GPU3D_PLACA 11    /* struct gpu3d_placa */
+/* G2d: envio no formato do amdgpu_cs (o que o winsys do Mesa manda) */
+#define GPU3D_ENVIA_CS 12 /* struct gpu3d_cs -> seq */
+#define GPU3D_IB_PREAMBULO 1u
 #define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
 #define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: com ponteiro da CPU (sem o BAR inteiro, so 8 MB) */
 #define GPU3D_SEM_VA 2u   /* GPU3D_VRAM/RAM: nao mapeia no VMID 1 (va = 0; so GPU3D_MAPEIA) */
@@ -163,6 +166,20 @@ struct gpu3d_placa {
   uint32_t fw_ver[4], fw_feat[4];  /* RLC, CE, PFP, ME (MEC: nao carregado, 0) */
   uint32_t constantes;           /* 1 = o init da G2c rodou (tiling etc.) */
   uint32_t pad[7];
+};
+struct gpu3d_cs {
+  uint32_t ctx;           /* contexto (VMID); 0 = VMID 1 */
+  uint32_t n_ib;          /* 1..4, na ordem */
+  struct {
+    uint64_t va;
+    uint32_t palavras;
+    uint32_t flags;       /* GPU3D_IB_PREAMBULO (so informativo: sempre roda) */
+  } ib[4];
+  int32_t fence_bo;       /* user fence: BO onde a placa escreve o seq em 64 bits; 0 = sem */
+  uint32_t pad0;
+  uint64_t fence_desloc;  /* bytes, alinhado em 8 */
+  uint32_t seq;           /* devolvido */
+  uint32_t pad[3];
 };
 struct gpu3d_info {
   uint32_t versao;        /* 1 */
