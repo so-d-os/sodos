@@ -152,6 +152,37 @@ int main(void) {
   erros += confere("ultimo dos 1000 envios", dst[3], 999u);
   printf("1000 envios com espera: %u ms (%u por segundo)\n", ms, ms ? 1000000u / ms : 0);
 
+  /* G2a: com o BAR0 inteiro, um BO grande de VRAM tem ponteiro da CPU ate o fim */
+  if (in.vram_cpu_mb > 64u) {
+    struct k_gpu big;
+    volatile unsigned* bc;
+    unsigned long long fim = (1ull << 30) - 4096u;
+    memset(&big, 0, sizeof(big));
+    big.tam = 1ull << 30;
+    big.flags = KG_CPU;
+    if ((r = k_gpu(KG_VRAM, &big)) < 0 || !big.cpu) {
+      printf("BO de 1 GB com ponteiro da CPU: %d (cpu %llX)\n", r, big.cpu);
+      erros++;
+    } else {
+      bc = (volatile unsigned*)big.cpu;
+      printf("BO de 1 GB: va %llX, cpu %llX (VRAM com CPU: %u MB)\n", big.va, big.cpu, in.vram_cpu_mb);
+      bc[fim / 4] = 0xB1B1B1B1u;                 /* a CPU escreve no fim, a placa copia */
+      p = cd(ib, big.va + fim, bdst.va + 16u);
+      p = wd(p, big.va + fim + 4u, 0xB2B2B2B2u); /* a placa escreve, a CPU le */
+      e.tam = (unsigned long long)(p - ib);
+      if (k_gpu(KG_ENVIA, &e) < 0 || espera(e.seq, 1000)) {
+        printf("IB do BO de 1 GB: sem fence\n");
+        erros++;
+      } else {
+        erros += confere("fim do BO de 1 GB: CPU -> placa", dst[4], 0xB1B1B1B1u);
+        erros += confere("fim do BO de 1 GB: placa -> CPU", bc[fim / 4 + 1], 0xB2B2B2B2u);
+      }
+      k_gpu(KG_SOLTA, &big);
+    }
+  } else {
+    printf("VRAM com CPU: %u MB (sem o BAR0 inteiro; precisa do kernel 379)\n", in.vram_cpu_mb);
+  }
+
   k_gpu(KG_SOLTA, &bib);
   k_gpu(KG_SOLTA, &bdst);
   k_gpu(KG_SOLTA, &bvis);

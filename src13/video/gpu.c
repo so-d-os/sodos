@@ -197,7 +197,8 @@ static int k_fw_read(const char* nome, void* buf, uint32_t max) {
 static const struct gpu_kapi kapi = {
   GPU_ABI, k_log, log_hex, k_pci_read32, k_pci_write32, k_alloc, k_free, net_ms,
   GPU_KAPI_EXT, k_fw_size, k_fw_read,
-  GPU_KAPI_EXT2, log_save
+  GPU_KAPI_EXT2, log_save,
+  GPU_KAPI_EXT3, mm_map_bar_wc
 };
 
 static int hexval(char c) {

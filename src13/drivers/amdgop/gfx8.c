@@ -886,6 +886,9 @@ struct g3_bo {
 static struct g3_bo g3_bo[G3_MAX];
 static int g3_ok;                          /* 1 = k_gpu atende */
 static uint64_t g3_vram_fim;
+/* VRAM com ponteiro da CPU, do deslocamento 0 ate aqui: 64 MB (o que o boot
+ * mapeia) ou o BAR0 inteiro depois do map_bar (G2a; RX 570 com Resizable BAR) */
+static uint64_t g3_cpu_fim = G3_VIS_FIM;
 static uint32_t g3_envios;
 
 static void g3_zera(void) {
@@ -931,14 +934,16 @@ static uint64_t g3_usado(uint32_t tipo) {
   return s;
 }
 
-/* tam ja em paginas inteiras; fis so para G3_RAM */
-static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, struct gpu3d* p) {
+/* tam ja em paginas inteiras; fis so para G3_RAM. quer_cpu (G3_VRAM): so na
+ * parte da VRAM que a CPU enxerga. */
+static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, int quer_cpu, struct gpu3d* p) {
   uint64_t al = tam >= 0x10000u ? 0x10000u : 0x1000u, va, i;
+  uint64_t fim = quer_cpu && g3_cpu_fim < g3_vram_fim ? g3_cpu_fim : g3_vram_fim;
   int n;
   for (n = 0; n < G3_MAX && g3_bo[n].tipo; n++) {}
   if (n == G3_MAX) return -3;
   if (tipo == G3_VIS) fis = g3_faixa(0, tipo, G3_VIS_INI, G3_VIS_FIM, tam, 0x1000u);
-  else if (tipo == G3_VRAM) fis = g3_faixa(0, tipo, G3_VRAM_INI, g3_vram_fim, tam, al);
+  else if (tipo == G3_VRAM) fis = g3_faixa(0, tipo, G3_VRAM_INI, fim, tam, al);
   if (!fis) return -3;
   va = g3_faixa(1, 0, G3_VA_INI, G3_VA_FIM, tam, al);
   if (!va) return -3;
@@ -956,7 +961,9 @@ static int g3_novo(uint32_t pid, uint32_t tipo, uint64_t fis, uint64_t tam, stru
     return -4;
   }
   p->va = va;
-  p->cpu = tipo == G3_VIS ? (uint64_t)(uintptr_t)sd_p((uint32_t)fis) : tipo == G3_RAM ? fis : 0;
+  if (tipo == G3_RAM) p->cpu = fis;
+  else if (fis + tam <= g3_cpu_fim) p->cpu = (uint64_t)(uintptr_t)sd_cpu + fis;
+  else p->cpu = 0;
   p->tam = tam;
   p->id = n + 1;
   return 0;
@@ -1038,18 +1045,23 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
     in->vis_livre = G3_VIS_FIM - G3_VIS_INI - g3_usado(G3_VIS);
     in->seq_enviado = gx_seq;
     in->seq_feito = sd_le(GX_FENCE);
+    in->vram_cpu_mb = (uint32_t)(g3_cpu_fim >> 20);
+    if (g3_cpu_fim > G3_VRAM_INI)   /* com o BAR inteiro a VRAM "vista" e a comum */
+      in->vis_livre = (g3_cpu_fim < g3_vram_fim ? g3_cpu_fim : g3_vram_fim) - G3_VRAM_INI - g3_usado(G3_VRAM);
     in->bos = 0;
     for (i = 0; i < G3_MAX; i++)
       if (g3_bo[i].tipo) in->bos++;
     return 0;
   case GPU3D_VRAM:
     if (!p->tam || p->tam > 0x40000000ull) return -2;
-    return g3_novo(pid, (p->flags & GPU3D_CPU) ? G3_VIS : G3_VRAM, 0, (p->tam + 4095u) & ~4095ull, p);
+    if ((p->flags & GPU3D_CPU) && g3_cpu_fim <= G3_VRAM_INI)
+      return g3_novo(pid, G3_VIS, 0, (p->tam + 4095u) & ~4095ull, 0, p);   /* sem o BAR inteiro */
+    return g3_novo(pid, G3_VRAM, 0, (p->tam + 4095u) & ~4095ull, (p->flags & GPU3D_CPU) != 0, p);
   case GPU3D_RAM:
     if (!p->tam || p->tam > 0x40000000ull || (p->cpu & 4095u) || p->cpu < G3_RAM_MIN ||
         p->cpu + p->tam > G3_RAM_MAX)
       return -2;
-    return g3_novo(pid, G3_RAM, p->cpu, (p->tam + 4095u) & ~4095ull, p);
+    return g3_novo(pid, G3_RAM, p->cpu, (p->tam + 4095u) & ~4095ull, 0, p);
   case GPU3D_SOLTA:
     return g3_solta(pid, p->id);
   case GPU3D_ENVIA:
@@ -1072,6 +1084,80 @@ static void g3_cd(uint32_t* p, uint64_t de, uint64_t para) {
   p[5] = (uint32_t)(para >> 32);
 }
 
+/* G2a: o BAR0 inteiro na CPU. Na RX 570 com Resizable BAR o BAR0 tem a VRAM
+ * toda (4 GB em 0xF9_0000_0000; o BAR2 comeca logo depois), mas o boot so
+ * mapeia 64 MB. Tamanho: a VRAM, limitado pelo BAR seguinte (BAR2/3, 64
+ * bits). So se o quadro do GOP comecar no BAR0 (sd_cpu = BAR0). */
+static void g3_bar(void) {
+  uint32_t b0 = k->pci_read32(m.pci_bus, m.pci_dev, m.pci_fun, 0x10);
+  uint32_t b1 = k->pci_read32(m.pci_bus, m.pci_dev, m.pci_fun, 0x14);
+  uint32_t b2 = k->pci_read32(m.pci_bus, m.pci_dev, m.pci_fun, 0x18);
+  uint32_t b3 = k->pci_read32(m.pci_bus, m.pci_dev, m.pci_fun, 0x1C);
+  uint64_t bar0, bar2, tam = g3_vram_fim, feito;
+  if (((b0 >> 1) & 3u) != 2u || ((b2 >> 1) & 3u) != 2u) {
+    k->log("[amdg3] BAR0/BAR2 nao sao de 64 bits: fica com os 64 MB do boot\n");
+    return;
+  }
+  bar0 = (uint64_t)b1 << 32 | (b0 & ~0xFu);
+  bar2 = (uint64_t)b3 << 32 | (b2 & ~0xFu);
+  if (bar0 != (uint64_t)(uintptr_t)sd_cpu) {
+    k->log("[amdg3] o quadro nao comeca no BAR0: fica com os 64 MB do boot\n");
+    return;
+  }
+  if (bar2 > bar0 && bar2 - bar0 < tam) tam = bar2 - bar0;
+  if (tam <= G3_VIS_FIM) return;
+  if (k->ext2 != GPU_KAPI_EXT2 || k->ext3 != GPU_KAPI_EXT3 || !k->map_bar) {
+    k->log("[amdg3] kernel sem map_bar: fica com os 64 MB do boot\n");
+    return;
+  }
+  feito = k->map_bar(bar0, tam);
+  log_kv("[amdg3] BAR0 ", (uint32_t)(bar0 >> 32));
+  log_kv(":", (uint32_t)bar0);
+  log_kv(" MB pedidos ", (uint32_t)(tam >> 20));
+  log_kv(" mapeados ", (uint32_t)(feito >> 20));
+  k->log("\n");
+  if (feito > G3_VIS_FIM) g3_cpu_fim = feito;
+  gx_salva();
+}
+
+static uint32_t g3_le64(uint64_t off) {
+  pl_w(SD_HDP_DEBUG0, 1);   /* invalida o cache de leitura do HDP */
+  return *(volatile uint32_t*)(sd_cpu + off);
+}
+
+/* O fim da VRAM pelos dois lados: a CPU escreve pelo BAR e a placa le (copia
+ * para a RAM); a placa escreve e a CPU le. 0 = bateu. */
+static int g3_bar_teste(uint32_t* ib, uint32_t* dst, uint64_t ib_va, uint64_t dst_va) {
+  uint64_t topo = (g3_cpu_fim < g3_vram_fim ? g3_cpu_fim : g3_vram_fim) - 0x10000u, va, i;
+  struct gpu3d e;
+  uint32_t lido_gpu, lido_cpu;
+  int r = 0;
+  va = g3_faixa(1, 0, G3_VA_INI, G3_VA_FIM, 0x10000u, 0x10000u);
+  if (!va) return -1;
+  for (i = 0; i < 0x10000u; i += 4096u) vm_pte(va + i, topo + i, VM_PTE_VRAM);
+  if (vm_invalida(1u << 1)) r = -2;
+  *(volatile uint32_t*)(sd_cpu + topo) = 0x77777777u;
+  *(volatile uint32_t*)(sd_cpu + topo + 4u) = 0x11111111u;
+  dst[3] = 0x11111111u;
+  sd_hdp_flush();
+  g3_cd(ib, va, dst_va + 12u);
+  g3_wd(ib + 6, va + 4u, 0x57575757u);
+  e.va = ib_va;
+  e.tam = 11;
+  if (r == 0 && (g3_envia(&e) || gx_espera(e.seq, 1000, "IB do fim da VRAM"))) r = -3;
+  lido_gpu = vm_le_ram(dst + 3);
+  lido_cpu = g3_le64(topo + 4u);
+  log_kv("[amdg3] fim da VRAM (desloc. em MB ", (uint32_t)(topo >> 20));
+  log_kv("): a placa leu ", lido_gpu);
+  log_kv(" a CPU leu ", lido_cpu);
+  k->log("\n");
+  if (lido_gpu != 0x77777777u || lido_cpu != 0x57575757u) r = -4;
+  else k->log("[amdg3] BAR0 inteiro: CPU e placa enxergam a VRAM toda\n");
+  for (i = 0; i < 0x10000u; i += 4096u) vm_pte(va + i, 0, 0);
+  (void)vm_invalida(1u << 1);
+  return r;
+}
+
 /* Os BOs pelo mesmo caminho do k_gpu (pid 0): VRAM que a CPU ve, VRAM so da
  * placa e RAM, com um IB na RAM no VMID 1. Exigidos: a escrita na VRAM e na
  * RAM. As copias (COPY_DATA lendo a VRAM) vao so para o log. */
@@ -1085,13 +1171,14 @@ static int g3_teste(void) {
   if (g3_vram_fim > fb_hi - fb_lo + 1u) g3_vram_fim = fb_hi - fb_lo + 1u;
   if (!ib || !dst) return -1;
   if (sd_mc + G3_VIS_FIM - 1u > fb_hi || g3_vram_fim <= G3_VRAM_INI) return -2;
+  g3_bar();
   for (i = 0; i < 1024; i++) {
     ib[i] = 0x80000000u;   /* NOP tipo 2 */
     dst[i] = 0x11111111u;
   }
-  if (g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)ib, 4096, &bib) ||
-      g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)dst, 4096, &bdst) ||
-      g3_novo(0, G3_VIS, 0, 8192, &bvis) || g3_novo(0, G3_VRAM, 0, 0x10000, &bvr)) {
+  if (g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)ib, 4096, 0, &bib) ||
+      g3_novo(0, G3_RAM, (uint64_t)(uintptr_t)dst, 4096, 0, &bdst) ||
+      g3_novo(0, G3_VIS, 0, 8192, 0, &bvis) || g3_novo(0, G3_VRAM, 0, 0x10000, 0, &bvr)) {
     k->log("[amdg3] BOs do teste nao couberam\n");
     r = -3;
     goto fim;
@@ -1143,6 +1230,10 @@ static int g3_teste(void) {
                            : "[amdg3] COPY_DATA NAO leu a VRAM vista (so no log)\n");
   k->log(d1 == 0x53535353u ? "[amdg3] VRAM so da placa: escrita e leitura ok\n"
                            : "[amdg3] VRAM so da placa: a copia nao voltou (so no log)\n");
+  if (r == 0 && g3_cpu_fim > G3_VRAM_INI && g3_bar_teste(ib, dst, bib.va, bdst.va)) {
+    g3_cpu_fim = G3_VIS_FIM;   /* o BAR fica mapeado, mas os BOs nao o usam */
+    k->log("[amdg3] o fim da VRAM pela CPU nao bateu: BOs so com os 64 MB do boot\n");
+  }
 fim:
   /* os BOs do teste saem; as paginas da RAM ficam (o driver nao devolve memoria no meio) */
   for (i = 0; i < G3_MAX; i++)

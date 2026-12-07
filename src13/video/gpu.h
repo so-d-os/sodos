@@ -34,9 +34,15 @@ struct gpu_kapi {
    * ela le ext2 depois do fim da tabela (so leitura) e nao acha a marca. */
   uint32_t ext2;
   void (*log_save)(void);
+  /* Extensao 3 (2026-12-07), so com ext3 == GPU_KAPI_EXT3: mapeia o BAR da
+   * placa acima de 512 GB na identidade, write-combining (o boot so mapeia
+   * 64 MB do framebuffer). Devolve os bytes mapeados a partir de phys. */
+  uint32_t ext3;
+  uint64_t (*map_bar)(uint64_t phys, uint64_t size);
 };
 #define GPU_KAPI_EXT 0x44525746u    /* "FWRD" */
 #define GPU_KAPI_EXT2 0x5653474Cu   /* "LGSV" */
+#define GPU_KAPI_EXT3 0x52414D42u   /* "BMAR" */
 
 /* Placa achada e quadro que o kernel ja usa. */
 struct gpu_mode {
@@ -112,7 +118,7 @@ struct gpu_drv {
 #define GPU3D_ENVIA 4     /* struct gpu3d: va do IB, tam em palavras -> seq */
 #define GPU3D_FEITO 5     /* struct gpu3d: -> seq (ultimo fence que a placa escreveu) */
 #define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
-#define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: na VRAM que a CPU enxerga (pouca) */
+#define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: com ponteiro da CPU (sem o BAR inteiro, so 8 MB) */
 struct gpu3d {
   uint64_t va;            /* endereco na placa (VMID 1) */
   uint64_t cpu;           /* endereco para a CPU; 0 = so a placa enxerga */
@@ -130,7 +136,8 @@ struct gpu3d_info {
   uint64_t vis_livre;     /* bytes, VRAM que a CPU enxerga */
   uint32_t seq_enviado, seq_feito;
   uint32_t bos;
-  uint32_t pad[7];
+  uint32_t vram_cpu_mb;   /* VRAM que a CPU enxerga (BAR0 mapeado), a partir do 0 */
+  uint32_t pad[6];
 };
 
 /* Unico simbolo que o DLL exporta. */

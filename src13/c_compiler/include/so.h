@@ -214,7 +214,8 @@ int k_vram(struct k_vram* v);
  * Devolve >= 0 ok; -1 placa sem 3D agora (outro driver, WIN ao fundo),
  * -2 argumento, -3 sem lugar, -4 a placa nao andou.
  *   KG_INFO   struct k_gpu_info
- *   KG_VRAM   tam (bytes), flags -> va, cpu (so com KG_CPU), id
+ *   KG_VRAM   tam (bytes), flags -> va, cpu, id. Com o BAR0 inteiro mapeado
+ *             (vram_cpu_mb) todo BO tem cpu; sem ele, so com KG_CPU (8 MB).
  *   KG_RAM    cpu (alinhado em 4 KB, memoria do programa), tam -> va, id
  *   KG_SOLTA  id
  *   KG_ENVIA  va do IB (pacotes PM4), tam em palavras -> seq. Volta na hora.
@@ -246,7 +247,8 @@ struct k_gpu_info {
   unsigned long long vis_livre;    /* bytes, VRAM que a CPU enxerga */
   unsigned seq_enviado, seq_feito;
   unsigned bos;
-  unsigned pad[7];
+  unsigned vram_cpu_mb;            /* VRAM com ponteiro da CPU (BAR0 mapeado) */
+  unsigned pad[6];
 };
 int k_gpu(int op, void* arg);
 

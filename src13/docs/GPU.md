@@ -1636,6 +1636,103 @@ escreveu numa pagina da RAM.
 
 Proximo: G2, a camada no lugar da `libdrm_amdgpu` sobre o `k_gpu`.
 
+### Etapa G2: plano (levantamento de 2026-12-07)
+
+Levantado no Mesa 25.0.7 do port (`~/ffsrc/mesa-src`, o mesmo do
+`build-mesa.sh`) e na libdrm 2.4.124.
+
+**A costura e a `ac_linux_drm`.** Desde o Mesa 24.3 o radeonsi e o winsys
+`amdgpu` falam com o kernel quase so por `src/amd/common/ac_linux_drm.c`
+(~60 funcoes `ac_drm_*`, que ja tem versao para Windows e para virtio). A G2
+e um `ac_linux_drm` do SODOS sobre o `k_gpu`, e nao uma `libdrm_amdgpu`
+inteira. Fora dela sobram so:
+
+| Chamada | Onde | No SODOS |
+|---|---|---|
+| `amdgpu_va_get_start_addr` | winsys (bo, cs) | gerenciador de VA proprio (abaixo) |
+| `drmGetVersion` | `si_pipe.c` | nome "amdgpu", versao 3.x |
+| `drmGetCap`, `drmGetDevice2`, `drmFreeDevice`, `drmGetFormatModifierName` | `ac_gpu_info.c` (ja tem versoes de mentira para o Windows) | dados da placa no PCI |
+| `drmPrimeFDToHandle` | importar BO de outro processo | -1 (o Firefox do SODOS roda num processo so) |
+
+Chamadas `ac_drm_*` mais usadas: `query_firmware_version` (25), `query_info`
+(20), `bo_free`, `bo_export`, `read_mm_registers` (9), `va_range_alloc/free`,
+`bo_alloc`, `bo_cpu_map`, `query_gpu_info`, `bo_va_op_raw`, `cs_ctx_create2`,
+`cs_submit_raw2`, syncobjs. Fila de usuario (`userq`) e video (UVD/VCE) ficam
+de fora: so existem em placas novas ou nao sao usados pelo WebRender.
+
+**O que o Mesa le da placa** (`amdgpu_query_gpu_info_init` da libdrm, GFX8):
+`AMDGPU_INFO_DEV_INFO` (familia VI, device 0x67DF, revisoes, SEs, SHs, CUs e
+bitmap, RBs, VRAM, relogios), `AMDGPU_INFO_MEMORY`, versoes de firmware
+(ME/PFP/CE/MEC), contagem e info dos IPs (GFX, SDMA, compute), e os
+registradores `CC_RB_BACKEND_DISABLE` e `PA_SC_RASTER_CONFIG(_1)` por SE,
+`GB_ADDR_CONFIG` (0x22011003 na placa), `GB_TILE_MODE0..31`,
+`GB_MACROTILE_MODE0..15` e `MC_ARB_RAMCFG` (0x6062).
+
+**Descobertas que mudam o driver:**
+
+- **A VRAM inteira e visivel pela CPU.** BAR0 em `F9_0000_0000` e BAR2 em
+  `FA_0000_0000`: o BAR0 tem 4 GB (Resizable BAR ligado). O kernel so mapeia
+  64 MB dele (`kernel_entry.asm`). Mapeando tudo, todo BO de VRAM tem
+  ponteiro da CPU, as tabelas de paginas cabem em qualquer lugar da VRAM, e
+  acaba o aperto dos 8 MB de "VRAM vista".
+- **4 GB de VA nao bastam.** O gerenciador de VA da libdrm (`amdgpu_vamgr.c`,
+  que roda no programa e da para reaproveitar) separa uma faixa de 32 bits
+  (abaixo de 4 GB) e uma faixa comum acima dela; com a tabela plana de 4 GB
+  a faixa comum fica vazia.
+- **O VA e escolhido pelo programa** (`va_range_alloc` no programa e depois
+  `bo_va_op` MAP no endereco escolhido). Com uma tabela so, dois programas
+  escolheriam o mesmo VA: agora e preciso **um VMID e uma tabela por
+  processo**, o que a G1 tinha deixado para depois.
+- **O Linux programa a placa e o AMDGFX ainda nao:** tabela de tiling
+  (`gfx_v8_0_tiling_mode_table_init`: `GB_TILE_MODE*`/`GB_MACROTILE_MODE*`,
+  que o CB e o DB usam), `gfx_v8_0_constants_init` (`SH_MEM_CONFIG`/`BASES`
+  por VMID) e `PA_SC_RASTER_CONFIG` por SE (`gfx_v8_0_setup_rb`). Sem isso o
+  Mesa calcularia layouts que a placa nao usa.
+
+**Passos da G2:**
+
+| # | Onde | O que |
+|---|---|---|
+| G2a | kernel + driver | mapear o BAR0 inteiro (4 GB, WC); BOs de VRAM todos com ponteiro da CPU |
+| G2b | driver | VMID e tabela por processo (VMIDs 1..7), VA de 64 GB por processo (tabela plana de 128 MB na VRAM, ou dois niveis); `k_gpu` ganha mapear um BO num VA escolhido, com deslocamento e flags |
+| G2c | driver | init que falta: tabela de tiling da Polaris 10, `SH_MEM_*` por VMID, raster config por SE; `k_gpu` ganha ler a lista de registradores acima e devolver a info da placa |
+| G2d | driver | envio no formato do `amdgpu_cs`: varios IBs (GFX e CE, preambulo), VMID do processo, fence por contexto, consulta de fence por seq |
+| G2e | port (programa) | `ac_linux_drm` do SODOS sobre o `k_gpu`, `amdgpu_vamgr.c` da libdrm, syncobjs como numeros de fence, os `drm*` de mentira e um fd falso para `/dev/dri/renderD128` |
+| G2f | teste | um programa que abre o winsys `amdgpu` do Mesa, le a info (`ac_query_gpu_info`), cria BOs e manda um IB pelo caminho do radeonsi, sem desenhar ainda |
+
+A G3 (compilar o radeonsi e o LLVM com o alvo AMDGPU) comeca quando a G2f
+passar; o desenho de verdade so aparece nela.
+
+### Etapa G2a: o BAR0 inteiro (kernel build 379, 2026-12-07)
+
+- Kernel: `mm_map_bar_wc(phys, size)` (`kernel/mm.c`) mapeia na identidade,
+  write-combining, o resto de um BAR acima de 512 GB. Completa o diretorio
+  de 2 MB que o boot ja montou para o framebuffer (`pd_fb`) e poe paginas de
+  1 GB nos GBs vazios (sem memoria nova). So mexe embaixo de entradas do
+  PML4 global que ja existem (o PDPT e o mesmo nos espacos dos EXEs de base
+  fixa). Chega ao driver pela extensao 3 da `gpu_kapi` (`map_bar`,
+  `GPU_KAPI_EXT3`).
+- Driver (`g3_bar`, no inicio do teste dos BOs): tamanho = VRAM, limitado
+  pelo BAR2 (que na RX 570 comeca 4 GB depois do BAR0); so se o quadro do GOP
+  comecar no BAR0. Depois `g3_bar_teste`: a CPU escreve no fim da VRAM pelo
+  BAR e a placa copia para a RAM; a placa escreve e a CPU le. Se nao bater,
+  os BOs voltam a usar so os 64 MB do boot.
+- `k_gpu`: todo BO de VRAM dentro da parte mapeada tem `cpu`; `KG_CPU` pede
+  essa parte; `k_gpu_info.vram_cpu_mb` diz quanto e. Sem o BAR inteiro (kernel
+  antigo, BAR de 256 MB) fica tudo como na G1.
+- `GPUTESTE.EXE`: com `vram_cpu_mb` > 64, pede um BO de 1 GB com `KG_CPU` e
+  confere o fim dele pelos dois lados.
+
+Esperado no log: `[amdg3] BAR0 000000F9:00000000 MB pedidos 00001000
+mapeados 00001000`, depois `[amdg3] fim da VRAM ...: a placa leu 77777777 a
+CPU leu 57575757` e `[amdg3] BAR0 inteiro: CPU e placa enxergam a VRAM toda`.
+
+**Resultado na placa (2026-12-07, build 379, `D:\LOG\GPU\20261207-135556.LOG`):**
+exatamente o esperado (4096 MB mapeados; fim da VRAM no deslocamento de
+4095 MB lido pelos dois lados). O `GPUTESTE.EXE` deu "TUDO CERTO": BO de
+1 GB com `cpu` `F905010000`, fim dele `B1B1B1B1` da CPU para a placa e
+`B2B2B2B2` da placa para a CPU; 1000 envios em 26 ms. G2a feita.
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |
@@ -1648,7 +1745,7 @@ Proximo: G2, a camada no lugar da `libdrm_amdgpu` sobre o `k_gpu`.
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
 | F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. Proximo: G2 |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 levantada e planejada (G2a..G2f, "Etapa G2: plano") |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua

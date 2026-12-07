@@ -6,6 +6,8 @@
 void mm_init(void);
 /* Paginas de 2 MB de [phys, phys+size) viram write-combining (LFB). */
 int mm_map_wc(uint64_t phys, uint64_t size);
+/* BAR de placa acima de 512 GB, WC (etapa G2a): bytes mapeados de phys. */
+uint64_t mm_map_bar_wc(uint64_t phys, uint64_t size);
 /* Uma pagina de 4 KB em va passa a ser pa (um alias por vez); undo desfaz. */
 int mm_alias_page(uint64_t va, uint64_t pa);
 void mm_alias_undo(void);

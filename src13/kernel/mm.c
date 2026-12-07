@@ -2221,3 +2221,50 @@ void mm_null_guard(int on) {
   null_on = on;
   alias_flush();
 }
+
+/* Mapeia [phys, phys+size) na identidade, write-combining, para o BAR de uma
+ * placa de video acima de 512 GB (RX 570 com Resizable BAR: 4 GB de VRAM em
+ * 0xF9_0000_0000; docs/GPU.md, etapa G2a). O kernel_entry so mapeia 64 MB do
+ * framebuffer, pelo pdpt_fb. Aqui:
+ * - GB que ja tem diretorio de 2 MB (o do framebuffer): completa as entradas;
+ * - GB vazio, inteiro dentro da faixa: pagina de 1 GB (sem memoria nova);
+ * - pagina de 1 GB ja montada: fica.
+ * So mexe onde o PML4 global ja aponta (o PDPT e compartilhado com os espacos
+ * dos EXEs de base fixa); um GB vazio pela metade nao e mapeado. Devolve os
+ * bytes mapeados a partir de phys, sem buracos (0 = nada). */
+uint64_t mm_map_bar_wc(uint64_t phys, uint64_t size) {
+  uint64_t* pml4 = (uint64_t*)(uintptr_t)VS_KERNEL_PML4;
+  uint64_t a = phys & ~(HM_PAGE - 1u), end = phys + size, cr3;
+  int mudou = 0;
+  if (!size || end < phys || end > 0x0001000000000000ULL) return 0;
+  while (a < end) {
+    uint32_t i4 = (uint32_t)(a >> 39), gb = (uint32_t)((a >> 30) & 511u);
+    uint64_t* pdpt;
+    uint64_t* pd;
+    if (!(pml4[i4] & 1u) || (pml4[i4] & 0x80u)) break;
+    pdpt = (uint64_t*)(uintptr_t)(pml4[i4] & 0x000FFFFFFFFFF000ULL);
+    if (pdpt[gb] & 1u) {
+      if (pdpt[gb] & 0x80u) {          /* 1 GB ja montado */
+        a = (a | (HM_GB - 1u)) + 1u;
+        continue;
+      }
+      pd = (uint64_t*)(uintptr_t)(pdpt[gb] & 0x000FFFFFFFFFF000ULL);
+      if (!(pd[(a >> 21) & 511u] & 1u)) {
+        pd[(a >> 21) & 511u] = a | 0x8Bu;   /* P | RW | PWT | PS: PAT 1 = WC */
+        mudou = 1;
+      }
+      a += HM_PAGE;
+      continue;
+    }
+    if ((a & (HM_GB - 1u)) || end - a < HM_GB) break;
+    pdpt[gb] = a | 0x8Bu;                 /* 1 GB, WC */
+    mudou = 1;
+    a += HM_GB;
+  }
+  if (mudou) {
+    __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
+    kt_tlb_shootdown();
+  }
+  if (a <= phys) return 0;
+  return (a < end ? a : end) - phys;
+}
