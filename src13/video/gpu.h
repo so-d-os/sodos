@@ -123,6 +123,9 @@ struct gpu_drv {
 #define GPU3D_CTX_SOLTA 7 /* struct gpu3d: id (contexto) */
 #define GPU3D_MAPEIA 8    /* struct gpu3d: ctx, id (BO), desloc, va, tam, flags LE/ESCREVE/EXEC */
 #define GPU3D_DESMAPEIA 9 /* struct gpu3d: ctx, va, tam: tira os mapeamentos que cruzam a faixa */
+/* G2c: o que o Mesa le da placa (amdgpu_query_gpu_info_init, query_info) */
+#define GPU3D_REG 10      /* struct gpu3d_reg: le n registradores da lista do Linux */
+#define GPU3D_PLACA 11    /* struct gpu3d_placa */
 #define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
 #define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: com ponteiro da CPU (sem o BAR inteiro, so 8 MB) */
 #define GPU3D_SEM_VA 2u   /* GPU3D_VRAM/RAM: nao mapeia no VMID 1 (va = 0; so GPU3D_MAPEIA) */
@@ -139,6 +142,27 @@ struct gpu3d {
   uint32_t ctx;           /* GPU3D_MAPEIA/DESMAPEIA/ENVIA: contexto; 0 = VMID 1 */
   uint64_t desloc;        /* GPU3D_MAPEIA: deslocamento dentro do BO */
   uint32_t pad[2];
+};
+struct gpu3d_reg {
+  uint32_t reg;           /* em palavras (como o amdgpu_read_mm_registers) */
+  uint32_t n;             /* 1..64 */
+  uint32_t se, sh;        /* 0xFFFFFFFF = todos (broadcast) */
+  uint32_t v[64];
+};
+struct gpu3d_placa {
+  uint32_t pci_id, pci_rev;      /* vendor << 16 | device; revisao do PCI */
+  uint32_t rev_id, ext_rev;      /* PCIE_EFUSE4; Polaris 10: rev_id + 0x50 */
+  uint32_t familia;              /* AMDGPU_FAMILY_VI = 130 */
+  uint32_t n_se, sh_por_se, cu_max_por_sh, rb_por_se, tile_pipes;
+  uint32_t cu_ativos, cu_ao_mask;
+  uint32_t cu_bitmap[4];         /* por SE (um SH por SE) */
+  uint32_t rb_mascara, n_rb;
+  uint32_t gb_addr_config, mc_arb_ramcfg;
+  uint32_t vram_mb, vram_cpu_mb;
+  uint32_t ce_ram, hw_ctx;
+  uint32_t fw_ver[4], fw_feat[4];  /* RLC, CE, PFP, ME (MEC: nao carregado, 0) */
+  uint32_t constantes;           /* 1 = o init da G2c rodou (tiling etc.) */
+  uint32_t pad[7];
 };
 struct gpu3d_info {
   uint32_t versao;        /* 1 */

@@ -1776,6 +1776,62 @@ escrita pelo VA do contexto, e depois de `KG_DESMAPEIA` a escrita foi para a
 pagina dummy sem mudar o BO. G2b feita. (Os 1000 envios levaram 115 ms nesta
 rodada, contra 26 ms antes, com o desktop em uso; nao mudou nada no envio.)
 
+### Etapa G2c: o init que faltava e a info da placa (2026-12-07)
+
+So o `AMDGFX.DLL` muda. `gx_constantes` roda no passo 2, logo depois dos
+golden registers e com o CP parado, como o `gfx_v8_0_hw_init` do Linux
+(constants_init antes do RLC e do CP). Os numeros sairam do proprio
+`gfx_v8_0.c` do Linux 6.12, compilado na VM com `gfx_8_0_enum.h`,
+`gfx_8_0_sh_mask.h` e `vid.h` (em `D:\WINE\TEMP\linuxref`), em vez de
+copiados a mao:
+
+| O que | Valor na Polaris 10 |
+|---|---|
+| `GB_ADDR_CONFIG`, `HDP_ADDR_CONFIG`, `DMIF_ADDR_CALC` | golden Tonga `0x22011003` com `ROW_SIZE` da `MC_ARB_RAMCFG` (`NOOFCOLS` 1 = linha de 2 KB: `0x12011003`; o VBIOS deixa `0x22011003`) |
+| `GB_TILE_MODE0..31`, `GB_MACROTILE_MODE0..15` (menos o 7) | tabela do `gfx_v8_0_tiling_mode_table_init` (ex.: tile 0 `0x00800310`, macro 0 `0xE8`) |
+| RBs | `CC_RB_BACKEND_DISABLE` / `GC_USER_RB_BACKEND_DISABLE` por SE; com os 8 RBs, `PA_SC_RASTER_CONFIG` `0x16000012` e `_1` `0x2A` (placa com RB desligado: ainda nao) |
+| CUs | `CC_GC_SHADER_ARRAY_CONFIG` por SE (9 CUs no maximo); "always on" = todos (placa dedicada) |
+| `SH_MEM_*` por VMID (`SRBM_GFX_CNTL`) | VMID 0: `0x378`, bases 0; 1..15: `0x338` (MTYPE_NC), bases `0x2000`; APE1 desligado; `SH_STATIC_MEM_CONFIG` `0x1B` |
+| GDS/GWS/OA | zerados nos VMIDs 1..15 |
+| `PA_SC_FIFO_SIZE`, `SPI_ARB_PRIORITY` | `0x98184020`; `PIPE_ORDER_TS0..3` = 2 |
+
+O compute (MEC) e os VMIDs do KFD ficam de fora: todos os VMIDs 1..15 sao de
+grafico.
+
+`k_gpu` (info versao 3):
+
+- `KG_REG` (`struct k_gpu_reg`): le de 1 a 64 registradores seguidos, de um
+  SE/SH ou de todos, so da lista que o Linux deixa ler (`GB_*`, tiling, RBs,
+  raster, `MC_ARB_RAMCFG`, `GRBM_STATUS*`, `SRBM_STATUS*`, `CP_*` de status,
+  `SDMA0_STATUS_REG`). Fora da lista: -2. E o `amdgpu_read_mm_registers`.
+- `KG_PLACA` (`struct k_gpu_placa`): o que o `AMDGPU_INFO_DEV_INFO` traz e o
+  Mesa usa: PCI, revisao do `PCIE_EFUSE4` e externa (+`0x50`), familia VI
+  (130), SEs, SHs, CUs e bitmaps, RBs, `GB_ADDR_CONFIG`, VRAM, CE RAM,
+  contextos, e versao e "feature" de cada firmware (do
+  `gfx_firmware_header_v1_0`, que o radeonsi usa para ligar recursos).
+
+`GPUTESTE.EXE` mostra a placa, compara a tabela de tiling lida com a do Linux,
+le o raster de cada SE e confere que um registrador fora da lista e recusado.
+
+Esperado no log, logo depois de "golden": `[amdg2c] ramcfg 00006062 linha KB
+00000002 gb_addr 22011003 -> 12011003 tile0 ... -> 00800310` e `[amdg2c] RBs
+000000FF (00000008) CUs 00000020 ...` (RX 570: 32 CUs).
+
+**Resultado na placa (2026-12-07, `D:\LOG\GPU\20261207-141254.LOG`):**
+`gb_addr 22011003 -> 12011003`; a tabela de tiling ja estava igual a do
+Linux antes da escrita (o VBIOS grava a mesma: `tile0 00800310 ->
+00800310`); RBs `FF` (8), 32 CUs (`1FE` em cada SE: 8 de 9, o CU 0 de cada
+SE desligado), revisao 1 (externa `0x51`), PCI `100267DF` rev `EF`. O
+`GPUTESTE.EXE` deu "TUDO CERTO": tiling e macrotiling lidos iguais aos do
+Linux, raster `16000012`/`2A` nos 4 SEs, registrador fora da lista
+recusado; firmwares CE 134/46, PFP 235/46, ME 161 (versao/feature). G2c
+feita.
+
+Nota: `VM_CONTEXT1_PROTECTION_FAULT_STATUS` fica com a ultima falha (ex.: a
+escrita de proposito numa pagina desmapeada do GPUTESTE) ate alguem zerar;
+o teste do contexto da sessao seguinte mostra `falha 05048014` sem que nada
+tenha falhado nela.
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |

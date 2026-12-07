@@ -289,6 +289,164 @@ static void gx_golden_aplica(void) {
 
 /* Le \SODOS\FW\<nome> (gfx_firmware_header_v1_0 ou rlc v2) e poe o ucode na
  * VRAM em dest. Preenche a entrada da TOC. 0 = ok. */
+/* ---------------------------------------------------------------------------
+ * G2c: o que o gfx_v8_0_constants_init do Linux 6.12 programa na Polaris 10 e
+ * o Mesa le de volta (amdgpu_query_gpu_info_init): GB_ADDR_CONFIG com a
+ * linha da memoria, tabela de tiling (GB_TILE_MODE / GB_MACROTILE_MODE, que o
+ * CB, o DB e o TA usam), RBs e raster config, CUs ativos, SH_MEM_* de cada
+ * VMID, GDS fechado para os VMIDs 1..15, PA_SC_FIFO_SIZE e SPI_ARB_PRIORITY.
+ * Os numeros sairam do proprio gfx_v8_0.c compilado com os cabecalhos
+ * gfx_8_0_enum.h / gfx_8_0_sh_mask.h / vid.h (docs/GPU.md, "Etapa G2c").
+ * Roda no passo 2, com o CP parado, como no Linux (antes do RLC e do CP).
+ * ------------------------------------------------------------------------- */
+#define GC_GB_ADDR_CONFIG 0x263Eu
+#define GC_HDP_ADDR_CONFIG 0x0BD2u
+#define GC_DMIF_ADDR_CALC 0x0303u
+#define GC_SRBM_GFX_CNTL 0x0391u
+#define GC_SH_MEM_BASES 0x230Au
+#define GC_SH_MEM_APE1_BASE 0x230Bu
+#define GC_SH_MEM_APE1_LIMIT 0x230Cu
+#define GC_SH_MEM_CONFIG 0x230Du
+#define GC_SH_STATIC_MEM_CONFIG 0x2581u
+#define GC_PA_SC_FIFO_SIZE 0x22F3u
+#define GC_SPI_ARB_PRIORITY 0x31C0u
+#define GC_CC_RB_BACKEND_DISABLE 0x263Du
+#define GC_USER_RB_BACKEND_DISABLE 0x26DFu
+#define GC_PA_SC_RASTER_CONFIG 0xA0D4u
+#define GC_PA_SC_RASTER_CONFIG_1 0xA0D5u
+#define GC_CC_SHADER_ARRAY_CONFIG 0x226Fu
+#define GC_USER_SHADER_ARRAY_CONFIG 0x2270u
+#define GC_GDS_VMID0_BASE 0x3300u          /* BASE/SIZE em pares; GWS e OA em 0x3320/0x3330 */
+#define GC_GB_TILE_MODE0 0x2644u
+#define GC_GB_MACROTILE_MODE0 0x2664u
+#define GC_MC_ARB_RAMCFG 0x09D8u
+#define GC_PCIE_EFUSE4 0x0FC3u
+/* Polaris 10 (amdgpu_atombios_get_gfx_info na RX 570; Tonga golden) */
+#define GC_SE 4u
+#define GC_SH_POR_SE 1u
+#define GC_CU_POR_SH 9u
+#define GC_RB_POR_SE 2u
+#define GC_TILE_PIPES 8u
+#define GC_GB_GOLDEN 0x22011003u           /* TONGA_GB_ADDR_CONFIG_GOLDEN */
+#define GC_RASTER 0x16000012u              /* gfx_v8_0_raster_config, POLARIS10 */
+#define GC_RASTER_1 0x0000002Au
+#define GC_SH_STATIC 0x0000001Bu           /* SWIZZLE_ENABLE, ELEMENT_SIZE 1, INDEX_STRIDE 3 */
+#define GC_SH_MEM_VMID0 0x00000378u        /* MTYPE_UC, APE1 UC, sem alinhamento */
+#define GC_SH_MEM_OUTROS 0x00000338u       /* MTYPE_NC, APE1 UC, sem alinhamento */
+#define GC_SH_MEM_BASES_OUTROS 0x00002000u /* shared_aperture_start >> 48 */
+#define GC_FIFO 0x98184020u                /* frontend 0x20, backend 0x100, hiz 0x30, earlyz 0x130 */
+#define GC_SPI_MASK 0x00000FFFu
+#define GC_SPI_VAL 0x00000492u             /* PIPE_ORDER_TS0..3 = 2 */
+
+static const uint32_t gc_tile[32] = {
+  0x00800310u, 0x00800B10u, 0x00801310u, 0x00801B10u, 0x00802B10u, 0x00802B08u, 0x00802B14u, 0x00802954u,
+  0x00000304u, 0x02000308u, 0x02000310u, 0x06000314u, 0x06000154u, 0x02400308u, 0x02400310u, 0x02400330u,
+  0x06400314u, 0x06400154u, 0x0040030Cu, 0x0100030Cu, 0x0100031Cu, 0x01000334u, 0x01000324u, 0x01000164u,
+  0x0040031Cu, 0x01000320u, 0x01000338u, 0x02C00308u, 0x02C00310u, 0x06C00314u, 0x06C00154u, 0x00000000u,
+};
+static const uint32_t gc_macro[16] = {
+  0x000000E8u, 0x000000E8u, 0x000000E8u, 0x000000E8u, 0x000000D4u, 0x000000C0u, 0x000000C0u, 0x00000000u,
+  0x000000ECu, 0x000000E8u, 0x000000D4u, 0x000000D0u, 0x00000080u, 0x00000040u, 0x00000040u, 0x00000000u,
+};
+
+static int gc_feito;                       /* 1 = constantes gravadas */
+static uint32_t gc_gb_addr, gc_rev, gc_rb_mask, gc_n_rb, gc_cu_ativos, gc_cu_ao, gc_cu_bitmap[GC_SE];
+/* versao e "feature" de cada microcodigo (gfx_firmware_header_v1_0): RLC, CE, PFP, ME */
+static uint32_t gx_fw_ver[4], gx_fw_feat[4];
+
+static void gc_se_sh(uint32_t se, uint32_t sh) {
+  uint32_t v = 0x40000000u;                /* INSTANCE_BROADCAST_WRITES */
+  v |= se == 0xFFFFFFFFu ? 0x80000000u : se << 16;
+  v |= sh == 0xFFFFFFFFu ? 0x20000000u : sh << 8;
+  pl_w(GX_GRBM_GFX_INDEX, v);
+}
+
+static uint32_t gc_bits(uint32_t v) {
+  uint32_t n = 0;
+  for (; v; v &= v - 1u) n++;
+  return n;
+}
+
+static void gx_constantes(void) {
+  uint32_t ram = pl_r(GC_MC_ARB_RAMCFG), cols = (ram & 0xC0u) >> 6, row_kb, rs, i, bm;
+  uint32_t gb_antes = pl_r(GC_GB_ADDR_CONFIG), tile0_antes = pl_r(GC_GB_TILE_MODE0);
+  row_kb = (4u * (1u << (8u + cols))) / 1024u;
+  if (row_kb > 4u) row_kb = 4u;
+  rs = row_kb == 4u ? 2u : row_kb == 2u ? 1u : 0u;
+  gc_gb_addr = (GC_GB_GOLDEN & ~0x30000000u) | rs << 28;
+  pl_w(GX_GRBM_CNTL, (pl_r(GX_GRBM_CNTL) & ~0xFFu) | 0xFFu);
+  pl_w(GC_GB_ADDR_CONFIG, gc_gb_addr);
+  pl_w(GC_HDP_ADDR_CONFIG, gc_gb_addr);
+  pl_w(GC_DMIF_ADDR_CALC, gc_gb_addr);
+  for (i = 0; i < 32u; i++) pl_w(GC_GB_TILE_MODE0 + i, gc_tile[i]);
+  for (i = 0; i < 16u; i++)
+    if (i != 7u) pl_w(GC_GB_MACROTILE_MODE0 + i, gc_macro[i]);
+  /* RBs ativos (gfx_v8_0_setup_rb) */
+  gc_rb_mask = 0;
+  for (i = 0; i < GC_SE; i++) {
+    gc_se_sh(i, 0);
+    bm = ~((pl_r(GC_CC_RB_BACKEND_DISABLE) | pl_r(GC_USER_RB_BACKEND_DISABLE)) >> 16) & 3u;
+    gc_rb_mask |= bm << (i * GC_RB_POR_SE);
+  }
+  gc_se_sh(0xFFFFFFFFu, 0xFFFFFFFFu);
+  gc_n_rb = gc_bits(gc_rb_mask);
+  if (gc_n_rb >= GC_SE * GC_RB_POR_SE) {
+    pl_w(GC_PA_SC_RASTER_CONFIG, GC_RASTER);
+    pl_w(GC_PA_SC_RASTER_CONFIG_1, GC_RASTER_1);
+  } else {
+    k->log("[amdg2c] placa com RBs desligados: raster config por SE (placa colhida) ainda nao feito\n");
+  }
+  /* CUs ativos (gfx_v8_0_get_cu_info; placa dedicada: "always on" = todos) */
+  gc_cu_ativos = 0;
+  gc_cu_ao = 0;
+  for (i = 0; i < GC_SE; i++) {
+    gc_se_sh(i, 0);
+    pl_w(GC_USER_SHADER_ARRAY_CONFIG, 0);   /* nenhum CU desligado pelo usuario */
+    bm = ~((pl_r(GC_CC_SHADER_ARRAY_CONFIG) | pl_r(GC_USER_SHADER_ARRAY_CONFIG)) >> 16) & 0x1FFu;
+    gc_cu_bitmap[i] = bm;
+    gc_cu_ativos += gc_bits(bm);
+    if (i < 2u) gc_cu_ao |= bm << (i * 16u);
+  }
+  gc_se_sh(0xFFFFFFFFu, 0xFFFFFFFFu);
+  /* SH_MEM de cada VMID */
+  pl_w(GC_SH_STATIC_MEM_CONFIG, GC_SH_STATIC);
+  for (i = 0; i < 16u; i++) {
+    pl_w(GC_SRBM_GFX_CNTL, i << 4);         /* VMID i */
+    pl_w(GC_SH_MEM_CONFIG, i ? GC_SH_MEM_OUTROS : GC_SH_MEM_VMID0);
+    pl_w(GC_SH_MEM_BASES, i ? GC_SH_MEM_BASES_OUTROS : 0u);
+    pl_w(GC_SH_MEM_APE1_BASE, 1);
+    pl_w(GC_SH_MEM_APE1_LIMIT, 0);
+  }
+  pl_w(GC_SRBM_GFX_CNTL, 0);
+  /* GDS, GWS e OA fechados para os VMIDs 1..15 (gfx_v8_0_init_gds_vmid) */
+  for (i = 1; i < 16u; i++) {
+    pl_w(GC_GDS_VMID0_BASE + 2u * i, 0);
+    pl_w(GC_GDS_VMID0_BASE + 2u * i + 1u, 0);
+    pl_w(GC_GDS_VMID0_BASE + 0x20u + i, 0);
+    pl_w(GC_GDS_VMID0_BASE + 0x30u + i, 0);
+  }
+  pl_w(GC_PA_SC_FIFO_SIZE, GC_FIFO);
+  pl_w(GC_SPI_ARB_PRIORITY, (pl_r(GC_SPI_ARB_PRIORITY) & ~GC_SPI_MASK) | GC_SPI_VAL);
+  gc_rev = (pl_r(GC_PCIE_EFUSE4) & 0xF0000000u) >> 28;
+  gc_feito = 1;
+  log_kv("[amdg2c] ramcfg ", ram);
+  log_kv(" linha KB ", row_kb);
+  log_kv(" gb_addr ", gb_antes);
+  log_kv(" -> ", pl_r(GC_GB_ADDR_CONFIG));
+  log_kv(" tile0 ", tile0_antes);
+  log_kv(" -> ", pl_r(GC_GB_TILE_MODE0));
+  log_kv("\n[amdg2c] RBs ", gc_rb_mask);
+  log_kv(" (", gc_n_rb);
+  log_kv(") CUs ", gc_cu_ativos);
+  log_kv(" por SE ", gc_cu_bitmap[0]);
+  log_kv(" ", gc_cu_bitmap[1]);
+  log_kv(" ", gc_cu_bitmap[2]);
+  log_kv(" ", gc_cu_bitmap[3]);
+  log_kv(" rev ", gc_rev);
+  log_kv(" raster ", pl_r(GC_PA_SC_RASTER_CONFIG));
+  k->log("\n");
+}
+
 static int gx_ucode(const char* nome, uint32_t id, uint32_t dest, volatile uint32_t* e) {
   uint8_t* fw;
   int tam, n;
@@ -327,6 +485,9 @@ static int gx_ucode(const char* nome, uint32_t id, uint32_t dest, volatile uint3
     return -1;
   }
   for (i = 0; i < ucode; i += 4) *sd_p(dest + i) = le32(fw + off + i);
+  i = id == GX_ID_RLC_G ? 0u : id == GX_ID_CP_CE ? 1u : id == GX_ID_CP_PFP ? 2u : 3u;
+  gx_fw_ver[i] = versao;
+  gx_fw_feat[i] = id != GX_ID_RLC_G && off >= 36u ? le32(fw + 32) : 0u;
   k->free(fw);
   /* SMU_Entry: id, version (16+16), image hi/lo, meta hi/lo, bytes, flags */
   e[0] = id | (versao & 0xFFFFu) << 16;
@@ -1208,6 +1369,70 @@ static int g3_fim_pid(uint32_t pid) {
   return n;
 }
 
+/* G2c: registradores que o programa pode ler (os do vi_allowed_read_registers
+ * e do gfx_v8_0 no Linux: configuracao da placa e status) */
+static int g3_reg_ok(uint32_t r) {
+  if (r >= GC_GB_TILE_MODE0 && r < GC_GB_TILE_MODE0 + 32u) return 1;
+  if (r >= GC_GB_MACROTILE_MODE0 && r < GC_GB_MACROTILE_MODE0 + 16u) return 1;
+  if (r >= 0x219Cu && r <= 0x21A0u) return 1;   /* CP_STALLED_STAT3/1/2, CP_BUSY_STAT, CP_STAT */
+  if (r >= 0x2084u && r <= 0x2089u) return 1;   /* CP_CPC_*, CP_CPF_* */
+  if (r >= 0x0393u && r <= 0x0395u) return 1;   /* SRBM_STATUS2, SRBM_STATUS, SRBM_STATUS3 */
+  switch (r) {
+  case GC_GB_ADDR_CONFIG: case GC_CC_RB_BACKEND_DISABLE: case GC_USER_RB_BACKEND_DISABLE:
+  case GC_MC_ARB_RAMCFG: case GC_PA_SC_RASTER_CONFIG: case GC_PA_SC_RASTER_CONFIG_1:
+  case GC_CC_SHADER_ARRAY_CONFIG: case GC_USER_SHADER_ARRAY_CONFIG: case GC_DMIF_ADDR_CALC:
+  case GC_HDP_ADDR_CONFIG:
+  case 0x2004u: case 0x2002u: case 0x2005u: case 0x2006u: case 0x200Eu: case 0x200Fu:   /* GRBM_STATUS* */
+  case 0x340Du:                                                                         /* SDMA0_STATUS_REG */
+    return 1;
+  }
+  return 0;
+}
+
+static int g3_le_reg(struct gpu3d_reg* q) {
+  uint32_t i;
+  if (!q->n || q->n > 64u) return -2;
+  for (i = 0; i < q->n; i++)
+    if (!g3_reg_ok(q->reg + i)) return -2;
+  if (q->se != 0xFFFFFFFFu && q->se >= GC_SE) return -2;
+  if (q->sh != 0xFFFFFFFFu && q->sh >= GC_SH_POR_SE) return -2;
+  if (q->se != 0xFFFFFFFFu || q->sh != 0xFFFFFFFFu) gc_se_sh(q->se, q->sh);
+  for (i = 0; i < q->n; i++) q->v[i] = pl_r(q->reg + i);
+  if (q->se != 0xFFFFFFFFu || q->sh != 0xFFFFFFFFu) gc_se_sh(0xFFFFFFFFu, 0xFFFFFFFFu);
+  return 0;
+}
+
+static int g3_placa(struct gpu3d_placa* q) {
+  uint32_t i;
+  q->pci_id = m.pci_id;
+  q->pci_rev = k->pci_read32(m.pci_bus, m.pci_dev, m.pci_fun, 0x08) & 0xFFu;
+  q->rev_id = gc_rev;
+  q->ext_rev = gc_rev + 0x50u;   /* vi_common_early_init, CHIP_POLARIS10 */
+  q->familia = 130u;             /* AMDGPU_FAMILY_VI */
+  q->n_se = GC_SE;
+  q->sh_por_se = GC_SH_POR_SE;
+  q->cu_max_por_sh = GC_CU_POR_SH;
+  q->rb_por_se = GC_RB_POR_SE;
+  q->tile_pipes = GC_TILE_PIPES;
+  q->cu_ativos = gc_cu_ativos;
+  q->cu_ao_mask = gc_cu_ao;
+  for (i = 0; i < GC_SE; i++) q->cu_bitmap[i] = gc_cu_bitmap[i];
+  q->rb_mascara = gc_rb_mask;
+  q->n_rb = gc_n_rb;
+  q->gb_addr_config = pl_r(GC_GB_ADDR_CONFIG);
+  q->mc_arb_ramcfg = pl_r(GC_MC_ARB_RAMCFG);
+  q->vram_mb = (uint32_t)(g3_vram_fim >> 20);
+  q->vram_cpu_mb = (uint32_t)(g3_cpu_fim >> 20);
+  q->ce_ram = 0x8000u;           /* gfx8: 32 KB */
+  q->hw_ctx = GX_MAX_HW_CONTEXTS;
+  for (i = 0; i < 4u; i++) {
+    q->fw_ver[i] = gx_fw_ver[i];
+    q->fw_feat[i] = gx_fw_feat[i];
+  }
+  q->constantes = (uint32_t)gc_feito;
+  return 0;
+}
+
 static int a_g3d(int op, void* arg, uint32_t pid) {
   struct gpu3d* p = (struct gpu3d*)arg;
   struct gpu3d_info* in = (struct gpu3d_info*)arg;
@@ -1217,7 +1442,7 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
   if (!gx_vivo("k_gpu")) return -1;
   switch (op) {
   case GPU3D_INFO:
-    in->versao = 2;
+    in->versao = 3;
     in->ctx_livres = g3_ctx_ok ? g3_ctx_livres() : 0;
     in->vram_mb = (uint32_t)(g3_vram_fim >> 20);
     in->va_ini = G3_VA_INI;
@@ -1258,6 +1483,10 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
     return g3_mapeia_ctx(pid, p);
   case GPU3D_DESMAPEIA:
     return g3_desmapeia_ctx(pid, p);
+  case GPU3D_REG:
+    return g3_le_reg((struct gpu3d_reg*)arg);
+  case GPU3D_PLACA:
+    return g3_placa((struct gpu3d_placa*)arg);
   case GPU3D_FEITO:
     p->seq = sd_le(GX_FENCE);
     return 0;
@@ -1571,6 +1800,9 @@ static int polaris_gfx(void) {
   gx_golden_aplica();
   gx_estado("golden");
   if (!gx_vivo("golden registers")) return -20;
+  gx_constantes();   /* G2c: tiling, RBs, CUs, SH_MEM por VMID (gfx_v8_0_constants_init) */
+  gx_salva();
+  if (!gx_vivo("constantes (G2c)")) return -20;
   /* parados enquanto o SMU troca os microcodigos */
   if (gx_passo(3, "para CP, MEC e RLC")) return 1;
   gx_cp_para();

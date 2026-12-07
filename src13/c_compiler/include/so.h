@@ -219,6 +219,9 @@ int k_vram(struct k_vram* v);
  *   KG_RAM    cpu (alinhado em 4 KB, memoria do programa), tam -> va, id
  *   KG_SOLTA  id
  *   KG_ENVIA  va do IB (pacotes PM4), tam em palavras -> seq. Volta na hora.
+ *   KG_REG    k_gpu_reg: le registradores (GB_*, tiling, RBs, raster por SE,
+ *             status), so os que o Linux deixa ler
+ *   KG_PLACA  k_gpu_placa: SEs, CUs, RBs, revisoes, firmwares (o que o Mesa pede)
  *   KG_FEITO  -> seq do ultimo fence que a placa escreveu; o IB de seq s
  *             terminou quando (int)(feito - s) >= 0.
  * Sem contexto (ctx 0) os VAs saem do driver e valem para todos os programas
@@ -236,6 +239,8 @@ int k_vram(struct k_vram* v);
 #define KG_CTX_SOLTA 7    /* id: contexto */
 #define KG_MAPEIA 8       /* ctx, id (BO), desloc, va (o programa escolhe), tam, flags */
 #define KG_DESMAPEIA 9    /* ctx, va, tam */
+#define KG_REG 10         /* struct k_gpu_reg: registradores da lista do Linux */
+#define KG_PLACA 11       /* struct k_gpu_placa */
 #define KG_CPU 1u
 #define KG_SEM_VA 2u      /* KG_VRAM/KG_RAM: sem VA no VMID 1 (so KG_MAPEIA) */
 #define KG_LE 0x10u       /* KG_MAPEIA; nenhum = os tres */
@@ -251,6 +256,21 @@ struct k_gpu {
   unsigned ctx;             /* KG_MAPEIA/DESMAPEIA/ENVIA: contexto; 0 = o VMID 1 */
   unsigned long long desloc;
   unsigned pad[2];
+};
+struct k_gpu_reg {
+  unsigned reg, n;                 /* em palavras; n de 1 a 64 */
+  unsigned se, sh;                 /* 0xFFFFFFFF = todos */
+  unsigned v[64];
+};
+struct k_gpu_placa {
+  unsigned pci_id, pci_rev, rev_id, ext_rev, familia;
+  unsigned n_se, sh_por_se, cu_max_por_sh, rb_por_se, tile_pipes;
+  unsigned cu_ativos, cu_ao_mask, cu_bitmap[4];
+  unsigned rb_mascara, n_rb, gb_addr_config, mc_arb_ramcfg;
+  unsigned vram_mb, vram_cpu_mb, ce_ram, hw_ctx;
+  unsigned fw_ver[4], fw_feat[4];  /* RLC, CE, PFP, ME */
+  unsigned constantes;             /* 1 = tiling e o resto programados (G2c) */
+  unsigned pad[7];
 };
 struct k_gpu_info {
   unsigned versao;

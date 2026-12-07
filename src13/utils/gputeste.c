@@ -266,6 +266,68 @@ int main(void) {
     printf("contextos: versao %u, livres %u (precisa do AMDGFX da G2b)\n", in.versao, in.ctx_livres);
   }
 
+  /* G2c: o que o Mesa le da placa */
+  if (in.versao >= 3) {
+    static const unsigned tile[32] = {
+      0x00800310u, 0x00800B10u, 0x00801310u, 0x00801B10u, 0x00802B10u, 0x00802B08u, 0x00802B14u, 0x00802954u,
+      0x00000304u, 0x02000308u, 0x02000310u, 0x06000314u, 0x06000154u, 0x02400308u, 0x02400310u, 0x02400330u,
+      0x06400314u, 0x06400154u, 0x0040030Cu, 0x0100030Cu, 0x0100031Cu, 0x01000334u, 0x01000324u, 0x01000164u,
+      0x0040031Cu, 0x01000320u, 0x01000338u, 0x02C00308u, 0x02C00310u, 0x06C00314u, 0x06C00154u, 0x00000000u,
+    };
+    static const unsigned macro[16] = {
+      0xE8u, 0xE8u, 0xE8u, 0xE8u, 0xD4u, 0xC0u, 0xC0u, 0u, 0xECu, 0xE8u, 0xD4u, 0xD0u, 0x80u, 0x40u, 0x40u, 0u,
+    };
+    struct k_gpu_placa pl;
+    struct k_gpu_reg rg;
+    unsigned dif = 0, se;
+    memset(&pl, 0, sizeof(pl));
+    if ((r = k_gpu(KG_PLACA, &pl)) < 0) {
+      printf("KG_PLACA: %d\n", r);
+      erros++;
+    } else {
+      printf("placa %08X rev pci %02X efuse %u externa %02X familia %u: %u SE x %u SH, CUs %u (%X %X %X %X), "
+             "RBs %u (%X)\n",
+             pl.pci_id, pl.pci_rev, pl.rev_id, pl.ext_rev, pl.familia, pl.n_se, pl.sh_por_se, pl.cu_ativos,
+             pl.cu_bitmap[0], pl.cu_bitmap[1], pl.cu_bitmap[2], pl.cu_bitmap[3], pl.n_rb, pl.rb_mascara);
+      printf("  gb_addr %08X ramcfg %08X; firmware CE %u/%u PFP %u/%u ME %u/%u (versao/feature)\n",
+             pl.gb_addr_config, pl.mc_arb_ramcfg, pl.fw_ver[1], pl.fw_feat[1], pl.fw_ver[2], pl.fw_feat[2],
+             pl.fw_ver[3], pl.fw_feat[3]);
+      erros += confere("init da G2c rodou", pl.constantes, 1u);
+    }
+    memset(&rg, 0, sizeof(rg));
+    rg.reg = 0x2644;   /* GB_TILE_MODE0..31 */
+    rg.n = 32;
+    rg.se = rg.sh = 0xFFFFFFFFu;
+    if ((r = k_gpu(KG_REG, &rg)) < 0) {
+      printf("KG_REG tiling: %d\n", r);
+      erros++;
+    } else {
+      for (i = 0; i < 32; i++) dif += rg.v[i] != tile[i];
+      erros += confere("GB_TILE_MODE iguais ao Linux (difs)", dif, 0u);
+    }
+    rg.reg = 0x2664;   /* GB_MACROTILE_MODE0..15 (o 7 o Linux nao grava) */
+    rg.n = 16;
+    dif = 0;
+    if (k_gpu(KG_REG, &rg) == 0) {
+      for (i = 0; i < 16; i++) dif += i != 7 && rg.v[i] != macro[i];
+      erros += confere("GB_MACROTILE_MODE iguais (difs)", dif, 0u);
+    }
+    for (se = 0; se < 4; se++) {
+      rg.reg = 0xA0D4;   /* PA_SC_RASTER_CONFIG e _1 do SE */
+      rg.n = 2;
+      rg.se = se;
+      rg.sh = 0xFFFFFFFFu;
+      r = k_gpu(KG_REG, &rg);
+      printf("  SE %u: raster %08X %08X (%d)\n", se, rg.v[0], rg.v[1], r);
+    }
+    rg.reg = 0;        /* fora da lista: tem de recusar */
+    rg.n = 1;
+    rg.se = rg.sh = 0xFFFFFFFFu;
+    erros += confere("registrador fora da lista recusado", (unsigned)k_gpu(KG_REG, &rg), (unsigned)-2);
+  } else {
+    printf("KG_PLACA/KG_REG: versao %u (precisa do AMDGFX da G2c)\n", in.versao);
+  }
+
   k_gpu(KG_SOLTA, &bib);
   k_gpu(KG_SOLTA, &bdst);
   k_gpu(KG_SOLTA, &bvis);
