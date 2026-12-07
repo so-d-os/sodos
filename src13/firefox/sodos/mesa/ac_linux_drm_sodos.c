@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <xf86drm.h>
 #include <so.h>
@@ -140,18 +141,24 @@ static int le_regs(unsigned reg, unsigned n, unsigned se, uint32_t *v)
    return 0;
 }
 
+/* a placa serve ao Mesa: AMDGFX com contextos e o BAR inteiro mapeado */
+static int placa_3d(void)
+{
+   struct k_gpu_info in;
+   memset(&in, 0, sizeof(in));
+   return k_gpu(KG_INFO, &in) >= 0 && in.versao >= 4 && in.ctx_livres && in.vram_cpu_mb >= in.vram_mb;
+}
+
 /* ---------- aparelho ---------- */
 
 int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version,
                              uint32_t *minor_version, ac_drm_device **device_handle)
 {
-   struct k_gpu_info in;
    struct k_gpu c;
    ac_drm_device *dev;
    if (is_virtio)
       return -ENODEV;
-   memset(&in, 0, sizeof(in));
-   if (k_gpu(KG_INFO, &in) < 0 || in.versao < 4 || !in.ctx_livres || in.vram_cpu_mb < in.vram_mb)
+   if (!placa_3d())
       return -ENODEV;   /* sem AMDGFX com contextos e o BAR inteiro */
    dev = calloc(1, sizeof(*dev));
    if (!dev)
@@ -1156,6 +1163,12 @@ int ac_drm_userq_wait(ac_drm_device *dev, struct drm_amdgpu_userq_wait *wait_dat
 
 /* ---------- os drm* que o ac_gpu_info.c chama (o patch os redireciona) ---------- */
 
+/* o Mesa compila com -Werror=missing-prototypes; o ac_gpu_info.c os declara
+ * no mesa-0002 */
+int ac_sodos_drm_get_cap(int fd, uint64_t capability, uint64_t *value);
+int ac_sodos_drm_get_device2(int fd, uint32_t flags, drmDevicePtr *device);
+void ac_sodos_drm_free_device(drmDevicePtr *device);
+
 int ac_sodos_drm_get_cap(int fd, uint64_t capability, uint64_t *value)
 {
    (void)fd;
@@ -1182,4 +1195,124 @@ int ac_sodos_drm_get_device2(int fd, uint32_t flags, drmDevicePtr *device)
 void ac_sodos_drm_free_device(drmDevicePtr *device)
 {
    (void)device;
+}
+
+/* ---------- o render node da RX 570 (etapa G3) ----------
+ * O EGL do Mesa acha a placa como no Linux: drmGetDevices2 lista os nos,
+ * loader_open_device abre o render node, loader_get_driver_for_fd le o PCI
+ * (drmGetDevice2) e escolhe o radeonsi, e o radeonsi_screen_create pede o
+ * drmGetVersion ("amdgpu" 3.x) antes do amdgpu_winsys_create. No SODOS nao ha
+ * /dev/dri: a libdrm (patches/libdrm-0001-sodos.patch) e o loader do Mesa
+ * (patches/mesa-0003-sodos-render-node.patch) chamam estes ganchos, que eles
+ * declaram fracos. Este arquivo so entra nos drivers da AMD, entao no build do
+ * llvmpipe (o do FIREFOX.EXE de hoje) os ganchos nao existem e tudo segue
+ * como antes (sem nos, o EGL cai no swrast).
+ *
+ * O fd e a ponta de leitura de um pipe do port: um numero que o fcntl
+ * (F_DUPFD) e o close sabem tratar. A placa e uma so, entao todo fd que chega
+ * nos ganchos e o dela. Sem a placa com 3D, nenhum no aparece. */
+#define SODOS_NO_RENDER "/dev/dri/renderD128"
+
+/* chamados pela libdrm e pelo loader, que os declaram fracos */
+drmVersionPtr sodos_drm_versao(int fd);
+int sodos_drm_aparelho2(int fd, uint32_t flags, drmDevicePtr *device);
+int sodos_drm_aparelhos2(uint32_t flags, drmDevicePtr devices[], int max_devices);
+int sodos_drm_abre(const char *nome);
+
+static drmDevicePtr novo_aparelho(void)
+{
+   struct bloco {                          /* um malloc so: o drmFreeDevice faz free(*device) */
+      drmDevice d;
+      char *nos[DRM_NODE_MAX];
+      char no[sizeof(SODOS_NO_RENDER)];
+      drmPciBusInfo barramento;
+      drmPciDeviceInfo pci;
+   } *b;
+   struct k_gpu_placa p;
+   memset(&p, 0, sizeof(p));
+   if (!placa_3d() || k_gpu(KG_PLACA, &p) < 0)
+      return NULL;
+   b = calloc(1, sizeof(*b));
+   if (!b)
+      return NULL;
+   strcpy(b->no, SODOS_NO_RENDER);
+   b->nos[DRM_NODE_RENDER] = b->no;
+   b->d.nodes = b->nos;
+   b->d.available_nodes = 1 << DRM_NODE_RENDER;
+   b->d.bustype = DRM_BUS_PCI;
+   b->d.businfo.pci = &b->barramento;      /* so precisa ser igual nas duas listas */
+   b->barramento.bus = 1;
+   b->d.deviceinfo.pci = &b->pci;
+   b->pci.vendor_id = 0x1002;
+   b->pci.device_id = (uint16_t)p.pci_id;
+   b->pci.revision_id = (uint8_t)p.pci_rev;
+   return &b->d;
+}
+
+drmVersionPtr sodos_drm_versao(int fd)
+{
+   drmVersionPtr v;
+   (void)fd;
+   if (!placa_3d())
+      return NULL;                         /* como um fd que nao e de DRM */
+   v = calloc(1, sizeof(*v));
+   if (!v)
+      return NULL;
+   v->version_major = 3;
+   v->version_minor = SODOS_DRM_MINOR;
+   v->name = strdup("amdgpu");
+   v->date = strdup("20150101");
+   v->desc = strdup("AMD GPU (SODOS k_gpu)");
+   if (!v->name || !v->date || !v->desc) {
+      free(v->name);
+      free(v->date);
+      free(v->desc);
+      free(v);
+      return NULL;
+   }
+   v->name_len = (int)strlen(v->name);
+   v->date_len = (int)strlen(v->date);
+   v->desc_len = (int)strlen(v->desc);
+   return v;
+}
+
+int sodos_drm_aparelho2(int fd, uint32_t flags, drmDevicePtr *device)
+{
+   (void)fd;
+   (void)flags;
+   *device = novo_aparelho();
+   return *device ? 0 : -ENODEV;
+}
+
+int sodos_drm_aparelhos2(uint32_t flags, drmDevicePtr devices[], int max_devices)
+{
+   drmDevicePtr d;
+   (void)flags;
+   if (!placa_3d())
+      return 0;
+   if (!devices)
+      return 1;
+   if (max_devices < 1)
+      return 0;
+   d = novo_aparelho();
+   if (!d)
+      return -ENOMEM;
+   devices[0] = d;
+   return 1;
+}
+
+/* -2: nao e o render node (o loader abre o arquivo como sempre) */
+int sodos_drm_abre(const char *nome)
+{
+   int p[2];
+   if (!nome || strcmp(nome, SODOS_NO_RENDER) != 0)
+      return -2;
+   if (!placa_3d()) {
+      errno = ENOENT;
+      return -1;
+   }
+   if (pipe(p) < 0)
+      return -1;
+   close(p[1]);
+   return p[0];
 }

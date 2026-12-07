@@ -1,0 +1,27 @@
+--- a/src/loader/loader.c	2026-12-07 16:51:24.520294411 -0300
++++ b/src/loader/loader.c	2026-12-07 16:51:24.540295913 -0300
+@@ -84,10 +84,24 @@
+ 
+ static loader_logger *log_ = default_logger;
+ 
++#ifdef __SODOS__
++/* SODOS (src13/docs/GPU.md, etapa G3): o render node da RX 570 nao e um
++ * arquivo. No build com o radeonsi o ac_linux_drm_sodos.c abre um fd para
++ * ele; -2 = nao e o render node. Sem o gancho (llvmpipe), nada muda. */
++extern int sodos_drm_abre(const char *device_name) __attribute__((weak));
++#endif
++
+ int
+ loader_open_device(const char *device_name)
+ {
+    int fd;
++#ifdef __SODOS__
++   if (sodos_drm_abre) {
++      fd = sodos_drm_abre(device_name);
++      if (fd != -2)
++         return fd;
++   }
++#endif
+ #ifdef O_CLOEXEC
+    fd = open(device_name, O_RDWR | O_CLOEXEC);
+    if (fd == -1 && errno == EINVAL)

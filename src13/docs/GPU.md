@@ -1929,6 +1929,60 @@ escrita de proposito numa pagina desmapeada do GPUTESTE) ate alguem zerar;
 o teste do contexto da sessao seguinte mostra `falha 05048014` sem que nada
 tenha falhado nela.
 
+### Etapa G3: o Mesa com o radeonsi e o GPURSI.EXE (2026-12-07)
+
+**Build** (na WSL do PC, ~/ffsrc; o LLVM com AMDGPU leva uns 30 min):
+
+```
+MESA_DRIVER=radeonsi MESA_OUT=~/ffsrc/mesa-build/mesa_sodos_radeonsi.o sh firefox/sodos/scripts/build-mesa.sh
+sh firefox/sodos/scripts/build-teste-radeonsi.sh /d/GPURSI.EXE
+```
+
+O `MESA_OUT` separado deixa o `mesa_sodos.o` (llvmpipe) para o FIREFOX.EXE.
+Saiu um objeto de 158 MB (Mesa so com o radeonsi + LLVM X86/AMDGPU) e um
+GPURSI.EXE de 87 MB, ligado sem nenhum simbolo indefinido. O que faltava
+para o radeonsi compilar e achar a placa:
+
+- **libelf**: o `ac_rtld.c` le o codigo dos shaders (ELF64 na memoria) com a
+  libelf, e o `ac_rgp_elf_object_pack.c` usa os tipos. Nao ha libelf no
+  SODOS: `firefox/sodos/mesa/include/libelf.h`/`gelf.h` e
+  `firefox/sodos/mesa/libelf_sodos.c` fazem so o que ele chama (14 funcoes,
+  so leitura); o `build-mesa.sh` compila e junta ao objeto.
+- **Prototipos**: o Mesa compila com `-Werror=missing-prototypes`; o
+  `ac_linux_drm_sodos.c` declara agora os `ac_sodos_drm_*` (a G2f o
+  compilava fora do Mesa, sem essa opcao).
+- **O render node**: o EGL surfaceless acha a placa como no Linux:
+  `drmGetDevices2` lista os nos, `loader_open_device("/dev/dri/renderD128")`,
+  `loader_get_driver_for_fd` le o PCI (`drmGetDevice2`, 1002:67DF -> radeonsi)
+  e o `radeonsi_screen_create` pede o `drmGetVersion` ("amdgpu" 3.x) antes
+  do `amdgpu_winsys_create`. O `patches/libdrm-0001-sodos.patch` e o
+  `patches/mesa-0003-sodos-render-node.patch` chamam ganchos fracos que o
+  `ac_linux_drm_sodos.c` define (`sodos_drm_versao`, `sodos_drm_aparelho2`,
+  `sodos_drm_aparelhos2`, `sodos_drm_abre`). Sem a placa com 3D (o mesmo
+  teste do `ac_drm_device_initialize`) nenhum no aparece. O fd e a ponta de
+  leitura de um pipe do port (o `fcntl(F_DUPFD)` e o `close` o tratam). No
+  build do llvmpipe o arquivo nao entra, os ganchos ficam nulos e a libdrm
+  segue como antes.
+
+**Teste** (`firefox/sodos/mesa/teste_radeonsi.c` = `D:\GPURSI.EXE`): com o
+WIN pelo `WINGFX.BAT`, como o GPUACDRM. Cada passo vai para a tela e para
+`D:\TEMP\GPURSI.TXT` antes de rodar (se travar, o ultimo passo do arquivo diz
+onde) e uma thread avisa a cada 5 s quando um passo demora:
+
+1. `k_gpu(KG_INFO)`: AMDGFX com contextos e o BAR inteiro;
+2. `eglGetPlatformDisplay(SURFACELESS_MESA)` e `eglInitialize` (o
+   radeonsi_screen_create, o winsys e os primeiros IBs do proprio Mesa); o
+   aparelho EGL tem de ser o `/dev/dri/renderD128`;
+3. contexto GLES 3 sem superficie; o `GL_RENDERER` tem de ser o radeonsi;
+4. FBO 256x256 RGBA8: `glClear` + `glFinish` + `glReadPixels`, todos os pixels;
+5. triangulo com shader (GLSL -> NIR -> codigo da placa) num VBO, todos os
+   pixels conferidos (a diagonal fica de fora);
+6. 100 quadros de clear + triangulo, com `glFinish` em cada um e so no fim.
+
+`GPURSI /V` liga `EGL_LOG_LEVEL=debug` e `AMD_DEBUG=info` (o Mesa escreve no
+stderr). Ainda nao rodou na placa: e o proximo passo. Depois vem a G4 (o EGL
+do Firefox na placa).
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |
@@ -1941,7 +1995,7 @@ tenha falhado nela.
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
 | F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). Proximo: G3 (LLVM com AMDGPU e radeonsi) |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). G3 compilada (2026-12-07): LLVM com AMDGPU, Mesa com o radeonsi, libelf e render node do SODOS, `GPURSI.EXE`; falta rodar na placa. Depois: G4 (EGL do Firefox) |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua

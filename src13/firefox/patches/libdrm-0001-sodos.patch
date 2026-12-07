@@ -1,0 +1,61 @@
+--- a/xf86drm.c	2026-12-07 16:51:24.520294411 -0300
++++ b/xf86drm.c	2026-12-07 16:51:24.540295913 -0300
+@@ -76,6 +76,16 @@
+ 
+ #include "xf86drm.h"
+ #include "libdrm_macros.h"
++
++#ifdef __SODOS__
++/* SODOS (src13/docs/GPU.md, etapa G3): nao ha /dev/dri nem sysfs. No build
++ * do Mesa com o radeonsi, o ac_linux_drm_sodos.c define estes ganchos e eles
++ * respondem pela RX 570 (k_gpu); sem eles (llvmpipe) a libdrm segue como no
++ * Linux e nao acha nenhum no. */
++extern drmVersionPtr sodos_drm_versao(int fd) __attribute__((weak));
++extern int sodos_drm_aparelho2(int fd, uint32_t flags, drmDevicePtr *device) __attribute__((weak));
++extern int sodos_drm_aparelhos2(uint32_t flags, drmDevicePtr devices[], int max_devices) __attribute__((weak));
++#endif
+ #include "drm_fourcc.h"
+ 
+ #include "util_math.h"
+@@ -1368,6 +1378,11 @@
+  */
+ drm_public drmVersionPtr drmGetVersion(int fd)
+ {
++#ifdef __SODOS__
++    if (sodos_drm_versao)
++        return sodos_drm_versao(fd);
++#endif
++    {
+     drmVersionPtr retval;
+     drm_version_t *version = drmMalloc(sizeof(*version));
+ 
+@@ -1398,6 +1413,7 @@
+     drmCopyVersion(retval, version);
+     drmFreeKernelVersion(version);
+     return retval;
++    }
+ }
+ 
+ 
+@@ -4728,6 +4744,10 @@
+ 
+     if (fd == -1)
+         return -EINVAL;
++#ifdef __SODOS__
++    if (sodos_drm_aparelho2)
++        return sodos_drm_aparelho2(fd, flags, device);
++#endif
+ 
+     if (fstat(fd, &sbuf))
+         return -errno;
+@@ -4777,6 +4797,10 @@
+     struct dirent *dent;
+     int ret, i, node_count, device_count;
+ 
++#ifdef __SODOS__
++    if (sodos_drm_aparelhos2)
++        return sodos_drm_aparelhos2(flags, devices, max_devices);
++#endif
+     if (drm_device_validate_flags(flags))
+         return -EINVAL;
+ 

@@ -5,8 +5,10 @@
 # fica global; o link-firefox64.sh o inclui se existir. Ver docs/07-webgl.md.
 #
 #   MESA_DRIVER=llvmpipe (padrao; compila tambem o LLVM 18) | softpipe
-#              | radeonsi (RX 570 pelo k_gpu; docs/GPU.md, etapas G2e/G3. Ainda
-#                falta o LLVM com o alvo AMDGPU, que e a G3)
+#              | radeonsi (RX 570 pelo k_gpu; docs/GPU.md, etapas G2e/G3: LLVM
+#                com o alvo AMDGPU, o render node dos patches libdrm-0001 e
+#                mesa-0003 e a libelf do SODOS, sodos/mesa/libelf_sodos.c).
+#                Use outro MESA_OUT: o mesa_sodos.o e o do FIREFOX.EXE.
 #
 # Fontes e builds em ~/ffsrc (fora do git), como o do Firefox: llvm18/,
 # mesa-src/mesa-25.0.7, mesa-src/libdrm-2.4.124, mesa-venv (meson + mako),
@@ -48,6 +50,11 @@ grep -q ac_sodos_drm_get_cap "$MS/src/amd/common/ac_gpu_info.c" ||
   { echo "patch 0002 do Mesa falhou (falta o patch?)" >&2; exit 1; }
 cmp -s "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c" ||
   cp "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c"
+# G3: o loader abre o render node da RX 570 pelo gancho do ac_linux_drm_sodos.c
+# (fraco: no llvmpipe nao existe e nada muda).
+grep -q sodos_drm_abre "$MS/src/loader/loader.c" ||
+  patch -d "$MS" -p1 < "$S/patches/mesa-0003-sodos-render-node.patch" ||
+  { echo "patch 0003 do Mesa falhou (falta o patch?)" >&2; exit 1; }
 LLVM_V=18.1.8
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V
 if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -d "$F/llvm18/llvm" ]; then
@@ -63,6 +70,13 @@ fi
 if [ ! -d "$F/mesa-src/libdrm-$DRM_V" ]; then
   fetch https://dri.freedesktop.org/libdrm libdrm-$DRM_V.tar.xz
   tar xf "$F/dl/libdrm-$DRM_V.tar.xz" -C "$F/mesa-src"
+fi
+# G3: drmGetVersion/drmGetDevice2/drmGetDevices2 pelos ganchos fracos do
+# ac_linux_drm_sodos.c (so existem no build com o radeonsi). Recompila a libdrm.
+if ! grep -q sodos_drm_versao "$F/mesa-src/libdrm-$DRM_V/xf86drm.c"; then
+  patch -d "$F/mesa-src/libdrm-$DRM_V" -p1 < "$S/patches/libdrm-0001-sodos.patch" ||
+    { echo "patch da libdrm falhou (falta o patch?)" >&2; exit 1; }
+  rm -f "$B/sysroot/lib/libdrm.a"
 fi
 
 # llvm-config pelo python3: o /d da VM pode vir sem o bit de execucao, e ai o
@@ -175,12 +189,20 @@ GA=$(ninja -t commands src/gallium/targets/dri/$G | tail -1 | tr ' ' '\n' | grep
 LLVMLIBS=
 { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } &&
   LLVMLIBS=$(python3 "$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
+# radeonsi: o ac_rtld le o codigo dos shaders com a libelf (so leitura, na
+# memoria); a do SODOS e um arquivo so.
+ELFO=
+if [ "$DRIVER" = radeonsi ]; then
+  ELFO=$B/libelf_sodos.o
+  "$TC/x86_64-sodos-gcc64" -std=c11 -O2 -Wall -isystem "$OV" -include "$OV/sodos_mesa_compat.h" \
+    -c "$S/sodos/mesa/libelf_sodos.c" -o "$ELFO"
+fi
 # Um objeto so, como se fossem libEGL + libGLESv2 + libgallium; o pipe-loader
 # dinamico do libEGL fica de fora (o estatico do libgallium serve aos dois).
 ld -r -o "$OUT.tmp" $EGLO "src/mapi/es2api/libGLESv2.so.2.0.0.p/.._entry.c.o" \
   "src/gallium/targets/dri/$G.p/dri_target.c.o" \
   --whole-archive src/gallium/frontends/dri/libdri.a --no-whole-archive \
-  --start-group $GA src/loader/libloader.a $LLVMLIBS --end-group
+  --start-group $GA src/loader/libloader.a $LLVMLIBS --end-group $ELFO
 # So a porta de entrada fica global: nada do Mesa/LLVM colide com o Firefox.
 # Simbolos fracos/COMDAT (templates e inlines da libc++) continuam globais: o
 # ld junta as copias iguais do libxul; localizados, o grupo COMDAT do Mesa

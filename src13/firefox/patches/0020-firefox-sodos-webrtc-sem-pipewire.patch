@@ -1,0 +1,68 @@
+--- a/dom/media/webrtc/third_party_build/webrtc.mozbuild	2026-12-07 16:57:22.688695673 -0300
++++ b/dom/media/webrtc/third_party_build/webrtc.mozbuild	2026-12-07 16:57:22.718697929 -0300
+@@ -19,7 +19,8 @@
+ 
+     if CONFIG["OS_TARGET"] == "Linux":
+         DEFINES["WEBRTC_LINUX"] = True
+-        if (
++        # SODOS: alvo Linux sem pipewire, portal (gio/D-Bus) nem Wayland.
++        if CONFIG["MOZ_WIDGET_TOOLKIT"] != "sodos" and (
+             CONFIG["TARGET_CPU"] == "x86"
+             or CONFIG["TARGET_CPU"] == "x86_64"
+             or CONFIG["TARGET_CPU"] == "arm"
+--- a/third_party/libwebrtc/moz.build	2026-12-07 16:57:22.688695673 -0300
++++ b/third_party/libwebrtc/moz.build	2026-12-07 16:57:22.718697929 -0300
+@@ -696,11 +696,16 @@
+         "/third_party/libwebrtc/modules/audio_processing/agc2/rnn_vad/vector_math_avx2_gn",
+         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_differ_sse2_gn",
+         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
+-        "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
+-        "/third_party/libwebrtc/modules/portal/portal_gn",
+-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
++        "/third_party/libwebrtc/modules/desktop_capture/primitives_gn"
+     ]
+ 
++    # SODOS: sem pipewire nem portal (gio/D-Bus); o libepoxy so serve a eles.
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] != "sodos":
++        DIRS += [
++            "/third_party/libwebrtc/modules/portal/portal_gn",
++            "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
++        ]
++
+ if CONFIG["OS_TARGET"] == "OpenBSD" and CONFIG["TARGET_CPU"] == "aarch64":
+ 
+     DIRS += [
+--- a/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build	2026-12-07 16:57:22.698696425 -0300
++++ b/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build	2026-12-07 16:57:22.718697929 -0300
+@@ -316,9 +316,13 @@
+ 
+ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64":
+ 
+-    DEFINES["WEBRTC_USE_PIPEWIRE"] = True
+     DEFINES["_GNU_SOURCE"] = True
+ 
++# SODOS: sem pipewire, portal (gio/D-Bus) nem Wayland.
++if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "sodos":
++
++    DEFINES["WEBRTC_USE_PIPEWIRE"] = True
++
+     LOCAL_INCLUDES += [
+         "/third_party/libepoxy/libepoxy/include/",
+         "/third_party/libwebrtc/third_party/libepoxy/libepoxy/include/"
+--- a/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build	2026-12-07 16:57:22.698696425 -0300
++++ b/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build	2026-12-07 16:57:22.718697929 -0300
+@@ -487,9 +487,13 @@
+ 
+ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64":
+ 
+-    DEFINES["WEBRTC_USE_PIPEWIRE"] = True
+     DEFINES["_GNU_SOURCE"] = True
+ 
++# SODOS: sem pipewire, portal (gio/D-Bus) nem Wayland.
++if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64" and CONFIG["MOZ_WIDGET_TOOLKIT"] != "sodos":
++
++    DEFINES["WEBRTC_USE_PIPEWIRE"] = True
++
+     LOCAL_INCLUDES += [
+         "/third_party/libepoxy/libepoxy/include/",
+         "/third_party/libwebrtc/third_party/libepoxy/libepoxy/include/"
