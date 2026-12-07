@@ -361,6 +361,7 @@ struct Obj {
   int dead;          /* a tentativa de instanciar deu erro: e como se nao existisse */
   int is_trivial;    /* construtor sem argumentos que nao faz nada (= default) */
   int has_lazy;      /* o corpo ja esta na fila dos que esperam uso */
+  void* tscope;      /* instancia de template de funcao: o escopo com os argumentos (valores padrao sao lidos nele) */
   int vslot;         /* metodo virtual: indice na vtable + 1; 0 = chamada direta */
   int cstr_len;      /* constexpr Tipo x("texto"): tamanho do texto + 1 (x.size() vira constante) */
   int live;          /* C++: alcancado a partir do que o arquivo exporta (o resto nao e emitido) */

@@ -724,9 +724,13 @@ static char* dir_of(const char* path) {
 
 static int file_exists(const char* p) {
   FILE* f = fopen(p, "rb");
+  int dir;
   if (!f) return 0;
+  /* Pasta tambem abre (no Linux); ler da erro. Num disco sem caso,
+   * -I MISC com <exception> achava a pasta MISC/Exception. */
+  dir = getc(f) == EOF && ferror(f);
   fclose(f);
-  return 1;
+  return !dir;
 }
 
 /* #include_next <x>: o x da proxima pasta de include depois daquela onde
@@ -761,10 +765,47 @@ static char* search_include(char* name, int quoted, Token* from) {
   return NULL;
 }
 
+/* O mesmo arquivo chega por caminhos diferentes ("./MISC/a.h", "MISC/a.h",
+ * "x/../MISC/a.h", D:\X e d:/x): para o #pragma once, tira "./", desfaz
+ * "dir/..", troca '\' por '/' e ignora maiusculas (o disco FAT nao distingue). */
+static char* norm_path(const char* p) {
+  char* out = (char*)xalloc((int)strlen(p) + 1);
+  int n = 0;
+  int i = 0;
+  while (p[i]) {
+    int j = i;
+    int len;
+    while (p[j] && p[j] != '/' && p[j] != '\\') j++;
+    len = j - i;
+    if (len == 1 && p[i] == '.') {
+      /* "." some */
+    } else if (len == 2 && p[i] == '.' && p[i + 1] == '.' && n > 0 && !(n == 1 && out[0] == '/') &&
+               !(n >= 3 && out[n - 2] == '.' && out[n - 3] == '.' && (n == 3 || out[n - 4] == '/'))) {
+      /* "dir/.." some (volta ate a barra anterior) */
+      int k = n - 1;
+      while (k > 0 && out[k - 1] != '/') k--;
+      n = k;
+    } else if (len > 0) {
+      int k;
+      for (k = 0; k < len; k++) {
+        char c = p[i + k];
+        out[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+      }
+      if (p[j]) out[n++] = '/';
+    } else if (i == 0) {
+      out[n++] = '/';   /* caminho absoluto */
+    }
+    i = p[j] ? j + 1 : j;
+  }
+  out[n] = 0;
+  return out;
+}
+
 static int is_once(char* path) {
   Once* o;
+  char* np = norm_path(path);
   for (o = onces; o; o = o->next)
-    if (strcmp(o->path, path) == 0) return 1;
+    if (strcmp(o->path, np) == 0) return 1;
   return 0;
 }
 
@@ -913,7 +954,7 @@ static Token* preprocess2(Token* tok) {
     if (tok_is(tok, "pragma")) {
       if (tok_is(tok->next, "once") && start->file) {
         Once* o = (Once*)xalloc((int)sizeof(Once));
-        o->path = start->file->name;
+        o->path = norm_path(start->file->name);
         o->next = onces;
         onces = o;
       }

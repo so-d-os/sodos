@@ -432,6 +432,59 @@ O que a primeira passada no `PowerEditor` mostrou (ainda não compila quase nada
    classe aninhada com o nome de uma global (`shared_ptr::__nat`) em
    construtor-template (só aparece no link).
 
+### Segunda passada no PowerEditor (07/12, tarde)
+
+Alvo: `MISC/Common/Common.cpp` (o `Common.h` entra em quase todo arquivo).
+Para compilar um arquivo do PowerEditor com todas as pastas dele no include:
+
+```sh
+cd /d/SOURCE/SODOS/develop/npp/PowerEditor/src
+W=""; for d in $(find . -type d); do W="$W -I $d"; done
+WINC="$W" sh /d/SOURCE/SODOS/develop/nppdeps/sodos/tw.sh MISC/Common/Common.cpp 8
+```
+
+Entrou no cc, com teste em `tests/t_cpp9.cpp` (19 verificações):
+
+- **especialização explícita de função-template** (`template <> float
+  __do_strtod<float>(...)`): os tokens ficam guardados sem o `<args>`
+  (`FnSpec`) e, quando a instância pedida tem a mesma chave, o `inst_fn` lê a
+  especialização no lugar do template. Com isso o `<locale>` passa;
+- **`static` local com valor calculado** (`static const auto& loc =
+  std::locale::classic();`, `static T x(args)`): o que dá para calcular vira
+  dado, como antes; o resto vira `if (!marca) { marca = 1; valor }` na
+  primeira passada. O destrutor desses objetos não roda na saída, e não há
+  trava entre threads;
+- **lambda genérica** (`[](auto c)`, `const auto&`): cada `auto` dos
+  parâmetros vira um parâmetro de template do `operator()`;
+- **retorno `auto` de corpo adiado** (método de template, lambda genérica): o
+  `build_call` compila o corpo na hora (`force_body`), porque quem chama
+  precisa do tipo. Antes, `q.f(1.5)` com `auto f(T v) { return v * 2; }`
+  devolvia lixo (o tipo ficava `int`);
+- **valor padrão que cita os parâmetros do template** (`string(const
+  _Allocator& __a = _Allocator())` no `<filesystem>`): a instância guarda o
+  escopo dos argumentos (`Obj.tscope`) e o valor padrão é lido nele;
+- `struct X final {` passa pelo caminho de classe;
+- `#pragma once` compara o caminho normalizado (`./`, `dir/..`, barras e
+  maiúsculas): `Common.h` chegava como `MISC/Common/Common.h` e
+  `./MISC/Common/Common.h` e era lido duas vezes;
+- `#include` não aceita mais uma **pasta**: no disco FAT, `-I MISC` com
+  `#include <exception>` achava a pasta `MISC/Exception`.
+
+Onde o `Common.cpp` para agora: `std::wstringstream` (linha 74). Os streams
+da libc++ (`basic_istream`, `basic_ostream`) têm `basic_ios` como **base
+virtual**, e o cc não tem herança virtual: `std::stringstream s;` dá "tipo
+incompleto", e as definições de fora da classe (`ostream:299`) falham ao
+instanciar. O PowerEditor usa `stringstream` em 6 arquivos, `ifstream`/
+`ofstream` em 2, e o `pugixml` usa `basic_istream`/`basic_ostream` (este
+desliga com `PUGIXML_NO_STL`).
+
+Também apareceu: `Classe().metodo<T>()` (temporário seguido de
+método-template com argumentos escritos) não é lido; a libc do SODOS não tem
+`wmemcpy` (o `std::wstring` liga com ela).
+
+Para o `progs.sh` comparar de verdade, falta o `llvm/libcxx/src` (para a
+`LIBCXX.LIB`): sem ela `r1` e `sp` (`shared_ptr`) não ligam.
+
 Compilar não é ligar: nenhum `.obj` do Notepad++ foi ligado ainda, e os
 métodos virtuais de `exception`, `logic_error` etc. (a parte compilada da
 libc++) ainda não existem.

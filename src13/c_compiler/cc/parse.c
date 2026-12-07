@@ -203,6 +203,16 @@ struct Tmpl {
   MemDef* defs;
   Inst* insts;
 };
+typedef struct FnSpec FnSpec;
+struct FnSpec {    /* template <> R f<args>(...): especializacao de funcao escrita a mao */
+  FnSpec* next;
+  char* name;
+  char* ns;
+  Token* targs;    /* depois do '<' de f<args> */
+  Token* start;    /* a declaracao, ja sem o <args> */
+  int has_body;
+};
+static FnSpec* fn_specs;
 typedef struct Lazy Lazy;
 struct Lazy {      /* corpo de metodo de instancia: so e compilado se alguem usar */
   Lazy* next;
@@ -911,6 +921,7 @@ static int struct_is_class(Token* t) {
   int par = 0;
   if (t->kind != TK_IDENT || is_keyword(t)) return 0;
   t = t->next;
+  if (tok_is(t, "final") && (tok_punct(t->next, '{') || tok_punct(t->next, ':'))) return 1;   /* struct X final { */
   if (tok_punct(t, ':')) return 1;
   if (!tok_punct(t, '{')) return 0;
   for (;; t = t->next) {
@@ -3503,6 +3514,7 @@ static Node* lvar_initializer(Token** rest, Token* tok, Obj* var) {
   lhs = new_node(ND_MEMZERO, tok);
   lhs->var = var;
   rhs = create_lvar_init(init, var->ty, &d, tok);
+  if (!var->is_local) return rhs;   /* static local de C++ iniciado na hora: a global ja comeca zerada */
   return new_binary(ND_COMMA, lhs, rhs, tok);
 }
 
@@ -4233,6 +4245,8 @@ static Node* declaration(Token** rest, Token* tok, Type* base, VarAttr* attr) {
     Type* ty;
     char* name;
     Obj* var;
+    Obj* dyn = NULL;      /* static local de C++ iniciado na primeira passada */
+    Node* before = NULL;
     TempUse* mark = temps;
     if (i++ > 0) tok = skip(tok, ',');
     if (attr && attr->is_auto) base = auto_base(tok);
@@ -4276,9 +4290,32 @@ static Node* declaration(Token** rest, Token* tok, Type* base, VarAttr* attr) {
       g->name = format("%s.%d", name, uniq++);
       push_scope(name)->var = g;
       g->tok = ty->name;
-      if (tok_punct(tok, '=')) gvar_initializer(&tok, tok->next, g);
-      else g->is_tentative = 1;
-      continue;
+      if (!opt_cpp || cur_fn == NULL) {
+        if (tok_punct(tok, '=')) gvar_initializer(&tok, tok->next, g);
+        else g->is_tentative = 1;
+        continue;
+      }
+      /* C++: o valor pode ser calculado na hora (static const auto& loc =
+       * f();) ou vir de um construtor. O que da para calcular agora vira
+       * dado; o resto roda na primeira passada, guardado por uma marca. */
+      if (!ty->is_ref && !(is_struct(ty) && ty->is_class && ctor_head(ty)) && !tok_punct(tok, '(') &&
+          !tok_punct(tok, '{')) {
+        Token* t2;
+        if (!tok_punct(tok, '=')) {
+          g->is_tentative = 1;
+          continue;
+        }
+        if (try_const_init(&t2, tok->next, g)) {
+          tok = t2;
+          continue;
+        }
+      }
+      dyn = g;
+    }
+    if (dyn) {
+      var = dyn;
+      before = cur;
+      goto init_value;
     }
     if (attr && attr->is_extern) {
       Obj* g = find_global(name);
@@ -4309,6 +4346,7 @@ static Node* declaration(Token** rest, Token* tok, Type* base, VarAttr* attr) {
     }
     var = new_lvar(name, ty);
     var->tok = ty->name;
+  init_value:
     if (ty->is_ref) {
       Node* rhs;
       Node* slot;
@@ -4415,6 +4453,22 @@ static Node* declaration(Token** rest, Token* tok, Type* base, VarAttr* attr) {
        * senao os temporarios do valor inicial morrem aqui */
       if (ty->kind == TY_PTR && ty->is_ref) keep_temps(mark);
       else cur->lhs = end_full(cur->lhs, mark, 0);
+    }
+    if (dyn) {
+      /* static local: if (!marca) { marca = 1; valor inicial }  (o destrutor nao roda) */
+      Obj* guard = new_anon_gvar(ty_int);
+      Node* blk = new_node(ND_BLOCK, ty->name);
+      Node* ifn = new_node(ND_IF, ty->name);
+      Node* set = new_unary(ND_EXPR_STMT,
+                            new_binary(ND_ASSIGN, new_var_node(guard, ty->name), new_num(1, ty->name), ty->name),
+                            ty->name);
+      set->next = before->next;
+      blk->body = set;
+      ifn->cond = new_unary(ND_NOT, new_var_node(guard, ty->name), ty->name);
+      ifn->then = blk;
+      before->next = ifn;
+      cur = ifn;
+      continue;
     }
     if (ty->is_class) {
       Member* d = find_dtor_up(ty);
@@ -6725,6 +6779,12 @@ static Node* build_call(Node* fn, Node* first, Node** raw, int nraw, Token* tok,
     }
     target = fn->var;
     target->used = 1;
+    if (opt_cpp && target->ty->base == ty_auto && target->has_lazy && !target->body) {
+      /* retorno auto de um corpo que esperava o fim do arquivo (metodo de
+       * template, lambda generica): quem chama precisa do tipo agora */
+      force_body(target);
+      fn->ty = target->ty;
+    }
     /* numa tentativa (SFINAE) a funcao unica tambem tem que aceitar os
      * argumentos: decltype(a.destroy(p)) so vale se a chamada vale */
     if (opt_cpp && err_soft && !(direct & 2) && !target->ovl_next && !target->ty->no_proto &&
@@ -6763,7 +6823,11 @@ static Node* build_call(Node* fn, Node* first, Node** raw, int nraw, Token* tok,
       Type* dcls = target && target->method_cls ? class_root(target->method_cls) : NULL;
       Type* save_cc = cur_class;
       Scope* save_sc = scope;
-      if (dcls && opt_cpp && dcls->cscope) {
+      if (opt_cpp && target && target->tscope) {
+        /* instancia de template: o valor padrao enxerga os argumentos dela (A() com A = allocator<E>) */
+        scope = (Scope*)target->tscope;
+        if (dcls) cur_class = dcls;
+      } else if (dcls && opt_cpp && dcls->cscope) {
         Scope* s;
         for (s = scope; s && s != (Scope*)dcls->cscope; s = s->next) {}
         if (!s) {
@@ -11103,11 +11167,13 @@ static Obj* inst_method(Tmpl* t, TArg* as, Token* at) {
   Obj* fn;
   Type* owner = class_root(t->owner);
   int pure = 0;
+  Scope* isc;
   if (inst_depth > 60) error_tok(at, "templates aninhados demais em '%s'", t->name);
   tm_enter(&ps, t);
   inst_depth++;
   enter_scope();
   bind_targs(t->params, as);
+  isc = scope;
   if (t->is_ctor) {
     nm = ctor_name_tok(t->start);
     ft = func_params(&tok, nm->next->next, ty_void);
@@ -11145,6 +11211,7 @@ static Obj* inst_method(Tmpl* t, TArg* as, Token* at) {
     fn = start_method(owner, ft, nm, MK_FN, AC_PUBLIC);
   }
   fn->is_static = 1;
+  fn->tscope = isc;
   tok = method_quals(tok, &pure);
   if (!fn->body && !fn->has_lazy && (tok_punct(tok, ':') || tok_punct(tok, '{'))) {
     add_lazy(fn, NULL, tok);
@@ -11164,14 +11231,59 @@ static Obj* inst_fn(Tmpl* t, TArg* as, Token* at) {
   VarAttr attr;
   Type* base;
   Token* tok;
+  Scope* isc;
   if (t->owner && (t->is_ctor || !t->is_static_fn)) return inst_method(t, as, at);
   if (g && !g->dead) return g;
   if (g) g->dead = 0;
   if (inst_depth > 60) error_tok(at, "templates aninhados demais em '%s'", t->name);
+  {
+    FnSpec* volatile fs;
+    FnSpec* volatile hit = NULL;
+    for (fs = fn_specs; fs && !hit; fs = fs->next) {
+      Soft sf;
+      if (fs->name != t->name || fs->ns != t->ns) continue;
+      soft_in(&sf);
+      if (SOFT_SET(&sf.jb)) {
+        deduce_noargs = 0;
+        soft_fail(&sf);
+        continue;
+      }
+      {
+        Token* td;
+        TArg* expl = parse_targs(&td, fs->targs, t, 1);
+        TArg* full;
+        deduce_noargs = 1;
+        full = deduce(t, expl, NULL, 0);
+        deduce_noargs = 0;
+        if (full && tmpl_key(t, full) == key) hit = fs;
+      }
+      soft_out(&sf);
+    }
+    if (hit) {
+      /* especializacao escrita a mao: o corpo dela no lugar do template */
+      tm_enter(&ps, t);
+      inst_depth++;
+      enter_scope();
+      memset(&attr, 0, sizeof(attr));
+      base = declspec(&tok, hit->start, &attr);
+      attr.is_static = hit->has_body;
+      inst_fn_name = key;
+      inst_fn_key = key;
+      function(tok, base, &attr);
+      leave_scope();
+      inst_depth--;
+      st_leave(&ps);
+      g = find_global(key);
+      if (!g) error_tok(at, "nao consegui instanciar '%s'", t->name);
+      if (fn_trying == g) fn_trying = g->try_next;
+      return g;
+    }
+  }
   tm_enter(&ps, t);
   inst_depth++;
   enter_scope();
   bind_targs(t->params, as);
+  isc = scope;
   memset(&attr, 0, sizeof(attr));
   base = declspec(&tok, t->start, &attr);
   attr.is_static = 1;
@@ -11183,6 +11295,7 @@ static Obj* inst_fn(Tmpl* t, TArg* as, Token* at) {
   st_leave(&ps);
   g = find_global(key);
   if (!g) error_tok(at, "nao consegui instanciar '%s'", t->name);
+  g->tscope = isc;
   if (fn_trying == g) fn_trying = g->try_next;
   return g;
 }
@@ -11580,6 +11693,7 @@ static Node* lambda_expr(Token** rest, Token* tok) {
   int def_mode = 0;          /* '=' ou '&' */
   int is_mutable = 0;
   int cap_this = 0;
+  int nauto = 0;             /* lambda generica: cada 'auto' dos parametros vira um parametro de template */
   char* pnames[64];
   int np = 0;
   int id;
@@ -11656,7 +11770,7 @@ static Node* lambda_expr(Token** rest, Token* tok) {
     for (u = t; u->next != params_end; u = u->next) {}
     params_end = u;
     for (u = params; u != params_end; prev = u, u = u->next) {
-      if (is_kw(u, k_auto)) error_tok(u, "lambda com 'auto' nos parametros ainda nao e suportada");
+      if (is_kw(u, k_auto)) nauto++;
       if (u->kind == TK_IDENT && !is_keyword(u) && (tok_punct(u->next, ',') || u->next == params_end || tok_punct(u->next, '=')) &&
           prev && np < 64)
         pnames[np++] = u->name;
@@ -11784,10 +11898,31 @@ static Node* lambda_expr(Token** rest, Token* tok) {
       x = format(" %s __this(__t_)", first ? ":" : ",");
       buf_add(&b, x, (int)strlen(x));
     }
-    buf_add(&b, " {} auto operator()(", 20);
+    buf_add(&b, " {}", 3);
+    if (nauto) {
+      /* [](auto x, const auto& y)  ->  template <class __la0, class __la1> auto operator()(__la0 x, const __la1& y) */
+      for (i = 0; i < nauto; i++) {
+        x = format("%s class __la%d_%d", i ? "," : " template <", id, i);
+        buf_add(&b, x, (int)strlen(x));
+      }
+      buf_add(&b, " >", 2);
+    }
+    buf_add(&b, " auto operator()(", 17);
     buf_byte(&b, 0);
     all = txt_tokens(b.p, lb);
-    if (params) all = tok_join(all, copy_toks(params, params_end, lb));
+    if (params) {
+      Token* pt = copy_toks(params, params_end, lb);
+      Token* u;
+      i = 0;
+      for (u = pt; u->kind != TK_EOF; u = u->next)
+        if (is_kw(u, k_auto)) {
+          char* an = format("__la%d_%d", id, i++);
+          Token* nx = u->next;
+          *u = *named_tok(u, intern(an, (int)strlen(an)));
+          u->next = nx;
+        }
+      all = tok_join(all, pt);
+    }
     all = tok_join(all, txt_tokens(is_mutable ? ")" : ") const", lb));
     if (ret) {
       all = tok_join(all, txt_tokens("->", lb));
@@ -12306,6 +12441,50 @@ static Token* template_decl2(Token* tok, Type* owner) {
       inst_depth--;
       return skip(rest, ';');
     }
+    if (!owner) {
+      /* template <> R f<args>(params) { corpo }  -- a funcao para esses
+       * argumentos, escrita a mao. Os tokens sao guardados sem o <args>
+       * e lidos no lugar do template quando a instancia for essa. */
+      int fpar = 0;
+      Token* v;
+      for (v = tok->next; v->kind != TK_EOF; v = v->next) {
+        if (tok_punct(v, '(')) fpar++;
+        else if (tok_punct(v, ')')) fpar--;
+        else if (fpar == 0 && (tok_punct(v, ';') || tok_punct(v, '{') || tok_punct(v, '='))) break;
+        if (fpar == 0 && v->kind == TK_IDENT && !is_keyword(v) && tok_punct(v->next, '<') && find_tmpl_tok(v, 0) &&
+            tok_punct(skip_angle(v->next), '(')) {
+          FnSpec* fs = (FnSpec*)xalloc((int)sizeof(FnSpec));
+          Token head;
+          Token* cur = &head;
+          Token* w;
+          Token* e;
+          for (w = tok->next; w != v; w = w->next) {   /* copia o comeco (tipo de retorno) */
+            cur->next = (Token*)xalloc((int)sizeof(Token));
+            *cur->next = *w;
+            cur = cur->next;
+          }
+          cur->next = named_tok(v, v->name);
+          cur->next->next = skip_angle(v->next);
+          fs->name = v->name;
+          fs->ns = ns_name;
+          fs->targs = v->next->next;
+          fs->start = head.next;
+          fs->next = fn_specs;
+          fn_specs = fs;
+          fpar = 0;
+          for (e = fs->start;; e = e->next) {
+            if (e->kind == TK_EOF) error_tok(e, "falta ';'");
+            if (tok_punct(e, '(')) fpar++;
+            else if (tok_punct(e, ')')) fpar--;
+            else if (fpar == 0 && tok_punct(e, ';')) return e->next;
+            else if (fpar == 0 && tok_punct(e, '{')) {
+              fs->has_body = 1;
+              return skip_braces(e);
+            }
+          }
+        }
+      }
+    }
     return tok->next;   /* template <> funcao: segue como declaracao comum */
   }
   ps = parse_tparams(&tok, tok);
@@ -12621,6 +12800,7 @@ Obj* parse(Token* tok) {
   fn_trying = NULL;
   inst_fn_key = NULL;
   have_tmpl = 0;
+  fn_specs = NULL;
   lazies = NULL;
   inst_alias = NULL;
   inst_fn_name = NULL;
