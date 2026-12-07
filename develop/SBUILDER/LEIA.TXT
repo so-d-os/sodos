@@ -10,7 +10,7 @@ Uso
   SBUILDER          tela cheia. F1 ajuda, F4 liga o vigia de novo,
                     F5 atualiza, F10 ou ESC sai.
   SBUILDER -l       imprime o estado e sai (scripts, saida desviada).
-  SBUILDER -c KERNEL WINE APPS
+  SBUILDER -c KERNEL WINE APPS WIN
                     pede a compilacao e sai (o mesmo do F2).
 
 Iniciar uma compilacao (F2)
@@ -25,6 +25,12 @@ cancela. Os marcados rodam na VM, um depois do outro, na arvore de verdade
           (a lista mostra o numero que vai sair).
   WINE    make -C wine build/WINE.DLL
   APPS    make -C c_compiler all (LIBC, drivers e programas do SODOS)
+  WIN     o visual: make -C c_compiler dos programas do WIN.LST (GUI.DLL,
+          IMG.DLL, EXPLORER, TASKMGR, NOTEPAD, TEMAS, TEMAAPL, WINMENU,
+          WINTAB, VIDEOCFG, TELAS, MENUCFG, LINKEXT, FONTADV...) e
+          make install-gerados (os .ICN dos temas e as miniaturas). O nucleo
+          do WIN (video\visual.c) esta no kernel: a tecla W marca KERNEL e
+          WIN juntos.
 
 So compila: nao instala nada no BOOT nem em D:\SODOS. A linha "Pedido" da
 tela mostra a fila e, no fim, o resultado de cada um (ok, ERRO n, e o build
@@ -49,6 +55,20 @@ marcar o que precisa), ENTER pede a confirmacao e instala, ESC cancela.
   APPS    c_compiler\out: cada EXE/DLL/OBJ/IMP que ja esta instalado em D:\,
           D:\SODOS, D:\SODOS\BIN ou D:\WINE\BIN, e out\DRV\*.DLL em
           D:\SODOS\DRV. So atualiza; nao instala programa novo.
+  WIN     tudo o que compoe o visual (menos o nucleo, que vai com o KERNEL):
+          - programas do WIN.LST -> D:\ e D:\SODOS (o que o
+            install\componentes\sodos.lst leva para la ou que ja esta la),
+            mais as copias em D:\SODOS\BIN e D:\WINE\BIN;
+          - temas: src13\content\icons\<TEMA> e os .ICN gerados ->
+            D:\SODOS\ICONS\<TEMA>;
+          - papeis de parede (content\wallpapers -> D:\SODOS\WALLS) e
+            fontes do WIN (fonts\ship -> D:\SODOS\FONTS).
+          Instala tambem o que falta (um tema novo, um programa que nao estava
+          no disco); o RESTAURA.BAT apaga esses. O tema escolhido
+          (D:\SODOS\TEMA.CFG) nunca e tocado. No fim o SBUILDER pergunta se
+          recarrega o WIN: reaplica o tema em uso relendo os arquivos (como o
+          TEMAAPL) e encerra o WINMENU residente, para a tecla Win abrir o
+          novo. Programas abertos ficam com o EXE antigo ate fechar.
 
 "Precisa atualizar" = o compilado e diferente do instalado E mais novo que
 ele. Antes de trocar, cada arquivo vai para
@@ -101,4 +121,5 @@ Arquivos
   VIGIA.PY     vigia da VM          VIGIA.SH   liga/para o vigia
   COMPILA.SH   compila os componentes pedidos pelo F2 (roda na VM)
   DEPLOY.SH    confere, faz o backup e troca os arquivos (F3; roda na VM)
+  WIN.LST      programas e DLLs do componente WIN
   BUILD.BAT    compila com o CC do SODOS (rode dentro desta pasta)

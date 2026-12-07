@@ -13,7 +13,9 @@
  * Compilar (BUILD.BAT):
  *   cc -I D:\SOURCE\SODOS\src13\c_compiler\include\ -L D:\ -o SBUILDER.EXE SBUILDER.C TELA.C
  * Uso: SBUILDER          tela (F1 ajuda, F4 religa o vigia, F10 sai)
- *      SBUILDER -l       imprime o estado e sai (WIN, saida desviada, scripts) */
+ *      SBUILDER -l       imprime o estado e sai (WIN, saida desviada, scripts)
+ *      SBUILDER -c KERNEL WINE APPS WIN   pede a compilacao (o mesmo do F2)
+ *      SBUILDER -d       mostra o que o deploy (F3) atualizaria */
 #include "SB.H"
 
 #define MAXB 4
@@ -239,12 +241,14 @@ struct pedido {
 };
 static struct pedido job;
 
-#define N_COMP 3
-static const char* const comp_nome[N_COMP] = { "KERNEL", "WINE", "APPS" };
+#define N_COMP 4
+#define C_WIN 3
+static const char* const comp_nome[N_COMP] = { "KERNEL", "WINE", "APPS", "WIN" };
 static const char* const comp_desc[N_COMP] = {
   "kernel_multiboot.elf",
   "WINE.DLL (programas do Windows)",
   "c_compiler: LIBC, drivers e programas do SODOS",
+  "visual: programas do WIN, temas, papeis de parede e fontes",
 };
 static int comp_marca[N_COMP];
 
@@ -383,7 +387,7 @@ static int comp_indice(const char* nome) {
 }
 
 static void le_dep(void) {
-  static char buf[2048];
+  static char buf[4096];
   static struct deploy novo;
   char* p;
   int n, cab = 0, fim = 0;
@@ -750,7 +754,7 @@ static void desenha(void) {
 static int escolhe(void) {
   char b[200], comps[64];
   unsigned prox = proximo_build();
-  int sel = 0, i, w = 72, h = N_COMP + 8, r, c;
+  int sel = 0, i, w = 84, h = N_COMP + 9, r, c;
   if (!vm_ligada) {
     aviso(" Compilar ", "A VM esta desligada (SET WSL=0).\nLigue com SET WSL=1: a compilacao roda no Linux do WSL.");
     return 0;
@@ -760,7 +764,7 @@ static int escolhe(void) {
     return 0;
   }
   for (;;) {
-    int k;
+    int k, nota_win = 0;
     desenha();
     if (w > COLS - 4) w = COLS - 4;
     r = (ROWS - 1 - h) / 2;
@@ -771,18 +775,27 @@ static int escolhe(void) {
       int cor = i == sel ? C_SELECAO : C_JANELA;
       if (i == 0) sprintf(b, "%-7s %s, sobe a versao para o build %u", comp_nome[i], comp_desc[i], prox);
       else sprintf(b, "%-7s %s", comp_nome[i], comp_desc[i]);
+      if (i == C_WIN && i == sel) nota_win = 1;
       linha(r + 3 + i, c + 2, w - 4, ' ', cor);
       poe(r + 3 + i, c + 3, comp_marca[i] ? G_CHKON : G_CHK, cor);
       textow(r + 3 + i, c + 5, b, w - 8, cor);
     }
+    textow(r + 4 + N_COMP, c + 2,
+           nota_win ? "O nucleo do WIN (video\\visual.c) vem no KERNEL: W marca os dois."
+                    : "W marca o WIN inteiro: KERNEL (nucleo) e WIN (programas e temas).",
+           w - 4, nota_win ? COR(AZUL_CLARO, AMARELO) : C_FRACO);
     separador(r + h - 4, c, w);
-    textow(r + h - 3, c + 2, "Espaco marca/desmarca   A todos   Enter inicia   Esc cancela", w - 4, C_FORTE);
+    textow(r + h - 3, c + 2, "Espaco marca/desmarca   A todos   W o WIN   Enter inicia   Esc cancela", w - 4, C_FORTE);
     textow(r + h - 2, c + 2, "So compila: nao instala no BOOT nem em D:\\SODOS.", w - 4, C_JANELA);
     k = tecla(0);
     if (k == K_UP) sel = (sel + N_COMP - 1) % N_COMP;
     else if (k == K_DOWN || k == K_TAB) sel = (sel + 1) % N_COMP;
     else if (k == ' ') comp_marca[sel] = !comp_marca[sel];
-    else if (k == 'a' || k == 'A') {
+    else if (k == 'w' || k == 'W') {
+      int os_dois = comp_marca[0] && comp_marca[C_WIN];
+      comp_marca[0] = comp_marca[C_WIN] = !os_dois;
+      sel = C_WIN;
+    } else if (k == 'a' || k == 'A') {
       int todos = 1;
       for (i = 0; i < N_COMP; i++) todos = todos && comp_marca[i];
       for (i = 0; i < N_COMP; i++) comp_marca[i] = !todos;
@@ -824,6 +837,26 @@ static int espera_dep(const char* id, const char* estado, unsigned ms, const cha
     k = tecla(300);
     if (k == K_ESC || k == K_EOF) return 0;
   }
+}
+
+/* Depois do deploy do WIN: reaplica o tema em uso relendo o disco (como o
+ * TEMAAPL sem argumento; a escolha em D:\SODOS\TEMA.CFG fica) e encerra o
+ * WINMENU residente, para a proxima tecla Win abrir o EXE novo. O WINTAB
+ * roda so com o Alt apertado: o proximo Alt+Tab ja e o novo. */
+static void recarrega_win(char* out) {
+  k_ui_theme_t kt;
+  char nome[16];
+  int n, i, mortos = 0, rt;
+  memset(&kt, 0, sizeof kt);
+  k_ui_theme(0, &kt);
+  copia(nome, kt.name[0] ? kt.name : "CLASSICO", sizeof nome);
+  rt = k_ui_theme(nome, 0);
+  n = k_ps(procs, 512);
+  for (i = 0; i < n; i++)
+    if (igual_nc(procs[i].name, "WINMENU.EXE") && k_kill(procs[i].pid, 0) > 0) mortos++;
+  sprintf(out, "Tema %s %s.\nWINMENU residente: %s.\nProgramas abertos (EXPLORER, NOTEPAD...) ficam com o\nEXE antigo ate fechar e abrir de novo.",
+          nome, rt == 0 ? "reaplicado" : "NAO reaplicado (pasta do tema nao achada)",
+          mortos ? "encerrado; a proxima tecla Win abre o novo" : "nao estava aberto");
 }
 
 /* F3: mostra o que precisa atualizar, marca com Espaco, Enter faz o backup e troca. */
@@ -896,7 +929,8 @@ static void deploy_tela(void) {
         if (comps[0]) strcat(comps, " ");
         strcat(comps, comp_nome[i]);
       }
-      sprintf(b, "Instalar: %s\nOs arquivos de hoje vao para D:\\BACKUP\\SBUILD\\<data-hora>.\nKERNEL so passa a valer no proximo reboot.", comps);
+      sprintf(b, "Instalar: %s\nOs arquivos de hoje vao para D:\\BACKUP\\SBUILD\\<data-hora>.\nKERNEL so passa a valer no proximo reboot.%s", comps,
+              marca[C_WIN] ? "\nWIN: o TEMA.CFG (tema escolhido) nao e tocado." : "");
       if (!pergunta(" Deploy: confirmar ", b)) continue;
       sprintf(id, "%u", k_ms());
       sprintf(b, "--faz %s %s", id, comps);
@@ -913,6 +947,16 @@ static void deploy_tela(void) {
       sprintf(res + o, "\nBackup: %.90s\nPara desfazer: RESTAURA.BAT nessa pasta.", dep.backup);
       desenha();
       aviso(" Deploy feito ", res);
+      if (dep.rtem[C_WIN] && !dep.r[C_WIN] && strncmp(dep.rt[C_WIN], "nada", 4) &&
+          pergunta(" Recarregar o WIN ",
+                   "Aplicar agora o que foi instalado do WIN?\n"
+                   "Reaplica o tema em uso (relendo os arquivos) e fecha o\n"
+                   "WINMENU residente, para a tecla Win abrir o novo.")) {
+        char rr[300];
+        recarrega_win(rr);
+        desenha();
+        aviso(" WIN recarregado ", rr);
+      }
       return;
     }
   }
@@ -930,9 +974,12 @@ static void ajuda(void) {
         "O andamento so aparece no KBUILD.BAT (kernel), que grava a etapa\n"
         "em Z:\\SBUILD.DOS.\n"
         "\n"
-        "F2 escolhe o que compilar (KERNEL, WINE, APPS) e inicia na VM.\n"
+        "F2 escolhe o que compilar (KERNEL, WINE, APPS, WIN) e inicia\n"
+        "na VM. WIN = programas do visual, temas e icones; o nucleo do\n"
+        "WIN esta no KERNEL (W no F2 marca os dois).\n"
         "F3 instala o que foi compilado: mostra o que precisa atualizar,\n"
-        "faz backup do que esta instalado e troca pelos novos.\n"
+        "faz backup do que esta instalado e troca pelos novos. No WIN\n"
+        "instala tambem temas novos e reaplica o tema em uso.\n"
         "F4 liga o vigia de novo   F5 atualiza   F10 ou ESC sai");
 }
 
@@ -1024,7 +1071,7 @@ int main(int argc, char** argv) {
       for (k = 0; k < N_COMP; k++)
         if (igual_nc(argv[i], comp_nome[k])) break;
       if (k == N_COMP) {
-        printf("SBUILDER: componente desconhecido: %s (use KERNEL, WINE, APPS)\n", argv[i]);
+        printf("SBUILDER: componente desconhecido: %s (use KERNEL, WINE, APPS, WIN)\n", argv[i]);
         return 1;
       }
       if (comps[0]) strcat(comps, " ");

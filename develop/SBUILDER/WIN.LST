@@ -1,0 +1,30 @@
+# WIN.LST - programas e bibliotecas que compoem o visual do WIN, para o
+# componente WIN do SBUILDER (F2 compila, F3 instala). Um nome por linha, como
+# sai em src13/c_compiler/out. O nucleo do WIN (video/visual.c) esta no kernel:
+# para ele, o componente KERNEL.
+#
+# Onde vai cada um no deploy: D:\<NOME> (como o make send), D:\SODOS\<NOME> se
+# o install/componentes/sodos.lst leva para la ou se ja esta la, e as copias
+# que ja existirem em D:\SODOS\BIN e D:\WINE\BIN.
+
+# bibliotecas da interface (janelas, widgets, imagens)
+GUI.DLL
+IMG.DLL
+IMGBIG.DLL
+# programas do WIN
+EXPLORER.EXE
+TASKMGR.EXE
+NOTEPAD.EXE
+RECORTE.EXE
+WIDGETS.EXE
+# tecla Win e Alt+Tab
+WINMENU.EXE
+WINTAB.EXE
+# Configuracoes: temas, video, telas, menu, abrir com, fontes
+TEMAS.EXE
+TEMAAPL.EXE
+VIDEOCFG.EXE
+TELAS.EXE
+MENUCFG.EXE
+LINKEXT.EXE
+FONTADV.EXE

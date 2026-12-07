@@ -10,6 +10,10 @@
 #           o maior entre ele e o build do D:\BOOT\KERNEL.ELF, e o make soma 1.
 #   WINE    make -C wine build/WINE.DLL
 #   APPS    make -C c_compiler all (LIBC, drivers e programas do SODOS)
+#   WIN     o visual sem o nucleo: os programas do WIN (GUI.DLL, IMG.DLL,
+#           EXPLORER, TASKMGR, NOTEPAD, TEMAS, WINMENU, WINTAB...; lista em
+#           WIN.LST) e o "make install-gerados" (os .ICN dos temas e as
+#           miniaturas). O nucleo do WIN (video/visual.c) esta no KERNEL.
 # So compila: nao instala nada no BOOT nem em D:\SODOS.
 S=/d/SOURCE/SODOS/src13
 JOB=/z/SBUILD.JOB
@@ -17,7 +21,7 @@ JOB=/z/SBUILD.JOB
 LOG=/tmp/sbuild.log
 
 if [ "$1" != --roda ]; then
-  [ $# -gt 0 ] || { echo "uso: COMPILA.SH KERNEL|WINE|APPS ..."; exit 1; }
+  [ $# -gt 0 ] || { echo "uso: COMPILA.SH KERNEL|WINE|APPS|WIN ..."; exit 1; }
   setsid sh "$0" --roda "$@" </dev/null >/dev/null 2>&1 &
   echo "compilacao pedida: $*"
   exit 0
@@ -70,6 +74,17 @@ for c in "$@"; do
     APPS)
       make -C "$S/c_compiler" all >> "$LOG" 2>&1
       rc=$?
+      ;;
+    WIN)
+      alvos=$(sed -e 's/#.*//' -e 's/\r//' "$(dirname "$0")/WIN.LST" | awk 'NF { print "out/" $1 }' | tr '\n' ' ')
+      echo "make -C c_compiler $alvos" >> "$LOG"
+      make -C "$S/c_compiler" $alvos >> "$LOG" 2>&1
+      rc=$?
+      if [ $rc = 0 ]; then
+        echo "make install-gerados (.ICN dos temas, miniaturas)" >> "$LOG"
+        make -C "$S" install-gerados >> "$LOG" 2>&1
+        rc=$?
+      fi
       ;;
     *)
       echo "componente desconhecido: $c" >> "$LOG"

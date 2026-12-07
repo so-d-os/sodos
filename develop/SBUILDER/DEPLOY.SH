@@ -12,6 +12,16 @@
 #   APPS    src13/c_compiler/out: cada EXE/DLL/OBJ/IMP que JA esta instalado em
 #           D:\, D:\SODOS, D:\SODOS\BIN ou D:\WINE\BIN, e out/DRV/*.DLL em
 #           D:\SODOS\DRV. So atualiza: nao instala programa novo.
+#   WIN     tudo o que compoe o visual, menos o nucleo (que esta no kernel):
+#           - os programas e DLLs do WIN.LST: em D:\ e em D:\SODOS (se o
+#             install/componentes/sodos.lst leva para la ou se ja estao la),
+#             mais as copias que existirem em D:\SODOS\BIN e D:\WINE\BIN;
+#           - os temas: src13/content/icons/<TEMA> e os .ICN gerados
+#             (c_compiler/build/install/icons) -> D:\SODOS\ICONS\<TEMA>;
+#           - papeis de parede (content/wallpapers -> D:\SODOS\WALLS) e as
+#             fontes do WIN (fonts/ship -> D:\SODOS\FONTS).
+#           Instala tambem o que ainda nao esta no disco (um tema novo). A
+#           escolha do usuario (D:\SODOS\TEMA.CFG) nunca e tocada.
 #
 # "Precisa atualizar" = o compilado e diferente do instalado E mais novo que
 # ele. Se o instalado e mais novo (feito por outro caminho), nao troca.
@@ -23,11 +33,14 @@
 RAIZ=${SB_RAIZ:-/d}
 FONTE=/d/SOURCE/SODOS/src13
 DEP=${SB_DEP:-/z/SBUILD.DEP}
+INST=/d/SOURCE/SODOS/install/componentes
+SBDIR=$(cd "$(dirname "$0")" && pwd)    # pasta do SBUILDER (WIN.LST)
+TAB=$(printf '\t')
 LOG=/tmp/sbdeploy.log
 BS='\'
 
 if [ "$1" != --roda ]; then
-  case "$1" in --ve | --faz) ;; *) echo "uso: DEPLOY.SH --ve ID | --faz ID KERNEL|WINE|APPS ..."; exit 1 ;; esac
+  case "$1" in --ve | --faz) ;; *) echo "uso: DEPLOY.SH --ve ID | --faz ID KERNEL|WINE|APPS|WIN ..."; exit 1 ;; esac
   if [ -n "$SB_FRENTE" ]; then exec sh "$0" --roda "$@"; fi
   setsid sh "$0" --roda "$@" </dev/null >/dev/null 2>&1 &
   echo "deploy: $*"
@@ -77,6 +90,57 @@ lista_apps() {
   done
 }
 
+# caminho no disco para <pasta>/<nome>: o que ja existe, com qualquer caixa,
+# ou <pasta>/<NOME EM MAIUSCULAS> (como o install.sh grava)
+alvo_ci() {
+  [ -e "$1/$2" ] && { printf '%s/%s' "$1" "$2"; return; }
+  u=$(printf '%s' "$2" | tr 'a-z' 'A-Z')
+  [ -e "$1/$u" ] && { printf '%s/%s' "$1" "$u"; return; }
+  e=$(find "$1" -maxdepth 1 -iname "$2" 2>/dev/null | head -1)
+  if [ -n "$e" ]; then printf '%s' "$e"; else printf '%s/%s' "$1" "$u"; fi
+}
+
+# WIN: linhas "tipo<TAB>compilado<TAB>instalado" do que precisa (ou falta) no
+# disco, em /tmp/sbdep.win. WMAIS conta os instalados mais novos que o fonte.
+win_par() {   # tipo compilado instalado
+  case $(compara "$2" "$3") in
+    1 | 3) printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> /tmp/sbdep.win ;;
+    2) WMAIS=$((WMAIS + 1)) ;;
+  esac
+}
+win_pasta() {   # tipo pasta-fonte pasta-destino
+  [ -d "$2" ] || return 0
+  for f in "$2"/*; do
+    [ -f "$f" ] || continue
+    win_par "$1" "$f" "$(alvo_ci "$3" "$(basename "$f")")"
+  done
+}
+lista_win() {
+  : > /tmp/sbdep.win
+  WMAIS=0; WFALTA=""; WPROGS=0
+  O=$FONTE/c_compiler/out
+  sed -e 's/#.*//' -e 's/\r//' "$SBDIR/WIN.LST" | awk 'NF { print $1 }' > /tmp/sbdep.winl
+  while read -r n; do
+    WPROGS=$((WPROGS + 1))
+    f=$O/$n
+    [ -f "$f" ] || { WFALTA="$WFALTA $n"; continue; }
+    win_par prog "$f" "$(alvo_ci "$RAIZ" "$n")"
+    if grep -qi "out/$n[[:space:]]" "$INST/sodos.lst" 2>/dev/null || [ -f "$RAIZ/SODOS/$n" ]; then
+      win_par prog "$f" "$(alvo_ci "$RAIZ/SODOS" "$n")"
+    fi
+    for d in SODOS/BIN WINE/BIN; do
+      [ -f "$RAIZ/$d/$n" ] && win_par prog "$f" "$RAIZ/$d/$n"
+    done
+  done < /tmp/sbdep.winl
+  for d in "$FONTE"/content/icons/*/ "$FONTE"/c_compiler/build/install/icons/*/; do
+    [ -d "$d" ] || continue
+    t=$(basename "$d")
+    win_pasta tema "${d%/}" "$(alvo_ci "$RAIZ/SODOS/ICONS" "$t")"
+  done
+  win_pasta fundo "$FONTE/content/wallpapers" "$RAIZ/SODOS/WALLS"
+  win_pasta fonte "$FONTE/fonts/ship" "$RAIZ/SODOS/FONTS"
+}
+
 KSRC=$FONTE/kernel_multiboot.elf
 KDST=$RAIZ/BOOT/KERNEL.ELF
 WSRC=$FONTE/wine/build/WINE.DLL
@@ -105,16 +169,32 @@ confere() {
     [ "$na" -gt 8 ] && CA="$CA..."
   else CA="0 nenhum programa instalado mudou"
   fi
+  lista_win
+  nw=$(wc -l < /tmp/sbdep.win)
+  if [ "$nw" -gt 0 ]; then
+    np=$(grep -c '^prog' /tmp/sbdep.win); nt=$(grep -c '^tema' /tmp/sbdep.win)
+    nf=$(grep -c '^fundo' /tmp/sbdep.win); no=$(grep -c '^fonte' /tmp/sbdep.win)
+    CN="1 $nw arq.: $np programas, $nt temas, $nf fundos, $no fontes"
+    [ -n "$WFALTA" ] && CN="$CN; sem compilar:$WFALTA"
+  elif [ -n "$WFALTA" ]; then
+    set -- $WFALTA
+    if [ $# -ge "$WPROGS" ]; then CN="-1 nao compilado (faltam os programas do WIN em c_compiler/out)"
+    else CN="-1 falta compilar:$WFALTA"
+    fi
+  elif [ "$WMAIS" -gt 0 ]; then CN="2 $WMAIS arquivo(s) instalado(s) mais novo(s) que o do fonte; o resto em dia"
+  else CN="0 programas, temas, papeis de parede e fontes do WIN em dia"
+  fi
 }
 
-RK=""; RW=""; RA=""; BKW=""
+RK=""; RW=""; RA=""; RN=""; BKW=""
 grava() {   # estado
   {
     printf 'SBDEP 1\r\nid=%s\r\nestado=%s\r\nbackup=%s\r\n' "$ID" "$1" "$BKW"
-    printf 'c.KERNEL=%s\r\nc.WINE=%s\r\nc.APPS=%s\r\n' "$CK" "$CW" "$CA"
+    printf 'c.KERNEL=%s\r\nc.WINE=%s\r\nc.APPS=%s\r\nc.WIN=%s\r\n' "$CK" "$CW" "$CA" "$CN"
     [ -n "$RK" ] && printf 'r.KERNEL=%s\r\n' "$RK"
     [ -n "$RW" ] && printf 'r.WINE=%s\r\n' "$RW"
     [ -n "$RA" ] && printf 'r.APPS=%s\r\n' "$RA"
+    [ -n "$RN" ] && printf 'r.WIN=%s\r\n' "$RN"
     printf 'FIM\r\n'
   } > "$DEP"
 }
@@ -129,13 +209,22 @@ win() {
 troca() {   # compilado instalado
   rel=${2#"$RAIZ"/}
   b=$BK/$rel
-  mkdir -p "$(dirname "$b")" || return 1
+  # ja trocado por outro componente neste deploy (APPS e WIN levam os mesmos)
+  [ -f "$2" ] && cmp -s "$1" "$2" && return 0
+  mkdir -p "$(dirname "$b")" "$(dirname "$2")" || return 1
   if [ -f "$2" ]; then
-    cp -p "$2" "$b" && cmp -s "$2" "$b" || { echo "ERRO no backup de $2" >> "$LOG"; return 1; }
-    printf 'copy %s %s\r\n' "$(win "$b")" "$(win "$2")" >> "$BK/RESTAURA.BAT"
+    if [ ! -f "$b" ]; then   # o backup e sempre o de antes do deploy
+      cp -p "$2" "$b" && cmp -s "$2" "$b" || { echo "ERRO no backup de $2" >> "$LOG"; return 1; }
+      printf 'copy %s %s\r\n' "$(win "$b")" "$(win "$2")" >> "$BK/RESTAURA.BAT"
+    fi
+  else
+    # arquivo novo (tema novo, programa que nao estava no disco): desfazer apaga
+    printf 'if exist %s del %s\r\n' "$(win "$2")" "$(win "$2")" >> "$BK/RESTAURA.BAT"
   fi
   if cp -p "$1" "$2" && cmp -s "$1" "$2"; then
-    printf '%s\n' "trocado  $(win "$2")   (anterior em $(win "$b"))" >> "$LOG"
+    if [ -f "$b" ]; then printf '%s\n' "trocado  $(win "$2")   (anterior em $(win "$b"))" >> "$LOG"
+    else printf '%s\n' "novo     $(win "$2")" >> "$LOG"
+    fi
     return 0
   fi
   echo "ERRO ao gravar $2; voltando o anterior" >> "$LOG"
@@ -197,6 +286,19 @@ for c in "$@"; do
       elif [ $ok -gt 0 ]; then RA="0 $ok arquivo(s) trocado(s)"
       else RA="0 nada a fazer"
       fi ;;
+    WIN)
+      case "$CN" in
+        1*)
+          ok=0; ruim=0
+          while IFS="$TAB" read -r tp f i; do
+            [ -n "$f" ] || continue
+            if troca "$f" "$i"; then ok=$((ok + 1)); else ruim=$((ruim + 1)); fi
+          done < /tmp/sbdep.win
+          if [ $ruim -gt 0 ]; then RN="1 $ok trocado(s), $ruim com ERRO"
+          else RN="0 $ok arquivo(s) do WIN instalado(s)"
+          fi ;;
+        *) RN="0 nada a fazer (${CN#* })" ;;
+      esac ;;
   esac
   grava copiando
 done
