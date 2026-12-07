@@ -1,0 +1,104 @@
+diff -ruN a/gfx/thebes/gfxPlatform.cpp b/gfx/thebes/gfxPlatform.cpp
+--- a/gfx/thebes/gfxPlatform.cpp	2026-12-07 18:29:08.006493771 +0000
++++ b/gfx/thebes/gfxPlatform.cpp	2026-12-07 18:29:23.426493731 +0000
+@@ -3580,7 +3580,10 @@
+ }
+ 
+ bool gfxPlatform::AccelerateLayersByDefault() {
+-#if defined(MOZ_GL_PROVIDER) || defined(MOZ_WIDGET_UIKIT)
++  // SODOS: o GfxInfo libera o WebRender por hardware so com a RX 570 ativa
++  // (docs/GPU.md, G4); sem a placa ele fica no SWGL como antes.
++#if defined(MOZ_GL_PROVIDER) || defined(MOZ_WIDGET_UIKIT) || \
++    defined(MOZ_WIDGET_SODOS)
+   return true;
+ #else
+   return false;
+diff -ruN a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+--- a/gfx/webrender_bindings/RenderCompositor.cpp	2026-12-07 18:29:08.026493771 +0000
++++ b/gfx/webrender_bindings/RenderCompositor.cpp	2026-12-07 18:29:23.426493731 +0000
+@@ -34,6 +34,12 @@
+ #  include "mozilla/webrender/RenderCompositorNative.h"
+ #endif
+ 
++#ifdef MOZ_WIDGET_SODOS
++// SODOS (docs/GPU.md, G4): sem janela EGL, o WebRender desenha num FBO e o
++// quadro volta por glReadPixels para o buffer do widget.
++#  include "../../widget/sodos/RenderCompositorSodos.h"
++#endif
++
+ namespace mozilla::wr {
+ 
+ void wr_compositor_add_surface(void* aCompositor, wr::NativeSurfaceId aId,
+@@ -270,6 +276,8 @@
+   }
+   // Mac uses NativeLayerCA
+   return RenderCompositorNativeOGL::Create(aWidget, aError);
++#elif defined(MOZ_WIDGET_SODOS)
++  return RenderCompositorSodos::Create(aWidget, aError);
+ #else
+   return RenderCompositorOGL::Create(aWidget, aError);
+ #endif
+diff -ruN a/gfx/webrender_bindings/RenderThread.cpp b/gfx/webrender_bindings/RenderThread.cpp
+--- a/gfx/webrender_bindings/RenderThread.cpp	2026-12-07 18:29:08.026493771 +0000
++++ b/gfx/webrender_bindings/RenderThread.cpp	2026-12-07 18:29:34.726493701 +0000
+@@ -54,6 +54,11 @@
+ #  include "GLLibraryEGL.h"
+ #endif
+ 
++#ifdef MOZ_WIDGET_SODOS
++#  include "GLContextProvider.h"
++#  include "nsPrintfCString.h"
++#endif
++
+ using namespace mozilla;
+ 
+ static already_AddRefed<gl::GLContext> CreateGLContext(nsACString& aError);
+@@ -1705,6 +1710,24 @@
+ }
+ #endif
+ 
++#ifdef MOZ_WIDGET_SODOS
++// SODOS (docs/GPU.md, G4): contexto EGL sem janela (o pbuffer de 16x16 do
++// CreateHeadless), pelo Mesa ligado no FIREFOX.EXE. O RenderCompositorSodos
++// desenha num FBO dele e recusa o GL de software (llvmpipe).
++static already_AddRefed<gl::GLContext> CreateGLContextSodos(
++    nsACString& aError) {
++  nsCString failureId;
++  RefPtr<gl::GLContext> gl = gl::GLContextProvider::CreateHeadless(
++      {gl::CreateContextFlags::PREFER_ES3}, &failureId);
++  if (!gl || !gl->MakeCurrent()) {
++    aError.Assign(
++        nsPrintfCString("RcSodos(contexto EGL: %s)", failureId.get()));
++    return nullptr;
++  }
++  return gl.forget();
++}
++#endif
++
+ static already_AddRefed<gl::GLContext> CreateGLContext(nsACString& aError) {
+   RefPtr<gl::GLContext> gl;
+ 
+@@ -1720,6 +1743,8 @@
+   }
+ #elif XP_DARWIN
+   gl = CreateGLContextCGL();
++#elif defined(MOZ_WIDGET_SODOS)
++  gl = CreateGLContextSodos(aError);
+ #endif
+ 
+   wr::RenderThread::MaybeEnableGLDebugMessage(gl);
+diff -ruN a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+--- a/gfx/webrender_bindings/moz.build	2026-12-07 18:29:08.026493771 +0000
++++ b/gfx/webrender_bindings/moz.build	2026-12-07 18:29:23.426493731 +0000
+@@ -108,6 +108,11 @@
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "sodos"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "sodos":
++    SOURCES += [
++        "/widget/sodos/RenderCompositorSodos.cpp",
++    ]
++
+ if CONFIG["COMPILE_ENVIRONMENT"]:
+     EXPORTS.mozilla.webrender += [
+         "!webrender_ffi_generated.h",

@@ -1,4 +1,6 @@
-/* GfxInfo.h - o SODOS nao tem GPU: renderizacao por software, sem blocklist. */
+/* GfxInfo.h - GfxInfo do SODOS: software, sem blocklist; com a RX 570 ativa
+ * (WIN pelo WINGFX, k_gpu com contextos) libera o WebRender por hardware
+ * (docs/GPU.md, G4). */
 #ifndef _mozilla_widget_GfxInfo_h_
 #define _mozilla_widget_GfxInfo_h_
 
@@ -52,6 +54,10 @@ class GfxInfo : public GfxInfoBase {
   using GfxInfoBase::GetFeatureSuggestedDriverVersion;
 
  protected:
+  nsresult GetFeatureStatusImpl(
+      int32_t aFeature, int32_t* aStatus, nsAString& aSuggestedDriverVersion,
+      const nsTArray<RefPtr<GfxDriverInfo>>& aDriverInfo,
+      nsACString& aFailureId, OperatingSystem* aOS = nullptr) override;
   const nsTArray<RefPtr<GfxDriverInfo>>& GetGfxDriverInfo() override;
 };
 

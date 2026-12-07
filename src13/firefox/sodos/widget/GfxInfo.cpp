@@ -1,7 +1,71 @@
-/* GfxInfo.cpp - o SODOS nao tem GPU: renderizacao por software, sem blocklist. */
+/* GfxInfo.cpp - GfxInfo do SODOS: software, sem blocklist. Com a RX 570 ativa
+ * (o WIN pelo WINGFX: AMDGFX.DLL com contextos e o BAR inteiro, o mesmo teste
+ * do ac_drm_device_initialize do Mesa) o WebRender por hardware fica liberado,
+ * e o RenderCompositorSodos desenha pela placa (docs/GPU.md, G4). Sem a placa,
+ * o WebRender fica bloqueado e o Gecko usa o SWGL como antes. */
 #include "GfxInfo.h"
 
+#include "nsIGfxInfo.h"
+
+extern "C" void* k_dl_sym(int handle, const char* name, const void* caller);
+
+namespace {
+
+/* struct k_gpu_info do so.h (KG_INFO = 0); mude nos dois. */
+struct KGpuInfo {
+  unsigned versao;
+  unsigned vram_mb;
+  unsigned long long va_ini, va_fim;
+  unsigned long long vram_livre;
+  unsigned long long vis_livre;
+  unsigned seq_enviado, seq_feito;
+  unsigned bos;
+  unsigned vram_cpu_mb;
+  unsigned ctx_livres;
+  unsigned pad[5];
+};
+
+/* A placa serve ao Mesa (radeonsi)? Pelo k_dl_sym: num kernel sem o k_gpu
+ * (anterior ao build 378) a resposta e nao. */
+bool PlacaGL() {
+  static int (*kgpu)(int, void*) =
+      reinterpret_cast<int (*)(int, void*)>(k_dl_sym(0, "k_gpu", nullptr));
+  KGpuInfo in = {};
+  return kgpu && kgpu(0, &in) >= 0 && in.versao >= 4 && in.ctx_livres &&
+         in.vram_cpu_mb >= in.vram_mb;
+}
+
+}  // namespace
+
 namespace mozilla::widget {
+
+nsresult GfxInfo::GetFeatureStatusImpl(
+    int32_t aFeature, int32_t* aStatus, nsAString& aSuggestedDriverVersion,
+    const nsTArray<RefPtr<GfxDriverInfo>>& aDriverInfo, nsACString& aFailureId,
+    OperatingSystem* aOS) {
+  if (aOS) {
+    *aOS = GetOperatingSystem();
+  }
+  switch (aFeature) {
+    case nsIGfxInfo::FEATURE_WEBRENDER:
+      if (PlacaGL()) {
+        *aStatus = nsIGfxInfo::FEATURE_STATUS_OK;
+      } else {
+        *aStatus = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+        aFailureId = "FEATURE_FAILURE_SODOS_SEM_PLACA_3D"_ns;
+      }
+      return NS_OK;
+    // Fora da G4: o canvas 2D fica no Skia, como antes.
+    case nsIGfxInfo::FEATURE_ACCELERATED_CANVAS2D:
+      *aStatus = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+      aFailureId = "FEATURE_FAILURE_SODOS_CANVAS2D"_ns;
+      return NS_OK;
+    default:
+      return GfxInfoBase::GetFeatureStatusImpl(aFeature, aStatus,
+                                               aSuggestedDriverVersion,
+                                               aDriverInfo, aFailureId, aOS);
+  }
+}
 
 GfxInfo::GfxInfo() = default;
 GfxInfo::~GfxInfo() = default;
@@ -35,7 +99,11 @@ GFXINFO_EMPTY_STR(GetAdapterDeviceID)
 GFXINFO_EMPTY_STR(GetAdapterDeviceID2)
 
 NS_IMETHODIMP GfxInfo::GetAdapterDescription(nsAString& aValue) {
-  aValue.AssignLiteral("SODOS software");
+  if (PlacaGL()) {
+    aValue.AssignLiteral("AMD Radeon RX 570 (SODOS, radeonsi)");
+  } else {
+    aValue.AssignLiteral("SODOS software");
+  }
   return NS_OK;
 }
 

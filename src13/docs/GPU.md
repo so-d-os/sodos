@@ -2000,6 +2000,40 @@ f61f894) e o GPURSI religado:
 
 Proximo: a G4 (o EGL do Firefox na placa).
 
+### Etapa G4: o Firefox desenhando pela placa (plano, 2026-12-07)
+
+Hoje o WebRender roda no SWGL (`RenderCompositorSWGL`, thread "Renderer")
+e pinta nos buffers do widget pelo `StartDrawing`/`EndDrawing` do
+`SodosWindow.cpp`; o Mesa (llvmpipe) so serve ao WebGL. Tres coisas impediam
+o WebRender por hardware no SODOS: o `gfxPlatform::AccelerateLayersByDefault`
+so libera o HW compositing com `MOZ_GL_PROVIDER` (o SODOS nao define), o
+`GfxInfo` dizia "software", e o `RenderCompositorOGL` (o que sobra para um
+toolkit que nao e GTK/Android/Mac/Windows) desenha no framebuffer de uma
+janela EGL e chama `SwapBuffers`, e aqui nao ha janela.
+
+| # | O que | Onde |
+|---|---|---|
+| G4a | Um objeto so do Mesa com radeonsi **e** llvmpipe: com o WIN pelo WINGFX o EGL acha a RX 570 (render node da G3), sem ele cai no llvmpipe. O WebGL ja passa a rodar na placa. | `build-mesa.sh` com `MESA_DRIVER=radeonsi,llvmpipe` (lista como o `-Dgallium-drivers`; pasta `mesa-build/radeonsi-llvmpipe`) |
+| G4b | `RenderCompositorSodos`: o contexto e o `SingletonGL` do `RenderThread` (EGL sem janela, `CreateHeadless` com `PREFER_ES3`); o WebRender desenha num FBO nosso (RGBA8 + DEPTH24_STENCIL8; o `begin_frame` dele toma o FBO ligado como "padrao"), com `SurfaceOriginIsTopLeft` (o `glReadPixels` sai na ordem das linhas da janela) e partial present (o FBO guarda o quadro: idade 1). No `EndFrame` so as areas sujas voltam por `glReadPixels` (BGRA) para o buffer do `StartRemoteDrawingInRegion` e o `EndRemoteDrawingInRegion` compoe para o WIN como no SWGL. Lista vazia = nada mudou, nada e lido. Recusa GL de software (llvmpipe): o Gecko volta ao SWGL. | `firefox/sodos/widget/RenderCompositorSodos.*` (compilado pelo `gfx/webrender_bindings`) e `patches/0021-firefox-sodos-webrender-placa.patch` (escolha do compositor, GL do `RenderThread`, HW compositing) |
+| G4b | `GfxInfo`: `FEATURE_WEBRENDER` liberado so com a placa 3D ativa (`k_gpu` pelo `k_dl_sym`: versao 4, contextos livres, BAR inteiro, o mesmo teste do `ac_drm_device_initialize`); canvas 2D acelerado bloqueado (fica no Skia). | `firefox/sodos/widget/GfxInfo.*` |
+| G4c | Medir: YouTube 720p em tela cheia, quadros perdidos e perfil (o de 07/12 tinha ~95% no SWGL e 44% de quadros perdidos). | |
+| G4d | Depois: tirar a copia pela CPU (PBO assincrono, ou o WIN copiando o quadro da VRAM pela SDMA). | |
+
+Compilacao no Windows (onde estao o LLVM com AMDGPU e o build do Firefox):
+`E:\TEMP\G4.BAT` chama o `G4.SH`, que acha o clone na WSL, faz `git pull` e
+roda `firefox/sodos/scripts/g4-windows.sh` (patch 0021, Mesa, export,
+compile, link, copia para `E:\FIREFOX`, o anterior em `FIREFOX.G3`; log em
+`E:\TEMP\G4.LOG`). Os quatro arquivos C++ novos ou alterados compilam com os
+flags do `obj-browser64` da VM (sem link). O FIREFOX.EXE com o radeonsi chama
+o `k_gpu` e precisa do kernel build 378 ou mais novo. Para voltar ao software
+sem trocar o EXE: `SET LIBGL_ALWAYS_SOFTWARE=1` (o Mesa ignora a placa e o
+compositor recusa o llvmpipe).
+
+Para ver na serial/`FIREFOX.LOG`: `[sodos] WebRender pela placa: <renderer>`
+na criacao e `[sodos] WebRender GL: quadro N` nos tres primeiros quadros.
+`about:support` mostra o compositor ("WebRender" e nao "WebRender
+(Software)").
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |
@@ -2012,7 +2046,7 @@ Proximo: a G4 (o EGL do Firefox na placa).
 | E | SDMA 3.0: microcodigo `polaris10_sdma.bin` pelo SMU, anel e fence na VRAM, escrita, preenchimento e copia pela placa (`AMDSDMA.DLL`) | feito: SDMA0 funcionando na placa (escrita, preenchimento e copia de 4 MB, 2026-11-18) |
 | F | GFX 8: microcodigos PFP/ME/CE/MEC/RLC, anel GFX, IH (interrupcoes), fences | primeira parte feita, rodou na placa (`AMDGFX.DLL`, 2026-12-07): golden registers, RLC/CE/PFP/ME pelo SMU, anel GFX 0, clear state, fence EOP e IB. MEC (computacao) e IH em aberto |
 | M | Dois monitores: VBIOS, conectores e HPD (parte 1); interpretador do AtomBIOS e o CRTC 1 em espelho (parte 2); tela estendida no kernel (parte 3) | parte 1 rodou na placa (VBIOS, 4 saidas, monitores no DP 3 e no HDMI); parte 2 (`AMDDUAL.DLL`): segunda tela em espelho no HDMI funcionando na placa (2026-11-18); DisplayPort como segunda tela e a tela estendida em aberto |
-| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). G3 compilada (2026-12-07): LLVM com AMDGPU, Mesa com o radeonsi, libelf e render node do SODOS, `GPURSI.EXE`. G3 feita: o GPURSI rodou na placa (GLES 3.2 do radeonsi, clear e triangulo certos, 2026-12-07). Depois: G4 (EGL do Firefox) |
+| G | Interface estilo DRM no kernel (BOs, mapear no processo, submeter, esperar) e Mesa radeonsi/RADV com um winsys do SODOS | G1, primeira parte feita, rodou na placa: VM do contexto 1 traduz (passo 9 do `AMDGFX.DLL`, 2026-12-07). Segunda parte (BOs, `k_gpu`, `GPUTESTE.EXE`) rodou na placa com o kernel build 378: G1 feito. G2 feita (2026-12-07): BAR inteiro, contextos, init e info, envio do `amdgpu_cs`, `ac_linux_drm` do SODOS rodando na placa (`GPUACDRM.EXE`). G3 compilada (2026-12-07): LLVM com AMDGPU, Mesa com o radeonsi, libelf e render node do SODOS, `GPURSI.EXE`. G3 feita: o GPURSI rodou na placa (GLES 3.2 do radeonsi, clear e triangulo certos, 2026-12-07). G4 escrita (2026-12-07): Mesa com radeonsi + llvmpipe, `RenderCompositorSodos`, patch 0021 e `GfxInfo`; falta compilar no Windows e rodar |
 
 As etapas D a G escrevem na placa e podem travar a maquina: cada uma entra
 como DLL separado ou com `-D`, como o `AMDCUR.DLL`, e o `AMDGOP.DLL` continua

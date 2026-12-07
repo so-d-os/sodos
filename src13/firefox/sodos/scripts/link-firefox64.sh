@@ -73,6 +73,9 @@ EOF
 MESA=${MESA_OBJ:-$HOME/ffsrc/mesa-build/mesa_sodos.o}
 [ -f "$MESA" ] || MESA=
 [ -n "$MESA" ] && echo "mesa: $MESA"
+# G4 (docs/GPU.md): o Mesa com o radeonsi (MESA_DRIVER=radeonsi,llvmpipe) ja
+# traz a libdrm_amdgpu dentro e chama o k_gpu do kernel (build 378 ou mais
+# novo); o FIREFOX.EXE dele nao carrega num kernel mais antigo.
 
 export PATH="$S/toolchain/bin:$PATH"
 x86_64-sodos-g++64 -o "${FIREFOX_OUT:-$O/dist/bin/FIREFOX.EXE}" "@$T/objs.list" \

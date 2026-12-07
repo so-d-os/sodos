@@ -1,0 +1,62 @@
+/* RenderCompositorSodos.h - WebRender pela placa no SODOS (docs/GPU.md, G4).
+ *
+ * Compilado pelo gfx/webrender_bindings (patch 0021), que o escolhe no lugar
+ * do RenderCompositorOGL: no SODOS nao ha janela EGL. O WebRender desenha num
+ * FBO do contexto EGL sem janela do RenderThread (radeonsi na RX 570), e no
+ * fim do quadro as areas sujas voltam por glReadPixels para o buffer do widget
+ * (o mesmo StartRemoteDrawingInRegion do SWGL), de onde o SodosWindow compoe
+ * para o WIN. */
+#ifndef MOZILLA_GFX_RENDERCOMPOSITOR_SODOS_H
+#define MOZILLA_GFX_RENDERCOMPOSITOR_SODOS_H
+
+#include "GLTypes.h"
+#include "mozilla/webrender/RenderCompositor.h"
+
+namespace mozilla::wr {
+
+class RenderCompositorSodos final : public RenderCompositor {
+ public:
+  static UniquePtr<RenderCompositor> Create(
+      const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError);
+
+  RenderCompositorSodos(RefPtr<gl::GLContext>&& aGL,
+                        const RefPtr<widget::CompositorWidget>& aWidget);
+  virtual ~RenderCompositorSodos();
+
+  bool BeginFrame() override;
+  RenderedFrameId EndFrame(const nsTArray<DeviceIntRect>& aDirtyRects) override;
+  void Pause() override {}
+  bool Resume() override { return true; }
+
+  gl::GLContext* gl() const override { return mGL; }
+  LayoutDeviceIntSize GetBufferSize() override;
+
+  // O FBO guarda o quadro anterior: o WebRender redesenha so o que mudou, e
+  // so isso volta para a CPU.
+  bool UsePartialPresent() override { return true; }
+  uint32_t GetMaxPartialPresentRects() override { return 1; }
+  bool ShouldDrawPreviousPartialPresentRegions() override { return true; }
+  size_t GetBufferAge() const override { return mNovo ? 0 : 1; }
+
+  // Linha 0 do FBO = linha de cima da janela: o glReadPixels ja sai na ordem
+  // do buffer do widget, sem inverter.
+  bool SurfaceOriginIsTopLeft() override { return true; }
+
+ private:
+  bool PreparaFbo(const LayoutDeviceIntSize& aSize);
+  void SoltaFbo();
+
+  RefPtr<gl::GLContext> mGL;
+  GLuint mFbo = 0;
+  GLuint mCor = 0;    // renderbuffer RGBA8
+  GLuint mFundo = 0;  // renderbuffer DEPTH24_STENCIL8
+  LayoutDeviceIntSize mTam;
+  bool mNovo = true;  // FBO sem o quadro anterior: o proximo e inteiro
+  bool mBgra = false; // glReadPixels direto em BGRA
+  void* mUltimoBuf = nullptr;  // buffer do widget no ultimo quadro
+  uint32_t mQuadros = 0;
+};
+
+}  // namespace mozilla::wr
+
+#endif

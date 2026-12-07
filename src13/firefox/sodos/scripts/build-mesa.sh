@@ -9,6 +9,9 @@
 #                com o alvo AMDGPU, o render node dos patches libdrm-0001 e
 #                mesa-0003 e a libelf do SODOS, sodos/mesa/libelf_sodos.c).
 #                Use outro MESA_OUT: o mesa_sodos.o e o do FIREFOX.EXE.
+#              | radeonsi,llvmpipe (G4: o do FIREFOX.EXE com a placa; com o
+#                WIN pelo WINGFX o EGL acha a RX 570, sem ele cai no llvmpipe).
+#                Lista separada por virgula, como o -Dgallium-drivers do meson.
 #
 # Fontes e builds em ~/ffsrc (fora do git), como o do Firefox: llvm18/,
 # mesa-src/mesa-25.0.7, mesa-src/libdrm-2.4.124, mesa-venv (meson + mako),
@@ -18,6 +21,11 @@ S=$(cd "$(dirname "$0")/../.." && pwd)        # src13/firefox
 F=${FFSRC:-$HOME/ffsrc}
 B=$F/mesa-build
 DRIVER=${MESA_DRIVER:-llvmpipe}
+# Lista de drivers (G4): RSI = tem o radeonsi, LP = tem o llvmpipe; a pasta do
+# build e o log levam a lista com "-" no lugar da virgula.
+case ",$DRIVER," in *,radeonsi,*) RSI=1 ;; *) RSI= ;; esac
+case ",$DRIVER," in *,llvmpipe,*) LP=1 ;; *) LP= ;; esac
+NOME=$(echo "$DRIVER" | tr , -)
 MESA_V=25.0.7
 DRM_V=2.4.124
 OUT=${MESA_OUT:-$B/mesa_sodos.o}
@@ -57,7 +65,7 @@ grep -q sodos_drm_abre "$MS/src/loader/loader.c" ||
   { echo "patch 0003 do Mesa falhou (falta o patch?)" >&2; exit 1; }
 LLVM_V=18.1.8
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V
-if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -d "$F/llvm18/llvm" ]; then
+if [ -n "$LP$RSI" ] && [ ! -d "$F/llvm18/llvm" ]; then
   mkdir -p "$F/llvm18"
   for c in llvm cmake third-party; do
     fetch "$LLVM_URL" $c-$LLVM_V.src.tar.xz
@@ -109,7 +117,7 @@ EOF
 # libdrm_amdgpu: o amdgpu.h e o gerenciador de VA (amdgpu_vamgr.c), que o
 # ac_linux_drm_sodos.c usa; o resto dela (ioctls) nao entra no link.
 DRM_AMDGPU=disabled
-[ "$DRIVER" = radeonsi ] && DRM_AMDGPU=enabled
+[ -n "$RSI" ] && DRM_AMDGPU=enabled
 if [ ! -f "$B/sysroot/lib/libdrm.a" ] ||
    { [ "$DRM_AMDGPU" = enabled ] && [ ! -f "$B/sysroot/lib/libdrm_amdgpu.a" ]; }; then
   rm -rf "$B/drm"
@@ -129,11 +137,11 @@ fi
 # o mesmo build, reconfigurado, serve aos dois.
 LLVM_ALVOS=X86
 LLVM_PRONTO=$B/llvm/lib/libLLVMX86CodeGen.a
-if [ "$DRIVER" = radeonsi ]; then
+if [ -n "$RSI" ]; then
   LLVM_ALVOS="X86;AMDGPU"
   LLVM_PRONTO=$B/llvm/lib/libLLVMAMDGPUCodeGen.a
 fi
-if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -f "$LLVM_PRONTO" ]; then
+if [ -n "$LP$RSI" ] && [ ! -f "$LLVM_PRONTO" ]; then
   {
     echo "set(CMAKE_SYSTEM_NAME Linux)"
     echo "set(CMAKE_SYSTEM_PROCESSOR x86_64)"
@@ -163,9 +171,12 @@ if { [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } && [ ! -f "$LLVM_PR
 fi
 
 LLVM_OPT="-Dllvm=disabled -Ddraw-use-llvm=false"
-[ "$DRIVER" = llvmpipe ] && LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=true"
-[ "$DRIVER" = radeonsi ] && LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=false"
-W=$B/$DRIVER
+if [ -n "$LP" ]; then
+  LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=true"
+elif [ -n "$RSI" ]; then
+  LLVM_OPT="-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=false"
+fi
+W=$B/$NOME
 if [ ! -f "$W/build.ninja" ]; then
   meson setup "$W" "$F/mesa-src/mesa-$MESA_V" --cross-file "$B/sodos-cross.ini" \
     -Dbuildtype=release -Ddefault_library=static -Dplatforms= \
@@ -176,9 +187,9 @@ if [ ! -f "$W/build.ninja" ]; then
     -Dbuild-tests=false -Dexpat=disabled -Dcpp_rtti=false
 fi
 # As .so finais nao ligam (nao ha linker ELF do alvo); os objetos bastam.
-ninja -C "$W" -k 0 >"$B/$DRIVER.log" 2>&1 || true
-if grep -q "^FAILED: .*\.o *$" "$B/$DRIVER.log"; then
-  grep -A3 "^FAILED: .*\.o *$" "$B/$DRIVER.log" | head -30 >&2
+ninja -C "$W" -k 0 >"$B/$NOME.log" 2>&1 || true
+if grep -q "^FAILED: .*\.o *$" "$B/$NOME.log"; then
+  grep -A3 "^FAILED: .*\.o *$" "$B/$NOME.log" | head -30 >&2
   exit 1
 fi
 
@@ -187,12 +198,12 @@ G=libgallium-$MESA_V.so
 EGLO=$(ninja -t commands src/egl/libEGL.so.1.0.0 | tail -1 | tr ' ' '\n' | grep -E '\.o$')
 GA=$(ninja -t commands src/gallium/targets/dri/$G | tail -1 | tr ' ' '\n' | grep -E '\.a$' | grep -v libdri.a)
 LLVMLIBS=
-{ [ "$DRIVER" = llvmpipe ] || [ "$DRIVER" = radeonsi ]; } &&
+[ -n "$LP$RSI" ] &&
   LLVMLIBS=$(python3 "$S/sodos/mesa/llvm-config-sodos.py" --libfiles)
 # radeonsi: o ac_rtld le o codigo dos shaders com a libelf (so leitura, na
 # memoria); a do SODOS e um arquivo so.
 ELFO=
-if [ "$DRIVER" = radeonsi ]; then
+if [ -n "$RSI" ]; then
   ELFO=$B/libelf_sodos.o
   "$TC/x86_64-sodos-gcc64" -std=c11 -O2 -Wall -isystem "$OV" -include "$OV/sodos_mesa_compat.h" \
     -c "$S/sodos/mesa/libelf_sodos.c" -o "$ELFO"

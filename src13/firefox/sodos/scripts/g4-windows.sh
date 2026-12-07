@@ -1,0 +1,70 @@
+#!/bin/sh
+# g4-windows.sh - rodada da etapa G4 (docs/GPU.md) na WSL do Windows, onde
+# ficam o LLVM com AMDGPU e o build do Firefox:
+#
+#   1. patch 0021 (WebRender pela placa) na arvore do Firefox, se faltar;
+#   2. Mesa com radeonsi + llvmpipe no mesa_sodos.o (o do FIREFOX.EXE); o
+#      llvmpipe sozinho de antes fica em mesa_sodos.llvmpipe.o;
+#   3. Firefox: export e compile (o moz.build mudou: o backend se regenera e o
+#      RenderCompositorSodos.o entra no libxul_so.list);
+#   4. link e copia do FIREFOX.EXE para o SODOS (o anterior vira FIREFOX.G3).
+#
+#   sh src13/firefox/sodos/scripts/g4-windows.sh
+#
+# Variaveis: SODOS_DISCO (o SODOSHD no Windows; padrao /mnt/e), FFSRC,
+# FIREFOX_DIR, FIREFOX_OBJ (os mesmos do build-browser64.sh). Tudo vai tambem
+# para $SODOS_DISCO/TEMP/G4.LOG, que o SODOS le depois.
+set -e
+S=$(cd "$(dirname "$0")/../.." && pwd)        # src13/firefox
+F=${FFSRC:-$HOME/ffsrc}
+SRC=${FIREFOX_DIR:-$F/firefox-153.6.0esr}
+O=${FIREFOX_OBJ:-$F/obj-browser64}
+DISCO=${SODOS_DISCO:-/mnt/e}
+P21=$S/patches/0021-firefox-sodos-webrender-placa.patch
+M=$F/mesa-build/mesa_sodos.o
+LOG=$DISCO/TEMP/G4.LOG
+
+[ -d "$DISCO/FIREFOX" ] || { echo "nao achei $DISCO/FIREFOX (SODOS_DISCO=?)" >&2; exit 1; }
+mkdir -p "$DISCO/TEMP"
+# Daqui em diante a saida vai para a tela e para o G4.LOG.
+if [ -z "$G4_NO_LOG" ]; then
+  G4_NO_LOG=1 sh "$0" "$@" 2>&1 | tee "$LOG"
+  exit "$(tail -1 "$LOG" | sed -n 's/^== saida \([0-9]*\)$/\1/p' | grep . || echo 1)"
+fi
+trap 'echo "== saida $?"' EXIT
+etapa() { echo "== $(date +%H:%M:%S) $*"; }
+etapa "G4 em $S (git $(git -C "$S" log -1 --format=%h 2>/dev/null))"
+
+etapa "1. patch 0021"
+if grep -q RenderCompositorSodos "$SRC/gfx/webrender_bindings/RenderCompositor.cpp"; then
+  echo "ja aplicado"
+elif command -v patch >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 < "$P21"
+else
+  (cd "$SRC" && git apply "$P21")
+fi
+
+etapa "2. Mesa com radeonsi + llvmpipe"
+if [ -f "$M" ] && [ ! -f "$F/mesa-build/mesa_sodos.llvmpipe.o" ]; then
+  cp -p "$M" "$F/mesa-build/mesa_sodos.llvmpipe.o"
+fi
+MESA_DRIVER=radeonsi,llvmpipe sh "$S/sodos/scripts/build-mesa.sh"
+nm -u "$M" | grep -q ' k_gpu$' || { echo "o $M saiu sem o radeonsi" >&2; exit 1; }
+
+etapa "3. Firefox: export e compile"
+sh "$S/sodos/scripts/build-browser64.sh" build pre-export export
+sh "$S/sodos/scripts/build-browser64.sh" build compile
+grep -q 'RenderCompositorSodos\.o' "$O/toolkit/library/build/libxul_so.list" || {
+  echo "o libxul_so.list nao tem o RenderCompositorSodos.o: rode" >&2
+  echo "  sh $S/sodos/scripts/build-browser64.sh configure" >&2
+  echo "e este script de novo" >&2
+  exit 1
+}
+
+etapa "4. link e copia"
+sh "$S/sodos/scripts/link-firefox64.sh"
+[ -f "$DISCO/FIREFOX/FIREFOX.G3" ] || cp -p "$DISCO/FIREFOX/FIREFOX.EXE" "$DISCO/FIREFOX/FIREFOX.G3"
+cp "$O/dist/bin/FIREFOX.EXE" "$DISCO/FIREFOX/FIREFOX.EXE"
+[ -f "$O/dist/bin/FIREFOX.EXE.elf" ] && cp "$O/dist/bin/FIREFOX.EXE.elf" "$DISCO/FIREFOX/FIREFOX.EXE.elf"
+(cd "$DISCO/FIREFOX" && sha256sum FIREFOX.EXE && ls -la FIREFOX.EXE FIREFOX.G3)
+etapa "pronto"
