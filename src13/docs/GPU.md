@@ -2050,6 +2050,25 @@ qualquer `FallbackFromAcceleration`, `RenderThread sem contexto EGL`,
 quadros. O `g4-windows.sh` troca o 0021 antigo pelo novo sozinho (copia do
 aplicado em `firefox-153.6.0esr/.sodos-0021.aplicado`).
 
+**Segunda rodada, compilada na VM (2026-12-07 19:50, Mesa so com o radeonsi
+da G3): o WebRender desenha pela placa.** O `FIREFOX.LOG` mostrou `GfxInfo
+placa 3D sim`, `HW_COMPOSITING available, WEBRENDER available -> WebRender
+pela placa`, `WebRender pela placa: AMD Radeon RX 570 (SODOS) (radeonsi,
+polaris10, ACO) (4.6 Core Profile Mesa 25.0.7)` e os quadros lidos em BGRA
+(o terceiro so a parte suja). Paginas, popups (cada um com o seu compositor)
+e o fundo branco saem certos. YouTube 720p30 com o viewport em 1769x995:
+**~12% de quadros perdidos, contra 44% no SWGL** (07/12, 1634x919). O que
+sobra deve ser a copia pela CPU (o `glReadPixels` do quadro do video, o
+`Compose` para o WIN e o envio das texturas YUV): a G4d. O fechamento levou
+30 s.
+
+Na VM, depois de mudar um `moz.build`, rode o `config.status` do objdir antes
+do compile: os alvos `export`/`compile` do `build-browser64.sh` nao refazem o
+backend, e o `RenderCompositorSodos.o` ficava fora do `libxul_so.list`. Este
+FIREFOX.EXE leva so o radeonsi (`/d/TEMP/mesa_sodos_radeonsi.o`): sem o
+WINGFX o WebGL fica sem driver (o WebRender cai no SWGL pelo `GfxInfo`). O
+objeto com os dois drivers sai do Windows (`g4-windows.sh`).
+
 ### Etapas da RX 570
 
 | # | Etapa | Estado |
