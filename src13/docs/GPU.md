@@ -1858,6 +1858,45 @@ o principal escreveu `D2D2D2D2` e viu o `D1D1D1D1` do preambulo; o user
 fence trouxe o seq (`0x405` = 1029) com a parte alta 0; os 1000 envios
 esperando pelo user fence levaram 160 ms, todos chegaram. G2d feita.
 
+### Etapa G2e: a ac_linux_drm do SODOS (2026-12-07)
+
+`firefox/sodos/mesa/ac_linux_drm_sodos.c` implementa as ~60 funcoes do
+`src/amd/common/ac_linux_drm.h` do Mesa 25.0.7 sobre o `k_gpu`; o
+`build-mesa.sh` copia o arquivo por cima do `ac_linux_drm.c` do Linux e
+aplica o `patches/mesa-0002-amdgpu-sodos.patch` (o `ac_gpu_info.c` chama
+`drmGetCap`, `drmGetDevice2` e `drmFreeDevice` direto; o patch os redireciona
+para funcoes da camada, como o Mesa ja faz no Windows). Com
+`MESA_DRIVER=radeonsi` a libdrm e compilada com o amdgpu, pelo `amdgpu.h` e
+pelo gerenciador de VA.
+
+| Linux (ioctl do amdgpu) | SODOS |
+|---|---|
+| fd aberto (VM do processo) | `ac_drm_device` = um `KG_CTX` (VMID e tabela de 4 GB) |
+| `cs_ctx_create2` | so um numero (no Linux o VM tambem e do fd) |
+| handle "kms" de BO | id do `k_gpu` |
+| BO de VRAM | `KG_VRAM` sem VA e com ponteiro da CPU (BAR inteiro, G2a); `VRAM_CLEARED` zera pela CPU |
+| BO de GTT | RAM do programa (malloc alinhado, zerada) + `KG_RAM` sem VA |
+| userptr | `KG_RAM` na memoria dada |
+| `va_range_alloc` | `amdgpu_vamgr.c` da libdrm, faixa de 1 MB a 4 GB |
+| `bo_va_op` MAP / UNMAP / REPLACE / CLEAR | `KG_MAPEIA` / `KG_DESMAPEIA` (R/W/X do `AMDGPU_VM_PAGE_*`; PRT recusado) |
+| `cs_submit_raw2` | chunks IB (so GFX, ate 4) e FENCE viram um `KG_ENVIA_CS`; SYNCOBJ_OUT e TIMELINE_SIGNAL recebem o seq; BO_HANDLES, dependencias e SYNCOBJ_IN nao servem (tudo residente, uma fila so) |
+| `cs_query_fence_status`, `bo_wait_for_idle` | `KG_FEITO` em laco com `sched_yield`, ate o prazo |
+| syncobjs | tabela no programa: cada um guarda o seq do envio que o sinaliza; sem sync_file entre processos |
+| `query_info` DEV_INFO / MEMORY / MAX_IBS | `KG_PLACA` + constantes do Linux para a Polaris 10 (256 VGPRs, 9 CUs por SH, 8 TCCs, 32 ondas de GS, GDDR5 de 256 bits, xclk 25 MHz, relogios maximos da RX 570) |
+| `query_gpu_info` | como o `amdgpu_query_gpu_info_init` da libdrm: `KG_PLACA` + `KG_REG` (RB disable e raster por SE, `GB_ADDR_CONFIG`, tiling, `MC_ARB_RAMCFG`) |
+| IPs, firmwares | so o anel GFX (8.0, 1 anel, alinhamento 32); CE/PFP/ME com versao e feature; MEC 0 |
+| `drmGetCap` | SYNCOBJ = 1; TIMELINE e ADDFB2_MODIFIERS = 0 |
+
+Versao do DRM informada: 3.42 (o minimo do Mesa e 3.27; nao subir sem ver o
+que ele liga por versao). Fora: fila de usuario (gfx11+), video, sensores,
+sparse, importar/exportar BO entre processos.
+
+Estado: compila limpo com o `x86_64-sodos-gcc64` contra os cabecalhos do
+Mesa 25.0.7 e da libdrm 2.4.124 (`-Wall -Wextra`). Depende so da libc, do
+`k_gpu` e de cinco funcoes do `amdgpu_vamgr.c`. Ainda nao rodou: o teste e a
+G2f. Limites do driver que o Mesa vai sentir: 512 BOs e 2048 mapeamentos no
+sistema inteiro (`G3_MAX`, `G3_MAPS` no `gfx8.c`).
+
 Nota: `VM_CONTEXT1_PROTECTION_FAULT_STATUS` fica com a ultima falha (ex.: a
 escrita de proposito numa pagina desmapeada do GPUTESTE) ate alguem zerar;
 o teste do contexto da sessao seguinte mostra `falha 05048014` sem que nada

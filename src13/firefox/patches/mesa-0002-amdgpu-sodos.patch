@@ -1,0 +1,20 @@
+--- a/src/amd/common/ac_gpu_info.c	2026-12-07 14:28:30.355467336 +0000
++++ b/src/amd/common/ac_gpu_info.c	2026-12-07 14:28:37.235467315 +0000
+@@ -296,6 +296,17 @@
+ #include <unistd.h>
+ #endif
+ 
++#ifdef __SODOS__
++/* SODOS (docs/GPU.md, etapa G2e): sem /dev/dri nem ioctl; quem responde e o
++ * ac_linux_drm_sodos.c (copiado no lugar do ac_linux_drm.c). */
++int ac_sodos_drm_get_cap(int fd, uint64_t capability, uint64_t *value);
++int ac_sodos_drm_get_device2(int fd, uint32_t flags, drmDevicePtr *device);
++void ac_sodos_drm_free_device(drmDevicePtr *device);
++#define drmGetCap ac_sodos_drm_get_cap
++#define drmGetDevice2 ac_sodos_drm_get_device2
++#define drmFreeDevice ac_sodos_drm_free_device
++#endif
++
+ #define CIK_TILE_MODE_COLOR_2D 14
+ 
+ static bool has_timeline_syncobj(int fd)

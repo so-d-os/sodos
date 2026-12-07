@@ -5,6 +5,8 @@
 # fica global; o link-firefox64.sh o inclui se existir. Ver docs/07-webgl.md.
 #
 #   MESA_DRIVER=llvmpipe (padrao; compila tambem o LLVM 18) | softpipe
+#              | radeonsi (RX 570 pelo k_gpu; docs/GPU.md, etapas G2e/G3. Ainda
+#                falta o LLVM com o alvo AMDGPU, que e a G3)
 #
 # Fontes e builds em ~/ffsrc (fora do git), como o do Firefox: llvm18/,
 # mesa-src/mesa-25.0.7, mesa-src/libdrm-2.4.124, mesa-venv (meson + mako),
@@ -37,6 +39,15 @@ if [ ! -d "$F/mesa-src/mesa-$MESA_V" ]; then
   patch -d "$F/mesa-src/mesa-$MESA_V" -p1 < "$S/patches/mesa-0001-sodos.patch" ||
     { rm -rf "$F/mesa-src/mesa-$MESA_V"; echo "patch do Mesa falhou (falta o patch?)" >&2; exit 1; }
 fi
+# Radeon (docs/GPU.md, G2e): o ac_linux_drm do SODOS (sobre o k_gpu) no lugar
+# do do Linux, e os drm* do ac_gpu_info.c redirecionados para ele. Nao muda o
+# llvmpipe: so os drivers da AMD compilam esses arquivos.
+MS=$F/mesa-src/mesa-$MESA_V
+grep -q ac_sodos_drm_get_cap "$MS/src/amd/common/ac_gpu_info.c" ||
+  patch -d "$MS" -p1 < "$S/patches/mesa-0002-amdgpu-sodos.patch" ||
+  { echo "patch 0002 do Mesa falhou (falta o patch?)" >&2; exit 1; }
+cmp -s "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c" ||
+  cp "$S/sodos/mesa/ac_linux_drm_sodos.c" "$MS/src/amd/common/ac_linux_drm.c"
 LLVM_V=18.1.8
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V
 if [ "$DRIVER" = llvmpipe ] && [ ! -d "$F/llvm18/llvm" ]; then
@@ -80,12 +91,17 @@ pkg_config_libdir = ['$B/sysroot/lib/pkgconfig']
 EOF
 
 # libdrm: o EGL do Mesa so compila com ele; sem /dev/dri as chamadas falham
-# e a plataforma surfaceless cai no swrast.
-if [ ! -f "$B/sysroot/lib/libdrm.a" ]; then
+# e a plataforma surfaceless cai no swrast. Com o radeonsi, tambem a
+# libdrm_amdgpu: o amdgpu.h e o gerenciador de VA (amdgpu_vamgr.c), que o
+# ac_linux_drm_sodos.c usa; o resto dela (ioctls) nao entra no link.
+DRM_AMDGPU=disabled
+[ "$DRIVER" = radeonsi ] && DRM_AMDGPU=enabled
+if [ ! -f "$B/sysroot/lib/libdrm.a" ] ||
+   { [ "$DRM_AMDGPU" = enabled ] && [ ! -f "$B/sysroot/lib/libdrm_amdgpu.a" ]; }; then
   rm -rf "$B/drm"
   meson setup "$B/drm" "$F/mesa-src/libdrm-$DRM_V" --cross-file "$B/sodos-cross.ini" \
     --prefix="$B/sysroot" -Ddefault_library=static -Dintel=disabled -Dradeon=disabled \
-    -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled -Dfreedreno=disabled \
+    -Damdgpu=$DRM_AMDGPU -Dnouveau=disabled -Dvmwgfx=disabled -Dfreedreno=disabled \
     -Dvc4=disabled -Detnaviv=disabled -Dexynos=disabled -Domap=disabled -Dtegra=disabled \
     -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false \
     -Dinstall-test-programs=false -Dudev=false >/dev/null
