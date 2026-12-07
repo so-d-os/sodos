@@ -9,6 +9,10 @@
 #include "nsIWidget.h"
 #include "nsIWidgetListener.h"
 #include "nsIRollupListener.h"
+#include "nsIAppWindow.h"
+#include "nsIDocShell.h"
+#include "nsPIDOMWindow.h"
+#include "mozilla/dom/Document.h"
 #include "nsCOMPtr.h"
 #include "nsISupportsImpl.h"
 #include "nsTArray.h"
@@ -84,6 +88,9 @@ struct Surf {
   int id;  // numero da janela no kernel (-1 na 0: API de sempre)
   int w, h;  // escritos so pela principal, com sLock
   bool dirty;  // ha pixels novos esperando o present (sLock)
+  // Tela cheia: o ultimo estado visto do WIN (F11) e do Gecko (-1: nenhum).
+  // So a principal mexe.
+  int winFull, geckoFull;
 };
 static const int kMaxSurfs = 8;
 static Surf sSurfs[kMaxSurfs];  // sLock
@@ -98,6 +105,7 @@ static struct {
   int (*present)(int);
   int (*clip)(int, int);
   int (*event)(int, int*);
+  int (*full)(int, int);  // k_gui_full (tela cheia do F11)
 } sWin;
 
 static bool Multi() {
@@ -167,6 +175,7 @@ bool Open() {
   sSurfs[0].id = -1;
   sSurfs[0].w = w;
   sSurfs[0].h = h;
+  sSurfs[0].winFull = sSurfs[0].geckoFull = -1;
   sOpen = true;
   // Ctrl+V chega como tecla (22) e o Gecko cola do SodosClipboard, que ja e a
   // area do kernel: o WIN nao digita o texto por nos (perderia as linhas).
@@ -179,6 +188,7 @@ bool Open() {
   sWin.present = (int (*)(int))k_dl_sym(0, "k_gui_win_present", 0);
   sWin.clip = (int (*)(int, int))k_dl_sym(0, "k_gui_win_clip", 0);
   sWin.event = (int (*)(int, int*))k_dl_sym(0, "k_gui_win_event", 0);
+  sWin.full = (int (*)(int, int))k_dl_sym(0, "k_gui_full", 0);
   Mark("janela aberta", w, Multi() ? h : -h);
   return true;
 }
@@ -217,6 +227,7 @@ static int OpenSurf(const Lock&) {
     sSurfs[s].w = w;
     sSurfs[s].h = h;
     sSurfs[s].dirty = false;
+    sSurfs[s].winFull = sSurfs[s].geckoFull = -1;
     Mark("janela nova", s, id);
     return s;
   }
@@ -1007,6 +1018,91 @@ static void HandleEvent(int aSurf, int aType, const int* ev) {
   }
 }
 
+/* Tela cheia do Gecko (window.fullScreen: some com as abas e a barra de
+ * endereco) na janela de topo aWidget. Sair tambem sai da tela cheia de um
+ * video (requestFullscreen). */
+static void GeckoFullscreen(nsIWidget* aWidget, bool aFull) {
+  nsIWidgetListener* l = aWidget->GetWidgetListener();
+  nsIAppWindow* app = l ? l->GetAppWindow() : nullptr;
+  if (!app) {
+    return;
+  }
+  nsCOMPtr<nsIDocShell> ds;
+  app->GetDocShell(getter_AddRefs(ds));
+  nsCOMPtr<nsPIDOMWindowOuter> win = ds ? ds->GetWindow() : nullptr;
+  if (!win) {
+    return;
+  }
+  if (!aFull) {
+    dom::Document* doc = win->GetExtantDoc();
+    if (doc && doc->Fullscreen()) {
+      dom::Document::AsyncExitFullscreen(doc);
+      return;
+    }
+  }
+  win->SetFullscreenInternal(FullscreenReason::ForFullscreenMode, aFull);
+}
+
+/* O F11 e do WIN: ele tira o titulo da janela e a barra de tarefas. Aqui o
+ * Gecko acompanha (e some com as barras dele). Ao contrario tambem: a tela
+ * cheia pedida pelo Gecko (video, menu Tela cheia) vira a do WIN. Cada lado
+ * so e copiado quando muda, entao o que demora a aplicar nao volta atras. */
+static void SyncFullscreen() {
+  if (!sWin.full) {
+    return;
+  }
+  for (int s = 0; s < kMaxSurfs; s++) {
+    int id;
+    {
+      Lock lock(sLock);
+      if (!sSurfs[s].used) {
+        continue;
+      }
+      id = sSurfs[s].id;
+    }
+    // A janela de topo mais alta (um dialogo por cima nao conta).
+    nsCOMPtr<nsIWidget> top;
+    {
+      Lock lock(sLock);
+      Layer* best = nullptr;
+      for (Layer& l : sLayers) {
+        if (l.w && l.shown && !l.popup && l.surf == s && FullWindow(l.w) &&
+            (!best || l.seq > best->seq)) {
+          best = &l;
+        }
+      }
+      top = best ? best->w : nullptr;
+    }
+    if (!top) {
+      continue;
+    }
+    int wf = sWin.full(id, -1);
+    if (wf < 0) {
+      continue;
+    }
+    int gf = top->SizeMode() == nsSizeMode_Fullscreen ? 1 : 0;
+    Surf& sf = sSurfs[s];
+    if (sf.winFull < 0) {
+      sf.winFull = wf;
+      sf.geckoFull = gf;
+    }
+    if (wf != sf.winFull) {
+      sf.winFull = wf;
+      sf.geckoFull = gf;
+      if (gf != wf) {
+        Mark("tela cheia do WIN", s, wf);
+        GeckoFullscreen(top, wf != 0);
+      }
+    } else if (gf != sf.geckoFull) {
+      sf.geckoFull = gf;
+      if (gf != wf) {
+        Mark("tela cheia do Gecko", s, gf);
+        sWin.full(id, gf);
+      }
+    }
+  }
+}
+
 void PumpEvents() {
   if (!sOpen) {
     return;
@@ -1057,6 +1153,7 @@ void PumpEvents() {
       }
     }
   }
+  SyncFullscreen();
   // O tamanho e o do WIN: o XUL restaura o tamanho que ele mesmo guardou.
   FitMain();
   for (int s = 0; s < kMaxSurfs; s++) {
