@@ -2029,10 +2029,26 @@ o `k_gpu` e precisa do kernel build 378 ou mais novo. Para voltar ao software
 sem trocar o EXE: `SET LIBGL_ALWAYS_SOFTWARE=1` (o Mesa ignora a placa e o
 compositor recusa o llvmpipe).
 
-Para ver na serial/`FIREFOX.LOG`: `[sodos] WebRender pela placa: <renderer>`
-na criacao e `[sodos] WebRender GL: quadro N` nos tres primeiros quadros.
-`about:support` mostra o compositor ("WebRender" e nao "WebRender
-(Software)").
+**Primeira rodada (2026-12-07 19:00, FIREFOX.EXE de 337 MB, kernel 379):** o
+Firefox abre e desenha certo, mas o WebRender ficou no SWGL. Medido pelo
+`seq` do `k_gpu` (o GPURSI mostra na primeira linha): 20 rolagens do
+`about:support` (pagina sem WebGL) deram ~9 envios a placa, quando o WebRender
+GL daria um ou mais por quadro. Os ~9.700 envios da sessao anterior vieram do
+WebGL (pagina do Google), que pela G4a ja roda no radeonsi; o contexto do
+Firefox some quando ele sai (14 livres de novo). O stderr do Firefox se perde
+(o `_exit` do fechamento rapido nao descarrega o buffer), e o `about:support`
+do port nao preenche nenhuma tabela, entao o motivo do SWGL nao aparece. O
+Firefox tambem leva 3 a 4 minutos para sair depois de fechado (antes do
+radeonsi nao foi medido).
+
+Segunda rodada: cada decisao vai para o `D:\LOG\FIREFOX.LOG` pelo
+`sodos_log` do port (nivel aviso, gravado na hora), com o prefixo `gfx:`:
+`GfxInfo placa 3D sim|nao (k_gpu ..., rc, versao, contextos, VRAM)`, o estado
+de `HW_COMPOSITING` e `WEBRENDER` com o failure id no `InitWebRenderConfig`,
+qualquer `FallbackFromAcceleration`, `RenderThread sem contexto EGL`,
+`WebRender pela placa: <renderer>` ou o motivo da recusa e os tres primeiros
+quadros. O `g4-windows.sh` troca o 0021 antigo pelo novo sozinho (copia do
+aplicado em `firefox-153.6.0esr/.sodos-0021.aplicado`).
 
 ### Etapas da RX 570
 

@@ -8,6 +8,8 @@
 #include "nsIGfxInfo.h"
 
 extern "C" void* k_dl_sym(int handle, const char* name, const void* caller);
+// Log do port (/d//LOG//FIREFOX.LOG; nivel 1 = aviso, gravado na hora).
+extern "C" void sodos_log(int level, const char* fmt, ...);
 
 namespace {
 
@@ -31,8 +33,18 @@ bool PlacaGL() {
   static int (*kgpu)(int, void*) =
       reinterpret_cast<int (*)(int, void*)>(k_dl_sym(0, "k_gpu", nullptr));
   KGpuInfo in = {};
-  return kgpu && kgpu(0, &in) >= 0 && in.versao >= 4 && in.ctx_livres &&
-         in.vram_cpu_mb >= in.vram_mb;
+  int rc = kgpu ? kgpu(0, &in) : -99;
+  bool ok = rc >= 0 && in.versao >= 4 && in.ctx_livres &&
+            in.vram_cpu_mb >= in.vram_mb;
+  static int sAvisos;
+  if (sAvisos++ < 4) {
+    sodos_log(1,
+              "gfx: GfxInfo placa 3D %s (k_gpu %s, rc %d, versao %u, "
+              "contextos %u, VRAM %u MB, CPU %u MB)",
+              ok ? "sim" : "nao", kgpu ? "achado" : "ausente", rc, in.versao,
+              in.ctx_livres, in.vram_mb, in.vram_cpu_mb);
+  }
+  return ok;
 }
 
 }  // namespace

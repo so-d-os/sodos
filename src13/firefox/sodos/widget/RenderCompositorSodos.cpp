@@ -25,6 +25,11 @@
 #include "nsDebug.h"
 #include "nsPrintfCString.h"
 
+// Log do port (/d//LOG//FIREFOX.LOG; nivel 1 = aviso, gravado na hora). O
+// stderr do Firefox se perde no _exit, e o about:support nao mostra os
+// graficos no SODOS.
+extern "C" void sodos_log(int level, const char* fmt, ...);
+
 namespace mozilla::wr {
 
 /* static */
@@ -34,6 +39,7 @@ UniquePtr<RenderCompositor> RenderCompositorSodos::Create(
   if (!gl || !gl->MakeCurrent()) {
     aError.AssignLiteral("RcSodos(sem contexto GL)");
     gfxCriticalNote << "SODOS: sem contexto GL para o WebRender";
+    sodos_log(1, "gfx: RenderCompositorSodos sem contexto GL");
     return nullptr;
   }
   const char* r = reinterpret_cast<const char*>(gl->fGetString(LOCAL_GL_RENDERER));
@@ -41,10 +47,11 @@ UniquePtr<RenderCompositor> RenderCompositorSodos::Create(
       strstr(r, "Software")) {
     aError.Assign(nsPrintfCString("RcSodos(GL de software: %s)", r ? r : "?"));
     gfxCriticalNote << "SODOS: WebRender GL recusado, renderer " << (r ? r : "?");
+    sodos_log(1, "gfx: WebRender GL recusado, renderer %s", r ? r : "?");
     return nullptr;
   }
-  printf_stderr("[sodos] WebRender pela placa: %s (%s)\n", r,
-                reinterpret_cast<const char*>(gl->fGetString(LOCAL_GL_VERSION)));
+  sodos_log(1, "gfx: WebRender pela placa: %s (%s)", r,
+            reinterpret_cast<const char*>(gl->fGetString(LOCAL_GL_VERSION)));
   return MakeUnique<RenderCompositorSodos>(std::move(gl), aWidget);
 }
 
@@ -102,6 +109,7 @@ bool RenderCompositorSodos::PreparaFbo(const LayoutDeviceIntSize& aSize) {
   if (st != LOCAL_GL_FRAMEBUFFER_COMPLETE) {
     gfxCriticalNote << "SODOS: FBO do WebRender incompleto " << gfx::hexa(st)
                     << " " << w << "x" << h;
+    sodos_log(1, "gfx: FBO do WebRender incompleto 0x%x %dx%d", st, w, h);
     SoltaFbo();
     return false;
   }
@@ -206,9 +214,9 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
 
   if (mQuadros++ < 3) {
     gfx::IntRect b = sujo.GetBounds().ToUnknownRect();
-    printf_stderr("[sodos] WebRender GL: quadro %u, %dx%d, lido %dx%d%s\n",
-                  mQuadros, mTam.width, mTam.height, b.width, b.height,
-                  mBgra ? " (BGRA)" : " (RGBA)");
+    sodos_log(1, "gfx: WebRender GL quadro %u, %dx%d, lido %dx%d%s", mQuadros,
+              mTam.width, mTam.height, b.width, b.height,
+              mBgra ? " (BGRA)" : " (RGBA)");
   }
   return frameId;
 }

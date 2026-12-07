@@ -36,12 +36,33 @@ etapa() { echo "== $(date +%H:%M:%S) $*"; }
 etapa "G4 em $S (git $(git -C "$S" log -1 --format=%h 2>/dev/null))"
 
 etapa "1. patch 0021"
-if grep -q RenderCompositorSodos "$SRC/gfx/webrender_bindings/RenderCompositor.cpp"; then
-  echo "ja aplicado"
-elif command -v patch >/dev/null 2>&1; then
-  patch -d "$SRC" -p1 < "$P21"
+# A arvore guarda uma copia do 0021 que esta aplicado nela. Se o do repositorio
+# mudou, o antigo sai (patch -R) e o novo entra. Arvore sem a copia mas com o
+# 0021: e o da primeira rodada (commit 555b98e), que sai do git.
+A21=$SRC/.sodos-0021.aplicado
+if [ -f "$A21" ] && cmp -s "$A21" "$P21"; then
+  echo "ja aplicado (o mesmo do repositorio)"
 else
-  (cd "$SRC" && git apply "$P21")
+  if grep -q RenderCompositorSodos "$SRC/gfx/webrender_bindings/RenderCompositor.cpp"; then
+    VELHO=$A21
+    if [ ! -f "$VELHO" ]; then
+      VELHO=$(mktemp)
+      git -C "$S" cat-file -p 555b98e:src13/firefox/patches/0021-firefox-sodos-webrender-placa.patch > "$VELHO"
+    fi
+    echo "tirando o 0021 antigo"
+    if command -v patch >/dev/null 2>&1; then
+      patch -d "$SRC" -p1 -R --batch < "$VELHO"
+    else
+      (cd "$SRC" && git apply -R "$VELHO")
+    fi
+  fi
+  echo "aplicando o 0021"
+  if command -v patch >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --batch < "$P21"
+  else
+    (cd "$SRC" && git apply "$P21")
+  fi
+  cp "$P21" "$A21"
 fi
 
 etapa "1b. port 64 (build/libcxx64: o dup de pipe da G3 e o resto do sodos/port)"
