@@ -12431,22 +12431,60 @@ static void sup_apos_present(const struct gpu_rect* r, int n) {
 }
 
 /* Print (prtscr_save, linha a linha): onde a tela mostra um BO, os pixels
- * vem dele pela janela da CPU na VRAM, nao do back buffer (que tem o
- * conteudo velho da RAM). As partes visiveis sao calculadas na linha 0 e
- * valem para o print inteiro. Sem ponteiro da CPU (BO fora do BAR), fica a
- * RAM. */
+ * vem dele, nao do back buffer (que tem o conteudo velho da RAM). O
+ * win_shot_vram(1) calcula as partes visiveis e as copia pela SDMA
+ * (GPU3D_LE_BO, milissegundos); sem ela, pela janela da CPU na VRAM (nao
+ * cacheada: ~2 s por quadro de 1080). Sem ponteiro da CPU, fica a RAM. */
 #define SUP_SHOT_MAX 64
 static struct {
   int n;
   struct sup_r r[SUP_SHOT_MAX];
-  const volatile uint32_t* px[SUP_SHOT_MAX];   /* pixel (r.x, r.y) no BO */
+  const volatile uint32_t* px[SUP_SHOT_MAX];   /* pixel (r.x, r.y) no BO ou na copia */
   uint32_t pitch[SUP_SHOT_MAX];
+  uint32_t* buf;     /* copias lidas pela SDMA (GPU3D_LE_BO), uma atras da outra */
+  uint32_t buf_px, usado;
 } sup_shot;
+
+static void sup_shot_solta(void) {
+  if (sup_shot.buf) ufree(sup_shot.buf);
+  sup_shot.buf = 0;
+  sup_shot.buf_px = 0;
+  sup_shot.n = 0;
+}
+
+/* Copia o retangulo do BO pela SDMA para o buffer do print; 0 = nao deu (o
+ * print le pela janela da CPU, lento). */
+static const uint32_t* sup_shot_le(const struct gui_gpu_sup* s, int sx, int sy, int w, int h) {
+  struct gpu3d_le l;
+  uint32_t n = (uint32_t)w * (uint32_t)h, i;
+  if (!sup_shot.buf || sup_shot.usado + n > sup_shot.buf_px) return 0;
+  for (i = 0; i < (uint32_t)sizeof(l); i++) ((uint8_t*)&l)[i] = 0;
+  l.id = s->bo;
+  l.pitch = s->pitch;
+  l.alt = s->alt;
+  l.sx = sx;
+  l.sy = sy;
+  l.w = w;
+  l.h = h;
+  l.dst = sup_shot.buf + sup_shot.usado;
+  l.dst_pitch = (uint32_t)w;
+  if (gpu_3d(GPU3D_LE_BO, &l, s->pid) < 0) return 0;
+  sup_shot.usado += n;
+  return l.dst;
+}
 
 static void sup_shot_prepara(void) {
   struct sup_r v[SUP_CAP];
   int g, i, nv;
-  sup_shot.n = 0;
+  sup_shot_solta();
+  sup_shot.usado = 0;
+  for (g = 0; g < GUI_MAX; g++)
+    if (sup_ativa(g)) break;
+  if (g < GUI_MAX) {   /* o maior caso: a tela toda pela placa */
+    sup_shot.buf_px = gfx_w * gfx_h;
+    sup_shot.buf = (uint32_t*)umalloc_owned(sup_shot.buf_px * 4u, 0);
+    if (!sup_shot.buf) sup_shot.buf_px = 0;
+  }
   for (g = 0; g < GUI_MAX; g++) {
     struct gui_gpu_sup* s = &gui_sup[g];
     struct gui_win* w;
@@ -12462,10 +12500,16 @@ static void sup_shot_prepara(void) {
       if (sx < 0 || sy < 0 || (uint64_t)((uint32_t)(sy + v[i].h - 1) * s->pitch +
                                            (uint32_t)(sx + v[i].w)) * 4u > b.tam)
         continue;
+      const uint32_t* c = sup_shot_le(s, sx, sy, v[i].w, v[i].h);
       sup_shot.r[sup_shot.n] = v[i];
-      sup_shot.px[sup_shot.n] =
-          (const volatile uint32_t*)(uintptr_t)b.cpu + (uint32_t)sy * s->pitch + (uint32_t)sx;
-      sup_shot.pitch[sup_shot.n] = s->pitch;
+      if (c) {
+        sup_shot.px[sup_shot.n] = c;
+        sup_shot.pitch[sup_shot.n] = (uint32_t)v[i].w;
+      } else {
+        sup_shot.px[sup_shot.n] =
+            (const volatile uint32_t*)(uintptr_t)b.cpu + (uint32_t)sy * s->pitch + (uint32_t)sx;
+        sup_shot.pitch[sup_shot.n] = s->pitch;
+      }
       sup_shot.n++;
     }
   }
@@ -12473,7 +12517,6 @@ static void sup_shot_prepara(void) {
 
 static void sup_shot_linha(int y, uint8_t* dst, int n) {
   int i, x, x0, x1;
-  if (y == 0) sup_shot_prepara();
   for (i = 0; i < sup_shot.n; i++) {
     const struct sup_r* r = &sup_shot.r[i];
     const volatile uint32_t* l;
@@ -12489,6 +12532,13 @@ static void sup_shot_linha(int y, uint8_t* dst, int n) {
       d[2] = (uint8_t)(c >> 16);
     }
   }
+}
+
+/* Em volta de um print linha a linha (prtscr_save, httpd): 1 le as partes na
+ * VRAM uma vez, 0 solta. Sem isso o win_screen_bgr da so o back buffer. */
+void win_shot_vram(int on) {
+  if (on && gfx_bochs) sup_shot_prepara();
+  else sup_shot_solta();
 }
 
 /* O mesmo para um retangulo RGBA da tela (Alt+PrtSc, k_win_shot). */
@@ -12513,6 +12563,7 @@ static void sup_shot_rgba(int x, int y, int w, int h, uint8_t* rgba) {
       }
     }
   }
+  sup_shot_solta();
 }
 
 /* k_gui_win_gpu: bo 0 desliga (a janela volta a mostrar os pixels da RAM) */

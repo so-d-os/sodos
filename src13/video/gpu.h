@@ -138,6 +138,20 @@ struct gpu_drv {
  * do proprio pid): struct gpu3d com id -> tam, cpu (0 sem ponteiro), flags =
  * 1 VRAM, 2 RAM. */
 #define GPU3D_BO_INFO 14
+/* GPU3D_LE_BO (kernel, prtsc): um retangulo de um BO (VRAM) do pid vai para
+ * dst (memoria do kernel, dst_pitch pixels por linha) pela SDMA, por uma area
+ * de passagem na RAM. A janela da CPU na VRAM nao e cacheada (~1 us por
+ * palavra: 2 s num quadro de 1080); assim leva milissegundos. -1: a SDMA nao
+ * escreve na RAM nesta placa (o autoteste da primeira vez falhou) ou parada. */
+#define GPU3D_LE_BO 15
+struct gpu3d_le {
+  int32_t id;              /* BO (VRAM) do programa */
+  uint32_t pitch, alt;     /* pixels por linha e linhas do BO */
+  int32_t sx, sy, w, h;    /* retangulo no BO */
+  uint32_t* dst;
+  uint32_t dst_pitch;      /* pixels por linha em dst */
+  uint32_t pad;
+};
 struct gpu3d_tela {
   int32_t id;              /* BO (VRAM) do programa */
   uint32_t pitch, alt;     /* pixels por linha e linhas do BO */

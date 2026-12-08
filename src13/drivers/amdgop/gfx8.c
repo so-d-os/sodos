@@ -1544,6 +1544,90 @@ static int g3_copia_tela(uint32_t pid, const struct gpu3d_tela* t) {
 #endif
 }
 
+#ifdef AMD_SDMA
+/* GPU3D_LE_BO: a SDMA copia o BO para uma area de passagem na RAM (modo PA,
+ * fisico = virtual, como o back buffer do present), e a CPU copia de la, em
+ * memoria cacheada. A placa escreve na RAM: as linhas saem da cache antes
+ * (nenhuma linha suja volta por cima do que a placa escreveu) e depois (a CPU
+ * le o que a placa escreveu). Na primeira vez um autoteste confere. */
+#define G3_LE_TAM (4u << 20)
+static uint32_t* g3_le_buf;
+static int g3_le_ok;   /* 0 nao testado, 1 ok, -1 a SDMA nao escreve na RAM */
+
+static void g3_le_limpa(const void* p, uint32_t tam) {
+  const uint8_t* c = (const uint8_t*)((uintptr_t)p & ~(uintptr_t)63u);
+  const uint8_t* f = (const uint8_t*)p + tam;
+  for (; c < f; c += 64) __asm__ volatile ("clflush (%0)" : : "r"(c) : "memory");
+  __asm__ volatile ("mfence" ::: "memory");
+}
+
+static int g3_le_teste(void) {
+  uint32_t i, ruins = 0;
+  uint64_t fis = (uint64_t)(uintptr_t)g3_le_buf;
+  for (i = 0; i < 1024u; i++) *sd_p(SD_B + i * 4u) = 0x5A000000u ^ i * 2654435761u;
+  for (i = 0; i < 1024u; i++) g3_le_buf[i] = 0;
+  g3_le_limpa(g3_le_buf, 4096u);
+  sd_put(SD_OP_COPY);
+  sd_put(4096u);
+  sd_put(0);
+  sd_put((uint32_t)(sd_mc + SD_B));
+  sd_put((uint32_t)((sd_mc + SD_B) >> 32));
+  sd_put((uint32_t)fis);
+  sd_put((uint32_t)(fis >> 32));
+  if (sd_executa(100) != 0) {
+    k->log("[amdsdma] leitura da VRAM para a RAM: sem fence; o prtsc le pela CPU\n");
+    return -1;
+  }
+  g3_le_limpa(g3_le_buf, 4096u);
+  for (i = 0; i < 1024u; i++)
+    if (g3_le_buf[i] != (0x5A000000u ^ i * 2654435761u)) ruins++;
+  log_kv("[amdsdma] VRAM -> RAM pela SDMA (fisico ", (uint32_t)fis);
+  log_kv("): palavras erradas ", ruins);
+  k->log(ruins ? " de 1024; o prtsc le pela CPU\n" : " de 1024\n");
+  return ruins ? -1 : 1;
+}
+
+static int g3_le_bo(uint32_t pid, const struct gpu3d_le* l) {
+  struct g3_bo* b;
+  int32_t sx = l->sx, sy = l->sy, w = l->w, h = l->h, y, lin;
+  uint64_t fis;
+  if (l->id <= 0 || l->id > G3_MAX || !l->pitch || !l->alt || l->pitch > 16384u ||
+      l->alt > 16384u || !l->dst || l->dst_pitch < (uint32_t)(w > 0 ? w : 0))
+    return -2;
+  b = &g3_bo[l->id - 1];
+  if ((b->tipo != G3_VRAM && b->tipo != G3_VIS) || b->pid != pid) return -2;
+  if ((uint64_t)l->pitch * l->alt * 4u > b->tam) return -2;
+  if (sx < 0 || sy < 0 || w <= 0 || h <= 0 || sx + w > (int32_t)l->pitch ||
+      sy + h > (int32_t)l->alt)
+    return -2;
+  if (!sd_ligada || g3_le_ok < 0) return -1;
+  if (!g3_le_buf) {
+    g3_le_buf = (uint32_t*)k->alloc(G3_LE_TAM, 4096);
+    if (!g3_le_buf) return -1;
+  }
+  if (!g3_le_ok) g3_le_ok = g3_le_teste();
+  if (g3_le_ok < 0) return -1;
+  fis = (uint64_t)(uintptr_t)g3_le_buf;
+  lin = (int32_t)(G3_LE_TAM / ((uint32_t)w * 4u));
+  if (lin < 1) return -2;
+  for (y = 0; y < h; y += lin) {
+    int32_t n = h - y < lin ? h - y : lin, r, x;
+    uint32_t tam = (uint32_t)n * (uint32_t)w * 4u;
+    g3_le_limpa(g3_le_buf, tam);
+    sd_subjanela(sd_mc + b->fis, (uint32_t)sx, (uint32_t)(sy + y), l->pitch, l->alt, fis, 0, 0,
+                 (uint32_t)w, (uint32_t)n, (uint32_t)w, (uint32_t)n);
+    if (sd_espera(sd_envia(), 200) != 0) return -4;
+    g3_le_limpa(g3_le_buf, tam);
+    for (r = 0; r < n; r++) {
+      const uint32_t* s = g3_le_buf + (uint32_t)r * (uint32_t)w;
+      uint32_t* d = l->dst + (uint32_t)(y + r) * l->dst_pitch;
+      for (x = 0; x < w; x++) d[x] = s[x];
+    }
+  }
+  return 0;
+}
+#endif
+
 static int a_g3d(int op, void* arg, uint32_t pid) {
   struct gpu3d* p = (struct gpu3d*)arg;
   struct gpu3d_info* in = (struct gpu3d_info*)arg;
@@ -1605,6 +1689,12 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
     return 0;
   case GPU3D_COPIA_TELA:
     return g3_copia_tela(pid, (const struct gpu3d_tela*)arg);
+  case GPU3D_LE_BO:
+#ifdef AMD_SDMA
+    return g3_le_bo(pid, (const struct gpu3d_le*)arg);
+#else
+    return -1;
+#endif
   case GPU3D_BO_INFO: {
     struct g3_bo* b;
     if (p->id <= 0 || p->id > G3_MAX) return -2;

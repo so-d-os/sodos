@@ -165,6 +165,7 @@ int prtscr_save(char* out_path, int max) {
     serial_puts("[prtscr] sem memoria\n");
     return -3;
   }
+  win_shot_vram(1);
   for (y = 0; y < h; y++) {
     uint8_t* d = rgb + (uint32_t)y * (uint32_t)w * 3u;
     n = win_screen_bgr(y, row, w);
@@ -176,6 +177,7 @@ int prtscr_save(char* out_path, int max) {
     }
     for (x = n * 3; x < w * 3; x++) d[x] = 0;
   }
+  win_shot_vram(0);
   kfree(row);
   return shot_store(path, rgb, w, h, out_path, max);
 }

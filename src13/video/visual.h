@@ -151,6 +151,8 @@ int gui_full_set(int op);
 int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid);
 int gui_win_gpu_present(void);
 int gui_win_gpu_furos(const int* r, int n);
+/* Print linha a linha (win_screen_bgr): 1 antes (le as janelas na VRAM), 0 depois. */
+void win_shot_vram(int on);
 /* Injeta uma tecla ASCII na janela GUI com foco (automacao/testes). */
 int win_api_key(int ch);
 /* Linha y em BGR. Devolve a largura, ou -1. */

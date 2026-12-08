@@ -322,6 +322,7 @@ static void send_bmp(int scale) {
     kfree(line);
     return;
   }
+  win_shot_vram(1);   /* as janelas na VRAM (Firefox) saem delas */
   for (y = sh - 1; y >= 0; y--) {
     sy = y * scale;
     if (sy >= h) sy = h - 1;
@@ -340,6 +341,7 @@ static void send_bmp(int scale) {
     for (x = sw * 3; x < row; x++) line[x] = 0;
     if (net_srv_write(line, row, y == 0) < 0) break;
   }
+  win_shot_vram(0);
   kfree(src);
   kfree(line);
 }
@@ -366,6 +368,7 @@ static void send_png(int scale, int level) {
     reply(500, "Error", "sem memoria\n", 12, 0);
     return;
   }
+  win_shot_vram(1);
   for (y = 0; y < sh; y++) {
     sy = y * scale;
     if (sy >= h) sy = h - 1;
@@ -382,6 +385,7 @@ static void send_png(int scale, int level) {
       rgb[(y * sw + x) * 3 + 2] = row[sx * 3 + 0];
     }
   }
+  win_shot_vram(0);
   kfree(row);
   png = png_encode_rgb(rgb, sw, sh, sw * 3, level, &len);
   ufree(rgb);
