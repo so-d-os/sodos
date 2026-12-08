@@ -12469,6 +12469,30 @@ static void sup_shot_linha(int y, uint8_t* dst, int n) {
   }
 }
 
+/* O mesmo para um retangulo RGBA da tela (Alt+PrtSc, k_win_shot). */
+static void sup_shot_rgba(int x, int y, int w, int h, uint8_t* rgba) {
+  int i, px, py;
+  sup_shot_prepara();
+  for (i = 0; i < sup_shot.n; i++) {
+    const struct sup_r* r = &sup_shot.r[i];
+    int x0 = r->x > x ? r->x : x, y0 = r->y > y ? r->y : y;
+    int x1 = r->x + r->w < x + w ? r->x + r->w : x + w;
+    int y1 = r->y + r->h < y + h ? r->y + r->h : y + h;
+    for (py = y0; py < y1; py++) {
+      const volatile uint32_t* l =
+          sup_shot.px[i] + (uint32_t)(py - r->y) * sup_shot.pitch[i] + (uint32_t)(x0 - r->x);
+      uint8_t* d = rgba + ((size_t)(py - y) * (size_t)w + (size_t)(x0 - x)) * 4u;
+      for (px = x0; px < x1; px++, d += 4) {
+        uint32_t c = *l++;   /* BGRX */
+        d[0] = (uint8_t)(c >> 16);
+        d[1] = (uint8_t)(c >> 8);
+        d[2] = (uint8_t)c;
+        d[3] = 255;
+      }
+    }
+  }
+}
+
 /* k_gui_win_gpu: bo 0 desliga (a janela volta a mostrar os pixels da RAM) */
 int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
   struct gui_gpu_sup* s;
@@ -12874,6 +12898,7 @@ int win_shot_api(int x, int y, int w, int h, void* rgba) {
         d[3] = 255;
         d += 4;
       }
+      sup_shot_rgba(x, y, w, h, (uint8_t*)rgba);
       return 0;
     }
   }
@@ -12886,6 +12911,7 @@ int win_shot_api(int x, int y, int w, int h, void* rgba) {
       d[3] = 255;
       d += 4;
     }
+  if (x >= 0 && y >= 0) sup_shot_rgba(x, y, w, h, (uint8_t*)rgba);
   return 0;
 }
 
@@ -12940,6 +12966,7 @@ static void prtsc_janela(struct wm_win* wins, int focus) {
       d[3] = 255;
       d += 4;
     }
+  sup_shot_rgba(x, y, w, h, rgba);   /* janela com BO: o que a placa mostra */
   r = prtscr_area_as(rgba, w, h, "printscreenwindow-", 0, 0);
   ufree(rgba);
   if (r < 0) serial_puts("[prtscr] Alt+PrtSc falhou\n");
