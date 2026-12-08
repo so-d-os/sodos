@@ -45,11 +45,50 @@
 #define DEFAULT_STACK (256 * 1024)
 #define MAIN_MAGIC 0x4D41494Eu
 
-extern void sodos_ctx_switch(uint32_t* save_sp, uint32_t new_sp);
+extern void sodos_ctx_switch(uintptr_t* save_sp, uintptr_t new_sp);
 extern void sodos_thread_trampoline(void);
 void sodos_thread_finish(void* retval);
 
-/* Salva o contexto atual em *save_sp e retoma em new_sp. */
+/* Salva o contexto atual em *save_sp e retoma em new_sp.
+ * LP64: rsp e os ponteiros inteiros (movq). O movl do x32 cortava a pilha
+ * acima de 4 GB e a thread voltava num endereco errado. */
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+__asm__(
+    ".text\n"
+    ".globl sodos_ctx_switch\n"
+    ".type sodos_ctx_switch,@function\n"
+    "sodos_ctx_switch:\n"
+    "  pushq %rbx\n"
+    "  pushq %rbp\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  movq %rsp, (%rdi)\n"
+    "  movq %rsi, %rsp\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbp\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".size sodos_ctx_switch, .-sodos_ctx_switch\n");
+
+/* Primeira entrada de uma thread: [rsp] = fn, [rsp+8] = arg. */
+__asm__(
+    ".text\n"
+    ".globl sodos_thread_trampoline\n"
+    ".type sodos_thread_trampoline,@function\n"
+    "sodos_thread_trampoline:\n"
+    "  movq (%rsp), %rax\n"
+    "  movq 8(%rsp), %rdi\n"
+    "  call *%rax\n"
+    "  movq %rax, %rdi\n"
+    "  call sodos_thread_finish\n"
+    "  ud2\n"
+    ".size sodos_thread_trampoline, .-sodos_thread_trampoline\n");
+#else
 __asm__(
     ".text\n"
     ".globl sodos_ctx_switch\n"
@@ -88,6 +127,7 @@ __asm__(
     "  call sodos_thread_finish\n"
     "  ud2\n"
     ".size sodos_thread_trampoline, .-sodos_thread_trampoline\n");
+#endif
 
 static struct sodos_thread main_thread;
 static struct sodos_thread* cur;
@@ -521,41 +561,39 @@ void sodos__sleep_ms(unsigned ms) {
 
 /* ---------- criacao ---------- */
 
-static uint32_t alloc_stack(struct sodos_thread* t, size_t size) {
-  uint32_t raw;
-  uint32_t base;
-  uint32_t top;
-  uint32_t* sp;
+/* Pilha nova: cada posicao tem 8 bytes (o pushq/popq), no x32 e no LP64.
+ * Endereco inteiro (uintptr_t): no LP64 o k_malloc pode dar memoria acima de
+ * 4 GB, e o corte para 32 bits montava a pilha em outro lugar. */
+static uintptr_t alloc_stack(struct sodos_thread* t, size_t size) {
+  uintptr_t raw;
+  uintptr_t base;
+  uintptr_t top;
+  uint64_t* sp;
 
   if (size < PTHREAD_STACK_MIN) size = PTHREAD_STACK_MIN;
   size = (size + 15u) & ~(size_t)15u;
-  raw = (uint32_t)(uintptr_t)k_malloc((unsigned)(size + 16));
+  raw = (uintptr_t)k_malloc((unsigned)(size + 16));
   if (!raw) return 0;
-  base = (raw + 15u) & ~15u;
+  base = (raw + 15u) & ~(uintptr_t)15u;
   t->alloc = raw;
   t->stack = base;
   t->stack_size = (uint32_t)size;
 
-  top = (base + (uint32_t)size) & ~15u;
-  sp = (uint32_t*)(uintptr_t)top;
+  top = (base + (uintptr_t)size) & ~(uintptr_t)15u;
+  sp = (uint64_t*)top;
 
-  sp -= 2;                 /* arg */
-  sp[0] = (uint32_t)(uintptr_t)t->arg;
-  sp[1] = 0;
-  sp -= 2;                 /* fn */
-  sp[0] = (uint32_t)(uintptr_t)t->fn;
-  sp[1] = 0;
-  sp -= 2;                 /* retorno do trampolim */
-  sp[0] = (uint32_t)(uintptr_t)&sodos_thread_trampoline;
-  sp[1] = 0;
-  /* 6 registradores callee-saved, na ordem inversa dos pops */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* r15 */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* r14 */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* r13 */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* r12 */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* rbp */
-  sp -= 2; sp[0] = 0; sp[1] = 0;   /* rbx */
-  return (uint32_t)(uintptr_t)sp;
+  *--sp = (uint64_t)(uintptr_t)t->arg;                    /* arg */
+  *--sp = (uint64_t)(uintptr_t)t->fn;                     /* fn */
+  *--sp = (uint64_t)(uintptr_t)&sodos_thread_trampoline;  /* retorno do trampolim */
+  /* 6 registradores callee-saved, na ordem inversa dos pops:
+   * r15, r14, r13, r12, rbp, rbx */
+  *--sp = 0;
+  *--sp = 0;
+  *--sp = 0;
+  *--sp = 0;
+  *--sp = 0;
+  *--sp = 0;
+  return (uintptr_t)sp;
 }
 
 /* ---------- FFTHREADS: criacao e fim ---------- */

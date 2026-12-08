@@ -17,9 +17,13 @@ enum sodos_tstate {
 /* Uma thread = pilha propria + contexto salvo (rsp). O resto e estado de
  * escalonamento. Os campos de fila (qnext) sao usados por UMA fila por vez. */
 struct sodos_thread {
-  uint32_t rsp;         /* rsp salvo pelo sodos_ctx_switch */
-  uint32_t alloc;       /* bloco devolvido por k_malloc (0 = pilha do processo) */
-  uint32_t stack;       /* base alinhada da pilha */
+  /* uintptr_t: 32 bits no x32, 64 no LP64. Com uint32_t, num programa LP64
+   * com threads cooperativas (sem TLS: FFTHREADS desligado) a pilha acima de
+   * 4 GB era cortada na troca de contexto e o programa voltava numa pilha
+   * falsa (zeros): ret para RIP=0 e tela azul (CRASH.LOG de 07/12/2026). */
+  uintptr_t rsp;        /* rsp salvo pelo sodos_ctx_switch */
+  uintptr_t alloc;      /* bloco devolvido por k_malloc (0 = pilha do processo) */
+  uintptr_t stack;      /* base alinhada da pilha */
   uint32_t stack_size;
   void* (*fn)(void*);
   void* arg;

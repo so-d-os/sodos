@@ -455,6 +455,19 @@ static int pe_owns(uint64_t a, uint32_t pid) {
   return 1;
 }
 
+/* Programa nativo que pulou para a pagina 0 (ponteiro de funcao NULL, ou um
+ * ret numa pilha zerada): o RIP nao fica em modulo nenhum e a falta virava
+ * tela azul. CRASH.LOG de 07/12/2026: #PF RIP=0 CR2=0 RBP=0, pid 203, pilha
+ * 0x69671BD0 (pthreads cooperativas LP64 cortavam o rsp em 32 bits). Nada do
+ * kernel roda na pagina 0; a pilha tem que estar fora da memoria baixa do
+ * kernel (imagem, pilha de boot, heap do kmalloc ficam abaixo de 16 MB), que
+ * e onde o heap alto (umalloc) dos programas comeca. */
+#define PROG_NULL_PAGE 0x1000u
+#define PROG_HEAP_LO   0x1000000u
+static int prog_null_jump(const isr_frame_t* f) {
+  return f->eip < PROG_NULL_PAGE && f->esp_dummy >= PROG_HEAP_LO;
+}
+
 static int prog_abort_ok(const isr_frame_t* f) {
   uint32_t pid = mod_world_pid();
   uint64_t v = f->int_no;
@@ -471,7 +484,8 @@ static int prog_abort_ok(const isr_frame_t* f) {
   if (!(f->eflags & 0x200u)) RECUSA("IF desligado");  /* cli: pode estar segurando algo */
   if (troca_texto(f->eip)) RECUSA("RIP no kernel trocado");
   if (f->eip >= KERNEL_LOAD && f->eip < (uint64_t)(uintptr_t)__bss_start) RECUSA("RIP no kernel");
-  if (!prog_owns(f->eip, pid) && !pe_owns(f->eip, pid)) RECUSA("RIP fora dos modulos do programa");
+  if (!prog_owns(f->eip, pid) && !pe_owns(f->eip, pid) && !prog_null_jump(f))
+    RECUSA("RIP fora dos modulos do programa");
   /* isr_prog_abort roda logo abaixo do frame */
   if (!mapped((uint64_t)(uintptr_t)f - 0x4000) || !mapped((uint64_t)(uintptr_t)f - 1)) RECUSA("pilha abaixo do frame sem mapa");
   if (__atomic_exchange_n(&prog_abort_busy, 1, __ATOMIC_ACQUIRE)) RECUSA("outro encerramento em curso");
