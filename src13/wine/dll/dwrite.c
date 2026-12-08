@@ -631,6 +631,16 @@ static void sk_quad(void* ctx, float qx, float qy, float x, float y) {
   c->cx = e[0];
   c->cy = e[1];
 }
+static void sk_cubic(void* ctx, float ax, float ay, float bx, float by, float x, float y) {
+  struct sink_ctx* c = (struct sink_ctx*)ctx;
+  float b[6];
+  sk_pt(c, ax, ay, &b[0], &b[1]);
+  sk_pt(c, bx, by, &b[2], &b[3]);
+  sk_pt(c, x, y, &b[4], &b[5]);
+  ((sink_bez)((void**)*c->sink)[7])(c->sink, b, 1);
+  c->cx = b[4];
+  c->cy = b[5];
+}
 static void sk_close(void* ctx) {
   struct sink_ctx* c = (struct sink_ctx*)ctx;
   if (c->open) ((sink_end)((void**)*c->sink)[8])(c->sink, 1 /* CLOSED */);
@@ -698,6 +708,7 @@ static HRESULT_ WINAPI fc_outline(struct dw_face* f, float em, const uint16_t* i
   s.line = sk_line;
   s.quad = sk_quad;
   s.close = sk_close;
+  s.cubic = sk_cubic;
   for (i = 0; i < n; i++) {
     float adv = advs ? advs[i] : (float)ttf_advance(t, idx[i]) * c.scale;
     if (rtl) pen -= adv;

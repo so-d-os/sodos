@@ -467,6 +467,7 @@ void* builtin_lookup(const char* name);
 extern const struct wine_sym api32_syms[]; /* api32.c (WINE32) */
 extern const struct wine_sym api64_syms[]; /* api32.c, a parte do x64 */
 extern const struct wine_sym kbd_syms[];   /* kbd.c (x64): KBDBR.DLL */
+extern const struct wine_sym cabinet_syms[]; /* cabinet.c: Compression API (LZMS, XPRESS Huffman) */
 extern const struct wine_sym ucrt_syms[];  /* ucrt.c (x64): antes da crt_syms */
 void* builtin_ordinal(const char* dll, unsigned ord);   /* compat.c */
 
@@ -484,6 +485,7 @@ void wlock_pid_gone(uint32_t kpid);                /* solta a trava de quem acab
 int wlock_try_ms(uint32_t ms);                     /* trava com prazo (wine_pid_gone) */
 int wlock_drop_mine(const char* why);              /* exc_fatal e faltas: solta se esta comigo */
 int waudio_cocreate(const void* clsid, void** out); /* wasapi.c: CLSID_MMDeviceEnumerator */
+int wtsf_cocreate(const void* clsid, void** out);   /* winrt.c: CLSID_TF_InputProcessorProfiles (TSF) */
 void waudio_pid_gone(uint32_t kpid);               /* wasapi.c: fim do processo */
 void wsignal(void);                               /* gen++ e acorda as esperas */
 HANDLE wh_new(struct wobj* o);

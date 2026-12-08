@@ -19,6 +19,11 @@ struct ttfont {
   int cmap_fmt;
   wchar16 family[TTF_NAME], style[TTF_NAME], win_family[TTF_NAME], win_style[TTF_NAME], full[TTF_NAME],
       postscript[TTF_NAME];
+  /* CFF (OpenType "OTTO"): posicoes dentro da tabela 'CFF ' (0 = nao tem) */
+  const uint8_t* cff_tab;
+  uint32_t cff_len;
+  uint32_t cs_idx, gsub_idx, lsub_idx; /* INDEX dos charstrings e das subrotinas global e local */
+  uint32_t fdarr, fdsel;               /* fonte CID: FDArray e FDSelect */
 };
 
 /* contorno em unidades da fonte (y para cima) */
@@ -28,6 +33,8 @@ struct ttf_sink {
   void (*line)(void* ctx, float x, float y);
   void (*quad)(void* ctx, float cx, float cy, float x, float y);
   void (*close)(void* ctx);
+  /* bezier cubica (contornos CFF) */
+  void (*cubic)(void* ctx, float c1x, float c1y, float c2x, float c2y, float x, float y);
 };
 
 int ttf_open(struct ttfont* f, const uint8_t* data, uint32_t len, uint32_t index);

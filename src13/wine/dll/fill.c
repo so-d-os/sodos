@@ -968,6 +968,98 @@ static WINAPI BOOL PathCanonicalizeW(wchar16* dst, const wchar16* src) {
   memmove(dst, src, (m + 1) * sizeof(wchar16));
   return 1;
 }
+/* ---------- PathAllocCanonicalize / PathAllocCombine (api-ms-win-core-path) ----------
+ * O flutter_windows.dll do app_clinica.exe (Flutter) chama logo depois de
+ * criar a janela; sem elas o app piscava e saia com 0xC0000139.
+ * Tamanho do prefixo que nao se mexe: "X:\", "\\?\X:\", "\\servidor\pasta\", "\". */
+static size_t pa_root(const wchar16* p) {
+  size_t i = 0, k;
+  int part;
+  if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') i = 4;
+  if (p[i] && p[i + 1] == ':') return p[i + 2] == '\\' || p[i + 2] == '/' ? i + 3 : i + 2;
+  if (i == 0 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+    /* UNC: \\servidor\pasta\ */
+    for (k = 2, part = 0; p[k]; k++)
+      if ((p[k] == '\\' || p[k] == '/') && ++part == 2) return k + 1;
+    return k;
+  }
+  if (i) return i;
+  return p[0] == '\\' || p[0] == '/' ? 1 : 0;
+}
+/* src -> dst sem "." e com ".." resolvido; '/' vira '\'. dst tem espaco para
+ * src inteiro mais o terminador. */
+static void pa_canon(wchar16* dst, const wchar16* src) {
+  size_t r = pa_root(src), i = r, o = r, n;
+  int tail = 0; /* a entrada termina em barra */
+  for (n = 0; n < r; n++) dst[n] = src[n] == '/' ? '\\' : src[n];
+  while (src[i]) {
+    size_t s = i, len;
+    while (src[i] && src[i] != '\\' && src[i] != '/') i++;
+    len = i - s;
+    tail = src[i] != 0;
+    if (src[i]) i++;
+    if (len == 0 || (len == 1 && src[s] == '.')) continue;
+    if (len == 2 && src[s] == '.' && src[s + 1] == '.') {
+      if (o > r) {
+        o--; /* a barra entre os nomes */
+        while (o > r && dst[o - 1] != '\\') o--;
+        if (o > r) o--;
+      }
+      continue;
+    }
+    if (o > r) dst[o++] = '\\';
+    memcpy(dst + o, src + s, len * sizeof(wchar16));
+    o += len;
+  }
+  if (tail && o > r) dst[o++] = '\\';
+  dst[o] = 0;
+}
+typedef WINAPI void* (*pa_la_fn)(DWORD, size_t);
+static long pa_alloc_out(const wchar16* a, const wchar16* b, wchar16** out) {
+  pa_la_fn la = (pa_la_fn)builtin_lookup("LocalAlloc");
+  size_t na = a ? wl16(a) : 0, nb = b ? wl16(b) : 0;
+  size_t cap = na + nb + 3;
+  wchar16 *p, *t;
+  if (!out) return (long)0x80070057; /* E_INVALIDARG */
+  *out = 0;
+  /* um bloco so: o resultado embaixo, a juncao (rascunho) em cima */
+  if (!la || !(p = (wchar16*)la(0, 2 * cap * sizeof(wchar16)))) return (long)0x8007000E; /* E_OUTOFMEMORY */
+  t = p + cap;
+  if (na) memcpy(t, a, na * sizeof(wchar16));
+  if (nb) {
+    if (na && a[na - 1] != '\\' && a[na - 1] != '/') t[na++] = '\\';
+    memcpy(t + na, b, nb * sizeof(wchar16));
+  }
+  t[na + nb] = 0;
+  pa_canon(p, t);
+  if (!p[0]) {
+    p[0] = '\\';
+    p[1] = 0;
+  }
+  *out = p;
+  return 0;
+}
+static WINAPI long PathAllocCanonicalize(const wchar16* in, unsigned long flags, wchar16** out) {
+  (void)flags;
+  if (!in) return (long)0x80070057;
+  return pa_alloc_out(in, 0, out);
+}
+static WINAPI long PathAllocCombine(const wchar16* in, const wchar16* more, unsigned long flags, wchar16** out) {
+  wchar16 drv[4];
+  (void)flags;
+  if (!in && !more) return (long)0x80070057;
+  if (more && pa_root(more)) {
+    /* "\x" sozinho: a raiz da unidade de 'in' */
+    if ((more[0] == '\\' || more[0] == '/') && more[1] != '\\' && more[1] != '/' && in && in[0] && in[1] == ':') {
+      drv[0] = in[0];
+      drv[1] = ':';
+      drv[2] = 0;
+      return pa_alloc_out(drv, more, out);
+    }
+    return pa_alloc_out(more, 0, out);
+  }
+  return pa_alloc_out(in, more, out);
+}
 /* versoes A: convertem e chamam as W (buffers de MAX_PATH, como no Windows) */
 static wchar16* pa_in(const char* s, wchar16* buf) {
   if (!s) return 0;
@@ -2022,7 +2114,7 @@ const struct wine_sym fill_syms[] = {
     S(PathAppendW), S(PathCombineW), S(PathFileExistsW), S(PathIsDirectoryW), S(PathRemoveFileSpecW),
     S(PathAddBackslashW), S(PathRemoveBackslashW), S(PathStripPathW), S(PathIsRelativeW), S(PathIsRootW),
     S(PathIsUNCW), S(PathUnquoteSpacesW), S(PathQuoteSpacesW), S(PathRenameExtensionW), S(PathGetArgsW),
-    S(PathCanonicalizeW), S(PathAppendA), S(PathCombineA), S(PathFileExistsA), S(PathIsDirectoryA),
+    S(PathCanonicalizeW), S(PathAllocCanonicalize), S(PathAllocCombine), S(PathAppendA), S(PathCombineA), S(PathFileExistsA), S(PathIsDirectoryA),
     S(PathRemoveFileSpecA), S(PathAddBackslashA), S(PathRemoveBackslashA), S(PathFindFileNameA),
     S(PathFindExtensionA), S(PathStripPathA), S(PathIsRelativeA), S(PathUnquoteSpacesA),
     S(PathRenameExtensionA), S(PathRemoveExtensionA), S(PathIsURLW), S(PathIsPrefixW), S(PathIsNetworkPathW),

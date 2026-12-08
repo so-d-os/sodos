@@ -35,14 +35,16 @@ static const char* const known[] = {
     /* wininet (misc.c): falha como sem rede; stubs davam lixo no InternetReadFile */
     "wininet",
     /* OpenGL por software (ogl.c, TinyGL) */
-    "opengl32", "glu32", "dsound", 0};
+    "opengl32", "glu32", "dsound",
+    /* Compression API (cabinet.c): o C8x_clinica.exe descompacta o app com LZMS */
+    "cabinet", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 static const struct wine_sym* const tables[] = {
 #ifndef __i386__
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif
-                                                picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms,
+                                                picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms, cabinet_syms,
                                                 crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms, mshtml_syms, ogl_syms, ogl_gen_syms, oglu_syms,
 #ifdef __i386__
                                                 api32_syms, /* api32.c: so o WINE32 */

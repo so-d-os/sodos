@@ -989,6 +989,7 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   if (wpicker_create(clsid, out)) return 0;
   if (wmf_cocreate(clsid, out)) return 0; /* webcam (mf.c) */
   if (waudio_cocreate(clsid, out)) return 0; /* som (wasapi.c) */
+  if (wtsf_cocreate(clsid, out)) return 0;   /* TSF: perfis de teclado (winrt.c) */
   if (wie_cocreate(clsid, iid, out)) return 0;  /* IE embutido (mshtml.c) */
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }

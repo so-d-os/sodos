@@ -19,7 +19,7 @@ CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns 
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet
 # Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
 # Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
 # malloc da libc guarda estado num static (compartilhado pelos processos no
@@ -54,7 +54,7 @@ SRC_ALL_C = $(wildcard dll/*.c)
 $(B32):
 	mkdir -p $@
 
-$(B32)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h ../kernel/wine.h | $(B32)
+$(B32)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h dll/ttf.h ../kernel/wine.h | $(B32)
 	gcc $(CFLAGS32) -I../video -c $< -o $@
 
 $(B32)/wfont.o: ../video/wfont.c ../video/wfont.h | $(B32)
@@ -106,7 +106,7 @@ all: $(B)/WINE.DLL tests
 $(B) $(B)/tests:
 	mkdir -p $@
 
-$(B)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h ../kernel/wine.h | $(B)
+$(B)/%.o: dll/%.c dll/wine_int.h dll/gui_int.h dll/zip.h dll/winrt.h dll/ttf.h ../kernel/wine.h | $(B)
 	gcc $(CFLAGS) -I../video -c $< -o $@
 
 $(B)/mshtml.o: dll/mshtml.c $(BRDIR)/docview.h $(BRDIR)/browser.h dll/wine_int.h | $(B)

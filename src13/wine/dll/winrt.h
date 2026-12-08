@@ -23,6 +23,7 @@ struct comobj {
   void* data;
   uintptr_t u[4];
   int plain;   /* 1 = COM classico (sem IInspectable): slots 3-5 vao ao handler */
+  int factory; /* 1 = pedido como IActivationFactory: o slot 6 e ActivateInstance */
 };
 
 struct comobj* com_new(const char* name, com_handler h, void* data);

@@ -1438,6 +1438,16 @@ static WINAPI HANDLE CreateWindowExW(DWORD ex, const wchar16* cls, const wchar16
                                      int cw, int ch, HANDLE parent, HANDLE menu, HANDLE inst, void* param) {
   struct wwin* pw = win_of(parent);
   (void)inst;
+  if (parent == (HANDLE)(intptr_t)-3) { /* HWND_MESSAGE */
+    /* Janela so de mensagens: no Windows nunca aparece. O Flutter cria a
+     * FLUTTERVIEW assim (WS_CHILD | WS_VISIBLE) e o runner a poe dentro da
+     * janela principal com SetParent. Antes ela aparecia sozinha como janela
+     * de topo (e virava a principal do WIN) e a do app ficava vazia ao lado.
+     * O WS_VISIBLE fica so no estilo: o SetParent a mostra na mae. */
+    struct wwin* w = win_create(ex, cls, title, style & ~WS_VISIBLE, x, y, cw, ch, 0, 0, param);
+    if (w && (style & WS_VISIBLE)) w->style |= WS_VISIBLE;
+    return w;
+  }
   return win_create(ex, cls, title, style, x, y, cw, ch, pw, (style & WS_CHILD) ? (uintptr_t)menu : 0, param);
 }
 static WINAPI HANDLE CreateWindowExA(DWORD ex, const char* cls, const char* title, DWORD style, int x, int y, int cw,
@@ -1736,10 +1746,63 @@ static WINAPI HANDLE GetAncestor(HANDLE h, DWORD how) {
   if (how == 1) return w->parent; /* GA_PARENT */
   return win_top(w);
 }
+/* Muda a mae (o runner do Flutter: SetParent(FLUTTERVIEW, janela principal)).
+ * De topo -> filha: sai do canvas (deixa de ser a principal ou a janela a
+ * mais do WIN), a superficie propria e solta (filha desenha na da janela de
+ * topo, dc_surf) e aparece na mae se tinha WS_VISIBLE. Filha -> outra mae:
+ * troca de lista. Filha -> de topo (p = 0) nao e feito. */
 static WINAPI HANDLE SetParent(HANDLE h, HANDLE p) {
+  struct wgui* g = gui_get();
   struct wwin* w = win_of(h);
-  (void)p;
-  return w ? (HANDLE)w->parent : 0;
+  struct wwin* np = win_of(p);
+  struct wwin* old;
+  struct wwin* a;
+  struct wwin** pp;
+  uint8_t* px = 0;
+  int was_top;
+  if (!w) return 0;
+  old = w->parent;
+  if (!g || !np || np == old) return (HANDLE)old;
+  for (a = np; a; a = a->parent)
+    if (a == w) return 0; /* a mae nao pode ser filha dela */
+  was_top = !old;
+  wlock();
+  if (old) {
+    for (pp = &old->child; *pp; pp = &(*pp)->sibling)
+      if (*pp == w) {
+        *pp = w->sibling;
+        break;
+      }
+    if (win_top(old)->focus == w) win_top(old)->focus = 0;
+  }
+  w->sibling = 0;
+  w->parent = np;
+  w->owner = 0;
+  for (pp = &np->child; *pp; pp = &(*pp)->sibling) {
+  }
+  *pp = w;
+  if (was_top) {
+    w->style |= WS_CHILD;
+    w->xhost = 0;
+    if (!w->s.foreign && w->s.px) {
+      px = w->s.px;
+      w->s.px = 0;
+      w->s.w = 0;
+      w->s.h = 0;
+    }
+  }
+  wunlock();
+  if (px) k_free(px);
+  if (was_top) {
+    if (g->canvas_main == w) g->canvas_main = 0;
+    if (g->active == w) g->active = win_top(np);
+    if (w->style & WS_VISIBLE) w->visible = 1;
+    canvas_update(g);
+  } else {
+    win_invalidate(old);
+  }
+  win_invalidate(np);
+  return (HANDLE)old;
 }
 static WINAPI BOOL IsChild(HANDLE p, HANDLE h) {
   struct wwin* w = win_of(h);

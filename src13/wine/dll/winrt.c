@@ -181,6 +181,10 @@ static void log_guid(const char* pre, const char* name, const uint8_t* g) {
   wlog(pre, t);
 }
 
+com_handler pkg_handler_for(const char* cls); /* pkg.c */
+/* {00000035-0000-0000-C000-000000000046} */
+static const uint8_t IID_IActivationFactory_[16] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+
 static long com_dispatch(struct comobj* self, int slot, uintptr_t* a) {
   if (slot == 0) { /* QueryInterface(iid, out) */
     if (wine_debug) log_guid("COM QI ", self->name, (const uint8_t*)a[0]);
@@ -224,6 +228,16 @@ static long com_dispatch(struct comobj* self, int slot, uintptr_t* a) {
   if (self->handler) {
     long r = self->handler(self, slot, a);
     if (r != E_NOTIMPL) return r;
+  }
+  if (slot == 6 && self->factory && a[0]) {
+    /* IActivationFactory::ActivateInstance de uma classe que o SODOS nao tem:
+     * uma instancia generica (os metodos dela respondem E_NOTIMPL). Com o
+     * E_NOTIMPL aqui o C++/WinRT lancava hresult_not_implemented no construtor
+     * e o geolocator_windows (Flutter) abortava o app na partida. */
+    struct comobj* inst = com_new(self->name, pkg_handler_for(self->name), 0);
+    wlog("WinRT: instancia generica de ", self->name);
+    *(void**)a[0] = inst;
+    return inst ? S_OK : E_OUTOFMEMORY;
   }
 unimpl:
   {
@@ -286,6 +300,25 @@ struct comobj* com_new(const char* name, com_handler h, void* data) {
 
 com_handler pkg_handler_for(const char* cls); /* pkg.c */
 
+/* ---------- TSF: CLSID_TF_InputProcessorProfiles ----------
+ * O super_native_extensions (Flutter, arrastar e soltar) cria o objeto para
+ * saber quando o layout do teclado muda e faz unwrap() no CoCreateInstance:
+ * com REGDB_E_CLASSNOTREG o app_clinica.exe abortava (panic em
+ * keyboard_layout.rs). Basta o objeto e o QueryInterface (ITfSource); o
+ * AdviseSink responde E_NOTIMPL e o plugin segue sem o aviso. */
+/* {33C53A50-F456-4884-B049-85FD643ECFED} */
+static const uint8_t CLSID_TF_InputProcessorProfiles_[16] = {0x50, 0x3A, 0xC5, 0x33, 0x56, 0xF4, 0x84, 0x48,
+                                                             0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED};
+int wtsf_cocreate(const void* clsid, void** out) {
+  struct comobj* o;
+  if (memcmp(clsid, CLSID_TF_InputProcessorProfiles_, 16)) return 0;
+  o = com_new("TF_InputProcessorProfiles", 0, 0);
+  if (!o) return 0;
+  o->plain = 1; /* COM classico: os slots 3+ sao os metodos, nao IInspectable */
+  *out = o;
+  return 1;
+}
+
 static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* iid, void** out) {
   char* name = whstring8(cls);
   struct comobj* o;
@@ -293,6 +326,7 @@ static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* ii
   if (wine_debug) log_guid("RoGetActivationFactory ", name ? name : "?", iid);
   o = com_new(name ? name : "?", pkg_handler_for(name ? name : ""), 0);
   k_free(name);
+  if (o && iid && !memcmp(iid, IID_IActivationFactory_, 16)) o->factory = 1;
   *out = o;
   return o ? S_OK : E_OUTOFMEMORY;
 }

@@ -841,6 +841,33 @@ void crt_set_process(struct wproc* p) {
 static int crt_mb_cur_max = 1;
 static WCDECL char** __p__acmdln(void) { return &crt_acmdln_v; }
 static WCDECL wchar16** __p__wcmdln(void) { return &crt_wcmdln_v; }
+/* ucrt: o lpCmdLine do WinMain/wWinMain, a linha sem o nome do programa
+ * (entre aspas ou ate o primeiro espaco) e sem os espacos seguintes. O
+ * runner do Flutter (app_clinica.exe) caia aqui com "funcao nao implementada". */
+static WCDECL wchar16* _get_wide_winmain_command_line(void) {
+  static wchar16 empty[1];
+  wchar16* s = crt_wcmdln_v;
+  int q = 0;
+  if (!s) return empty;
+  while (*s && (q || (*s != ' ' && *s != '\t'))) {
+    if (*s == '"') q = !q;
+    s++;
+  }
+  while (*s == ' ' || *s == '\t') s++;
+  return s;
+}
+static WCDECL char* _get_narrow_winmain_command_line(void) {
+  static char empty[1];
+  char* s = crt_acmdln_v;
+  int q = 0;
+  if (!s) return empty;
+  while (*s && (q || (*s != ' ' && *s != '\t'))) {
+    if (*s == '"') q = !q;
+    s++;
+  }
+  while (*s == ' ' || *s == '\t') s++;
+  return s;
+}
 static WCDECL void _amsg_exit(int n) {
   wlogx("_amsg_exit ", (uint32_t)n);
   wexit(255);
@@ -913,7 +940,7 @@ const struct wine_sym crt_syms[] = {
     {"quick_exit", (void*)ms__exit}, M(abort), M(signal), S(_errno), S(_invalid_parameter_noinfo),
     S(_invalid_parameter_noinfo_noreturn), S(__getmainargs), S(__wgetmainargs), S(__set_app_type),
     {"_iob", (void*)iob}, {"__initenv", (void*)&crt_environ_v}, {"__mb_cur_max", (void*)&crt_mb_cur_max},
-    S(__p__acmdln), S(__p__wcmdln), S(_amsg_exit), {"_lock", (void*)ms_lock}, {"_unlock", (void*)ms_lock},
+    S(__p__acmdln), S(__p__wcmdln), S(_get_wide_winmain_command_line), S(_get_narrow_winmain_command_line), S(_amsg_exit), {"_lock", (void*)ms_lock}, {"_unlock", (void*)ms_lock},
     {"localeconv", (void*)ms_localeconv}, {"setlocale", (void*)ms_setlocale}, {"strerror", (void*)ms_strerror},
     {"_fmode", (void*)&crt_fmode}, {"_commode", (void*)&crt_commode}, {"_acmdln", (void*)&crt_acmdln_v},
     {"_wcmdln", (void*)&crt_wcmdln_v}, {"__argc", (void*)&crt_argc_v}, {"__argv", (void*)&crt_argv_v},

@@ -1601,6 +1601,104 @@ static WINAPI const wchar16* InetNtopW(int fam, const void* src, wchar16* dst, s
   dst[i] = 0;
   return dst;
 }
+/* WSAAddressToString: "1.2.3.4:porta" ou "[v6%escopo]:porta" (sem a porta se 0).
+ * O app_clinica.exe (Flutter) chamava numa thread de rede e saia com
+ * "funcao nao implementada: WS2_32.dll!WSAAddressToStringW". */
+static int addr_text(const uint8_t* sa, DWORD salen, char* o) {
+  static const char hx[] = "0123456789abcdef";
+  unsigned port, i;
+  char* p = o;
+  if (!sa || salen < 4) return -1;
+  port = ((unsigned)sa[2] << 8) | sa[3];
+  if (sa[0] == 2 && sa[1] == 0) { /* AF_INET */
+    if (salen < 8) return -1;
+    ip_text(*(const uint32_t*)(sa + 4), p);
+    p += strlen(p);
+  } else if (sa[0] == 23 && sa[1] == 0) { /* AF_INET6 */
+    uint16_t w[8];
+    int best = -1, blen = 0, run, j;
+    uint32_t scope;
+    if (salen < 28) return -1;
+    for (i = 0; i < 8; i++) w[i] = (uint16_t)((sa[8 + 2 * i] << 8) | sa[9 + 2 * i]);
+    for (i = 0; i < 8; i++) { /* maior sequencia de zeros (>= 2) vira "::" */
+      for (run = 0; i + run < 8 && w[i + run] == 0; run++) {
+      }
+      if (run > blen && run >= 2) {
+        best = (int)i;
+        blen = run;
+      }
+    }
+    if (port) *p++ = '[';
+    for (i = 0; i < 8; i++) {
+      if ((int)i == best) {
+        *p++ = ':';
+        if (i == 0) *p++ = ':';
+        i += blen - 1;
+        continue;
+      }
+      for (j = 12; j > 0 && !((w[i] >> j) & 15); j -= 4) {
+      }
+      for (; j >= 0; j -= 4) *p++ = hx[(w[i] >> j) & 15];
+      if (i < 7) *p++ = ':';
+    }
+    scope = (uint32_t)sa[24] | ((uint32_t)sa[25] << 8) | ((uint32_t)sa[26] << 16) | ((uint32_t)sa[27] << 24);
+    if (scope) {
+      char d[12];
+      int k = 0;
+      *p++ = '%';
+      do d[k++] = (char)('0' + scope % 10);
+      while ((scope /= 10) && k < 11);
+      while (k) *p++ = d[--k];
+    }
+    if (port) *p++ = ']';
+  } else {
+    return -1;
+  }
+  if (port) {
+    char d[6];
+    int k = 0;
+    *p++ = ':';
+    do d[k++] = (char)('0' + port % 10);
+    while ((port /= 10) && k < 5);
+    while (k) *p++ = d[--k];
+  }
+  *p = 0;
+  return (int)(p - o);
+}
+static WINAPI int WSAAddressToStringA(const void* sa, DWORD salen, void* info, char* out, DWORD* outlen) {
+  char t[80];
+  int n = addr_text((const uint8_t*)sa, salen, t);
+  (void)info;
+  if (n < 0 || !outlen) {
+    wset_lasterr(WSAEINVAL);
+    return -1;
+  }
+  if (!out || *outlen < (DWORD)n + 1) {
+    *outlen = (DWORD)n + 1;
+    wset_lasterr(WSAEFAULT);
+    return -1;
+  }
+  memcpy(out, t, (size_t)n + 1);
+  *outlen = (DWORD)n + 1;
+  return 0;
+}
+static WINAPI int WSAAddressToStringW(const void* sa, DWORD salen, void* info, wchar16* out, DWORD* outlen) {
+  char t[80];
+  int n = addr_text((const uint8_t*)sa, salen, t), i;
+  (void)info;
+  if (n < 0 || !outlen) {
+    wset_lasterr(WSAEINVAL);
+    return -1;
+  }
+  if (!out || *outlen < (DWORD)n + 1) {
+    *outlen = (DWORD)n + 1;
+    wset_lasterr(WSAEFAULT);
+    return -1;
+  }
+  for (i = 0; i <= n; i++) out[i] = (wchar16)(uint8_t)t[i];
+  *outlen = (DWORD)n + 1;
+  return 0;
+}
 /* getaddrinfo (A): mesmo layout do ADDRINFOW, so o canonname e char* */
 static WINAPI int ms_getaddrinfo(const char* node, const char* service, const struct addrinfow* hints,
                                  struct addrinfow** res) {
@@ -1754,7 +1852,7 @@ const struct wine_sym net_syms[] = {
     S(WSACreateEvent), S(WSACloseEvent), S(WSASetEvent), S(WSAResetEvent), S(WSAWaitForMultipleEvents),
     S(WSAEventSelect), S(WSAEnumNetworkEvents), {"select", (void*)ms_select}, S(WSAPoll), {"getservbyport", (void*)ms_getservbyport},
     {"inet_addr", (void*)ms_inet_addr}, {"inet_ntoa", (void*)ms_inet_ntoa}, {"inet_pton", (void*)ms_inet_pton},
-    {"inet_ntop", (void*)ms_inet_ntop}, S(InetPtonW), S(InetNtopW), {"getaddrinfo", (void*)ms_getaddrinfo},
+    {"inet_ntop", (void*)ms_inet_ntop}, S(InetPtonW), S(InetNtopW), S(WSAAddressToStringA), S(WSAAddressToStringW), {"getaddrinfo", (void*)ms_getaddrinfo},
     {"freeaddrinfo", (void*)FreeAddrInfoW}, S(GetAddrInfoExW), S(FreeAddrInfoExW), S(GetAddrInfoExCancel),
     {"getnameinfo", (void*)ms_getnameinfo}, S(GetNameInfoW), {"gethostbyname", (void*)ms_gethostbyname},
     S(WSAStartup), S(WSACleanup), S(WSAGetLastError), S(WSASetLastError), S(WSASocketW),

@@ -90,15 +90,107 @@ static WINAPI struct cert_ctx* CertDuplicateCertificateContext(struct cert_ctx* 
   if (c) c->refs++;
   return c;
 }
-static WINAPI HANDLE CertOpenStore(uintptr_t prov, DWORD enc, HANDLE cprov, DWORD fl, const void* para) {
+/* ---------- loja ROOT: as autoridades raiz de D:\SODOS\CACERT.PEM ----------
+ * O SODOS nao tem a loja do Windows. Quem abre a loja de sistema "ROOT" e
+ * enumera (o BoringSSL do Dart/Flutter: CertOpenStore + CertEnumCertificatesInStore)
+ * recebe os certificados desse arquivo PEM (a lista da Mozilla, a mesma do
+ * pacote ca-certificates do Debian). Quem confere e o proprio programa; sem
+ * o arquivo a loja fica vazia como antes. O app_clinica.exe (C8X) falhava
+ * com CERTIFICATE_VERIFY_FAILED em todo HTTPS. */
+#define CACERT_PATH "D:\\SODOS\\CACERT.PEM"
+static int b64val(int c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+static void store_add_der(struct wobj* o, HANDLE h, const uint8_t* der, DWORD len) {
+  struct cert_ctx* n = ctx_new(der, len, 0x10001); /* X509_ASN | PKCS_7_ASN */
+  struct cert_ctx** tail;
+  if (!n) return;
+  n->store = h;
+  for (tail = (struct cert_ctx**)&o->p1; *tail; tail = &(*tail)->next) {
+  }
+  *tail = n;
+}
+static void store_load_roots(struct wobj* o, HANDLE h) {
+  static const char beg[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
+  int size = k_fsize(CACERT_PATH), count = 0;
+  char *t, *p;
+  uint8_t* der;
+  if (size <= 0) {
+    wlog("crypt32: loja ROOT vazia (falta " CACERT_PATH ")", 0);
+    return;
+  }
+  t = (char*)k_malloc((unsigned)size + 1);
+  der = (uint8_t*)k_malloc((unsigned)size);
+  if (!t || !der || k_fload(CACERT_PATH, t, size + 1) != size) {
+    if (t) k_free(t);
+    if (der) k_free(der);
+    return;
+  }
+  t[size] = 0;
+  for (p = strstr(t, beg); p; p = strstr(p, beg)) {
+    char* e;
+    uint32_t acc = 0;
+    int bits = 0;
+    DWORD n = 0;
+    p += sizeof(beg) - 1;
+    e = strstr(p, end);
+    if (!e) break;
+    for (; p < e; p++) {
+      int v = b64val((uint8_t)*p);
+      if (v < 0) continue; /* quebras de linha e o '=' do fim */
+      acc = (acc << 6) | (uint32_t)v;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        der[n++] = (uint8_t)(acc >> bits);
+      }
+    }
+    if (n > 16 && der[0] == 0x30) { /* SEQUENCE: um certificado DER */
+      store_add_der(o, h, der, n);
+      count++;
+    }
+    p = e + sizeof(end) - 1;
+  }
+  k_free(t);
+  k_free(der);
+  if (wine_debug) wlogx("crypt32: loja ROOT, certificados ", (uint32_t)count);
+}
+/* "ROOT" em UTF-16 ou ANSI, sem diferenca de maiusculas */
+static int is_root_name(const void* name, int wide) {
+  static const char r[] = "ROOT";
+  int i;
+  if (!name) return 0;
+  for (i = 0; i < 5; i++) {
+    unsigned c = wide ? ((const wchar16*)name)[i] : ((const uint8_t*)name)[i];
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c != (unsigned)(uint8_t)r[i]) return 0;
+  }
+  return 1;
+}
+static HANDLE store_new(int roots) {
   struct wobj* o = wobj_new(OBJ_MISC);
-  (void)prov; (void)enc; (void)cprov; (void)fl; (void)para;
-  return o ? wh_new(o) : 0;
+  HANDLE h;
+  if (!o) return 0;
+  h = wh_new(o);
+  if (h && roots) store_load_roots(o, h);
+  return h;
+}
+static WINAPI HANDLE CertOpenStore(uintptr_t prov, DWORD enc, HANDLE cprov, DWORD fl, const void* para) {
+  int roots = 0;
+  (void)enc; (void)cprov; (void)fl;
+  /* CERT_STORE_PROV_SYSTEM_A (9) / _W (10), SYSTEM_REGISTRY_A (12) / _W (13) */
+  if (prov == 10 || prov == 13) roots = is_root_name(para, 1);
+  else if (prov == 9 || prov == 12) roots = is_root_name(para, 0);
+  return store_new(roots);
 }
 static WINAPI HANDLE CertOpenSystemStoreW(HANDLE prov, const wchar16* name) {
   (void)prov;
-  (void)name;
-  return CertOpenStore(0, 0, 0, 0, 0); /* loja do sistema: vazia */
+  return store_new(is_root_name(name, 1));
 }
 static WINAPI BOOL CertCloseStore(HANDLE h, DWORD fl) {
   struct wobj* o = wh_get(h, OBJ_MISC);

@@ -23,6 +23,7 @@ int wpicker_create(const void* clsid, void** out) {
 void wpick_world_service(void) {}
 int wmf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 int waudio_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
+int wtsf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 /* IE embutido (mshtml.c): so no x64 */
 int wie_cocreate(const void* clsid, const void* iid, void** out) {
   (void)iid;
