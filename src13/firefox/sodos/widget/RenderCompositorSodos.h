@@ -83,6 +83,11 @@ class RenderCompositorSodos final : public RenderCompositor {
   // tenta a VRAM de novo em mVramDepois).
   bool mSuspenso = false;
   TimeStamp mVramDepois;
+  // O que mudou no BO e a RAM ainda nao tem: vai para a RAM a cada 0,5 s
+  // (pela placa, rapido), para o WIN ter um quadro recente quando precisar
+  // da RAM (menu aberto, foto do arrasto, sem a placa).
+  LayoutDeviceIntRegion mRamPendente;
+  TimeStamp mRamUltima;
 
   // G4d-1 (docs/GPU.md): com GL_AMD_pinned_memory o buffer do widget vira um
   // buffer da placa (KG_RAM) e o glReadPixels escreve nele direto, sem a area

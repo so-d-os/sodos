@@ -2132,10 +2132,14 @@ driver trocado, WINBASICO) a janela com BO e uma janela comum da RAM. O
 (a placa nao copia) e -1 se o kernel largou o BO (uma copia deu -1/-2: o
 WIN volta a RAM sozinho em vez de deixar a area sem nada). O Firefox, com
 -4, manda o que mudou tambem para a RAM; com -3/-1 volta a RAM inteira e
-tenta a VRAM de novo em 5 s (tambem se o `KG_VRAM` falhar). Antes de compor
-um quadro que mostra a RAM (menu, popup, ajuste de tamanho, foto do
-arrasto), o `sup_estado` le o BO para o `gui.pix` e o `gui_front`
-(`sup_para_ram`, fora dos furos), uma vez por quadro novo do programa.
+tenta a VRAM de novo em 5 s (tambem se o `KG_VRAM` falhar). A RAM da
+janela e o Firefox que mantem: o que mudou no BO vai tambem para a RAM a
+cada 0,5 s (pela placa, rapido) e, com o present dando -4, a cada quadro;
+o menu aberto mostra um quadro de no maximo 0,5 s atras. O kernel 389 lia o
+BO para o `gui.pix` pela CPU ao abrir menu ou arrastar (`sup_para_ram`):
+a janela da CPU na VRAM nao e cacheada, ~1 us por palavra, ~2 s por quadro
+de 1080 com o laco do WIN parado. Saiu no 390. O `prtsc` ainda le assim
+(uns 2-3 s por print com o Firefox em tela cheia).
 
 Superficies de todas as janelas na VRAM (passo intermediario estudado e
 descartado, 2026-12-08): o custo de um programa comum e o `gui_pixels`

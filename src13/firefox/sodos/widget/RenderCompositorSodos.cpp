@@ -387,6 +387,7 @@ void RenderCompositorSodos::DesligaVram() {
   sWinGpu(mVramId, 0, 0, 0);
   mVramId = -2;
   mBoRegistrado = false;
+  mRamPendente.SetEmpty();
 }
 
 bool RenderCompositorSodos::LeRam(LayoutDeviceIntRegion sujo, double* aPixels) {
@@ -579,8 +580,13 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
       ram.AndWith(sujo);
     }
     mGeracao = geracao;
+    mRamPendente.OrWith(sujo);
+    const TimeStamp agora = TimeStamp::Now();
+    if (pr < 0 || mRamUltima.IsNull() ||
+        (agora - mRamUltima).ToMilliseconds() >= 500.0) {
+      ram.OrWith(mRamPendente);
+    }
     if (pr < 0) {
-      ram.OrWith(sujo);
       if (!mSuspenso) {
         sodos_log(1, "gfx: a placa parou de copiar a janela (%d): quadro tambem pela RAM",
                   pr);
@@ -603,6 +609,12 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     }
     if (!ram.IsEmpty()) {
       entregue = LeRam(ram, &pixels);
+      if (entregue) {
+        if (ram.Contains(mRamPendente)) {
+          mRamUltima = agora;
+        }
+        mRamPendente.SubOut(ram);
+      }
     }
     if (sai) {
       DesligaVram();
