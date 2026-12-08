@@ -86,6 +86,7 @@ static LayoutDeviceIntPoint sMouse;  // coordenadas da superficie do evento
  * janelas de topo ficam empilhadas na 0, como camadas. Em cada superficie a
  * janela de topo fica em 0,0 nas coordenadas de tela do Gecko, entao a
  * posicao de um menu na tela do Gecko e a posicao dele na superficie. */
+static const int kMaxFuros = 8;  // = SUP_FUROS do visual.c
 struct Surf {
   bool used;
   int id;  // numero da janela no kernel (-1 na 0: API de sempre)
@@ -94,6 +95,13 @@ struct Surf {
   // Tela cheia: o ultimo estado visto do WIN (F11) e do Gecko (-1: nenhum).
   // So a principal mexe.
   int winFull, geckoFull;
+  // G4d/J4: o conteudo vem de um BO na VRAM (RenderCompositorSodos). gpuW e
+  // a janela de topo dona do BO; as camadas acima dela sao furos, que o WIN
+  // mostra da RAM (o Compose de sempre).
+  nsIWidget* gpuW;
+  int nfuros;
+  int furos[4 * kMaxFuros];
+  uint32_t geracao;  // muda a cada troca dos furos
 };
 static const int kMaxSurfs = 8;
 static Surf sSurfs[kMaxSurfs];  // sLock
@@ -109,6 +117,7 @@ static struct {
   int (*clip)(int, int);
   int (*event)(int, int*);
   int (*full)(int, int);  // k_gui_full (tela cheia do F11)
+  int (*furos)(int, const int*, int);  // k_gui_win_gpu_furos (G4d/J4)
 } sWin;
 
 static bool Multi() {
@@ -199,6 +208,8 @@ bool Open() {
   sWin.clip = (int (*)(int, int))k_dl_sym(0, "k_gui_win_clip", 0);
   sWin.event = (int (*)(int, int*))k_dl_sym(0, "k_gui_win_event", 0);
   sWin.full = (int (*)(int, int))k_dl_sym(0, "k_gui_full", 0);
+  sWin.furos =
+      (int (*)(int, const int*, int))k_dl_sym(0, "k_gui_win_gpu_furos", 0);
   Mark("janela aberta", w, Multi() ? h : -h);
   return true;
 }
@@ -250,6 +261,8 @@ static void CloseSurf(int aSurf, const Lock&) {
   }
   sWin.close(sSurfs[aSurf].id);
   sSurfs[aSurf].used = false;
+  sSurfs[aSurf].gpuW = nullptr;
+  sSurfs[aSurf].nfuros = 0;
   sSurfs[aSurf].dirty = false;
   if (sActive == aSurf) {
     sActive = 0;
@@ -370,6 +383,48 @@ static void SendPixels(int aSurf, int aX, int aY, int aW, int aH,
  * 2 MB de faixa numa janela de 1920. */
 static const int kFaixa = 256;
 
+/* G4d/J4: furos da superficie com BO: as camadas pintadas acima da janela
+ * dona do BO (menus, dialogos, outra janela de topo). Mais de kMaxFuros: os
+ * ultimos viram um retangulo so. Manda ao kernel quando mudam. */
+static void AtualizaFuros(int aSurf, const Lock& aLock) {
+  Surf& sf = sSurfs[aSurf];
+  if (!sf.gpuW || !sWin.furos) {
+    return;
+  }
+  Layer* st[kMaxLayers];
+  int n = Stack(aSurf, st, aLock), k = 0, nf = 0;
+  while (k < n && st[k]->w != sf.gpuW) {
+    k++;
+  }
+  IntRect fr[kMaxFuros];
+  const IntRect sup(0, 0, sf.w, sf.h);
+  for (k++; k < n; k++) {
+    IntRect r = LayerRect(*st[k], aLock).Intersect(sup);
+    if (r.IsEmpty()) {
+      continue;
+    }
+    if (nf < kMaxFuros) {
+      fr[nf++] = r;
+    } else {
+      fr[kMaxFuros - 1] = fr[kMaxFuros - 1].Union(r);
+    }
+  }
+  int v[4 * kMaxFuros];
+  for (int i = 0; i < nf; i++) {
+    v[4 * i] = fr[i].x;
+    v[4 * i + 1] = fr[i].y;
+    v[4 * i + 2] = fr[i].width;
+    v[4 * i + 3] = fr[i].height;
+  }
+  if (nf == sf.nfuros && !memcmp(v, sf.furos, sizeof(int) * 4 * nf)) {
+    return;
+  }
+  memcpy(sf.furos, v, sizeof(int) * 4 * nf);
+  sf.nfuros = nf;
+  sf.geracao++;
+  sWin.furos(sf.id, v, nf);
+}
+
 /* Recompoe um retangulo da superficie e manda ao WIN. A trava fica presa ate
  * o k_gui_pixels: a faixa e uma so e duas composicoes do mesmo lugar tem de
  * chegar ao WIN na ordem. Uma camada que o compositor esta desenhando pode
@@ -383,6 +438,9 @@ static void Compose(int aSurf, IntRect aRect, const Lock& aLock) {
   if (aRect.IsEmpty()) {
     return;
   }
+  // os furos antes dos pixels: um menu novo tem de estar furado quando o WIN
+  // apresentar o que vai abaixo
+  AtualizaFuros(aSurf, aLock);
   Layer* st[kMaxLayers];
   int n = Stack(aSurf, st, aLock);
   if (!sRow || sRowW < aRect.width) {
@@ -587,6 +645,11 @@ void WindowDestroyed(nsIWidget* aWidget) {
     l->shown = false;
     l->painted = false;
     l->surf = -1;
+    for (Surf& sf : sSurfs) {
+      if (sf.gpuW == aWidget) {
+        sf.gpuW = nullptr;  // o compositor solta o BO no destrutor
+      }
+    }
     Compose(surf, before, lock);
   }
   // A ultima janela de topo de uma janela a mais do WIN: fecha a do WIN (o
@@ -703,6 +766,56 @@ void EndDrawing(nsIWidget* aWidget, const LayoutDeviceIntRegion& aRegion) {
   for (auto iter = aRegion.RectIter(); !iter.Done(); iter.Next()) {
     IntRect r = iter.Get().ToUnknownRect();
     Compose(l->surf, IntRect(r.x + lr.x, r.y + lr.y, r.width, r.height), lock);
+  }
+}
+
+/* G4d/J4 (docs/GPU.md): ver SodosWindow.h. */
+bool GpuAlvo(nsIWidget* aWidget, int* aId, IntSize* aTam, uint32_t* aGeracao,
+             nsTArray<IntRect>* aFuros) {
+  if (!sOpen || !aWidget || !FullWindow(aWidget)) {
+    return false;
+  }
+  Lock lock(sLock);
+  Layer* l = Find(aWidget, lock);
+  if (!l || !l->shown || l->surf < 0 || !sSurfs[l->surf].used) {
+    return false;
+  }
+  Surf& sf = sSurfs[l->surf];
+  *aId = sf.id;
+  *aTam = IntSize(sf.w, sf.h);
+  if (sf.gpuW == aWidget) {
+    *aGeracao = sf.geracao;
+    if (aFuros) {
+      aFuros->Clear();
+      for (int i = 0; i < sf.nfuros; i++) {
+        aFuros->AppendElement(IntRect(sf.furos[4 * i], sf.furos[4 * i + 1],
+                                      sf.furos[4 * i + 2], sf.furos[4 * i + 3]));
+      }
+    }
+  } else {
+    *aGeracao = 0;
+    if (aFuros) {
+      aFuros->Clear();
+    }
+  }
+  return !!sWin.furos;
+}
+
+void GpuLiga(nsIWidget* aWidget, bool aLiga) {
+  Lock lock(sLock);
+  Layer* l = Find(aWidget, lock);
+  if (!l || l->surf < 0 || !sSurfs[l->surf].used) {
+    return;
+  }
+  Surf& sf = sSurfs[l->surf];
+  if (aLiga) {
+    sf.gpuW = aWidget;
+    sf.nfuros = -1;  // forca o envio
+    AtualizaFuros(l->surf, lock);
+  } else if (sf.gpuW == aWidget) {
+    sf.gpuW = nullptr;
+    sf.nfuros = 0;
+    sf.geracao++;
   }
 }
 

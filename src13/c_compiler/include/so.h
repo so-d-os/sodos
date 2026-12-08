@@ -680,6 +680,9 @@ int k_gui_full(int id, int op);
  * tem: k_dl_sym(0, "k_gui_win_gpu", 0). */
 int k_gui_win_gpu(int id, int bo, unsigned pitch, unsigned alt);
 int k_gui_win_gpu_present(int id);
+/* Furos: n (ate 8) retangulos x,y,w,h do conteudo onde a janela mostra os
+ * pixels do k_gui_pixels e nao o BO (menus compostos pelo programa). */
+int k_gui_win_gpu_furos(int id, const int* r, int n);
 /* Abre o arquivo com o programa associado a extensao (LINKEXT.DLL, SET
  * LINKEXT=1). 0 = abriu; 1 = sem associacao ou LINKEXT desligado. */
 int k_open_file(const char* path);

@@ -12220,9 +12220,14 @@ static void paint_cinza(void) {
  * cada present do WIN que cruze a janela (o back buffer cobriu a tela com o
  * velho). Visivel = o retangulo do conteudo menos as janelas acima (pelo z)
  * e a barra de tarefas; com menu/popup/arrasto aberto a placa nao copia. */
+#define SUP_FUROS 8
 struct gui_gpu_sup {
   int bo;
   uint32_t pitch, alt, pid;
+  /* furos: partes do conteudo (coordenadas da janela) que mostram a RAM, os
+   * menus e dialogos que o programa compoe por cima (k_gui_win_gpu_furos) */
+  int nfuros;
+  struct { int x, y, w, h; } furo[SUP_FUROS];
 };
 static struct gui_gpu_sup gui_sup[GUI_MAX];
 static int gui_sup_bloq = 1;            /* o laco do WIN atualiza a cada quadro */
@@ -12297,6 +12302,9 @@ static int sup_visiveis(int g, struct sup_r* v) {
     n = sup_tira(v, n, (struct sup_r){o->x - SUP_BORDA, o->y - SUP_BORDA, o->w + 2 * SUP_BORDA,
                                       o->h + 2 * SUP_BORDA});
   }
+  for (i = 0; i < s->nfuros && n > 0; i++)
+    n = sup_tira(v, n, (struct sup_r){w->ox + s->furo[i].x, w->oy + w->title_h + s->furo[i].y,
+                                      s->furo[i].w, s->furo[i].h});
   return n;
 }
 
@@ -12403,6 +12411,7 @@ int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
   s = &gui_sup[gui_ix];
   if (bo <= 0) {
     s->bo = 0;
+    s->nfuros = 0;
     win_api_dirty |= 2;   /* repinta da RAM */
     if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
     return 0;
@@ -12420,6 +12429,28 @@ int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
 int gui_win_gpu_present(void) {
   if (!gwins || gui_ix < 0 || gui_ix >= GUI_MAX || !gui_sup[gui_ix].bo) return -1;
   return sup_copia(gui_ix, 0, 0);
+}
+
+/* k_gui_win_gpu_furos: r = n retangulos (x, y, w, h no conteudo) onde a
+ * janela mostra os pixels da RAM (k_gui_pixels) e nao o BO; n 0 tira todos.
+ * O que deixou de ser furo recebe o BO na hora; o furo novo aparece com o
+ * proximo present do WIN (o k_gui_pixels do programa suja a area). */
+int gui_win_gpu_furos(const int* r, int n) {
+  struct gui_gpu_sup* s;
+  int i;
+  if (!gwins || gui_ix < 0 || gui_ix >= GUI_MAX || !gui.open || n < 0 || n > SUP_FUROS)
+    return -2;
+  if (n && !r) return -2;
+  s = &gui_sup[gui_ix];
+  for (i = 0; i < n; i++) {
+    s->furo[i].x = r[4 * i];
+    s->furo[i].y = r[4 * i + 1];
+    s->furo[i].w = r[4 * i + 2] > 0 ? r[4 * i + 2] : 0;
+    s->furo[i].h = r[4 * i + 3] > 0 ? r[4 * i + 3] : 0;
+  }
+  s->nfuros = n;
+  if (s->bo) (void)sup_copia(gui_ix, 0, 0);
+  return 0;
 }
 
 static void paint_stacked(struct wm_win* wins, int title_h, int scale, uint32_t col_win,

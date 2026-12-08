@@ -12,6 +12,8 @@
 
 #include "Units.h"
 #include "mozilla/AlreadyAddRefed.h"
+#include "mozilla/gfx/Rect.h"
+#include "nsTArray.h"
 
 class nsIWidget;
 
@@ -35,6 +37,16 @@ void WindowDestroyed(nsIWidget* aWidget);
  * e o da janela do SODOS. */
 already_AddRefed<gfx::DrawTarget> StartDrawing(nsIWidget* aWidget);
 void EndDrawing(nsIWidget* aWidget, const LayoutDeviceIntRegion& aRegion);
+
+/* G4d/J4 (docs/GPU.md): a janela de topo com o conteudo num BO da placa.
+ * GpuAlvo: o widget e a janela de topo de uma janela do WIN; devolve o id dela
+ * no kernel (-1 = a do k_gui_open), o tamanho e, se o BO ja esta ligado, os
+ * furos (camadas por cima, que o WIN mostra da RAM) e a geracao deles. false:
+ * nao e janela de topo ou o kernel nao tem a API. GpuLiga avisa que o BO foi
+ * ligado (os furos passam a ir ao kernel) ou desligado. */
+bool GpuAlvo(nsIWidget* aWidget, int* aId, gfx::IntSize* aTam,
+             uint32_t* aGeracao, nsTArray<gfx::IntRect>* aFuros);
+void GpuLiga(nsIWidget* aWidget, bool aLiga);
 
 /* Do laco de eventos, na thread principal: le o WIN e entrega ao Gecko. */
 void PumpEvents();

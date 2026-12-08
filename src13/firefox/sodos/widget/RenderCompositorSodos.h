@@ -10,6 +10,7 @@
 #define MOZILLA_GFX_RENDERCOMPOSITOR_SODOS_H
 
 #include "GLTypes.h"
+#include "Units.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/webrender/RenderCompositor.h"
@@ -53,6 +54,29 @@ class RenderCompositorSodos final : public RenderCompositor {
   void SoltaFbo();
   bool PreparaPino(gfx::DrawTarget* aDt, uint8_t* aBuf, size_t aTam);
   void SoltaPino();
+  // Le aRegiao do FBO para o buffer do widget e manda o SodosWindow compor
+  // (o caminho de sempre). false: o widget nao deu o buffer.
+  bool LeRam(LayoutDeviceIntRegion aRegiao, double* aPixels);
+
+  // G4d/J4 (docs/GPU.md): o quadro vai para um BO na VRAM (k_gpu), lido por
+  // um PBO importado no Mesa (GL_EXT_memory_object_fd com o "fd" 7000+id), e
+  // o WIN copia o BO para a tela (k_gui_win_gpu). Os menus e dialogos por
+  // cima sao furos: neles o quadro tambem vai para a RAM. SET SODOS_VRAM=0
+  // desliga.
+  bool IniciaVram();
+  bool CriaBo(const gfx::IntSize& aTam);
+  void SoltaBo();
+  void DesligaVram();
+  bool mVramOk = false;      // API do kernel, extensao e ponteiros presentes
+  int mVramId = -2;          // janela do kernel com o BO ligado; -2 nenhuma
+  int mBo = 0;               // id do k_gpu
+  gfx::IntSize mBoTam;
+  uint32_t mBoPitch = 0;     // pixels por linha
+  GLuint mMem = 0, mPbo = 0;
+  bool mBoNovo = true;       // o BO nao tem o quadro anterior
+  bool mRamOk = false;       // o buffer do widget tem um quadro inteiro
+  uint32_t mGeracao = 0;     // dos furos ja lidos para a RAM
+  uint32_t mVramQuadros = 0;
 
   // G4d-1 (docs/GPU.md): com GL_AMD_pinned_memory o buffer do widget vira um
   // buffer da placa (KG_RAM) e o glReadPixels escreve nele direto, sem a area

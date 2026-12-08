@@ -2103,15 +2103,42 @@ VRAM. Os BOs do Mesa daqui ja sao BOs do `k_gpu` (o export KMS devolve o id).
 | J3 | o Mesa importa um BO criado pelo programa: `GL_EXT_memory_object_fd` com um "fd" que carrega o id do `k_gpu` (`ac_drm_bo_import` aceita `dma_buf_fd` e monta a `amdgpu_bo` a partir do id) | `ac_linux_drm_sodos.c` | recompilar o Mesa (Windows: o LLVM com AMDGPU esta la) |
 | J4 | o `RenderCompositorSodos` cria o BO (`KG_VRAM`), importa como memory object, faz um PBO nele e le o quadro (tiled) para la: copia dentro da VRAM. Depois `k_gui_win_gpu` + aviso. Sem a superficie, o caminho de hoje | widget do Firefox | trocar o FIREFOX.EXE |
 
-Estado (2026-12-08): J1, J2 e J3 escritas e compiladas, sem teste na placa.
+Estado (2026-12-08): J1 e J2 testadas na RX 570 com o `GPUJAN.EXE` (kernel
+385): a janela anima pela VRAM e o arrasto por cima nao treme. J3 e J4
+escritas e compiladas (kernel 386), sem teste.
+
 J2 no `visual.c`: `gui_win_gpu`/`gui_win_gpu_present` (bloco "G4d, etapa
 J2", antes do `paint_stacked`). As partes visiveis sao o conteudo menos as
-janelas de z maior (com 8 px de margem para a sombra) e a barra; o laco do
-WIN chama `sup_estado` depois do `draw_taskbar` e, com menu, popup, dialogo
-do Notepad, arrasto ou ajuste de tamanho, a placa nao copia (o WIN mostra a
-RAM ate fechar). O `gfx_gpu_show` recopia, depois de cada present, o que o
-back buffer cobriu. Teste: `GPUJAN.EXE` (r alterna VRAM/RAM, p pausa); o
-cinza com o aviso so aparece onde a placa nao copiou.
+janelas de z maior (2 px de folga; a sombra de quem esta por cima nao sai
+sobre a janela na VRAM), a barra e os furos. Com menu do WIN, popup,
+dialogo do Notepad, item levado ou ajuste de tamanho a placa nao copia (o
+WIN mostra a RAM ate fechar); o arrasto de janela copia, porque o
+`dc_present` passa pelo `gfx_gpu_show`. O `gfx_gpu_show` tira dos
+retangulos do present as partes que a placa vai copiar (`sup_corta`: o
+conteudo velho da RAM nao chega a tela) e recopia o BO depois. Teste:
+`GPUJAN.EXE` (r alterna VRAM/RAM, p pausa); o cinza com o aviso so aparece
+onde a placa nao copiou.
+
+Furos (`k_gui_win_gpu_furos`, ate 8 retangulos do conteudo): onde a janela
+mostra a RAM. O `SodosWindow` manda como furos as camadas acima da janela
+de topo dona do BO (menus, listas do `<select>`, dicas, dialogos) a cada
+`Compose`, antes dos pixels; o compositor le para a RAM so o que mudou nos
+furos (ou os furos inteiros quando mudam) e, uma vez, o quadro inteiro.
+
+J3 sem recompilar o Mesa: o `build-mesa.sh` liga tudo com `ld -r` e so
+depois localiza os simbolos, entao as chamadas seguem pelo simbolo. O
+objeto com a camada nova sai de `objcopy --globalize-symbols` (os 63
+simbolos do `ac_linux_drm_sodos.o` e os `amdgpu_va_*` que ele usa) e
+`--weaken-symbols` (os 63), mais `ld -r` com o objeto novo:
+`/d/TEMP/mesa_sodos_radeonsi_j3.o`. Grave o resultado no ext4 e copie
+depois: no `/d` o `ld -r` levou 15 min.
+
+J4 no `RenderCompositorSodos`: `KG_VRAM` do tamanho da janela (pitch
+multiplo de 64), `glImportMemoryFdEXT` com o "fd" 7000+id e
+`glBufferStorageMemEXT` num PBO; o `glReadPixels` le em BGRA para o PBO o
+que mudou, espera a cerca e chama `k_gui_win_gpu_present`. Sem a API do
+kernel, sem `GL_EXT_memory_object_fd` ou com `SET SODOS_VRAM=0`, fica o
+caminho da RAM. O resumo do FIREFOX.LOG conta os quadros "pela VRAM".
 
 Pendencias conhecidas: o `prtsc` le o back buffer (a janela do Firefox sairia
 velha: ler a area da VRAM pelo BAR no print); efeitos que leem o que esta

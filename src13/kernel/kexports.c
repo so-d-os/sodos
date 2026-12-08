@@ -1461,6 +1461,22 @@ static int k_gui_win_gpu(int id, int bo, unsigned pitch, unsigned alt) {
   gui_win_leave(s);
   return r;
 }
+/* Furos na superficie da placa: n (ate 8) retangulos x,y,w,h do conteudo
+ * que mostram os pixels da RAM (menus e dialogos compostos pelo programa). */
+static int k_gui_win_gpu_furos(int id, const int* r, int n) {
+  int s, ret;
+  if (id < 0) {
+    s = gui_thread_enter();
+    ret = gui_win_gpu_furos(r, n);
+    gui_thread_leave(s);
+    return ret;
+  }
+  s = gui_win_enter(id);
+  if (s == -2) return -1;
+  ret = gui_win_gpu_furos(r, n);
+  gui_win_leave(s);
+  return ret;
+}
 static int k_gui_win_gpu_present(int id) {
   int s, r;
   if (id < 0) {
@@ -2204,6 +2220,7 @@ static const struct kexp table[] = {
   EXP(k_gui_full),
   EXP(k_gui_win_gpu),
   EXP(k_gui_win_gpu_present),
+  EXP(k_gui_win_gpu_furos),
   EXP(k_tray),
   EXP(k_gui_menu),
   /* gravacao de tela: indicador REC e capturas do REC.DLL (kernel/rec.h) */
