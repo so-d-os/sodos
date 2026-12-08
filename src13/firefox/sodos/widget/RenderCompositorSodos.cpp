@@ -127,7 +127,32 @@ bool RenderCompositorSodos::BeginFrame() {
     return false;
   }
   mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mFbo);
+  mIni = TimeStamp::Now();
   return true;
+}
+
+void RenderCompositorSodos::Resume(const TimeStamp& aAgora) {
+  if (mResumo.IsNull()) {
+    mResumo = aAgora;
+    return;
+  }
+  double seg = (aAgora - mResumo).ToSeconds();
+  if (seg < 3.0 || mNoResumo < 10) {
+    return;
+  }
+  double n = mNoResumo;
+  sodos_log(1,
+            "gfx: WebRender GL %dx%d: %.1f quadros/s; ms medio/max: render "
+            "%.1f/%.1f, leitura %.1f/%.1f, entrega %.1f/%.1f, intervalo "
+            "%.1f/%.1f; %.0f%% da janela lida por quadro",
+            mTam.width, mTam.height, n / seg, mRender.soma / n, mRender.max,
+            mLeitura.soma / n, mLeitura.max, mEntrega.soma / n, mEntrega.max,
+            mIntervalo.soma / n, mIntervalo.max,
+            100.0 * mPixels / (n * std::max(1, mTam.width * mTam.height)));
+  mRender = mLeitura = mEntrega = mIntervalo = Medida();
+  mNoResumo = 0;
+  mPixels = 0;
+  mResumo = aAgora;
 }
 
 LayoutDeviceIntSize RenderCompositorSodos::GetBufferSize() {
@@ -137,6 +162,7 @@ LayoutDeviceIntSize RenderCompositorSodos::GetBufferSize() {
 RenderedFrameId RenderCompositorSodos::EndFrame(
     const nsTArray<DeviceIntRect>& aDirtyRects) {
   RenderedFrameId frameId = GetNextRenderFrameId();
+  const TimeStamp tFim = TimeStamp::Now();
   const LayoutDeviceIntRect tudo(LayoutDeviceIntPoint(), mTam);
   if (tudo.IsEmpty()) {
     return frameId;
@@ -158,6 +184,7 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     return frameId;
   }
 
+  const TimeStamp tA = TimeStamp::Now();
   RefPtr<gfx::DrawTarget> dt = mWidget->StartRemoteDrawingInRegion(sujo);
   if (!dt) {
     return frameId;
@@ -191,6 +218,8 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
   }
   const gfx::IntRect limite(desl, tamDt);
 
+  const TimeStamp tB = TimeStamp::Now();
+  double pixels = 0;
   mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mFbo);
   mGL->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, 4);
   mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, stride / 4);
@@ -199,6 +228,7 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     if (r.IsEmpty()) {
       continue;
     }
+    pixels += double(r.width) * r.height;
     uint8_t* dst = data + size_t(r.y - desl.y) * stride + size_t(r.x - desl.x) * 4;
     mGL->fReadPixels(r.x, r.y, r.width, r.height,
                      mBgra ? LOCAL_GL_BGRA : LOCAL_GL_RGBA,
@@ -209,8 +239,23 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     }
   }
   mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, 0);
+  const TimeStamp tC = TimeStamp::Now();
   dt->ReleaseBits(data);
   mWidget->EndRemoteDrawingInRegion(dt, sujo);
+  const TimeStamp tD = TimeStamp::Now();
+
+  if (!mIni.IsNull()) {
+    mRender.Soma((tFim - mIni).ToMilliseconds());
+  }
+  if (!mIniAnterior.IsNull() && !mIni.IsNull()) {
+    mIntervalo.Soma((mIni - mIniAnterior).ToMilliseconds());
+  }
+  mIniAnterior = mIni;
+  mLeitura.Soma((tC - tB).ToMilliseconds());
+  mEntrega.Soma((tB - tA).ToMilliseconds() + (tD - tC).ToMilliseconds());
+  mPixels += pixels;
+  mNoResumo++;
+  Resume(tD);
 
   if (mQuadros++ < 3) {
     gfx::IntRect b = sujo.GetBounds().ToUnknownRect();

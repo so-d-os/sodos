@@ -1,0 +1,126 @@
+diff -ruN a/gfx/thebes/SoftwareVsyncSource.cpp b/gfx/thebes/SoftwareVsyncSource.cpp
+--- a/gfx/thebes/SoftwareVsyncSource.cpp	2026-12-08 09:26:36.706335223 +0000
++++ b/gfx/thebes/SoftwareVsyncSource.cpp	2026-12-08 09:26:56.436335020 +0000
+@@ -8,6 +8,13 @@
+ #include "gfxPlatform.h"
+ #include "nsThreadUtils.h"
+ 
++#ifdef MOZ_WIDGET_SODOS
++// Diagnostico do ritmo de quadros (docs/GPU.md, G4; patch 0022).
++#  include "../../widget/sodos/SodosDiag.h"
++static mozilla::sodos_diag::Janela sVsyncJanela;
++static mozilla::sodos_diag::Medida sVsyncAtraso;
++#endif
++
+ namespace mozilla::gfx {
+ 
+ SoftwareVsyncSource::SoftwareVsyncSource(const TimeDuration& aInitialVsyncRate)
+@@ -84,6 +91,15 @@
+ 
+   TimeStamp displayVsyncTime = aVsyncTimestamp;
+   TimeStamp now = TimeStamp::Now();
++#ifdef MOZ_WIDGET_SODOS
++  // atraso do vsync sobre o horario marcado (a espera com prazo da thread)
++  sVsyncAtraso.Soma((now - aVsyncTimestamp).ToMilliseconds());
++  if (double seg = sVsyncJanela.Fechou(now)) {
++    sodos_log(1, "gfx: vsync %.1f/s; atraso sobre o horario ms medio/max %.1f/%.1f",
++              sVsyncAtraso.n / seg, sVsyncAtraso.Media(), sVsyncAtraso.max);
++    sVsyncAtraso = mozilla::sodos_diag::Medida();
++  }
++#endif
+   // Posted tasks can only have integer millisecond delays
+   // whereas TimeDurations can have floating point delays.
+   // Thus the vsync timestamp can be in the future, which large parts
+diff -ruN a/layout/base/nsRefreshDriver.cpp b/layout/base/nsRefreshDriver.cpp
+--- a/layout/base/nsRefreshDriver.cpp	2026-12-08 09:26:36.706335223 +0000
++++ b/layout/base/nsRefreshDriver.cpp	2026-12-08 09:26:56.436335020 +0000
+@@ -101,6 +101,32 @@
+ 
+ #include "nsXULPopupManager.h"
+ 
++#ifdef MOZ_WIDGET_SODOS
++// Diagnostico do ritmo de quadros (docs/GPU.md, G4; patch 0022). Tudo na
++// thread principal; soma todos os refresh drivers (chrome e paginas).
++#  include "../../widget/sodos/SodosDiag.h"
++static struct {
++  mozilla::sodos_diag::Janela janela;
++  uint32_t entradas = 0, pulosPintura = 0, pulosTempo = 0, rodados = 0;
++  mozilla::sodos_diag::Medida atraso;      // vsync -> tick na principal
++  mozilla::sodos_diag::Medida duracao;     // tick rodado
++  mozilla::sodos_diag::Medida confirmacao; // vsync do tick -> transacao composta
++  void Talvez(const mozilla::TimeStamp& aAgora) {
++    if (double seg = janela.Fechou(aAgora)) {
++      sodos_log(1,
++                "gfx: refresh: %u entradas (%.1f/s), %u rodados, %u pulados "
++                "esperando a pintura, %u fora de ordem; ms medio/max: vsync->tick "
++                "%.1f/%.1f, tick %.1f/%.1f, vsync->transacao composta %.1f/%.1f (%u)",
++                entradas, entradas / seg, rodados, pulosPintura, pulosTempo,
++                atraso.Media(), atraso.max, duracao.Media(), duracao.max,
++                confirmacao.Media(), confirmacao.max, confirmacao.n);
++      entradas = pulosPintura = pulosTempo = rodados = 0;
++      atraso = duracao = confirmacao = mozilla::sodos_diag::Medida();
++    }
++  }
++} sSodosTick;
++#endif
++
+ using namespace mozilla;
+ using namespace mozilla::widget;
+ using namespace mozilla::ipc;
+@@ -2299,6 +2325,12 @@
+     return;
+   }
+ 
++#ifdef MOZ_WIDGET_SODOS
++  const TimeStamp sodosIni = TimeStamp::Now();
++  sSodosTick.entradas++;
++  sSodosTick.Talvez(sodosIni);
++#endif
++
+   // We can have a race condition where the vsync timestamp
+   // is before the most recent refresh due to a forced refresh.
+   // The underlying assumption is that the refresh driver tick can only
+@@ -2309,6 +2341,9 @@
+   // vsync id and timestamp as the original tick, so also allow those.
+   if ((aNowTime <= mMostRecentRefresh) && !mTestControllingRefreshes &&
+       aIsExtraTick == IsExtraTick::No) {
++#ifdef MOZ_WIDGET_SODOS
++    sSodosTick.pulosTempo++;
++#endif
+     return;
+   }
+   auto cleanupInExtraTick = MakeScopeExit([&] { mInNormalTick = false; });
+@@ -2324,9 +2359,20 @@
+     PROFILER_MARKER_UNTYPED(
+         "RefreshDriverTick waiting for paint", GRAPHICS,
+         MarkerInnerWindowIdFromDocShell(GetDocShell(mPresContext)));
++#ifdef MOZ_WIDGET_SODOS
++    sSodosTick.pulosPintura++;
++#endif
+     return;
+   }
+ 
++#ifdef MOZ_WIDGET_SODOS
++  sSodosTick.rodados++;
++  sSodosTick.atraso.Soma((sodosIni - aNowTime).ToMilliseconds());
++  auto sodosFim = MakeScopeExit([&] {
++    sSodosTick.duracao.Soma((TimeStamp::Now() - sodosIni).ToMilliseconds());
++  });
++#endif
++
+   const TimeStamp previousRefresh = mMostRecentRefresh;
+   mMostRecentRefresh = aNowTime;
+ 
+@@ -2874,6 +2920,12 @@
+ void nsRefreshDriver::NotifyTransactionCompleted(
+     mozilla::layers::TransactionId aTransactionId) {
+   LOG("[%p] Completed transaction id %" PRIu64, this, aTransactionId.mId);
++#ifdef MOZ_WIDGET_SODOS
++  if (!mMostRecentRefresh.IsNull()) {
++    sSodosTick.confirmacao.Soma(
++        (TimeStamp::Now() - mMostRecentRefresh).ToMilliseconds());
++  }
++#endif
+   mPendingTransactions.RemoveElement(aTransactionId);
+   if (mWaitingForTransaction && !TooManyPendingTransactions()) {
+     LOG("[%p] No longer over pending transaction limit, leaving wait state",

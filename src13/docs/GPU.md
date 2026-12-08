@@ -2062,6 +2062,28 @@ sobra deve ser a copia pela CPU (o `glReadPixels` do quadro do video, o
 `Compose` para o WIN e o envio das texturas YUV): a G4d. O fechamento levou
 30 s.
 
+**Ritmo dos quadros (2026-12-08, kernel 381):** o compositor ganhou um resumo
+de tempos a cada ~3 s no `FIREFOX.LOG` (render, `glReadPixels`, entrega e
+intervalo), e o patch 0022 (diagnostico, `sodos/widget/SodosDiag.h`) mede o
+vsync e o `nsRefreshDriver::Tick` (ticks, pulos por "esperando a pintura",
+atraso vsync -> tick, vsync -> transacao composta). Resultados:
+
+- vsync de software: 60,0/s no horario; o tick chega a thread principal 2 a
+  8 ms depois do vsync (a principal e uma tarefa do laco do WIN: acordada por
+  uma k_thread em 0,12 ms na mediana, mas 19% das vezes entre 10 e 20 ms;
+  `TIMERP.EXE`). Nas k_threads uma espera de 16 ms dura 16,0 ms
+  (`TIMERK.EXE`); na principal, 24 ms em media.
+- Os ~11 quadros/s medidos antes eram o ritmo do conteudo (o doodle do Google
+  e uma imagem animada a ~10 quadros/s), nao um limite do SODOS.
+- Animacao CSS de 60 fps: 45 a 50 quadros/s; render 7 a 9 ms em media.
+- YouTube 720p30 em tela cheia (1920x1080): **~5% de quadros perdidos**
+  (55 de 1010), contra 44% no SWGL; compositor a 30-34 quadros/s, render 2-7
+  ms, `glReadPixels` da janela inteira 4-7 ms, entrega 3,5-4,5 ms.
+
+O `Compose` do `SodosWindow` ganhou um caminho rapido (uma camada opaca
+cobrindo a faixa: `SwizzleData` SSE2 em vez da conversao pixel a pixel) e
+faixas de 256 linhas (4 `k_gui_pixels` por quadro de 1080, eram 16).
+
 Na VM, depois de mudar um `moz.build`, rode o `config.status` do objdir antes
 do compile: os alvos `export`/`compile` do `build-browser64.sh` nao refazem o
 backend, e o `RenderCompositorSodos.o` ficava fora do `libxul_so.list`. Este

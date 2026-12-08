@@ -10,6 +10,7 @@
 #define MOZILLA_GFX_RENDERCOMPOSITOR_SODOS_H
 
 #include "GLTypes.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/webrender/RenderCompositor.h"
 
 namespace mozilla::wr {
@@ -55,6 +56,23 @@ class RenderCompositorSodos final : public RenderCompositor {
   bool mBgra = false; // glReadPixels direto em BGRA
   void* mUltimoBuf = nullptr;  // buffer do widget no ultimo quadro
   uint32_t mQuadros = 0;
+
+  // Tempos por quadro (ms), resumidos no FIREFOX.LOG a cada ~3 s: render =
+  // BeginFrame ate o EndFrame (o WebRender mandando o quadro a placa), leitura
+  // = glReadPixels (espera a placa e copia), entrega = Start/EndRemoteDrawing
+  // (o Compose do SodosWindow e o k_gui_pixels), intervalo = entre BeginFrames.
+  struct Medida {
+    double soma = 0, max = 0;
+    void Soma(double v) {
+      soma += v;
+      if (v > max) max = v;
+    }
+  };
+  void Resume(const TimeStamp& aAgora);
+  TimeStamp mIni, mIniAnterior, mResumo;
+  Medida mRender, mLeitura, mEntrega, mIntervalo;
+  uint32_t mNoResumo = 0;
+  double mPixels = 0;
 };
 
 }  // namespace mozilla::wr

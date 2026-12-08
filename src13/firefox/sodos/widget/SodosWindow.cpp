@@ -6,6 +6,7 @@
 #include "mozilla/TextEvents.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "nsIWidget.h"
 #include "nsIWidgetListener.h"
 #include "nsIRollupListener.h"
@@ -355,6 +356,11 @@ static void SendPixels(int aSurf, int aX, int aY, int aW, int aH,
   }
 }
 
+/* Altura da faixa do Compose: cada faixa e um k_gui_pixels (que pega a trava
+ * do kernel). 256 linhas = 4 chamadas por quadro de 1080 (eram 16 com 64) e
+ * 2 MB de faixa numa janela de 1920. */
+static const int kFaixa = 256;
+
 /* Recompoe um retangulo da superficie e manda ao WIN. A trava fica presa ate
  * o k_gui_pixels: a faixa e uma so e duas composicoes do mesmo lugar tem de
  * chegar ao WIN na ordem. Uma camada que o compositor esta desenhando pode
@@ -372,12 +378,33 @@ static void Compose(int aSurf, IntRect aRect, const Lock& aLock) {
   int n = Stack(aSurf, st, aLock);
   if (!sRow || sRowW < aRect.width) {
     int w = std::max(aRect.width, sSurfs[0].w);
-    sRow = MakeUnique<uint8_t[]>(size_t(w) * 64 * 4);
+    sRow = MakeUnique<uint8_t[]>(size_t(w) * kFaixa * 4);
     sRowW = w;
   }
-  for (int y = aRect.y; y < aRect.YMost(); y += 64) {
-    int rows = std::min(64, aRect.YMost() - y);
+  for (int y = aRect.y; y < aRect.YMost(); y += kFaixa) {
+    int rows = std::min(kFaixa, aRect.YMost() - y);
     IntRect band(aRect.x, y, aRect.width, rows);
+    // Caminho rapido: uma camada so, a janela inteira (opaca, sem popup), que
+    // cobre a faixa toda (o video em tela cheia, uma pagina sem menu aberto):
+    // so trocar B e R e por o alfa em 255, com o SwizzleData (SSE2), sem o
+    // cinza e sem a mistura pixel a pixel.
+    if (n == 1 && !st[0]->popup && FullWindow(st[0]->w)) {
+      Layer* l = st[0];
+      IntRect lr = LayerRect(*l, aLock);
+      IntRect cobre =
+          lr.Intersect(IntRect(lr.x, lr.y, l->size.width, l->size.height));
+      if (cobre.Contains(band)) {
+        const uint8_t* src =
+            l->buf->data.get() +
+            (size_t(band.y - lr.y) * l->size.width + (band.x - lr.x)) * 4;
+        SwizzleData(src, l->size.width * 4, SurfaceFormat::B8G8R8X8,
+                    sRow.get(), aRect.width * 4, SurfaceFormat::R8G8B8A8,
+                    band.Size());
+        SendPixels(aSurf, aRect.x, y, aRect.width, rows, sRow.get(),
+                   aRect.width * 4);
+        continue;
+      }
+    }
     // fundo cinza onde nenhuma camada cobre
     for (int j = 0; j < rows; j++) {
       uint32_t* d = (uint32_t*)(sRow.get() + size_t(j) * aRect.width * 4);
