@@ -2105,7 +2105,11 @@ VRAM. Os BOs do Mesa daqui ja sao BOs do `k_gpu` (o export KMS devolve o id).
 
 Estado (2026-12-08): J1 e J2 testadas na RX 570 com o `GPUJAN.EXE` (kernel
 385): a janela anima pela VRAM e o arrasto por cima nao treme. J3 e J4
-escritas e compiladas (kernel 386), sem teste.
+funcionando (kernel 386, FIREFOX.EXE de 12:12): o Mesa importou o BO pelo
+fd 7000+id e a janela foi para a VRAM no primeiro quadro. YouTube 720p30 em
+tela cheia (1920x1080): 30-41 quadros/s, todos pela VRAM; leitura ~2 ms
+(era 4-7 pela RAM) e entrega ~1,1 ms (era 3,5-4,5). Falta medir os quadros
+perdidos do video e olhar menus/popups por cima.
 
 J2 no `visual.c`: `gui_win_gpu`/`gui_win_gpu_present` (bloco "G4d, etapa
 J2", antes do `paint_stacked`). As partes visiveis sao o conteudo menos as
