@@ -23,7 +23,7 @@ diff -ruN a/gfx/thebes/SoftwareVsyncSource.cpp b/gfx/thebes/SoftwareVsyncSource.
 +  // atraso do vsync sobre o horario marcado (a espera com prazo da thread)
 +  sVsyncAtraso.Soma((now - aVsyncTimestamp).ToMilliseconds());
 +  if (double seg = sVsyncJanela.Fechou(now)) {
-+    sodos_log(1, "gfx: vsync %.1f/s; atraso sobre o horario ms medio/max %.1f/%.1f",
++    sodos_log(2, "gfx: vsync %.1f/s; atraso sobre o horario ms medio/max %.1f/%.1f",
 +              sVsyncAtraso.n / seg, sVsyncAtraso.Media(), sVsyncAtraso.max);
 +    sVsyncAtraso = mozilla::sodos_diag::Medida();
 +  }
@@ -50,7 +50,7 @@ diff -ruN a/layout/base/nsRefreshDriver.cpp b/layout/base/nsRefreshDriver.cpp
 +  mozilla::sodos_diag::Medida confirmacao; // vsync do tick -> transacao composta
 +  void Talvez(const mozilla::TimeStamp& aAgora) {
 +    if (double seg = janela.Fechou(aAgora)) {
-+      sodos_log(1,
++      sodos_log(2,
 +                "gfx: refresh: %u entradas (%.1f/s), %u rodados, %u pulados "
 +                "esperando a pintura, %u fora de ordem; ms medio/max: vsync->tick "
 +                "%.1f/%.1f, tick %.1f/%.1f, vsync->transacao composta %.1f/%.1f (%u)",

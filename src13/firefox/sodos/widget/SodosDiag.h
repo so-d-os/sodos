@@ -1,7 +1,7 @@
 /* SodosDiag.h - medidas de tempo para o FIREFOX.LOG (docs/GPU.md, G4: por
  * que o compositor recebe so ~11 quadros/s). Cada ponto medido guarda
  * contagens e tempos de uma janela de ~3 s e, quando a janela fecha, manda
- * uma linha "gfx: ..." pelo sodos_log (aviso: gravada na hora). Cada objeto e
+ * uma linha "gfx: ..." pelo sodos_log (INFO: so no FIREFOX.LOG). Cada objeto e
  * de uma thread so (o vsync na thread dele, o refresh driver na principal).
  * Incluido pelo patch 0022 (diagnostico, temporario). */
 #ifndef SODOS_DIAG_H

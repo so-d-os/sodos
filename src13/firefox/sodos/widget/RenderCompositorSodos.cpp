@@ -220,7 +220,7 @@ void RenderCompositorSodos::Resume(const TimeStamp& aAgora) {
     return;
   }
   double n = mNoResumo;
-  sodos_log(1,
+  sodos_log(2,  // INFO: so no FIREFOX.LOG, nao no console
             "gfx: WebRender GL %dx%d: %.1f quadros/s; ms medio/max: render "
             "%.1f/%.1f, leitura %.1f/%.1f, entrega %.1f/%.1f, intervalo "
             "%.1f/%.1f; %.0f%% da janela lida por quadro; %u lidos direto, %u pela "
