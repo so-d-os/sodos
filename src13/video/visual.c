@@ -3053,11 +3053,19 @@ static void shot_sync(const struct gpu_rect* r, int n) {
 static int win_api_dirty;   /* definida mais abaixo */
 
 static void sup_apos_present(const struct gpu_rect* r, int n);   /* J2, mais abaixo */
+#define SUP_PRES 64
+static int sup_corta(const struct gpu_rect* r, int n, struct gpu_rect* o);
 
 static void gfx_gpu_show(const struct gpu_rect* r, int n) {
   int rc;
+  struct gpu_rect rr[SUP_PRES];
+  int nr;
   shot_sync(r, n);
-  rc = gpu_present(r, n);
+  /* J2: o que a placa vai copiar de um BO nao sai do back buffer (la esta o
+   * conteudo velho da RAM: piscaria ate a copia chegar) */
+  nr = sup_corta(r, n, rr);
+  if (nr < 0) rc = gpu_present(r, n);
+  else rc = nr ? gpu_present(rr, nr) : 0;
   if (rc == 0) sup_apos_present(r, n);
   if (rc == 0 && rit_run) {
     /* o present pos o back buffer (sem a seta) por cima: a seta da RIT volta */
@@ -12245,6 +12253,9 @@ static int sup_menos(struct sup_r a, struct sup_r b, struct sup_r* o) {
 }
 
 #define SUP_CAP 32
+/* folga em volta das janelas por cima: a moldura. A sombra (SH_R) fica de
+ * fora: em cima da janela na VRAM sairia do conteudo velho da RAM. */
+#define SUP_BORDA 2
 /* tira r de todos os pedacos; -1 = pedacos demais */
 static int sup_tira(struct sup_r* v, int n, struct sup_r r) {
   struct sup_r t[SUP_CAP], o[4];
@@ -12277,14 +12288,60 @@ static int sup_visiveis(int g, struct sup_r* v) {
   for (i = 0; gwins && i < GUI_MAX && n > 0; i++) {
     struct gui_win* o = &gwins[i];
     if (i == g || !o->open || o->min || o->z <= w->z) continue;
-    n = sup_tira(v, n, (struct sup_r){o->ox - 8, o->oy - 8, o->cw + 16, o->title_h + o->ch + 16});
+    n = sup_tira(v, n, (struct sup_r){o->ox - SUP_BORDA, o->oy - SUP_BORDA, o->cw + 2 * SUP_BORDA,
+                                      o->title_h + o->ch + 2 * SUP_BORDA});
   }
   for (i = 0; c_wins && i < WM_MAX && n > 0; i++) {
     struct wm_win* o = &c_wins[i];
     if (!o->used || o->min || o->z <= w->z) continue;
-    n = sup_tira(v, n, (struct sup_r){o->x - 8, o->y - 8, o->w + 16, o->h + 16});
+    n = sup_tira(v, n, (struct sup_r){o->x - SUP_BORDA, o->y - SUP_BORDA, o->w + 2 * SUP_BORDA,
+                                      o->h + 2 * SUP_BORDA});
   }
   return n;
+}
+
+/* a janela g esta com a copia pela placa ligada agora */
+static int sup_ativa(int g) {
+  struct gui_gpu_sup* s = &gui_sup[g];
+  struct gui_win* w = gwins ? &gwins[g] : 0;
+  return s->bo && w && w->open && !w->min && w->pid == s->pid && !gui_sup_bloq;
+}
+
+/* r (n 0 = a tela toda) menos as partes visiveis das janelas com BO: o que o
+ * present ainda tira do back buffer. -1 = pedacos demais (present inteiro). */
+static int sup_corta(const struct gpu_rect* r, int n, struct gpu_rect* o) {
+  static struct sup_r a[SUP_PRES], t[SUP_PRES];   /* so o laco do WIN (BKL) */
+  struct sup_r v[SUP_CAP];
+  int g, i, k, m = 0, nv;
+  for (g = 0; g < GUI_MAX; g++)
+    if (sup_ativa(g)) break;
+  if (g == GUI_MAX) return -1;   /* nenhuma: o present de sempre */
+  if (!r || n <= 0) {
+    a[m++] = (struct sup_r){0, 0, (int)gfx_w, (int)gfx_h};
+  } else {
+    if (n > SUP_PRES) return -1;
+    for (i = 0; i < n; i++) a[m++] = (struct sup_r){r[i].x, r[i].y, r[i].w, r[i].h};
+  }
+  for (; g < GUI_MAX; g++) {
+    if (!sup_ativa(g)) continue;
+    nv = sup_visiveis(g, v);
+    if (nv < 0) return -1;
+    for (k = 0; k < nv && m > 0; k++) {
+      struct sup_r q[4];
+      int j, x, c, mm = 0;
+      for (j = 0; j < m; j++) {
+        c = sup_menos(a[j], v[k], q);
+        for (x = 0; x < c; x++) {
+          if (mm == SUP_PRES) return -1;
+          t[mm++] = q[x];
+        }
+      }
+      for (j = 0; j < mm; j++) a[j] = t[j];
+      m = mm;
+    }
+  }
+  for (i = 0; i < m; i++) o[i] = (struct gpu_rect){a[i].x, a[i].y, a[i].w, a[i].h};
+  return m;
 }
 
 /* copia as partes visiveis da janela g (as que cruzam lim, se houver) */
@@ -12294,7 +12351,7 @@ static int sup_copia(int g, const struct gpu_rect* lim, int nlim) {
   struct sup_r v[SUP_CAP];
   struct gpu3d_tela t;
   int i, j, nv, rc, cx, cy, nl = lim && nlim > 0 ? nlim : 1;
-  if (!s->bo || !gwins || !w->open || w->min || w->pid != s->pid || gui_sup_bloq) return 0;
+  if (!sup_ativa(g)) return 0;
   nv = sup_visiveis(g, v);
   if (nv <= 0) return nv;
   for (i = 0; i < (int)sizeof(t); i++) ((uint8_t*)&t)[i] = 0;
