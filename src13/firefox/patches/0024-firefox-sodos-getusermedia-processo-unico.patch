@@ -1,0 +1,12 @@
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -31,6 +31,9 @@
+         "recording-window-ended",
+       ],
+     },
++    // SODOS: processo unico (patch 0015); sem isto o getUserMedia:request
++    // nao tem quem o atenda e o pedido do site fica parado.
++    includeParent: true,
+   },
+ 
+   MozCachedOHTTP: {

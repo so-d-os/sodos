@@ -247,4 +247,8 @@ int mouse_ctrl(int argc, char** argv);   /* MOUSE com argumentos */
 /* COMMAND e TECLA levam a linha crua, antes do shell separar | > <.
  * 1 = a linha era de um deles (codigo em *rc). */
 int shell_ctrl_raw(const char* line, int* rc);
+/* Nome de documento (TXT, PNG...) que existe: abre no programa do "Abrir
+ * com", no visor do WIN ou no Explorer. -1 nao e (segue como antes), 0 abriu,
+ * 1 erro ja mostrado (cmd_ctrl.c). */
+int shell_open_doc(const char* name);
 int cmd_shutdown(int argc, char** argv);

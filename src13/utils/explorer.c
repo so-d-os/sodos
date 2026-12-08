@@ -98,6 +98,8 @@ static int g_fkind;
 /* 1 = "visao de pasta" (EXPLORER /P caminho, clique numa pasta do desktop):
  * o titulo da janela e o caminho */
 static int g_folder;
+/* 1 = EXPLORER /A arquivo sem programa: a barra de status avisa */
+static int g_abrir;
 /* dialogos: g_pick = PK_*, g_pick_out = arquivo de resposta */
 #define PK_DIR  1
 #define PK_OPEN 2
@@ -208,9 +210,41 @@ static int is_text(const char* n) {
   return 0;
 }
 
+static int ext_in(const char* n, const char* const* ext, int cnt) {
+  const char* dot = strrchr(n, '.');
+  int k;
+  if (!dot || dot == n) return 0;
+  for (k = 0; k < cnt; k++)
+    if (ci_cmp(dot + 1, ext[k]) == 0) return 1;
+  return 0;
+}
+
+/* Os visores do WIN (@IMAGEM e @VIDEO), a mesma lista do desktop. */
+static int is_image(const char* n) {
+  static const char* const ext[] = {"PNG", "JPG", "JPE", "JPEG", "GIF", "ICO", "BMP"};
+  return ext_in(n, ext, (int)(sizeof(ext) / sizeof(ext[0])));
+}
+
+static int is_video(const char* n) {
+  static const char* const ext[] = {"MP4", "MOV", "M4V", "AVI", "MPG", "MPE", "MPEG", "MJG",
+                                    "MJP", "3GP", "MKV", "WMV", "FLV", "OGV"};
+  return ext_in(n, ext, (int)(sizeof(ext) / sizeof(ext[0])));
+}
+
 /* Programa com um argumento, aberto pelo WIN (kexports.c); "@NOTEPAD" = o
  * bloco de notas, como no LINKEXT.CFG. */
 int k_win_launch_arg(const char* exe, const char* arg);
+
+/* Abre um arquivo que nao e programa, na ordem do duplo clique no desktop:
+ * o programa do "Abrir com" (LINKEXT.DLL, Iniciar > Configuracoes), depois
+ * os visores do WIN (imagem, video, texto). 1 = pediu ao WIN para abrir. */
+static int open_assoc(const char* full) {
+  if (k_open_file(full) == 0) return 1;
+  if (is_image(full)) return k_win_launch_arg("@IMAGEM", full) == 0;
+  if (is_video(full)) return k_win_launch_arg("@VIDEO", full) == 0;
+  if (is_text(full)) return k_win_launch_arg("@NOTEPAD", full) == 0;
+  return 0;
+}
 
 /* "1,2 MB" / "12 KB" / "345 B" */
 static void fmt_size(unsigned sz, char* out, int max) {
@@ -704,10 +738,7 @@ static void open_sel(void) {
     char full3[PATHMAX];
     copy_str(full3, g_path, PATHMAX);
     cat_str(full3, e->name, PATHMAX);
-    if (k_open_file(full3) == 0 ||
-        (is_text(e->name) && k_win_launch_arg("@NOTEPAD", full3) == 0)) {
-      /* sem LINKEXT (ou sem associacao): texto vai para o bloco de notas
-       * do WIN (o NOTEPAD.EXE, como o @NOTEPAD do LINKEXT.CFG) */
+    if (open_assoc(full3)) {
       char b[200];
       snprintf(b, sizeof(b), "abrindo %s", e->name);
       set_status(b);
@@ -4252,6 +4283,27 @@ int main(int argc, char** argv) {
       argv[1] = argf;
     }
   }
+  if (argc > 2 && argv[1] && (argv[1][0] == '/' || argv[1][0] == '-') &&
+      (argv[1][1] == 'A' || argv[1][1] == 'a') && !argv[1][2] && argv[2] && argv[2][0]) {
+    /* EXPLORER /A arquivo (COMMAND arquivo, win_open_doc): abre como o duplo
+     * clique; sem programa para ele, a pasta com o arquivo marcado e o aviso */
+    static char afull[PATHMAX];
+    static char* av[3];
+    int al;
+    path_resolve(argv[2], afull);
+    al = (int)strlen(afull);
+    while (al > 3 && afull[al - 1] == '\\') afull[--al] = 0;
+    if (k_fsize(afull) >= 0 && !dir_exists(afull)) {
+      if (is_exe(afull) && strlen(afull) < 63 && k_win_launch(afull) == 0) return 0;
+      if (!is_exe(afull) && !is_bat(afull) && open_assoc(afull)) return 0;
+      g_abrir = 1;
+    }
+    av[0] = argv[0];
+    av[1] = afull;
+    av[2] = 0;
+    argv = av;
+    argc = 2;
+  }
   g_pick = pick_args(argc, argv, pick_init, PATHMAX);
   if (!g_pick && argc > 2 && argv[1] && (argv[1][0] == '/' || argv[1][0] == '-') &&
       (argv[1][1] == 'P' || argv[1][1] == 'p') && argv[2] && argv[2][0])
@@ -4355,6 +4407,14 @@ int main(int argc, char** argv) {
   hist_push(g_path);
   load_dir(g_path);
   if (marcar[0]) select_name(marcar);
+  if (g_abrir && marcar[0]) {
+    /* EXPLORER /A sem programa para a extensao */
+    char b[200];
+    const char* dot = strrchr(marcar, '.');
+    snprintf(b, sizeof(b), "sem programa para %s: Iniciar > Configuracoes > Abrir com",
+             dot ? dot : marcar);
+    set_status(b);
+  }
 
   while (run) {
     int t;

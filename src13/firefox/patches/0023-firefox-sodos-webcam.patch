@@ -1,0 +1,91 @@
+--- a/third_party/libwebrtc/modules/video_capture/linux/device_info_linux.cc
++++ b/third_party/libwebrtc/modules/video_capture/linux/device_info_linux.cc
+@@ -11,6 +11,10 @@
+ #include <cstdlib>
+ 
+ #include "modules/video_capture/linux/device_info_v4l2.h"
++#if defined(WEBRTC_SODOS)
++// SODOS: webcam pelo k_cam_* (sodos/webrtc), sem /dev/videoN.
++#include "modules/video_capture/linux/video_capture_sodos.h"
++#endif
+ #include "modules/video_capture/video_capture.h"
+ #include "modules/video_capture/video_capture_impl.h"
+ #include "modules/video_capture/video_capture_options.h"
+@@ -22,11 +26,17 @@
+ namespace webrtc {
+ namespace videocapturemodule {
+ VideoCaptureModule::DeviceInfo* VideoCaptureImpl::CreateDeviceInfo() {
++#if defined(WEBRTC_SODOS)
++  return new videocapturemodule::DeviceInfoSodos();
++#endif
+   return new videocapturemodule::DeviceInfoV4l2();
+ }
+ 
+ VideoCaptureModule::DeviceInfo* VideoCaptureImpl::CreateDeviceInfo(
+     VideoCaptureOptions* options) {
++#if defined(WEBRTC_SODOS)
++  return new videocapturemodule::DeviceInfoSodos();
++#endif
+ #if defined(WEBRTC_USE_PIPEWIRE)
+   if (options->allow_pipewire()) {
+     return new videocapturemodule::DeviceInfoPipeWire(options);
+--- a/third_party/libwebrtc/modules/video_capture/linux/video_capture_linux.cc
++++ b/third_party/libwebrtc/modules/video_capture/linux/video_capture_linux.cc
+@@ -11,6 +11,10 @@
+ #include "api/make_ref_counted.h"
+ #include "api/scoped_refptr.h"
+ #include "modules/video_capture/linux/video_capture_v4l2.h"
++#if defined(WEBRTC_SODOS)
++// SODOS: webcam pelo k_cam_* (sodos/webrtc), sem /dev/videoN.
++#include "modules/video_capture/linux/video_capture_sodos.h"
++#endif
+ #include "modules/video_capture/video_capture.h"
+ #include "modules/video_capture/video_capture_impl.h"
+ #include "modules/video_capture/video_capture_options.h"
+@@ -25,6 +29,14 @@
+ scoped_refptr<VideoCaptureModule> VideoCaptureImpl::Create(
+     Clock* clock,
+     const char* deviceUniqueId) {
++#if defined(WEBRTC_SODOS)
++  {
++    auto sodos = make_ref_counted<VideoCaptureModuleSodos>(clock);
++    if (sodos->Init(deviceUniqueId) == 0)
++      return sodos;
++    return nullptr;
++  }
++#endif
+   auto implementation = make_ref_counted<VideoCaptureModuleV4L2>(clock);
+ 
+   if (implementation->Init(deviceUniqueId) != 0)
+@@ -37,6 +49,14 @@
+     Clock* clock,
+     VideoCaptureOptions* options,
+     const char* deviceUniqueId) {
++#if defined(WEBRTC_SODOS)
++  {
++    auto sodos = make_ref_counted<VideoCaptureModuleSodos>(clock);
++    if (sodos->Init(deviceUniqueId) == 0)
++      return sodos;
++    return nullptr;
++  }
++#endif
+ #if defined(WEBRTC_USE_PIPEWIRE)
+   if (options->allow_pipewire()) {
+     auto implementation =
+--- a/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build
++++ b/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build
+@@ -330,5 +330,14 @@
+         "/third_party/libwebrtc/modules/video_capture/linux/pipewire_session.cc",
+         "/third_party/libwebrtc/modules/video_capture/linux/video_capture_pipewire.cc"
+     ]
++# SODOS: webcam pelo k_cam_* do kernel (sodos/webrtc/video_capture_sodos.cc,
++# copiado por build-browser64.sh), no lugar do V4L2.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "sodos":
++
++    DEFINES["WEBRTC_SODOS"] = True
++
++    SOURCES += [
++        "/third_party/libwebrtc/modules/video_capture/linux/video_capture_sodos.cc"
++    ]
+ 
+ Library("video_capture_internal_impl_gn")

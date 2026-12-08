@@ -14835,6 +14835,19 @@ static void wm_open_with(struct wm_win* wins, int* focus, int big, const char* e
       wm_open_image(wins, focus, big, file);
     } else if ((k[0] == 'V' || k[0] == 'v') && (k[1] == 'I' || k[1] == 'i')) {
       wm_open_video(wins, focus, big, file);
+    } else if ((k[0] == 'E' || k[0] == 'e') && (k[1] == 'X' || k[1] == 'x')) {
+      /* @EXPLORER (win_open_doc sem programa): EXPLORER /A arquivo */
+      char ex[48];
+      char* argv[4];
+      if (!desk_find("D:\\EXPLORER.EXE", ex, (int)sizeof(ex)) || file_size(ex) <= 0) {
+        app_status_set("EXPLORER.EXE nao encontrado");
+        return;
+      }
+      argv[0] = ex;
+      argv[1] = (char*)"/A";
+      argv[2] = (char*)file;
+      argv[3] = 0;
+      wm_exec_sox(wins, focus, big, ex, app_win, 3, argv);
     } else {
       wm_open_notepad_file(wins, focus, big, file);
     }
@@ -17405,6 +17418,27 @@ int win_launch_arg(const char* exe, const char* arg) {
   launch_drv_note();
   launch_pending = 1;
   return 0;
+}
+
+int win_is_doc(const char* name) {
+  static const char* const prog[] = {"EXE", "BAT", "CMD", "COM", "BIN", "SOX", "ELF"};
+  int i;
+  if (!name || !name[0]) return 0;
+  for (i = 0; i < (int)(sizeof(prog) / sizeof(prog[0])); i++)
+    if (desk_ext_is(name, prog[i])) return 0;
+  return 1;
+}
+
+/* Mesma ordem do duplo clique no desktop (desk_activate). */
+int win_open_doc(const char* path) {
+  if (!c_wins) return -1;
+  if (!path || !path[0] || launch_pending) return -2;
+  if (linkext_fn && linkext_fn(path) == 0) return 0;
+  if (launch_pending) return -2;
+  if (desk_is_image(path)) return win_launch_arg("@IMAGEM", path) == 0 ? 0 : -2;
+  if (desk_is_video(path)) return win_launch_arg("@VIDEO", path) == 0 ? 0 : -2;
+  if (desk_is_text(path)) return win_launch_arg("@NOTEPAD", path) == 0 ? 0 : -2;
+  return win_launch_arg("@EXPLORER", path) == 0 ? 0 : -2;
 }
 
 int ui_ia_set(int on) {

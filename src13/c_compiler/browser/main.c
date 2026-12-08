@@ -8,7 +8,9 @@
  *   BROWSER [-t] [-j] [endereco ou busca]
  *   -t  sempre como texto, com o tempo total (testes pela PONTE ou pela API)
  *   -j  liga o JS.EXE (o mesmo que o botao JS ou SET BROWSERJS=1)
- *   SET BROWSERDUMP=arquivo  grava o corpo de cada pagina recebida */
+ *   SET BROWSERDUMP=arquivo  grava o corpo de cada pagina recebida 
+*/
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

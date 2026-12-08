@@ -38,6 +38,16 @@ Com `SET MIC=n` e um aparelho ligado, o WASAPI mostra um segundo aparelho, "Micr
 
 A lista de aparelhos do WASAPI é montada quando o programa abre: mudar `SET MIC` com o programa aberto só vale depois de reabri-lo (não há aviso de troca de aparelho).
 
+## Firefox (FIREFOX.EXE)
+
+O `getUserMedia` do Firefox (Teams Web, Meet, páginas de teste) usa o microfone pelo backend `sodos` do cubeb (`firefox/sodos/cubeb/cubeb_sodos.c`) e a webcam pelo `k_cam_*` (`firefox/sodos/webrtc/video_capture_sodos.cc`, patch 0023). O microfone aparece com o nome de `MIC /L` (o marcado com `*`); a webcam, como "Webcam USB (SODOS)", nos modos MJPEG e YUY2 que ela anuncia. A janela de permissão do Firefox precisa do patch 0024: sem ele o pedido fica parado, sem janela (o Firefox do SODOS roda num processo só).
+
+Testado em 08/12/2026 com `D:\TEMP\GUMTEST.HTML` (`file:///D/TEMP/GUMTEST.HTML`; o port escreve `D:\X` como `/D/X`): janela de permissão, Allow e o nível do microfone mexendo na página.
+
+Para testar sem a janela de permissão: `media.navigator.permission.disabled = true` no `about:config` (libera tudo para qualquer site; volte para `false` depois).
+
+A webcam é de um programa por vez: com o WEBCAMV aberto, o Firefox não consegue ligá-la. O mesmo vale para o microfone.
+
 ## Como funciona
 
 - `kernel/xhci.c`, seção "microfone (USB Audio)": lê os descritores, escolhe a alternativa (48 kHz e 16 bits antes), configura o endpoint isócrono IN, acerta a taxa (UAC1 no endpoint, UAC2 no Clock Source) e tira o mudo das Feature Units do caminho até o microfone. Os eventos vão para o interruptor 2 do controlador (o 1 é da webcam); uma thread do kernel converte os pacotes para o anel.

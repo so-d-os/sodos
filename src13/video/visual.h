@@ -117,6 +117,13 @@ int win_shown_size(int* w, int* h);
 /* COMMAND [linha]: Command novo no WIN rodando a linha. 0 ok, -1 sem WIN,
  * -2 outro pedido de abertura na fila. */
 int win_command(const char* line);
+/* Documento (COMMAND arquivo, nome digitado no prompt): abre como o duplo
+ * clique do desktop: o programa do "Abrir com" (LINKEXT), os visores do WIN
+ * (imagem, video, texto) ou, sem nenhum, o Explorer (EXPLORER /A arquivo).
+ * 0 pedido aceito; -1 sem WIN; -2 outro pedido de abertura na fila. */
+int win_open_doc(const char* path);
+/* 1 se o arquivo nao e programa (nem EXE, BAT, CMD, COM, BIN, SOX). */
+int win_is_doc(const char* name);
 /* 1 se o WIN (ou o modo grafico) esta na tela. */
 int win_screen_size(int* w, int* h);
 /* Tela principal (a primeira da tela estendida): SM_CXSCREEN do WINE. */

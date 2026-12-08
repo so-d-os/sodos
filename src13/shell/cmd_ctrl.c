@@ -18,6 +18,7 @@
 #include "serial.h"
 #include "drives.h"
 #include "mm.h"
+#include "kthread.h"
 
 static void put_num(int v) {
   char b[16];
@@ -44,15 +45,101 @@ static const char* skip_sp(const char* s) {
 
 /* ---------------------------------------------------------------- COMMAND */
 
+/* name na pasta atual (a do Command ou do desktop) -> D:\PASTA\NOME. */
+static void doc_full(const char* name, char* full, int max) {
+  char pwd[DRV_PATH];
+  int n = 0, i;
+  if (name[0] && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) {
+    for (i = 0; name[i] && n < max - 1; i++) full[n++] = name[i];
+    full[n] = 0;
+    return;
+  }
+  drives_pwd(pwd, (int)sizeof(pwd));
+  if (name[0] && name[1] == ':') {
+    /* X:NOME: na pasta atual se X e a unidade atual, senao na raiz de X */
+    if (lc((unsigned char)name[0]) != lc((unsigned char)pwd[0])) {
+      pwd[0] = name[0];
+      pwd[3] = 0;
+    }
+    name += 2;
+  }
+  if (name[0] == '\\' || name[0] == '/') {
+    pwd[2] = 0; /* \NOME: raiz da unidade atual */
+  } else {
+    while (name[0] == '.' && (name[1] == '\\' || name[1] == '/')) name += 2;
+  }
+  for (i = 0; pwd[i] && n < max - 1; i++) full[n++] = pwd[i];
+  if (n > 0 && full[n - 1] != '\\' && name[0] != '\\' && name[0] != '/' && n < max - 1)
+    full[n++] = '\\';
+  for (i = 0; name[i] && n < max - 1; i++) full[n++] = name[i] == '/' ? '\\' : name[i];
+  full[n] = 0;
+}
+
+/* Nome de arquivo que nao e programa (TXT, PNG, PDF...): abre pelo "Abrir com"
+ * (LINKEXT), pelos visores do WIN ou pelo Explorer (win_open_doc). -1 nao e
+ * documento (ou nao existe, ou o WIN esta fechado): quem chama segue como
+ * antes; 0 abriu; 1 erro ja mostrado. */
+int shell_open_doc(const char* name) {
+  char full[DRV_PATH];
+  const char* dot = 0;
+  int i, rc;
+  if (!name || !name[0] || !win_is_doc(name) || kt_in_thread()) return -1;
+  for (i = 0; name[i]; i++) {
+    if (name[i] == '.') dot = name + i;
+    else if (name[i] == '\\' || name[i] == '/' || name[i] == ':') dot = 0;
+  }
+  if (!dot || !dot[1]) return -1; /* sem extensao: nao e um documento */
+  doc_full(name, full, (int)sizeof(full));
+  if (file_size(full) < 0) return -1;
+  rc = win_open_doc(full);
+  if (rc == -1) return -1;
+  if (rc != 0) {
+    puts_k("o WIN ainda nao abriu o pedido anterior; tente de novo.\n");
+    return 1;
+  }
+  serial_puts("[ctrl] abrir ");
+  serial_puts(full);
+  serial_puts("\n");
+  puts_k("abrindo ");
+  puts_k(full);
+  puts_k("\n");
+  return 0;
+}
+
+/* COMMAND arquivo.ext: a linha e so um nome (com ou sem aspas) de documento. */
+static int command_doc(const char* rest) {
+  char name[DRV_PATH];
+  int n = 0;
+  if (*rest == '"') {
+    rest++;
+    while (*rest && *rest != '"' && n < (int)sizeof(name) - 1) name[n++] = *rest++;
+    if (*rest == '"') rest++;
+  } else {
+    while (*rest && *rest != ' ' && *rest != '\t' && n < (int)sizeof(name) - 1)
+      name[n++] = *rest++;
+  }
+  name[n] = 0;
+  if (*skip_sp(rest)) return -1; /* tem argumentos: e uma linha de comando */
+  return shell_open_doc(name);
+}
+
 static int command_line(const char* rest) {
   int rc;
   rest = skip_sp(rest);
   if (rest[0] == '/' && rest[1] == '?') {
     puts_k("COMMAND [programa [argumentos]]\n"
+           "COMMAND arquivo\n"
            "  Abre um Command no WIN e roda a linha nele, como se fosse digitada:\n"
            "  programas de texto (TOP, AGENT2, EDIT) ganham tela e teclado proprios.\n"
-           "  Sem linha, so abre o Command. Precisa do WIN aberto.\n");
+           "  Sem linha, so abre o Command. Precisa do WIN aberto.\n"
+           "  Um arquivo que nao e programa (TXT, PNG, PDF...) abre no programa do\n"
+           "  \"Abrir com\" (SET LINKEXT=1), no visor do WIN (texto, imagem, video)\n"
+           "  ou, sem nenhum, no Explorer (pasta dele, com o arquivo marcado).\n");
     return 0;
+  }
+  if (rest[0]) {
+    rc = command_doc(rest);
+    if (rc >= 0) return rc;
   }
   rc = win_command(rest);
   if (rc == -1) {

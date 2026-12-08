@@ -2271,6 +2271,11 @@ static int exec_line(char* line, int history) {
     if (mod_find_batch(argv[0], bpath, (int)sizeof(bpath)) == 0)
       return launch_bat(bpath, argc, argv);
   }
+  if (argc == 1) {
+    /* FOTO.PNG, LEIAME.TXT: o programa do "Abrir com" (cmd_ctrl.c) */
+    int rc = shell_open_doc(argv[0]);
+    if (rc >= 0) return rc;
+  }
   puts_k("Bad command or file name\n");
   return 1;
 }

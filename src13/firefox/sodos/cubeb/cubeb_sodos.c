@@ -883,8 +883,30 @@ sodos_enumerate_devices(cubeb * context, cubeb_device_type type,
     cubeb_device_info * i = &d[n++];
     mic_name[0] = 0;
     if (kmic.info) {
-      kmic.info(mic_name, (int)sizeof(mic_name), 0);
-      mic_name[sizeof(mic_name) - 1] = 0;
+      /* A lista (MIC /L) marca o escolhido com "* ":
+       *   "* 2  fifine Microphone (3142:A010)  xHCI 0D:00.4 porta 1 FS, UAC1"
+       * O nome vai do numero ate os dois espacos antes do "xHCI". */
+      static char lista[2048];
+      char * p;
+      lista[0] = 0;
+      kmic.info(lista, (int)sizeof(lista), 1);
+      lista[sizeof(lista) - 1] = 0;
+      for (p = lista; *p; ) {
+        if (p[0] == '*' && p[1] == ' ') {
+          size_t k = 0;
+          p += 2;
+          while (*p == ' ' || (*p >= '0' && *p <= '9')) p++;
+          while (p[k] && p[k] != '\n' && !(p[k] == ' ' && p[k + 1] == ' ') &&
+                 k < sizeof(mic_name) - 1) {
+            mic_name[k] = p[k];
+            k++;
+          }
+          mic_name[k] = 0;
+          break;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+      }
     }
     i->devid = (cubeb_devid)(uintptr_t)2;
     i->device_id = "sodos-microfone";

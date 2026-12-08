@@ -105,6 +105,9 @@ cp -p "$OBJ/SodosBuild.h.last" "$BH"
 echo "titulo: Firefox [SODOS build $KB]"
 # Saida de audio nula (patch 0013 liga USE_SODOS no cubeb).
 cp -p "$S/sodos/cubeb/cubeb_sodos.c" "$SRC/media/libcubeb/src/cubeb_sodos.c"
+# Webcam pelo k_cam_* (patch 0023 liga WEBRTC_SODOS no video_capture).
+cp -p "$S/sodos/webrtc/video_capture_sodos.cc" "$S/sodos/webrtc/video_capture_sodos.h" \
+  "$SRC/third_party/libwebrtc/modules/video_capture/linux/"
 
 mkdir -p "$OBJ"
 cd "$OBJ"
