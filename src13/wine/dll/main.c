@@ -335,6 +335,16 @@ __attribute__((noreturn)) void wexit(int code) {
     wwait_note("saida com erro", __builtin_return_address(0), (uint32_t)code);
     wstack_note("saida com erro", &here);
   }
+  if (first && wthread()) {
+    /* CreateProcess logo antes do ExitProcess (o lancador C8x_clinica.exe, em
+     * Rust: spawn do app Flutter e sai): o pedido ainda estava na fila da
+     * tarefa principal, que so o atende no laco de start(), e o filho nunca
+     * era criado. Espera o pedido sair da fila (ate 25 s): a tarefa principal
+     * abre o filho e espera ele assumir o registro; depois o wspawn_exit o
+     * deixa orfao, como qualquer filho de quem sai. */
+    uint64_t t0 = wnow_ms();
+    while (p->spawn_req && !p->exit_req && wnow_ms() - t0 < 25000) k_futex_wait(&p->exit_req, 0, 20);
+  }
   if (first) {
     wspawn_exit(code);
     wgui_proc_exit(); /* user.c: HWNDs deste processo saem do registro */
