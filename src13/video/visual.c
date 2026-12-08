@@ -3343,8 +3343,11 @@ void vga_font_reset(void) {
 }
 
 /* Uma linha BGR (BMP), y a partir do topo. max e em pixels. */
+static void sup_shot_linha(int y, uint8_t* dst, int n);   /* J2: VRAM no print, abaixo */
+
 int win_screen_bgr(int y, uint8_t* dst, int max) {
   int x, n;
+  uint8_t* dst0 = dst;
   if (!gfx_live || !dst || y < 0 || (uint32_t)y >= gfx_h) return -1;
   n = (int)gfx_w;
   if (n > max) n = max;
@@ -3375,6 +3378,7 @@ int win_screen_bgr(int y, uint8_t* dst, int max) {
     }
     dst += 3;
   }
+  if (gfx_bochs) sup_shot_linha(y, dst0, n);
   return n;
 }
 
@@ -12402,6 +12406,67 @@ static void sup_apos_present(const struct gpu_rect* r, int n) {
   int g;
   for (g = 0; g < GUI_MAX; g++)
     if (gui_sup[g].bo) (void)sup_copia(g, r, n);
+}
+
+/* Print (prtscr_save, linha a linha): onde a tela mostra um BO, os pixels
+ * vem dele pela janela da CPU na VRAM, nao do back buffer (que tem o
+ * conteudo velho da RAM). As partes visiveis sao calculadas na linha 0 e
+ * valem para o print inteiro. Sem ponteiro da CPU (BO fora do BAR), fica a
+ * RAM. */
+#define SUP_SHOT_MAX 64
+static struct {
+  int n;
+  struct sup_r r[SUP_SHOT_MAX];
+  const volatile uint32_t* px[SUP_SHOT_MAX];   /* pixel (r.x, r.y) no BO */
+  uint32_t pitch[SUP_SHOT_MAX];
+} sup_shot;
+
+static void sup_shot_prepara(void) {
+  struct sup_r v[SUP_CAP];
+  int g, i, nv;
+  sup_shot.n = 0;
+  for (g = 0; g < GUI_MAX; g++) {
+    struct gui_gpu_sup* s = &gui_sup[g];
+    struct gui_win* w;
+    struct gpu3d b;
+    if (!sup_ativa(g)) continue;
+    w = &gwins[g];
+    for (i = 0; i < (int)sizeof(b); i++) ((uint8_t*)&b)[i] = 0;
+    b.id = s->bo;
+    if (gpu_3d(GPU3D_BO_INFO, &b, s->pid) < 0 || !b.cpu || b.flags != 1u) continue;
+    nv = sup_visiveis(g, v);
+    for (i = 0; i < nv && sup_shot.n < SUP_SHOT_MAX; i++) {
+      int sx = v[i].x - w->ox, sy = v[i].y - (w->oy + w->title_h);
+      if (sx < 0 || sy < 0 || (uint64_t)((uint32_t)(sy + v[i].h - 1) * s->pitch +
+                                           (uint32_t)(sx + v[i].w)) * 4u > b.tam)
+        continue;
+      sup_shot.r[sup_shot.n] = v[i];
+      sup_shot.px[sup_shot.n] =
+          (const volatile uint32_t*)(uintptr_t)b.cpu + (uint32_t)sy * s->pitch + (uint32_t)sx;
+      sup_shot.pitch[sup_shot.n] = s->pitch;
+      sup_shot.n++;
+    }
+  }
+}
+
+static void sup_shot_linha(int y, uint8_t* dst, int n) {
+  int i, x, x0, x1;
+  if (y == 0) sup_shot_prepara();
+  for (i = 0; i < sup_shot.n; i++) {
+    const struct sup_r* r = &sup_shot.r[i];
+    const volatile uint32_t* l;
+    if (y < r->y || y >= r->y + r->h) continue;
+    x0 = r->x;
+    x1 = r->x + r->w < n ? r->x + r->w : n;
+    l = sup_shot.px[i] + (uint32_t)(y - r->y) * sup_shot.pitch[i];
+    for (x = x0; x < x1; x++) {
+      uint32_t c = l[x - x0];   /* BGRX */
+      uint8_t* d = dst + x * 3;
+      d[0] = (uint8_t)c;
+      d[1] = (uint8_t)(c >> 8);
+      d[2] = (uint8_t)(c >> 16);
+    }
+  }
 }
 
 /* k_gui_win_gpu: bo 0 desliga (a janela volta a mostrar os pixels da RAM) */
