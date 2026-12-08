@@ -2108,8 +2108,10 @@ Estado (2026-12-08): J1 e J2 testadas na RX 570 com o `GPUJAN.EXE` (kernel
 funcionando (kernel 386, FIREFOX.EXE de 12:12): o Mesa importou o BO pelo
 fd 7000+id e a janela foi para a VRAM no primeiro quadro. YouTube 720p30 em
 tela cheia (1920x1080): 30-41 quadros/s, todos pela VRAM; leitura ~2 ms
-(era 4-7 pela RAM) e entrega ~1,1 ms (era 3,5-4,5). Falta medir os quadros
-perdidos do video e olhar menus/popups por cima.
+(era 4-7 pela RAM) e entrega ~1,1 ms (era 3,5-4,5). "Estatisticas para
+nerds", video 1080p30 em tela cheia: **24 quadros perdidos de 1634 (1,5%)**,
+contra ~5% do 720p30 pela RAM (G4) e 44% no SWGL. O `prtsc` (kernel 387)
+le as partes na VRAM direto do BO; antes o print mostrava a RAM velha.
 
 J2 no `visual.c`: `gui_win_gpu`/`gui_win_gpu_present` (bloco "G4d, etapa
 J2", antes do `paint_stacked`). As partes visiveis sao o conteudo menos as
