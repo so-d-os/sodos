@@ -12232,6 +12232,7 @@ struct gui_gpu_sup {
    * menus e dialogos que o programa compoe por cima (k_gui_win_gpu_furos) */
   int nfuros;
   struct { int x, y, w, h; } furo[SUP_FUROS];
+  int ram_ok;   /* os pixels da RAM (gui.pix) tem o ultimo quadro do BO */
 };
 static struct gui_gpu_sup gui_sup[GUI_MAX];
 static int gui_sup_bloq = 1;            /* o laco do WIN atualiza a cada quadro */
@@ -12240,9 +12241,26 @@ static uint32_t gui_sup_copias, gui_sup_falhas;
 
 struct sup_r { int x, y, w, h; };
 
-static void sup_estado(int bloq, int barra_y) {
+/* A placa 3D esta ativa agora (o AMDGFX com o k_gpu). Sem ela (WIN ao fundo,
+ * driver trocado ou parado, WINBASICO) as janelas com BO voltam aos pixels da
+ * RAM: nada de furo no present nem de copia. */
+static int sup_gpu_ok(void) {
+  return gpu_drv && (gpu_drv->caps & GPU_CAP_3D);
+}
+
+static void sup_para_ram(int g);   /* abaixo */
+
+/* Chamado pelo laco do WIN antes de compor o quadro inteiro. bloq: menu,
+ * popup, item levado ou ajuste de tamanho (a placa para de copiar e o WIN
+ * mostra a RAM); captura: arrasto de janela (a foto sai da RAM). Nesses
+ * casos a RAM das janelas com BO e atualizada a partir dele antes. */
+static void sup_estado(int bloq, int barra_y, int captura) {
+  int g;
   gui_sup_bloq = bloq;
   gui_sup_barra_y = barra_y;
+  if (!(bloq || captura) || !sup_gpu_ok() || !gwins) return;
+  for (g = 0; g < GUI_MAX; g++)
+    if (gui_sup[g].bo && !gui_sup[g].ram_ok) sup_para_ram(g);
 }
 
 /* a menos b em ate 4 pedacos */
@@ -12316,7 +12334,50 @@ static int sup_visiveis(int g, struct sup_r* v) {
 static int sup_ativa(int g) {
   struct gui_gpu_sup* s = &gui_sup[g];
   struct gui_win* w = gwins ? &gwins[g] : 0;
-  return s->bo && w && w->open && !w->min && w->pid == s->pid && !gui_sup_bloq;
+  return s->bo && w && w->open && !w->min && w->pid == s->pid && !gui_sup_bloq && sup_gpu_ok();
+}
+
+/* Le o BO para os pixels da RAM da janela (gui.pix e o quadro mostrado do
+ * gui_front), fora dos furos (la a RAM ja tem os menus do programa). Pela
+ * janela da CPU na VRAM: uma vez por menu aberto ou arrasto, nao por quadro. */
+static void sup_para_ram(int g) {
+  struct gui_gpu_sup* s = &gui_sup[g];
+  struct gui_win* w = &gwins[g];
+  struct sup_r v[SUP_CAP];
+  struct gpu3d b;
+  uint32_t* fp = 0;
+  int i, n, x, y, cw, chh;
+  if (!s->bo || !w->open || !w->pix || w->pid != s->pid) return;
+  for (i = 0; i < (int)sizeof(b); i++) ((uint8_t*)&b)[i] = 0;
+  b.id = s->bo;
+  if (gpu_3d(GPU3D_BO_INFO, &b, s->pid) < 0 || !b.cpu || b.flags != 1u) return;
+  cw = w->cw < (int)s->pitch ? w->cw : (int)s->pitch;
+  chh = w->ch < (int)s->alt ? w->ch : (int)s->alt;
+  if (cw < 1 || chh < 1 || (uint64_t)(uint32_t)(chh - 1) * s->pitch * 4u + (uint32_t)cw * 4u > b.tam)
+    return;
+  if (gui_front && gui_front[g].pix && gui_front[g].cw == w->cw && gui_front[g].ch == w->ch)
+    fp = gui_front[g].pix;
+  v[0] = (struct sup_r){0, 0, cw, chh};
+  n = 1;
+  for (i = 0; i < s->nfuros && n > 0; i++)
+    n = sup_tira(v, n, (struct sup_r){s->furo[i].x, s->furo[i].y, s->furo[i].w, s->furo[i].h});
+  if (n < 0) {   /* furos demais para recortar: tudo (os menus voltam no proximo Compose) */
+    v[0] = (struct sup_r){0, 0, cw, chh};
+    n = 1;
+  }
+  for (i = 0; i < n; i++)
+    for (y = v[i].y; y < v[i].y + v[i].h; y++) {
+      const volatile uint32_t* l =
+          (const volatile uint32_t*)(uintptr_t)b.cpu + (uint32_t)y * s->pitch;
+      uint32_t* d = w->pix + (size_t)y * (size_t)w->cw;
+      uint32_t* f = fp ? fp + (size_t)y * (size_t)w->cw : 0;
+      for (x = v[i].x; x < v[i].x + v[i].w; x++) {
+        uint32_t c = l[x] & 0xFFFFFFu;   /* BGRX: 0x00RRGGBB, como o gui.pix */
+        d[x] = c;
+        if (f) f[x] = c;
+      }
+    }
+  s->ram_ok = 1;
 }
 
 /* r (n 0 = a tela toda) menos as partes visiveis das janelas com BO: o que o
@@ -12399,6 +12460,15 @@ static int sup_copia(int g, const struct gpu_rect* lim, int nlim) {
   rc = gpu_3d(GPU3D_COPIA_TELA, &t, s->pid);
   if (rc < 0) gui_sup_falhas++;
   else gui_sup_copias++;
+  if (rc == -2 || rc == -1) {
+    /* o BO sumiu (o programa soltou, o driver recomecou) ou a SDMA parou: a
+     * janela volta aos pixels da RAM em vez de ficar com a area sem nada; o
+     * proximo k_gui_win_gpu_present do programa da -1 e ele volta a RAM */
+    s->bo = 0;
+    s->nfuros = 0;
+    win_api_dirty |= 2;
+    if (gpu_drv) gfx_dmg_add(w->ox, w->oy, w->cw, w->title_h + w->ch);
+  }
   return rc;
 }
 
@@ -12506,7 +12576,9 @@ int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
     return 0;
   }
   if (!pitch || !alt || pitch > 16384u || alt > 16384u || gui.pid != pid) return -2;
+  if (!sup_gpu_ok()) return -3;
   s->bo = bo;
+  s->ram_ok = 0;
   s->pitch = pitch;
   s->alt = alt;
   s->pid = pid;
@@ -12517,6 +12589,9 @@ int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
  * retangulos copiados, 0 sem nada visivel (ou com menu aberto), < 0 erro. */
 int gui_win_gpu_present(void) {
   if (!gwins || gui_ix < 0 || gui_ix >= GUI_MAX || !gui_sup[gui_ix].bo) return -1;
+  if (!sup_gpu_ok()) return -3;    /* sem a placa: o programa volta a RAM */
+  if (gui_sup_bloq) return -4;     /* menu do WIN aberto: mande tambem a RAM */
+  gui_sup[gui_ix].ram_ok = 0;
   return sup_copia(gui_ix, 0, 0);
 }
 
@@ -15618,17 +15693,19 @@ static int win_wm_run_u(void) {
       desk_label(12, icon, icon4_y + icon + 2, "CMD", desk_mark == DESK_MARK_FIXED + 3, col_white,
                  col_black, scale);
       desk_draw(icon, ch, scale, w, h, bar_h, col_desk, col_white, col_black);
-      paint_stacked(wins, title_h, scale, col_win, col_title, col_white, col_black,
-                    col_btn, col_inactive);
-      draw_taskbar(w, h, bar_h, ch, scale, start_w);
       /* J2: com menu, popup, item levado (k_gui_dnd) ou ajuste de tamanho na
        * tela a placa nao copia as janelas com superficie na VRAM (o que esta
        * por cima delas nao entra na conta das partes visiveis). O arraste de
        * janela nao entra: o dc_present passa pelo gfx_gpu_show com a posicao
-       * nova, e a janela arrastada sai das partes visiveis pelo z. Este estado
-       * so muda em quadro inteiro, e o arraste rapido nao faz nenhum. */
+       * nova, e a janela arrastada sai das partes visiveis pelo z; so a foto
+       * dele sai da RAM. Antes de compor: a RAM dessas janelas e atualizada a
+       * partir do BO quando o quadro vai mostra-la. Este estado so muda em
+       * quadro inteiro, e o arraste rapido nao faz nenhum. */
       sup_estado(menu_open || pop_open || note_dlg || note_file_menu || dnd.on || g_rs >= 0,
-                 fs_ativa() ? h : h - bar_h);
+                 fs_ativa() ? h : h - bar_h, dc.capture || dc.on);
+      paint_stacked(wins, title_h, scale, col_win, col_title, col_white, col_black,
+                    col_btn, col_inactive);
+      draw_taskbar(w, h, bar_h, ch, scale, start_w);
       if (gwins && g_rs >= 0) {
         /* contorno do novo tamanho enquanto arrasta o canto */
         uint32_t oc = gui_col(UI_ACCENT);

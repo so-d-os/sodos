@@ -342,9 +342,11 @@ bool RenderCompositorSodos::CriaBo(const gfx::IntSize& aTam) {
   g.tam = tam;
   int r = k_gpu(kKgVram, &g);
   if (r < 0 || g.id <= 0) {
-    sodos_log(1, "gfx: KG_VRAM de %llu KB falhou (%d): quadro pela RAM",
+    // sem a placa agora (WIN ao fundo, driver trocado) ou sem VRAM: tenta de
+    // novo daqui a pouco
+    sodos_log(1, "gfx: KG_VRAM de %llu KB falhou (%d): quadro pela RAM por 5 s",
               (unsigned long long)(tam / 1024), r);
-    mVramOk = false;
+    mVramDepois = TimeStamp::Now() + TimeDuration::FromSeconds(5);
     return false;
   }
   mBo = g.id;
@@ -367,9 +369,7 @@ bool RenderCompositorSodos::CriaBo(const gfx::IntSize& aTam) {
   mBoTam = aTam;
   mBoPitch = pitch;
   mBoNovo = true;
-  if (mVramId != -2) {
-    mVramId = -3;  // a janela ainda aponta o BO velho: liga de novo
-  }
+  mBoRegistrado = false;  // a janela ainda aponta o BO velho: liga de novo
   sodos_log(1, "gfx: BO %d na VRAM para o quadro: %dx%d, pitch %u", mBo,
             aTam.width, aTam.height, pitch);
   return true;
@@ -384,10 +384,9 @@ void RenderCompositorSodos::DesligaVram() {
   if (nsIWidget* rw = mWidget->RealWidget()) {
     widget::sodos::GpuLiga(rw, false);
   }
-  if (mVramId != -3) {
-    sWinGpu(mVramId, 0, 0, 0);
-  }
+  sWinGpu(mVramId, 0, 0, 0);
   mVramId = -2;
+  mBoRegistrado = false;
 }
 
 bool RenderCompositorSodos::LeRam(LayoutDeviceIntRegion sujo, double* aPixels) {
@@ -503,12 +502,13 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
   uint32_t geracao = 0;
   AutoTArray<gfx::IntRect, 8> furos;
   bool vram = mVramOk && rw &&
+              (mVramDepois.IsNull() || TimeStamp::Now() >= mVramDepois) &&
               widget::sodos::GpuAlvo(rw, &id, &tamSup, &geracao, &furos) &&
               tamSup == mTam.ToUnknownSize();
   if (vram && (!mBo || mBoTam != tamSup)) {
     vram = CriaBo(tamSup);
   }
-  if (vram && mVramId >= -1 && mVramId != id) {
+  if (vram && mVramId != -2 && mVramId != id) {
     vram = false;  // a janela mudou de superficie: recomeca pela RAM
   }
   if (sujo.IsEmpty() && !(vram && mBoNovo)) {
@@ -547,8 +547,30 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     }
     mBoNovo = false;
     tC = TimeStamp::Now();
+    int pr = -3;
+    if (mVramId != id || !mBoRegistrado) {
+      widget::sodos::GpuLiga(rw, true);
+      int r = sWinGpu(id, mBo, mBoPitch, uint32_t(mBoTam.height));
+      if (r < 0) {
+        sodos_log(1, "gfx: k_gui_win_gpu(%d, BO %d) = %d: quadro pela RAM por 5 s",
+                  id, mBo, r);
+        if (mVramId == -2) {
+          widget::sodos::GpuLiga(rw, false);
+        }
+      } else {
+        if (mVramId != id) {
+          sodos_log(1, "gfx: janela %d mostrada direto da VRAM (BO %d)", id, mBo);
+        }
+        mVramId = id;
+        mBoRegistrado = true;
+      }
+    }
+    if (mVramId == id && mBoRegistrado) {
+      pr = sWinGpuPresent(id);
+    }
     // A RAM recebe so os furos (o que mudou neles, ou todos se mudaram) e,
-    // uma vez, o quadro inteiro (base para o prtsc e para voltar a RAM).
+    // uma vez, o quadro inteiro (base para o prtsc e para voltar a RAM). Com
+    // a placa parada (menu do WIN aberto) recebe tambem o que mudou.
     LayoutDeviceIntRegion ram;
     for (const gfx::IntRect& r : furos) {
       ram.OrWith(LayoutDeviceIntRect::FromUnknownRect(r));
@@ -557,29 +579,37 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
       ram.AndWith(sujo);
     }
     mGeracao = geracao;
+    if (pr < 0) {
+      ram.OrWith(sujo);
+      if (!mSuspenso) {
+        sodos_log(1, "gfx: a placa parou de copiar a janela (%d): quadro tambem pela RAM",
+                  pr);
+      }
+      mSuspenso = true;
+    } else {
+      if (mSuspenso) {
+        sodos_log(1, "gfx: a placa voltou a copiar a janela");
+      }
+      mSuspenso = false;
+      mVramQuadros++;
+    }
+    // -3 sem a placa, -1 o kernel largou o BO (copia falhou): volta a RAM
+    const bool sai = pr == -3 || pr == -1 || mVramId != id || !mBoRegistrado;
+    if (sai) {
+      ram = tudo;  // sem a placa: a RAM inteira, e a janela volta a ela
+    }
     if (!mRamOk) {
       ram = tudo;
     }
     if (!ram.IsEmpty()) {
       entregue = LeRam(ram, &pixels);
     }
-    if (mVramId != id) {
-      widget::sodos::GpuLiga(rw, true);
-      int r = sWinGpu(id, mBo, mBoPitch, uint32_t(mBoTam.height));
-      if (r < 0) {
-        sodos_log(1, "gfx: k_gui_win_gpu(%d, BO %d) = %d: quadro pela RAM", id, mBo,
-                  r);
-        widget::sodos::GpuLiga(rw, false);
-        SoltaBo();
-        mVramOk = false;
-        mNovo = true;  // o proximo quadro vai inteiro para a RAM
-        return frameId;
-      }
-      mVramId = id;
-      sodos_log(1, "gfx: janela %d mostrada direto da VRAM (BO %d)", id, mBo);
+    if (sai) {
+      DesligaVram();
+      SoltaBo();
+      mSuspenso = false;
+      mVramDepois = TimeStamp::Now() + TimeDuration::FromSeconds(5);
     }
-    sWinGpuPresent(id);
-    mVramQuadros++;
   } else {
     // sem a VRAM (ou saindo dela): o quadro pela RAM; ao sair, inteiro
     if (mVramId != -2) {

@@ -2125,6 +2125,26 @@ conteudo velho da RAM nao chega a tela) e recopia o BO depois. Teste:
 `GPUJAN.EXE` (r alterna VRAM/RAM, p pausa); o cinza com o aviso so aparece
 onde a placa nao copiou.
 
+Quando a placa nao esta (kernel 389): `sup_gpu_ok` (o `gpu_drv` com
+`GPU_CAP_3D`) entra no `sup_ativa`, entao sem o AMDGFX (WIN ao fundo,
+driver trocado, WINBASICO) a janela com BO e uma janela comum da RAM. O
+`k_gui_win_gpu_present` devolve -3 sem a placa, -4 com menu do WIN aberto
+(a placa nao copia) e -1 se o kernel largou o BO (uma copia deu -1/-2: o
+WIN volta a RAM sozinho em vez de deixar a area sem nada). O Firefox, com
+-4, manda o que mudou tambem para a RAM; com -3/-1 volta a RAM inteira e
+tenta a VRAM de novo em 5 s (tambem se o `KG_VRAM` falhar). Antes de compor
+um quadro que mostra a RAM (menu, popup, ajuste de tamanho, foto do
+arrasto), o `sup_estado` le o BO para o `gui.pix` e o `gui_front`
+(`sup_para_ram`, fora dos furos), uma vez por quadro novo do programa.
+
+Superficies de todas as janelas na VRAM (passo intermediario estudado e
+descartado, 2026-12-08): o custo de um programa comum e o `gui_pixels`
+(conversao pixel a pixel, com mistura que le o destino) e os pixels nascem
+na RAM; com a superficie na VRAM eles cruzam a PCIe do mesmo jeito (hoje no
+present), e o ganho seria so a copia `gui.pix` -> back buffer, perdendo o
+vidro fosco e a translucidez sobre a janela. Vale para o que a placa
+desenha (GL, WebRender): o caminho e o BO da J2.
+
 Furos (`k_gui_win_gpu_furos`, ate 8 retangulos do conteudo): onde a janela
 mostra a RAM. O `SodosWindow` manda como furos as camadas acima da janela
 de topo dona do BO (menus, listas do `<select>`, dicas, dialogos) a cada

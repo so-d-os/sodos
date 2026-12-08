@@ -74,9 +74,15 @@ class RenderCompositorSodos final : public RenderCompositor {
   uint32_t mBoPitch = 0;     // pixels por linha
   GLuint mMem = 0, mPbo = 0;
   bool mBoNovo = true;       // o BO nao tem o quadro anterior
+  bool mBoRegistrado = false;  // o kernel tem o mBo como a janela mVramId
   bool mRamOk = false;       // o buffer do widget tem um quadro inteiro
   uint32_t mGeracao = 0;     // dos furos ja lidos para a RAM
   uint32_t mVramQuadros = 0;
+  // k_gui_win_gpu_present < 0: -4 menu do WIN aberto (a placa parou de
+  // copiar; o quadro vai tambem para a RAM), -3 sem a placa (volta a RAM e
+  // tenta a VRAM de novo em mVramDepois).
+  bool mSuspenso = false;
+  TimeStamp mVramDepois;
 
   // G4d-1 (docs/GPU.md): com GL_AMD_pinned_memory o buffer do widget vira um
   // buffer da placa (KG_RAM) e o glReadPixels escreve nele direto, sem a area
