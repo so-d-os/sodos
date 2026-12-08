@@ -1503,6 +1503,47 @@ static int g3_placa(struct gpu3d_placa* q) {
   return 0;
 }
 
+/* J1 (G4d): retangulos de um BO do programa (VRAM, linear) para a tela, pela
+ * SDMA com o enderecamento fisico do VMID 0 (o BO esta em sd_mc + fis, como
+ * a tela em surf_gpu). Corta cada retangulo nos limites do BO e da tela. */
+static int g3_copia_tela(uint32_t pid, const struct gpu3d_tela* t) {
+#ifdef AMD_SDMA
+  struct g3_bo* b;
+  uint32_t i, dp, nv = 0, seq;
+  if (t->id <= 0 || t->id > G3_MAX || t->n > GPU3D_TELA_MAX || !t->pitch || !t->alt ||
+      t->pitch > 16384u || t->alt > 16384u)
+    return -2;
+  b = &g3_bo[t->id - 1];
+  if ((b->tipo != G3_VRAM && b->tipo != G3_VIS) || b->pid != pid) return -2;
+  if ((uint64_t)t->pitch * t->alt * 4u > b->tam) return -2;
+  if (!sd_ligada || (m.fb_pitch & 3u) || !surf_gpu) return -1;
+  dp = m.fb_pitch / 4u;
+  for (i = 0; i < t->n; i++) {
+    int32_t sx = t->r[i].sx, sy = t->r[i].sy, dx = t->r[i].dx, dy = t->r[i].dy;
+    int32_t w = t->r[i].w, h = t->r[i].h;
+    if (sx < 0) { w += sx; dx -= sx; sx = 0; }
+    if (sy < 0) { h += sy; dy -= sy; sy = 0; }
+    if (dx < 0) { w += dx; sx -= dx; dx = 0; }
+    if (dy < 0) { h += dy; sy -= dy; dy = 0; }
+    if (sx + w > (int32_t)t->pitch) w = (int32_t)t->pitch - sx;
+    if (sy + h > (int32_t)t->alt) h = (int32_t)t->alt - sy;
+    if (dx + w > (int32_t)m.w) w = (int32_t)m.w - dx;
+    if (dy + h > (int32_t)m.h) h = (int32_t)m.h - dy;
+    if (w <= 0 || h <= 0) continue;
+    sd_subjanela(sd_mc + b->fis, (uint32_t)sx, (uint32_t)sy, t->pitch, t->alt, surf_gpu, (uint32_t)dx,
+                 (uint32_t)dy, dp, m.h, (uint32_t)w, (uint32_t)h);
+    nv++;
+  }
+  if (!nv) return 0;
+  seq = sd_envia();
+  return sd_espera(seq, 100) == 0 ? (int)nv : -4;
+#else
+  (void)pid;
+  (void)t;
+  return -1;
+#endif
+}
+
 static int a_g3d(int op, void* arg, uint32_t pid) {
   struct gpu3d* p = (struct gpu3d*)arg;
   struct gpu3d_info* in = (struct gpu3d_info*)arg;
@@ -1562,6 +1603,20 @@ static int a_g3d(int op, void* arg, uint32_t pid) {
   case GPU3D_FEITO:
     p->seq = sd_le(GX_FENCE);
     return 0;
+  case GPU3D_COPIA_TELA:
+    return g3_copia_tela(pid, (const struct gpu3d_tela*)arg);
+  case GPU3D_BO_INFO: {
+    struct g3_bo* b;
+    if (p->id <= 0 || p->id > G3_MAX) return -2;
+    b = &g3_bo[p->id - 1];
+    if (!b->tipo || b->tipo == G3_TAB || b->pid != pid) return -2;
+    p->tam = b->tam;
+    p->va = b->va;
+    p->flags = b->tipo == G3_RAM ? 2u : 1u;
+    if (b->tipo == G3_RAM) p->cpu = b->fis;
+    else p->cpu = b->fis < g3_cpu_fim ? (uint64_t)(uintptr_t)(sd_cpu + b->fis) : 0;
+    return 0;
+  }
   }
   return -2;
 }

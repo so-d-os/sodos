@@ -244,6 +244,17 @@ int k_vram(struct k_vram* v);
 #define KG_REG 10         /* struct k_gpu_reg: registradores da lista do Linux */
 #define KG_PLACA 11       /* struct k_gpu_placa */
 #define KG_ENVIA_CS 12    /* struct k_gpu_cs: varios IBs + user fence -> seq */
+#define KG_COPIA_TELA 13  /* struct k_gpu_tela: retangulos de um BO (VRAM) para a tela, pela SDMA */
+#define KG_TELA_MAX 16
+#define KG_BO_INFO 14     /* struct k_gpu: id -> tam, cpu (0 = sem ponteiro), flags 1 VRAM / 2 RAM */
+struct k_gpu_tela {        /* = struct gpu3d_tela do video/gpu.h; mude nos dois */
+  int id;                  /* BO (VRAM) do programa, linear, 32 bits por pixel */
+  unsigned pitch, alt;     /* pixels por linha e linhas do BO */
+  unsigned n;
+  struct {
+    int sx, sy, dx, dy, w, h;
+  } r[KG_TELA_MAX];
+};
 #define KG_IB_PREAMBULO 1u
 #define KG_CPU 1u
 #define KG_SEM_VA 2u      /* KG_VRAM/KG_RAM: sem VA no VMID 1 (so KG_MAPEIA) */
@@ -662,6 +673,13 @@ int k_gui_max(int op);
  * so consulta. Devolve 1 em tela cheia, 0 nao, -1 sem janela. Procure com
  * k_dl_sym(0, "k_gui_full", 0): kernel antigo nao tem. */
 int k_gui_full(int id, int op);
+/* G4d/J2 (docs/GPU.md): o conteudo da janela (id < 0 a principal) e um BO do
+ * k_gpu na VRAM (linear, 32 bits BGRX, pitch em pixels, alt linhas); a placa
+ * copia o visivel direto para a tela. bo 0 volta aos pixels do k_gui_pixels.
+ * k_gui_win_gpu_present: quadro novo no BO (copia agora). Kernel antigo nao
+ * tem: k_dl_sym(0, "k_gui_win_gpu", 0). */
+int k_gui_win_gpu(int id, int bo, unsigned pitch, unsigned alt);
+int k_gui_win_gpu_present(int id);
 /* Abre o arquivo com o programa associado a extensao (LINKEXT.DLL, SET
  * LINKEXT=1). 0 = abriu; 1 = sem associacao ou LINKEXT desligado. */
 int k_open_file(const char* path);

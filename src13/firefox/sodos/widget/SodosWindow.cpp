@@ -5,6 +5,8 @@
 #include "mozilla/StaticMutex.h"
 #include "mozilla/TextEvents.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/UniquePtrExtensions.h"
+#include "mozilla/mozalloc.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Swizzle.h"
 #include "nsIWidget.h"
@@ -117,10 +119,17 @@ static bool Multi() {
 /* Pixels de uma camada. Contados porque o compositor desenha neles fora da
  * trava: o DrawTarget do StartDrawing segura uma referencia, e a janela pode
  * ser destruida (ou mudar de tamanho) com o quadro pela metade. */
+/* Alinhado a 4 KB e com tamanho multiplo de 4 KB: o RenderCompositorSodos
+ * registra o buffer na placa (GL_AMD_pinned_memory -> KG_RAM, que so aceita
+ * paginas inteiras) e o glReadPixels escreve aqui direto (docs/GPU.md, G4d). */
 struct Pixels {
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(Pixels)
-  explicit Pixels(size_t aBytes) : data(MakeUnique<uint8_t[]>(aBytes)) {}
-  UniquePtr<uint8_t[]> data;
+  explicit Pixels(size_t aBytes) {
+    size_t tam = (std::max<size_t>(aBytes, 1) + 4095) & ~size_t(4095);
+    data.reset(static_cast<uint8_t*>(moz_xmemalign(4096, tam)));
+    memset(data.get(), 0, tam);
+  }
+  UniqueFreePtr<uint8_t> data;
 
  private:
   ~Pixels() = default;

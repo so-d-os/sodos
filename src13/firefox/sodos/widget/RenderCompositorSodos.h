@@ -10,8 +10,13 @@
 #define MOZILLA_GFX_RENDERCOMPOSITOR_SODOS_H
 
 #include "GLTypes.h"
+#include "mozilla/RefPtr.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/webrender/RenderCompositor.h"
+
+namespace mozilla::gfx {
+class DrawTarget;
+}
 
 namespace mozilla::wr {
 
@@ -46,6 +51,19 @@ class RenderCompositorSodos final : public RenderCompositor {
  private:
   bool PreparaFbo(const LayoutDeviceIntSize& aSize);
   void SoltaFbo();
+  bool PreparaPino(gfx::DrawTarget* aDt, uint8_t* aBuf, size_t aTam);
+  void SoltaPino();
+
+  // G4d-1 (docs/GPU.md): com GL_AMD_pinned_memory o buffer do widget vira um
+  // buffer da placa (KG_RAM) e o glReadPixels escreve nele direto, sem a area
+  // de staging nem a copia pela CPU. mPinoDt segura o DrawTarget (e com ele a
+  // memoria) enquanto o buffer esta registrado na placa.
+  bool mPinoOk = false;     // a extensao existe e nao falhou
+  GLuint mPino = 0;
+  uint8_t* mPinoBuf = nullptr;
+  size_t mPinoTam = 0;
+  RefPtr<gfx::DrawTarget> mPinoDt;
+  uint32_t mPinoQuadros = 0;  // quadros lidos pelo caminho pinned no resumo
 
   RefPtr<gl::GLContext> mGL;
   GLuint mFbo = 0;

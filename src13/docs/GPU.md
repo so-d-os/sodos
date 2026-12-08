@@ -2084,6 +2084,40 @@ O `Compose` do `SodosWindow` ganhou um caminho rapido (uma camada opaca
 cobrindo a faixa: `SwizzleData` SSE2 em vez da conversao pixel a pixel) e
 faixas de 256 linhas (4 `k_gui_pixels` por quadro de 1080, eram 16).
 
+### G4d: o quadro do Firefox sem passar pela RAM (plano, 2026-12-08)
+
+G4d-1 (feita, sem ganho): `glReadPixels` pela `GL_AMD_pinned_memory` direto no
+buffer do widget (alinhado a 4 KB; `SET SODOS_PINO=0` desliga). Funciona, mas
+a leitura em tela cheia ficou em 7-8 ms (era 4-7): o custo e o quadro sair da
+VRAM para a RAM e a espera, nao a copia da CPU dentro do Mesa. Hoje o quadro
+faz VRAM -> RAM (leitura) -> RAM (`Compose`) -> RAM (`k_gui_pixels`, buffer
+da janela) -> back buffer do WIN -> VRAM (`sd_present`).
+
+Caminho escolhido: o WIN apresenta a janela do Firefox direto de um BO na
+VRAM. Os BOs do Mesa daqui ja sao BOs do `k_gpu` (o export KMS devolve o id).
+
+| # | O que | Onde | Para por no ar |
+|---|---|---|---|
+| J1 | `GPU3D_COPIA_TELA`: copiar retangulos de um BO do programa (VRAM, linear BGRX) para a tela, pela SDMA (`sd_subjanela` com origem na VRAM), e esperar o fence | AMDGFX.DLL | reabrir o WIN |
+| J2 | janela com superficie na VRAM (`k_gui_win_gpu(janela, bo, pitch)`); no present o WIN copia as partes visiveis dela (o retangulo do conteudo menos as janelas por cima, a barra e os menus) depois do back buffer; o aviso de quadro novo marca a janela suja. Programa de teste `GPUJAN.EXE` | `visual.c`, `kexports.c` | reboot |
+| J3 | o Mesa importa um BO criado pelo programa: `GL_EXT_memory_object_fd` com um "fd" que carrega o id do `k_gpu` (`ac_drm_bo_import` aceita `dma_buf_fd` e monta a `amdgpu_bo` a partir do id) | `ac_linux_drm_sodos.c` | recompilar o Mesa (Windows: o LLVM com AMDGPU esta la) |
+| J4 | o `RenderCompositorSodos` cria o BO (`KG_VRAM`), importa como memory object, faz um PBO nele e le o quadro (tiled) para la: copia dentro da VRAM. Depois `k_gui_win_gpu` + aviso. Sem a superficie, o caminho de hoje | widget do Firefox | trocar o FIREFOX.EXE |
+
+Estado (2026-12-08): J1, J2 e J3 escritas e compiladas, sem teste na placa.
+J2 no `visual.c`: `gui_win_gpu`/`gui_win_gpu_present` (bloco "G4d, etapa
+J2", antes do `paint_stacked`). As partes visiveis sao o conteudo menos as
+janelas de z maior (com 8 px de margem para a sombra) e a barra; o laco do
+WIN chama `sup_estado` depois do `draw_taskbar` e, com menu, popup, dialogo
+do Notepad, arrasto ou ajuste de tamanho, a placa nao copia (o WIN mostra a
+RAM ate fechar). O `gfx_gpu_show` recopia, depois de cada present, o que o
+back buffer cobriu. Teste: `GPUJAN.EXE` (r alterna VRAM/RAM, p pausa); o
+cinza com o aviso so aparece onde a placa nao copiou.
+
+Pendencias conhecidas: o `prtsc` le o back buffer (a janela do Firefox sairia
+velha: ler a area da VRAM pelo BAR no print); efeitos que leem o que esta
+atras (vidro fosco) veem o back buffer; sem a placa (WINBASICO) tudo segue
+pela RAM.
+
 Na VM, depois de mudar um `moz.build`, rode o `config.status` do objdir antes
 do compile: os alvos `export`/`compile` do `build-browser64.sh` nao refazem o
 backend, e o `RenderCompositorSodos.o` ficava fora do `libxul_so.list`. Este

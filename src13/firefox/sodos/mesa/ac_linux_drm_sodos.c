@@ -56,7 +56,14 @@ struct amdgpu_bo {                         /* o amdgpu_bo_handle da libdrm, aqui
    void *cpu;
    void *ram;                              /* GTT: bloco do malloc (0 = memoria do usuario) */
    struct amdgpu_bo_metadata meta;
+   int importado;                          /* J3: BO do programa (k_gpu), o Mesa nao solta */
 };
+
+/* G4d, etapa J3 (docs/GPU.md): o programa cria um BO pelo k_gpu (KG_VRAM) e
+ * o entrega ao GL como memory object (GL_EXT_memory_object_fd) com o "fd"
+ * SODOS_FD_KGPU + id. Nao e um fd de verdade: o import so o traduz no id. O
+ * Mesa fecha o fd depois (o close de um numero desses so devolve EBADF). */
+#define SODOS_FD_KGPU 7000
 
 struct ac_drm_device {
    int fd;
@@ -339,11 +346,14 @@ int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
       return -EINVAL;
    memset(&g, 0, sizeof(g));
    g.id = (int)b->id;
-   k_gpu(KG_SOLTA, &g);   /* tira tambem os mapeamentos dele */
+   if (!b->importado)
+      k_gpu(KG_SOLTA, &g);   /* tira tambem os mapeamentos dele */
    pthread_mutex_lock(&trava);
    if (b->id < SODOS_MAX_BO && bos[b->id] == b)
       bos[b->id] = NULL;
-   if (b->heap == AMDGPU_GEM_DOMAIN_VRAM)
+   if (b->importado)
+      ;                      /* o dono e o programa: nao entrou na conta */
+   else if (b->heap == AMDGPU_GEM_DOMAIN_VRAM)
       dev->vram_usado -= b->tam;
    else if (b->ram)
       dev->gtt_usado -= b->tam;
@@ -385,6 +395,45 @@ int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32
                      struct ac_drm_bo_import_result *output)
 {
    struct amdgpu_bo *b;
+   if (type == amdgpu_bo_handle_type_dma_buf_fd && shared_handle >= SODOS_FD_KGPU &&
+       shared_handle < SODOS_FD_KGPU + SODOS_MAX_BO) {
+      /* J3: BO do programa pelo id do k_gpu */
+      uint32_t id = shared_handle - SODOS_FD_KGPU;
+      struct k_gpu g;
+      pthread_mutex_lock(&trava);
+      b = bo_de(id);
+      pthread_mutex_unlock(&trava);
+      if (b) {
+         output->bo.abo = b;
+         output->alloc_size = b->tam;
+         return 0;
+      }
+      memset(&g, 0, sizeof(g));
+      g.id = (int)id;
+      if (k_gpu(KG_BO_INFO, &g) < 0 || !g.tam)
+         return -EINVAL;
+      b = calloc(1, sizeof(*b));
+      if (!b)
+         return -ENOMEM;
+      b->dev = dev;
+      b->id = id;
+      b->tam = g.tam;
+      b->alinhamento = 4096;
+      b->heap = g.flags == 2u ? AMDGPU_GEM_DOMAIN_GTT : AMDGPU_GEM_DOMAIN_VRAM;
+      b->cpu = (void *)(uintptr_t)g.cpu;
+      b->importado = 1;
+      pthread_mutex_lock(&trava);
+      if (bos[id]) {
+         pthread_mutex_unlock(&trava);
+         free(b);
+         return -EBUSY;
+      }
+      bos[id] = b;
+      pthread_mutex_unlock(&trava);
+      output->bo.abo = b;
+      output->alloc_size = b->tam;
+      return 0;
+   }
    (void)dev;
    if (type != amdgpu_bo_handle_type_kms)
       return -EINVAL;

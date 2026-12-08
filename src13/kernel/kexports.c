@@ -1441,6 +1441,40 @@ static int k_gui_full(int id, int op) {
   gui_win_leave(s);
   return r;
 }
+/* G4d/J2 (docs/GPU.md): o conteudo da janela (id < 0 a principal) vem de um
+ * BO do programa na VRAM (k_gpu: linear, 32 bits, pitch em pixels e linhas);
+ * a placa copia as partes visiveis direto para a tela. bo 0 volta aos pixels
+ * da RAM. k_gui_win_gpu_present avisa quadro novo no BO e devolve < 0 se a
+ * janela nao tem BO, 0 sem nada visivel (ou com menu do WIN aberto). */
+static int k_gui_win_gpu(int id, int bo, unsigned pitch, unsigned alt) {
+  int s, r;
+  uint32_t pid = exp_owner();
+  if (id < 0) {
+    s = gui_thread_enter();
+    r = gui_win_gpu(bo, pitch, alt, pid);
+    gui_thread_leave(s);
+    return r;
+  }
+  s = gui_win_enter(id);
+  if (s == -2) return -1;
+  r = gui_win_gpu(bo, pitch, alt, pid);
+  gui_win_leave(s);
+  return r;
+}
+static int k_gui_win_gpu_present(int id) {
+  int s, r;
+  if (id < 0) {
+    s = gui_thread_enter();
+    r = gui_win_gpu_present();
+    gui_thread_leave(s);
+    return r;
+  }
+  s = gui_win_enter(id);
+  if (s == -2) return -1;
+  r = gui_win_gpu_present();
+  gui_win_leave(s);
+  return r;
+}
 /* Bandeja do WIN (SET BANDEJA=1): o Shell_NotifyIconW do WINE.DLL poe o
  * icone do programa e busca os cliques nele (op BJ_* em visual.c). */
 /* O painel do programa vira menu: clique fora manda GUI_EV_FORA (11). */
@@ -2168,6 +2202,8 @@ static const struct kexp table[] = {
   /* ampliar/restaurar a janela do programa (build 76) */
   EXP(k_gui_max),
   EXP(k_gui_full),
+  EXP(k_gui_win_gpu),
+  EXP(k_gui_win_gpu_present),
   EXP(k_tray),
   EXP(k_gui_menu),
   /* gravacao de tela: indicador REC e capturas do REC.DLL (kernel/rec.h) */

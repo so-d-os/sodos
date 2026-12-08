@@ -3052,10 +3052,13 @@ static void shot_sync(const struct gpu_rect* r, int n) {
 /* Mostra o back buffer pela placa; se o driver cair, pela CPU. */
 static int win_api_dirty;   /* definida mais abaixo */
 
+static void sup_apos_present(const struct gpu_rect* r, int n);   /* J2, mais abaixo */
+
 static void gfx_gpu_show(const struct gpu_rect* r, int n) {
   int rc;
   shot_sync(r, n);
   rc = gpu_present(r, n);
+  if (rc == 0) sup_apos_present(r, n);
   if (rc == 0 && rit_run) {
     /* o present pos o back buffer (sem a seta) por cima: a seta da RIT volta */
     uint64_t f = rc_take();
@@ -12200,6 +12203,168 @@ static void paint_cinza(void) {
   }
 }
 
+/* ---------- G4d, etapa J2 (docs/GPU.md): janela com superficie na VRAM ----------
+ * O programa entrega um BO dele (VRAM, linear, 32 bits por pixel, pitch e
+ * linhas) como o conteudo da janela (k_gui_win_gpu). A placa copia as partes
+ * visiveis do BO direto para a tela pela SDMA (GPU3D_COPIA_TELA): quando o
+ * programa avisa quadro novo (k_gui_win_gpu_present, sem sujar o back buffer,
+ * entao a area nao e reapresentada com o conteudo velho da RAM) e depois de
+ * cada present do WIN que cruze a janela (o back buffer cobriu a tela com o
+ * velho). Visivel = o retangulo do conteudo menos as janelas acima (pelo z)
+ * e a barra de tarefas; com menu/popup/arrasto aberto a placa nao copia. */
+struct gui_gpu_sup {
+  int bo;
+  uint32_t pitch, alt, pid;
+};
+static struct gui_gpu_sup gui_sup[GUI_MAX];
+static int gui_sup_bloq = 1;            /* o laco do WIN atualiza a cada quadro */
+static int gui_sup_barra_y = 1 << 30;   /* topo da barra (ou a altura da tela) */
+static uint32_t gui_sup_copias, gui_sup_falhas;
+
+struct sup_r { int x, y, w, h; };
+
+static void sup_estado(int bloq, int barra_y) {
+  gui_sup_bloq = bloq;
+  gui_sup_barra_y = barra_y;
+}
+
+/* a menos b em ate 4 pedacos */
+static int sup_menos(struct sup_r a, struct sup_r b, struct sup_r* o) {
+  int n = 0, ax1 = a.x + a.w, ay1 = a.y + a.h, bx1 = b.x + b.w, by1 = b.y + b.h, y0, y1;
+  if (b.x >= ax1 || bx1 <= a.x || b.y >= ay1 || by1 <= a.y) {
+    o[0] = a;
+    return 1;
+  }
+  if (b.y > a.y) o[n++] = (struct sup_r){a.x, a.y, a.w, b.y - a.y};
+  if (by1 < ay1) o[n++] = (struct sup_r){a.x, by1, a.w, ay1 - by1};
+  y0 = b.y > a.y ? b.y : a.y;
+  y1 = by1 < ay1 ? by1 : ay1;
+  if (b.x > a.x) o[n++] = (struct sup_r){a.x, y0, b.x - a.x, y1 - y0};
+  if (bx1 < ax1) o[n++] = (struct sup_r){bx1, y0, ax1 - bx1, y1 - y0};
+  return n;
+}
+
+#define SUP_CAP 32
+/* tira r de todos os pedacos; -1 = pedacos demais */
+static int sup_tira(struct sup_r* v, int n, struct sup_r r) {
+  struct sup_r t[SUP_CAP], o[4];
+  int i, k, m = 0, q;
+  for (i = 0; i < n; i++) {
+    q = sup_menos(v[i], r, o);
+    for (k = 0; k < q; k++) {
+      if (m == SUP_CAP) return -1;
+      t[m++] = o[k];
+    }
+  }
+  for (i = 0; i < m; i++) v[i] = t[i];
+  return m;
+}
+
+/* partes visiveis (tela) do conteudo da janela g; -1 = nao da para dizer */
+static int sup_visiveis(int g, struct sup_r* v) {
+  struct gui_win* w = &gwins[g];
+  struct gui_gpu_sup* s = &gui_sup[g];
+  int i, n = 1, cw = w->cw < (int)s->pitch ? w->cw : (int)s->pitch;
+  int chh = w->ch < (int)s->alt ? w->ch : (int)s->alt;
+  int x0 = w->ox, y0 = w->oy + w->title_h, x1 = x0 + cw, y1 = y0 + chh;
+  int lim_y = gui_sup_barra_y < (int)gfx_h ? gui_sup_barra_y : (int)gfx_h;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)gfx_w) x1 = (int)gfx_w;
+  if (y1 > lim_y) y1 = lim_y;
+  if (x1 <= x0 || y1 <= y0) return 0;
+  v[0] = (struct sup_r){x0, y0, x1 - x0, y1 - y0};
+  for (i = 0; gwins && i < GUI_MAX && n > 0; i++) {
+    struct gui_win* o = &gwins[i];
+    if (i == g || !o->open || o->min || o->z <= w->z) continue;
+    n = sup_tira(v, n, (struct sup_r){o->ox - 8, o->oy - 8, o->cw + 16, o->title_h + o->ch + 16});
+  }
+  for (i = 0; c_wins && i < WM_MAX && n > 0; i++) {
+    struct wm_win* o = &c_wins[i];
+    if (!o->used || o->min || o->z <= w->z) continue;
+    n = sup_tira(v, n, (struct sup_r){o->x - 8, o->y - 8, o->w + 16, o->h + 16});
+  }
+  return n;
+}
+
+/* copia as partes visiveis da janela g (as que cruzam lim, se houver) */
+static int sup_copia(int g, const struct gpu_rect* lim, int nlim) {
+  struct gui_gpu_sup* s = &gui_sup[g];
+  struct gui_win* w = &gwins[g];
+  struct sup_r v[SUP_CAP];
+  struct gpu3d_tela t;
+  int i, j, nv, rc, cx, cy, nl = lim && nlim > 0 ? nlim : 1;
+  if (!s->bo || !gwins || !w->open || w->min || w->pid != s->pid || gui_sup_bloq) return 0;
+  nv = sup_visiveis(g, v);
+  if (nv <= 0) return nv;
+  for (i = 0; i < (int)sizeof(t); i++) ((uint8_t*)&t)[i] = 0;
+  t.id = s->bo;
+  t.pitch = s->pitch;
+  t.alt = s->alt;
+  cx = w->ox;
+  cy = w->oy + w->title_h;
+  for (i = 0; i < nv; i++) {
+    for (j = 0; j < nl; j++) {
+      int x0 = v[i].x, y0 = v[i].y, x1 = v[i].x + v[i].w, y1 = v[i].y + v[i].h;
+      if (lim && nlim > 0) {
+        if (lim[j].x > x0) x0 = lim[j].x;
+        if (lim[j].y > y0) y0 = lim[j].y;
+        if (lim[j].x + lim[j].w < x1) x1 = lim[j].x + lim[j].w;
+        if (lim[j].y + lim[j].h < y1) y1 = lim[j].y + lim[j].h;
+      }
+      if (x1 <= x0 || y1 <= y0) continue;
+      if (t.n == GPU3D_TELA_MAX) {   /* cheio: manda e continua */
+        if (gpu_3d(GPU3D_COPIA_TELA, &t, s->pid) < 0) gui_sup_falhas++;
+        t.n = 0;
+      }
+      t.r[t.n].sx = x0 - cx;
+      t.r[t.n].sy = y0 - cy;
+      t.r[t.n].dx = x0;
+      t.r[t.n].dy = y0;
+      t.r[t.n].w = x1 - x0;
+      t.r[t.n].h = y1 - y0;
+      t.n++;
+    }
+  }
+  if (!t.n) return 0;
+  rc = gpu_3d(GPU3D_COPIA_TELA, &t, s->pid);
+  if (rc < 0) gui_sup_falhas++;
+  else gui_sup_copias++;
+  return rc;
+}
+
+static void sup_apos_present(const struct gpu_rect* r, int n) {
+  int g;
+  for (g = 0; g < GUI_MAX; g++)
+    if (gui_sup[g].bo) (void)sup_copia(g, r, n);
+}
+
+/* k_gui_win_gpu: bo 0 desliga (a janela volta a mostrar os pixels da RAM) */
+int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid) {
+  struct gui_gpu_sup* s;
+  if (!gwins || gui_ix < 0 || gui_ix >= GUI_MAX || !gui.open) return -1;
+  s = &gui_sup[gui_ix];
+  if (bo <= 0) {
+    s->bo = 0;
+    win_api_dirty |= 2;   /* repinta da RAM */
+    if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
+    return 0;
+  }
+  if (!pitch || !alt || pitch > 16384u || alt > 16384u || gui.pid != pid) return -2;
+  s->bo = bo;
+  s->pitch = pitch;
+  s->alt = alt;
+  s->pid = pid;
+  return 0;
+}
+
+/* k_gui_win_gpu_present: quadro novo no BO; a placa copia agora. Devolve os
+ * retangulos copiados, 0 sem nada visivel (ou com menu aberto), < 0 erro. */
+int gui_win_gpu_present(void) {
+  if (!gwins || gui_ix < 0 || gui_ix >= GUI_MAX || !gui_sup[gui_ix].bo) return -1;
+  return sup_copia(gui_ix, 0, 0);
+}
+
 static void paint_stacked(struct wm_win* wins, int title_h, int scale, uint32_t col_win,
                           uint32_t col_title, uint32_t col_white, uint32_t col_black,
                           uint32_t col_btn, uint32_t col_inactive) {
@@ -15276,6 +15441,12 @@ static int win_wm_run_u(void) {
       paint_stacked(wins, title_h, scale, col_win, col_title, col_white, col_black,
                     col_btn, col_inactive);
       draw_taskbar(w, h, bar_h, ch, scale, start_w);
+      /* J2: com menu, popup, arrasto ou ajuste de tamanho na tela a placa nao
+       * copia as janelas com superficie na VRAM (o que esta por cima delas nao
+       * entra na conta das partes visiveis) */
+      sup_estado(menu_open || pop_open || note_dlg || note_file_menu || dnd.on || dc.capture ||
+                     g_rs >= 0,
+                 fs_ativa() ? h : h - bar_h);
       if (gwins && g_rs >= 0) {
         /* contorno do novo tamanho enquanto arrasta o canto */
         uint32_t oc = gui_col(UI_ACCENT);

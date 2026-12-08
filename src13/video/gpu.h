@@ -128,6 +128,26 @@ struct gpu_drv {
 #define GPU3D_PLACA 11    /* struct gpu3d_placa */
 /* G2d: envio no formato do amdgpu_cs (o que o winsys do Mesa manda) */
 #define GPU3D_ENVIA_CS 12 /* struct gpu3d_cs -> seq */
+/* G4d, etapa J1 (docs/GPU.md): copia retangulos de um BO do programa (VRAM,
+ * linear, 32 bits por pixel) para a tela, pela SDMA, e espera o fence. O
+ * kernel usa no present do WIN (janela com superficie na VRAM); um programa
+ * pode chamar direto pelo k_gpu (teste: o WIN redesenha por cima depois). */
+#define GPU3D_COPIA_TELA 13 /* struct gpu3d_tela -> retangulos copiados */
+#define GPU3D_TELA_MAX 16
+/* J3: o que o Mesa precisa para importar um BO criado pelo programa (so os
+ * do proprio pid): struct gpu3d com id -> tam, cpu (0 sem ponteiro), flags =
+ * 1 VRAM, 2 RAM. */
+#define GPU3D_BO_INFO 14
+struct gpu3d_tela {
+  int32_t id;              /* BO (VRAM) do programa */
+  uint32_t pitch, alt;     /* pixels por linha e linhas do BO */
+  uint32_t n;              /* retangulos em r */
+  struct {
+    int32_t sx, sy;        /* no BO */
+    int32_t dx, dy;        /* na tela */
+    int32_t w, h;
+  } r[GPU3D_TELA_MAX];
+};
 #define GPU3D_IB_PREAMBULO 1u
 #define GPU3D_FIM_PID 100 /* so o kernel: o programa pid acabou (arg = 0) */
 #define GPU3D_CPU 1u      /* flags de GPU3D_VRAM: com ponteiro da CPU (sem o BAR inteiro, so 8 MB) */

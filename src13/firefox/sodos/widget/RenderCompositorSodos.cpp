@@ -14,6 +14,7 @@
  * aqui cobre o caso de a placa sumir entre os dois. */
 #include "RenderCompositorSodos.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "GLContext.h"
@@ -62,12 +63,86 @@ RenderCompositorSodos::RenderCompositorSodos(
   // GL de mesa le BGRA sempre; o GLES so com a extensao.
   mBgra = !mGL->IsGLES() ||
           mGL->IsExtensionSupported(gl::GLContext::EXT_read_format_bgra);
+  // G4d-1: GL_AMD_pinned_memory (o radeonsi a tem quando o winsys aceita
+  // memoria do programa: ac_drm_create_bo_from_user_mem -> KG_RAM). O
+  // contexto e core: a lista vem pelo glGetStringi. SET SODOS_PINO=0 desliga.
+  const char* env = getenv("SODOS_PINO");
+  if (mBgra && !(env && env[0] == '0')) {
+    GLint n = 0;
+    mGL->fGetIntegerv(LOCAL_GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n && !mPinoOk; i++) {
+      const char* e =
+          reinterpret_cast<const char*>(mGL->fGetStringi(LOCAL_GL_EXTENSIONS, i));
+      mPinoOk = e && !strcmp(e, "GL_AMD_pinned_memory");
+    }
+    if (!n) {  // contexto de compatibilidade: a lista numa string so
+      const char* e =
+          reinterpret_cast<const char*>(mGL->fGetString(LOCAL_GL_EXTENSIONS));
+      mPinoOk = e && strstr(e, "GL_AMD_pinned_memory");
+    }
+  }
+  sodos_log(1, "gfx: leitura do quadro %s",
+            mPinoOk ? "direto no buffer do widget (GL_AMD_pinned_memory)"
+                    : "pela copia do glReadPixels (sem GL_AMD_pinned_memory)");
 }
 
 RenderCompositorSodos::~RenderCompositorSodos() {
   if (mGL->MakeCurrent()) {
+    SoltaPino();
     SoltaFbo();
   }
+}
+
+void RenderCompositorSodos::SoltaPino() {
+  if (mPino) {
+    mGL->fDeleteBuffers(1, &mPino);
+    mPino = 0;
+  }
+  mPinoBuf = nullptr;
+  mPinoTam = 0;
+  mPinoDt = nullptr;  // so agora a memoria pode ser solta
+}
+
+/* O buffer do widget como buffer da placa. Um por buffer: so muda quando a
+ * janela muda de tamanho (o SodosWindow aloca outro). Falhou uma vez, o
+ * caminho fica desligado e a leitura volta ao glReadPixels comum. */
+bool RenderCompositorSodos::PreparaPino(gfx::DrawTarget* aDt, uint8_t* aBuf,
+                                        size_t aTam) {
+  if (!mPinoOk) {
+    return false;
+  }
+  if (mPino && aBuf == mPinoBuf && aTam == mPinoTam) {
+    return true;
+  }
+  SoltaPino();
+  if ((uintptr_t)aBuf & 4095u) {
+    sodos_log(1, "gfx: buffer do widget fora de pagina (%p): leitura comum", aBuf);
+    mPinoOk = false;
+    return false;
+  }
+  size_t tam = (aTam + 4095u) & ~size_t(4095u);
+  while (mGL->fGetError()) {
+  }
+  mGL->fGenBuffers(1, &mPino);
+  mGL->fBindBuffer(LOCAL_GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, mPino);
+  mGL->fBufferData(LOCAL_GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, GLsizeiptr(tam),
+                   aBuf, LOCAL_GL_STREAM_READ);
+  mGL->fBindBuffer(LOCAL_GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0);
+  GLenum err = mGL->fGetError();
+  if (err) {
+    sodos_log(1, "gfx: GL_AMD_pinned_memory falhou (0x%x, %zu bytes): leitura comum",
+              err, tam);
+    mGL->fDeleteBuffers(1, &mPino);
+    mPino = 0;
+    mPinoOk = false;
+    return false;
+  }
+  mPinoBuf = aBuf;
+  mPinoTam = aTam;
+  mPinoDt = aDt;
+  sodos_log(1, "gfx: buffer do widget registrado na placa: %p, %zu KB", aBuf,
+            tam / 1024);
+  return true;
 }
 
 void RenderCompositorSodos::SoltaFbo() {
@@ -144,11 +219,13 @@ void RenderCompositorSodos::Resume(const TimeStamp& aAgora) {
   sodos_log(1,
             "gfx: WebRender GL %dx%d: %.1f quadros/s; ms medio/max: render "
             "%.1f/%.1f, leitura %.1f/%.1f, entrega %.1f/%.1f, intervalo "
-            "%.1f/%.1f; %.0f%% da janela lida por quadro",
+            "%.1f/%.1f; %.0f%% da janela lida por quadro; %u lidos direto",
             mTam.width, mTam.height, n / seg, mRender.soma / n, mRender.max,
             mLeitura.soma / n, mLeitura.max, mEntrega.soma / n, mEntrega.max,
             mIntervalo.soma / n, mIntervalo.max,
-            100.0 * mPixels / (n * std::max(1, mTam.width * mTam.height)));
+            100.0 * mPixels / (n * std::max(1, mTam.width * mTam.height)),
+            mPinoQuadros);
+  mPinoQuadros = 0;
   mRender = mLeitura = mEntrega = mIntervalo = Medida();
   mNoResumo = 0;
   mPixels = 0;
@@ -220,9 +297,16 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
 
   const TimeStamp tB = TimeStamp::Now();
   double pixels = 0;
+  // G4d-1: a placa escreve direto no buffer do widget (o "ponteiro" do
+  // glReadPixels vira deslocamento dentro do buffer pinned).
+  const bool pino =
+      PreparaPino(dt, data, size_t(stride) * size_t(tamDt.height));
   mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mFbo);
   mGL->fPixelStorei(LOCAL_GL_PACK_ALIGNMENT, 4);
   mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, stride / 4);
+  if (pino) {
+    mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, mPino);
+  }
   for (auto it = sujo.RectIter(); !it.Done(); it.Next()) {
     gfx::IntRect r = it.Get().ToUnknownRect().Intersect(limite);
     if (r.IsEmpty()) {
@@ -232,13 +316,26 @@ RenderedFrameId RenderCompositorSodos::EndFrame(
     uint8_t* dst = data + size_t(r.y - desl.y) * stride + size_t(r.x - desl.x) * 4;
     mGL->fReadPixels(r.x, r.y, r.width, r.height,
                      mBgra ? LOCAL_GL_BGRA : LOCAL_GL_RGBA,
-                     LOCAL_GL_UNSIGNED_BYTE, dst);
+                     LOCAL_GL_UNSIGNED_BYTE,
+                     pino ? reinterpret_cast<void*>(dst - data) : dst);
     if (!mBgra) {
       gfx::SwizzleData(dst, stride, gfx::SurfaceFormat::R8G8B8A8, dst, stride,
                        gfx::SurfaceFormat::B8G8R8A8, r.Size());
     }
   }
   mGL->fPixelStorei(LOCAL_GL_PACK_ROW_LENGTH, 0);
+  if (pino) {
+    // a placa tem de terminar de escrever antes do Compose ler
+    mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, 0);
+    GLsync f = mGL->fFenceSync(LOCAL_GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (f) {
+      mGL->fClientWaitSync(f, LOCAL_GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+      mGL->fDeleteSync(f);
+    } else {
+      mGL->fFinish();
+    }
+    mPinoQuadros++;
+  }
   const TimeStamp tC = TimeStamp::Now();
   dt->ReleaseBits(data);
   mWidget->EndRemoteDrawingInRegion(dt, sujo);
