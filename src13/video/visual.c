@@ -15441,11 +15441,13 @@ static int win_wm_run_u(void) {
       paint_stacked(wins, title_h, scale, col_win, col_title, col_white, col_black,
                     col_btn, col_inactive);
       draw_taskbar(w, h, bar_h, ch, scale, start_w);
-      /* J2: com menu, popup, arrasto ou ajuste de tamanho na tela a placa nao
-       * copia as janelas com superficie na VRAM (o que esta por cima delas nao
-       * entra na conta das partes visiveis) */
-      sup_estado(menu_open || pop_open || note_dlg || note_file_menu || dnd.on || dc.capture ||
-                     g_rs >= 0,
+      /* J2: com menu, popup, item levado (k_gui_dnd) ou ajuste de tamanho na
+       * tela a placa nao copia as janelas com superficie na VRAM (o que esta
+       * por cima delas nao entra na conta das partes visiveis). O arraste de
+       * janela nao entra: o dc_present passa pelo gfx_gpu_show com a posicao
+       * nova, e a janela arrastada sai das partes visiveis pelo z. Este estado
+       * so muda em quadro inteiro, e o arraste rapido nao faz nenhum. */
+      sup_estado(menu_open || pop_open || note_dlg || note_file_menu || dnd.on || g_rs >= 0,
                  fs_ativa() ? h : h - bar_h);
       if (gwins && g_rs >= 0) {
         /* contorno do novo tamanho enquanto arrasta o canto */
