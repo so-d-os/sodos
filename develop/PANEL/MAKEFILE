@@ -9,9 +9,11 @@ PANEL.EXE: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(SYSLIB)GUI.DLL $(SYSLIB)IMG.DLL
 
 # O panel.c inclui o ai_client.c (fonte unica, como no AIPANEL). No
-# repositorio ele esta em src13/c_compiler/agent; a regra abaixo copia para
-# ca na primeira vez. O BUILD.BAT copia de novo sempre que compila (para
-# pegar as mudancas do cliente). No disco instalado ele ja vem junto.
+# repositorio ele esta em src13/c_compiler/agent: a regra abaixo copia de
+# novo a cada make (para pegar as mudancas do cliente). No disco instalado o
+# caminho nao existe e o AI_CLIENT.C que veio junto fica como esta.
+.PHONY: FORCE
+FORCE:
 $(OBJS): ai_client.c
-ai_client.c:
-	copy ..\..\src13\c_compiler\agent\ai_client.c ai_client.c
+ai_client.c: FORCE
+	if exist ..\..\src13\c_compiler\agent\ai_client.c copy ..\..\src13\c_compiler\agent\ai_client.c ai_client.c

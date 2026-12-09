@@ -90,8 +90,10 @@ static struct anexo g_anx[ANX_MAX];
 static int g_nanx;
 static char g_brdir[160];
 
-/* imagem do clipboard (Ctrl+V): PNG vindo do k_clip_img, RGBA so para a previa */
-static int (*pc_clip_img)(int fmt, void* out, int max);
+/* imagem do clipboard (Ctrl+V): PNG vindo do k_clip_img, RGBA so para a previa.
+ * O ponteiro comeca com k_ (como o k_wla do RECVID): o compilador passa os
+ * argumentos em registrador, que e a convencao dos exports do kernel. */
+static int (*k_clipimg)(int fmt, void* out, int max);
 static int g_clip_ok;
 static unsigned char* g_img;
 static int g_img_len;
@@ -1133,7 +1135,7 @@ static int anexa_imagem_clip(void) {
   img_t im;
   unsigned char* png;
   int n;
-  n = pc_clip_img ? pc_clip_img(0, 0, 0) : 0;
+  n = k_clipimg ? k_clipimg(0, 0, 0) : 0;
   if (n <= 0) return 0;
   if (n > 8 * 1024 * 1024) {
     set_status("imagem grande demais (limite 8 MB)");
@@ -1144,7 +1146,7 @@ static int anexa_imagem_clip(void) {
     set_status("sem memoria para a imagem");
     return 0;
   }
-  if (pc_clip_img(0, png, n) != n) {
+  if (k_clipimg(0, png, n) != n) {
     free(png);
     set_status("nao consegui ler a imagem do clipboard");
     return 0;
@@ -1943,11 +1945,11 @@ int main(void) {
   ai_cfg_load(&g_cfg);
   /* Ctrl+V nosso (texto ou imagem): pega a imagem PNG do clipboard. Os dois
    * k_* sao procurados em tempo de execucao (kernel antigo pode nao ter). */
-  pc_clip_img = (int (*)(int, void*, int))k_dl_sym(0, "k_clip_img", 0);
+  k_clipimg = (int (*)(int, void*, int))k_dl_sym(0, "k_clip_img", 0);
   {
-    int (*gc)(int) = (int (*)(int))k_dl_sym(0, "k_gui_clip", 0);
-    if (gc) {
-      gc(1);
+    int (*k_guiclip)(int) = (int (*)(int))k_dl_sym(0, "k_gui_clip", 0);
+    if (k_guiclip) {
+      k_guiclip(1);
       g_clip_ok = 1;
     }
   }
