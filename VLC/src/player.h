@@ -52,11 +52,25 @@ typedef struct {
   int serie;
 } quadro;
 
+/* ---------- leitura do arquivo em pedacos (demux.c) ----------
+ * O open() do POSIX.DLL e o fopen da libc guardam o arquivo INTEIRO na
+ * memoria (src13/libs/posix-lite/posix.c: malloc(tamanho) + k_fload). Um AVI
+ * de 200 MB pedia um bloco contiguo de 200 MB na arena baixa (~1,5 GB,
+ * dividida com o WIN, o WINE e o Firefox, e picada em blocos de 64 KB) e
+ * morria com ENOMEM. Aqui o FFmpeg le por um AVIOContext proprio, com
+ * k_fread em blocos de 512 KB: a memoria do player nao cresce com o arquivo. */
+typedef struct {
+  char caminho[600];
+  long long tam;                /* bytes no arquivo (k_fsize) */
+  long long pos;                /* proxima leitura */
+} leitor_arq;
+
 /* ---------- o player ---------- */
 typedef struct {
   /* arquivo */
   char caminho[512];
   AVFormatContext* fmt;
+  leitor_arq ler;               /* a leitura em pedacos deste arquivo */
   int iv, ia;                   /* indices das trilhas (-1 = nao tem) */
   double duracao;               /* segundos (0 = desconhecida) */
 
@@ -103,7 +117,10 @@ typedef struct {
 
 /* demux.c */
 int demux_abre(player* p, const char* caminho);
-void url_do_caminho(char* out, int max, const char* caminho);
+/* Abre um container lendo em pedacos (o demux e o "mplay -i" usam a mesma).
+ * 0 ok; < 0 e um AVERROR*, o mesmo numero que o FFmpeg devolveria. */
+int formato_abre(AVFormatContext** pf, const char* caminho, leitor_arq* a);
+void formato_fecha(AVFormatContext** pf);
 void* demux_thread(void* arg);
 void demux_fecha(player* p);
 

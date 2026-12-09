@@ -11,6 +11,7 @@
  * Esta e a thread principal: abre tudo, liga as threads (demux.c,
  * audio.c, video.c) e fica no laco de mostrar quadros e tratar eventos. So
  * ela chama k_gui_*. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,19 @@
 #define K_HOME  0x107
 
 static player P;
+
+/* Este EXE e de 64 bits (BUILD.SH usa x86_64-sodos-gcc64) e o carregador o
+ * abre acima de 4 GB ("[mod] MPLAY.EXE acima de 4 GB" no serial). O que
+ * faltava era o HEAP: sem esta marca o malloc do port tirava tudo da arena
+ * baixa (~1,5 GB, dividida com o WIN, o WINE e o Firefox, ja picada em
+ * blocos de 64 KB) e um arquivo de 200 MB nao cabia.
+ *
+ * Com o simbolo, o lib/stdlib.c manda os blocos grandes e os pedacos de
+ * 64 KB para o k_hmalloc, na RAM acima de 4 GB (cota do SET HIMEM) - a mesma
+ * escolha do FIREFOX.EXE. Os buffers altos vao para o kernel sem problema:
+ * o k_gui_pixels, o k_audio_write e o k_fread copiam por memcpy, e memoria
+ * alta esta na identidade (o WINE ja manda superficies de la). */
+const unsigned long __so_malloc_high_min = 1;
 
 /* Um programa sem TLS (sem nenhuma variavel __thread) faz o port usar as
  * threads cooperativas, e nelas um programa carregado acima de 4 GB salta
@@ -179,17 +193,29 @@ static void tela_som(tela_ui* u) {
 
 /* ---------- -i: o que tem no arquivo ---------- */
 
+/* A mensagem de abertura, com o caso do arquivo de 2 GB ou mais explicado:
+ * o k_fsize do SODOS devolve int, entao o tamanho "da a volta" e o arquivo
+ * parece nao existir. */
+static void erro_abrir(const char* caminho, int r) {
+  char e[128];
+  if (r == AVERROR(EFBIG)) {
+    printf("mplay: %s: arquivo com 2 GB ou mais (o k_fsize do SODOS devolve int)\n", caminho);
+    return;
+  }
+  av_strerror(r, e, sizeof(e));
+  printf("mplay: %s: %s\n", caminho, e);
+}
+
 static int info(const char* caminho) {
   AVFormatContext* f = NULL;
+  leitor_arq ler;
   unsigned i;
   int r;
-  char url[600], e[128];
-  url_do_caminho(url, sizeof(url), caminho);
-  r = avformat_open_input(&f, url, NULL, NULL);
+  r = formato_abre(&f, caminho, &ler);
   if (r >= 0) r = avformat_find_stream_info(f, NULL);
   if (r < 0) {
-    av_strerror(r, e, sizeof(e));
-    printf("mplay: nao consegui abrir %s: %s\n", caminho, e);
+    erro_abrir(caminho, r);
+    formato_fecha(&f);
     return 1;
   }
   printf("%s: %s, %.1f s\n", caminho, f->iformat->long_name ? f->iformat->long_name : f->iformat->name,
@@ -202,7 +228,7 @@ static int info(const char* caminho) {
     if (c->codec_type == AVMEDIA_TYPE_AUDIO) printf(" %d Hz %d canais", c->sample_rate, c->ch_layout.nb_channels);
     printf("%s\n", d ? "" : "  (sem decodificador neste build)");
   }
-  avformat_close_input(&f);
+  formato_fecha(&f);
   return 0;
 }
 
@@ -269,9 +295,7 @@ int main(int argc, char** argv) {
 
   r = demux_abre(&P, argv[1]);
   if (r < 0) {
-    char e[128];
-    av_strerror(r, e, sizeof(e));
-    printf("mplay: %s: %s\n", argv[1], e);
+    erro_abrir(argv[1], r);
     return 1;
   }
   r = video_abre(&P);

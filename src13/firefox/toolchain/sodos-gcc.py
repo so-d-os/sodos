@@ -29,10 +29,9 @@ GCC_INCLUDE = subprocess.check_output(["gcc", "-print-file-name=include"], text=
 CRT = os.path.join(C, "build", "x_crt0.o")
 CRT64 = os.path.join(C, "build", "x_crt0_64.o")
 LIBCX = os.path.join(C, "out", "LIBCX.DLL")
-# SODOS_KERNEL_IMP: outra lista de exports. Um programa 64 bits ganha um stub
-# para CADA export da lista, e o loader recusa o .EXE se o kernel rodando nao
-# tiver algum ("falta k_..."): com um kernel mais velho que o KERNEL.IMP do
-# c_compiler, aponte para a lista do kernel que vai rodar o programa.
+# SODOS_KERNEL_IMP: outra lista de exports. So ficam no .EXE os que o programa
+# usa (kernel_stubs), e o loader o recusa se o kernel rodando nao tiver algum
+# deles ("falta k_..."): so nesse caso aponte para a lista do kernel dele.
 KERNEL = os.environ.get("SODOS_KERNEL_IMP") or os.path.join(C, "out", "KERNEL.IMP")
 POSIXX = os.path.join(C, "out", "POSIXX.DLL")
 SODOS = os.path.join(ROOT, "build", "out", "SODOS.DLL")
@@ -161,18 +160,23 @@ def compile_one(kind, src, obj, flags):
 
 
 def kernel_stubs(tmp):
-    """Um thunk e um slot para cada export do kernel (preenchidos pelo loader)."""
-    asm = [".text"]
-    data = [".data", ".balign 8"]
+    """Um thunk e um slot para cada export do kernel (preenchidos pelo loader).
+
+    Cada um na sua secao: o --gc-sections tira os que o programa nao usa. Sem
+    isso o .EXE pedia todos, e um kernel sem o export mais novo o recusava."""
+    asm = []
+    data = []
     with open(KERNEL, encoding="latin-1") as f:
         for line in f:
             name = line.strip()
             if not name or name.startswith(("LIBRARY", "EXPORTS", ";")):
                 continue
             name = name.split()[0]
-            asm += [".globl %s" % name, ".type %s,@function" % name, "%s:" % name,
+            asm += ['.section .text.sodos_imp.%s,"ax",@progbits' % name,
+                    ".globl %s" % name, ".type %s,@function" % name, "%s:" % name,
                     "    jmp *__sodos_imp_%s(%%rip)" % name]
-            data += [".globl __sodos_imp_%s" % name, "__sodos_imp_%s:" % name, "    .quad 0"]
+            data += ['.section .data.sodos_imp.%s,"aw",@progbits' % name, ".balign 8",
+                     ".globl __sodos_imp_%s" % name, "__sodos_imp_%s:" % name, "    .quad 0"]
     src = os.path.join(tmp, "kstubs.s")
     obj = os.path.join(tmp, "kstubs.o")
     with open(src, "w") as f:

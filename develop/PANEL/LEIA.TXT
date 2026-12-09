@@ -20,6 +20,8 @@ E o AIPANEL com mais recursos:
   - imagem: Ctrl+PrintScreen deixa o print na area de transferencia; Ctrl+V
     anexa o PNG e o envia junto com a pergunta (multimodal), se o modelo
     aceitar imagem; F6 tira;
+  - pergunta da IA com opcoes: a resposta pode terminar com um bloco ```ask
+    e o painel mostra a pergunta num cartao com as opcoes como botoes;
   - F1 mostra a ajuda dentro do painel;
   - o system prompt leva o contexto do SODOS (pasta, listagem, CPUs,
     memoria, discos e rede), como no AGENT2.
@@ -128,7 +130,8 @@ conversa.
 Teclas
 ------
     Enter       envia a mensagem
-    Esc         texto vazio: fecha; com texto: apaga o ultimo caractere
+    Esc         texto vazio: fecha; com texto: apaga o ultimo caractere;
+                com uma pergunta da IA na tela: dispensa a pergunta
     F1          ajuda
     F2          sessoes salvas
     F3          conversa nova (a atual fica salva)
@@ -136,6 +139,7 @@ Teclas
     F5          tirar os anexos
     F6          tirar a imagem anexada
     Ctrl+V      anexa a imagem do clipboard (ou cola texto)
+    1..6        escolhe a opcao da pergunta da IA (campo vazio)
     F10         sair
     Setas       rolam a conversa
     PgUp/PgDn   rolam uma tela
@@ -208,6 +212,24 @@ O PANEL executa o bloco (k_shell_capture, k_fsave ou k_win_launch), devolve
 o resultado ao modelo e pergunta de novo, ate ele responder sem bloco
 (limite de 8 passos). As ferramentas nativas (tool_calls) da API tambem
 sao aceitas.
+
+Perguntas da IA com opcoes
+--------------------------
+Quando precisa de uma decisao do usuario, o system prompt manda a IA
+terminar a resposta com um bloco:
+
+    ```ask
+    Apagar os arquivos?
+    - Sim, apagar
+    - Nao
+    ```
+
+O painel nao mostra o bloco: mostra a pergunta num cartao com as opcoes
+numeradas. Clique numa opcao, ou tecle 1..6 com o campo vazio; Enter com o
+campo vazio escolhe a primeira; Esc dispensa a pergunta. A opcao escolhida
+vira a proxima mensagem do usuario (o painel envia sozinho) e a conversa
+continua. Digitar outra resposta no campo tambem vale: ao enviar, o cartao
+some.
 
 Diferencas para o AIPANEL
 -------------------------

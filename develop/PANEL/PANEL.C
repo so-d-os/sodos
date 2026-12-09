@@ -10,7 +10,8 @@
  *     carrega e apaga;
  *   - anexos de arquivo ou pasta no system prompt: F4 anexa, F5 tira;
  *   - Ctrl+V anexa a imagem do clipboard (Ctrl+PrintScreen) e a manda como
- *     imagem (multimodal) junto com a pergunta; F6 tira.
+ *     imagem (multimodal) junto com a pergunta; F6 tira;
+ *   - pergunta da IA com opcoes (bloco ```ask): vira um cartao com botoes.
  *
  * Le o mesmo AGENT.CFG do AGENT.EXE (key, url, model, deepseek= e sessoes=).
  * O cliente da API e o agent/ai_client.c do src13 (fonte unica, como no
@@ -99,6 +100,19 @@ static unsigned char* g_img;
 static int g_img_len;
 static unsigned char* g_img_rgba;
 static int g_img_w, g_img_h;
+
+/* pergunta da IA (bloco ```ask): vira um cartao com opcoes clicaveis */
+#define ASK_MAX 6
+#define ASK_LEN 400
+#define ASK_OPT 160
+static char g_ask_q[ASK_LEN];          /* CP850, para a tela */
+static char g_ask_q_utf8[ASK_LEN];     /* UTF-8, para a sessao */
+static char g_ask_opt[ASK_MAX][ASK_OPT];
+static char g_ask_utf8[ASK_MAX][ASK_OPT];
+static int g_ask_n;
+static int g_ask_on;
+static int g_ask_pick;
+static char ask_ids[ASK_MAX];
 
 /* botoes/acoes pedidas no desenho (tratadas no laco principal) */
 static int g_want_new, g_want_ses, g_want_anexar, g_want_ajuda, g_want_send;
@@ -604,8 +618,13 @@ static const char* SYS_BASE =
     "```cmd\n<one DOS command line>\n```\n"
     "```write D:\\PATH\\FILE.EXT\n<file content>\n```\n"
     "```open D:\\PATH\\PROGRAM.EXE\n```\n"
-    "After the block you get its result and may act again; when done, or if "
-    "you need the user, reply with NO block. Use DOS commands (dir, type, "
+    "When you need the user to choose, end with exactly ONE block and stop:\n"
+    "```ask\n<the question, short>\n- <option 1>\n- <option 2>\n```\n"
+    "ask is not an action: the panel shows the question and the options as "
+    "buttons, and the chosen one comes back as the next user message. Use it "
+    "only when you really need the user to decide.\n"
+    "After an action block you get its result and may act again; when done, or "
+    "if you need the user, reply with NO block. Use DOS commands (dir, type, "
     "copy, del, mkdir), 8.3 names; compile with: cc -I D:\\ -L D:\\ -o "
     "PROG.EXE PROG.C. Never run edit, mc, win or other interactive programs.\n";
 
@@ -945,6 +964,81 @@ static void strip_tool_markup(const char* s, char* out, int cap) {
   out[o] = 0;
 }
 
+/* ==================== pergunta da IA (```ask) ==================== */
+static void copia_n(char* d, int cap, const char* s, int n) {
+  if (n < 0) n = 0;
+  if (n > cap - 1) n = cap - 1;
+  memcpy(d, s, (size_t)n);
+  d[n] = 0;
+}
+
+/* Procura ```ask (ou ```pergunta) na resposta do modelo e guarda a pergunta e
+ * as opcoes (linhas "- ..."). Devolve 1 se achou e tem ao menos uma opcao. */
+static int parse_ask(const char* s) {
+  const char* p;
+  const char* body;
+  const char* end;
+  const char* nl;
+  int qi = 0;
+
+  p = strstr(s, "```ask");
+  if (!p) p = strstr(s, "```pergunta");
+  if (!p) return 0;
+  body = strchr(p, '\n');
+  if (!body) return 0;
+  body++;
+  end = strstr(body, "```");
+  if (!end) end = body + strlen(body);
+
+  g_ask_n = 0;
+  g_ask_on = 0;
+  g_ask_pick = -1;
+  g_ask_q[0] = 0;
+  g_ask_q_utf8[0] = 0;
+
+  while (body < end) {
+    const char* t;
+    int len;
+    nl = strchr(body, '\n');
+    if (!nl || nl > end) nl = end;
+    len = (int)(nl - body);
+    if (len > 0 && body[len - 1] == '\r') len--;
+    t = body;
+    while (len > 0 && (*t == ' ' || *t == '\t')) {
+      t++;
+      len--;
+    }
+    while (len > 0 && (t[len - 1] == ' ' || t[len - 1] == '\t')) len--;
+    if (len > 0) {
+      if (*t == '-' || *t == '*') {
+        int ol;
+        t++;
+        ol = len - 1;
+        while (ol > 0 && (*t == ' ' || *t == '\t')) {
+          t++;
+          ol--;
+        }
+        if (ol > 0 && g_ask_n < ASK_MAX) {
+          copia_n(g_ask_utf8[g_ask_n], ASK_OPT, t, ol);
+          ai_utf8_to_cp850(g_ask_opt[g_ask_n], ASK_OPT, t, ol);
+          g_ask_n++;
+        }
+      } else if (qi == 0) {
+        copia_n(g_ask_q_utf8, ASK_LEN, t, len);
+        ai_utf8_to_cp850(g_ask_q, ASK_LEN, t, len);
+        qi = 1;
+      }
+    }
+    body = nl < end ? nl + 1 : end;
+  }
+  if (g_ask_n <= 0) return 0;
+  if (qi == 0) snprintf(g_ask_q_utf8, sizeof(g_ask_q_utf8), "Escolha uma opcao:");
+  if (g_ask_q[0] == 0) snprintf(g_ask_q, sizeof(g_ask_q), "Escolha uma opcao:");
+  g_ask_on = 1;
+  g_ask_pick = -1;
+  return 1;
+}
+
 /* ==================== conversa ==================== */
 static void on_token(void* ud, const char* s, int n) {
   (void)ud;
@@ -1023,6 +1117,9 @@ static void send_now(void) {
     return;
   }
   add_msg(ROLE_ME, q);
+  g_ask_on = 0;
+  g_ask_n = 0;
+  g_ask_pick = -1;
   if (g_img_len > 0) {
     char im[140];
     if (g_img_w > 0)
@@ -1062,6 +1159,11 @@ static void send_now(void) {
     }
     strip_tool_markup(g_stream, shown, (int)sizeof(shown));
     if (shown[0]) add_msg(ROLE_AI, shown);
+    if (parse_ask(g_stream)) {
+      if (!shown[0]) add_msg(ROLE_AI, g_ask_q_utf8);
+      set_status("pergunta da IA: escolha uma opcao");
+      break;
+    }
     if (rc == 0) {
       cur = g_stream;
       if (!parse_tool(cur, &cur, &tl)) break;
@@ -1092,8 +1194,21 @@ static void send_now(void) {
   g_stream[0] = 0;
   g_scroll = 0;
   solta_imagem();
-  set_status("ok");
+  if (g_ask_on) set_status("pergunta da IA: escolha uma opcao");
+  else set_status("ok");
   grava_e_avisa();
+}
+
+/* O usuario escolheu uma opcao da pergunta da IA: ela vira a proxima
+ * mensagem, como se tivesse sido digitada. */
+static void responde_ask(int i) {
+  if (i < 0 || i >= g_ask_n) return;
+  g_ask_on = 0;
+  g_ask_n = 0;
+  g_ask_pick = -1;
+  solta_imagem();
+  gui_edit_set(&g_edit, g_ask_opt[i]);
+  send_now();
 }
 
 static void nova_conversa(void) {
@@ -1297,14 +1412,17 @@ static void desenha_imagem(int y) {
   gui_fill(pad, y, sw - 2 * pad, 90, th->panel);
   if (g_img_rgba && g_img_w > 0 && g_img_h > 0) {
     int dw = iw, dh = ih;
+    int dx, dy;
     if (g_img_w * ih > g_img_h * iw)
       dh = g_img_h * iw / g_img_w;
     else
       dw = g_img_w * ih / g_img_h;
     if (dw < 1) dw = 1;
     if (dh < 1) dh = 1;
-    gui_image(pad + (iw - dw) / 2, y + (ih - dh) / 2, dw, dh, g_img_rgba,
-              g_img_w, g_img_h, 0, 0, g_img_w, g_img_h);
+    dx = pad + (iw - dw) / 2;
+    dy = y + (ih - dh) / 2;
+    /* o ultimo retangulo do gui_image e o recorte no DESTINO, nao na origem */
+    gui_image(dx, dy, dw, dh, g_img_rgba, g_img_w, g_img_h, dx, dy, dw, dh);
   } else {
     gui_frame(pad, y, iw, ih, th->text_dim);
     gui_text(pad + 8, y + ih / 2 - 8, "imagem", -1, th->text_dim, th->panel,
@@ -1320,6 +1438,58 @@ static void desenha_imagem(int y) {
            GUI_TEXT_NOBG);
   gui_text(pad + iw + 10, y + 46, "F6 tira", -1, th->text_dim, th->panel,
            GUI_TEXT_NOBG);
+}
+
+/* Altura do cartao da pergunta da IA. */
+static int ask_height(int w) {
+  int ch = gui_char_h();
+  int cpl, ql;
+  if (ch < 1) ch = 12;
+  cpl = chars_per_line(w - 16);
+  if (cpl < 8) cpl = 8;
+  ql = wrap_lines(g_ask_q, cpl, g_ls, g_ll, WRAP_MAX);
+  return 6 + ch + 4 + ql * (ch + 2) + 8 + g_ask_n * (26 + 6) + 6;
+}
+
+/* Cartao "Pergunta da IA" com as opcoes como botoes numerados. O clique vira
+ * g_ask_pick e o laco principal chama responde_ask(). */
+static void draw_ask(int x, int w, int y, int ct, int cb) {
+  const wg_theme_t* th = wg_theme();
+  int ch = gui_char_h();
+  int cw = gui_char_w();
+  int pad = 8, cpl, ql, i, by, maxc;
+  int h = ask_height(w);
+  if (ch < 1) ch = 12;
+  if (cw < 1) cw = 8;
+  fill_clip(x, y, w, h, th->panel, ct, cb);
+  gui_frame(x, y, w, h, th->accent);
+  gui_text(x + pad, y + 6, "Pergunta da IA", -1, th->accent, th->panel,
+           GUI_TEXT_NOBG);
+  cpl = chars_per_line(w - 16);
+  if (cpl < 8) cpl = 8;
+  ql = wrap_lines(g_ask_q, cpl, g_ls, g_ll, WRAP_MAX);
+  by = y + 6 + ch + 4;
+  for (i = 0; i < ql; i++) {
+    int ty = by + i * (ch + 2);
+    if (g_ll[i] > 0)
+      gui_text(x + pad, ty, g_ask_q + g_ls[i], g_ll[i], th->text, th->panel,
+               GUI_TEXT_NOBG);
+  }
+  by += ql * (ch + 2) + 8;
+  maxc = (w - 2 * pad) / cw - 4;
+  if (maxc < 4) maxc = 4;
+  for (i = 0; i < g_ask_n; i++) {
+    int top = by + i * (26 + 6);
+    char label[ASK_OPT + 12];
+    int len, j;
+    snprintf(label, sizeof(label), "%d. ", i + 1);
+    len = (int)strlen(label);
+    for (j = 0; g_ask_opt[i][j] && len < maxc && len < (int)sizeof(label) - 1; j++)
+      label[len++] = g_ask_opt[i][j];
+    label[len] = 0;
+    if (wg_button(&ask_ids[i], x + pad, top, w - 2 * pad, 26, label, 1))
+      g_ask_pick = i;
+  }
 }
 
 static void desenha(void) {
@@ -1356,6 +1526,7 @@ static void desenha(void) {
   }
   if (g_waiting)
     total += msg_height(g_stream_len ? g_stream : "...", sw - 2 * pad - 4);
+  if (g_ask_on) total += ask_height(sw - 2 * pad - 4);
   maxs = total - (ybot - ytop);
   if (maxs < 0) maxs = 0;
   if (g_scroll > maxs) g_scroll = maxs;
@@ -1377,6 +1548,13 @@ static void desenha(void) {
     h = msg_height(tmp.text, sw - 2 * pad - 4);
     if (y + h > ytop && y < ybot)
       draw_bubble(pad, sw - 2 * pad - 4, y, &tmp, ytop, ybot);
+    y += h;
+  }
+  if (g_ask_on) {
+    int ah = ask_height(sw - 2 * pad - 4);
+    if (y >= ytop && y + ah <= ybot)
+      draw_ask(pad, sw - 2 * pad - 4, y, ytop, ybot);
+    y += ah;
   }
 
   /* barra de rolagem */
@@ -1894,6 +2072,8 @@ static void tela_ajuda(void) {
     "F5         tirar os anexos",
     "F6         tirar a imagem anexada",
     "Ctrl+V     anexa a imagem do clipboard (ou cola texto)",
+    "1..6       escolhe a resposta da pergunta da IA",
+    "Esc        dispensa a pergunta da IA",
     "F10        sair",
     "",
     "roda/PgUp/PgDn/Setas rolam a conversa",
@@ -1993,6 +2173,11 @@ int main(void) {
       g_want_ajuda = 0;
       tela_ajuda();
     }
+    if (g_ask_pick >= 0) {
+      int ai = g_ask_pick;
+      g_ask_pick = -1;
+      responde_ask(ai);
+    }
 
     if (gui_wait(&ev, 120) != GUI_EV_NONE) {
       if (ev.type == GUI_EV_CLOSE) run = 0;
@@ -2029,7 +2214,11 @@ int main(void) {
           }
         } else if (k == K_F(10)) run = 0;
         else if (k == 27) {
-          if (g_edit.len == 0) run = 0;
+          if (g_edit.len == 0 && g_ask_on) {
+            g_ask_on = 0;
+            g_ask_n = 0;
+            set_status("pergunta dispensada");
+          } else if (g_edit.len == 0) run = 0;
           else gui_edit_key(&g_edit, 8);
         } else if (k == GUI_KEY_PGUP) {
           g_scroll += g_page * 3 / 4;
@@ -2047,7 +2236,13 @@ int main(void) {
           g_scroll -= gui_char_h() * 2;
           if (g_scroll < 0) g_scroll = 0;
         } else if (k == '\r' || k == '\n') {
-          if (!g_busy && !g_waiting) g_want_send = 1;
+          if (!g_busy && !g_waiting) {
+            if (g_ask_on && g_edit.len == 0 && g_ask_n > 0) responde_ask(0);
+            else g_want_send = 1;
+          }
+        } else if (g_ask_on && g_edit.len == 0 && k >= '1' &&
+                   k <= '0' + ASK_MAX) {
+          responde_ask(k - '1');
         } else {
           gui_edit_key(&g_edit, k);
         }

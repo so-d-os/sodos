@@ -42,7 +42,7 @@ arquivo ─► leitor (demux.c) ─┬─► fila de áudio ─► audio.c ─�
 |---|---|
 | `src/player.h` | o estado comum e as interfaces entre as partes |
 | `src/main.c` | abre tudo, o relógio, o laço de mostrar quadros, teclado e rato |
-| `src/demux.c` | abre o arquivo (libavformat), filas de pacotes, seek |
+| `src/demux.c` | abre o arquivo lendo em pedaços (AVIO sobre `k_fread`), filas de pacotes, seek |
 | `src/audio.c` | decodifica, converte para 48 kHz estéreo 16 bits (swresample), volume, `k_audio_*` |
 | `src/video.c` | decodifica em várias threads e guarda até 4 quadros |
 | `src/ui.c` | a barra de controle, desenhada com `k_gui_fill`/`k_gui_text` |
@@ -55,6 +55,32 @@ arquivo ─► leitor (demux.c) ─┬─► fila de áudio ─► audio.c ─�
   `k_threads` e rodam em outras CPUs.
 - O **seek** é feito pelo leitor: esvazia as filas, manda uma marca de flush
   aos decodificadores e corta o som que estava na fila do kernel.
+- O **arquivo é lido em pedaços**: o `open()` do POSIX.DLL e o `fopen` da libc
+  guardam o arquivo inteiro na memória, e um vídeo de 200 MB pedia um bloco
+  contíguo de 200 MB na arena baixa (~1,5 GB, dividida com o WIN e o WINE e
+  picada em blocos de 64 KB) — quando não cabia, o player morria com "Memoria
+  insuficiente" antes de abrir a janela. O `demux.c` dá ao FFmpeg um
+  `AVIOContext` próprio: `io_ler` chama `k_fread` em blocos de 512 KB e
+  `io_seek` só mexe num contador. A memória do player não cresce com o
+  arquivo (o custo fixo é o buffer de 512 KB).
+
+## Memória
+
+O `MPLAY.EXE` é de 64 bits (`x86_64-sodos-gcc64`) e o carregador o abre acima
+de 4 GB. O heap também vem de lá: o `main.c` define
+`const unsigned long __so_malloc_high_min = 1;`, que faz o `lib/stdlib.c`
+pegar os blocos grandes e os pedaços de 64 KB do `k_hmalloc` (RAM acima de
+4 GB, cota do `SET HIMEM`) em vez da arena baixa — a mesma escolha do
+`FIREFOX.EXE` (`src13/firefox/sodos/port/sodos_mmap.c`). Sem esse símbolo, o
+malloc do port ficava só na arena baixa e um arquivo de 200 MB não cabia.
+
+Com a leitura em pedaços, a maior parte da memória passou a ser dos
+decodificadores, não do arquivo: as filas param em 16 MB de vídeo e 2 MB de
+som, e o vídeo guarda 4 quadros decodificados.
+
+Limites que continuam valendo: o `k_fsize` devolve `int`, então o arquivo tem
+de ficar abaixo de 2 GB (o `k_fread` usa offset de 32 bits), e o AVI 1.0 que
+o `RECVID` grava já para em 1,9 GB.
 
 ## Compilar
 

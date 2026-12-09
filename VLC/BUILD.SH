@@ -1,6 +1,12 @@
 #!/bin/sh
 # BUILD.SH - compila o MPLAY.EXE (player de video do SODOS, 64 bits).
 #
+# O .EXE e de 64 bits de proposito: o carregador abre o programa acima de
+# 4 GB e o main.c define __so_malloc_high_min, que manda o heap para a RAM
+# acima de 4 GB (cota do SET HIMEM) em vez da arena baixa (~1,5 GB, dividida
+# com o WIN e o WINE). Junto com a leitura do arquivo em pedacos (demux.c,
+# k_fread), e o que deixa tocar video de centenas de MB.
+#
 # Uso, no Linux do WSL:
 #   sh /d/SOURCE/SODOS/VLC/BUILD.SH
 # Precisa das bibliotecas do FFmpeg para o SODOS 64 bits:
