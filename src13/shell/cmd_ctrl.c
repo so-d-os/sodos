@@ -162,19 +162,38 @@ static int command_line(const char* rest) {
 }
 
 /* argv[1..] de volta numa linha (so quando nao veio pelo shell_ctrl_raw) */
-static void join_args(int argc, char** argv, char* line, int max) {
-  int i, k, n = 0;
+/* Junta argv[1..] com espacos. Cabe em fix (max bytes): fica nele; maior,
+ * um kmalloc do tamanho certo (quem chama solta com join_free). */
+static char* join_args(int argc, char** argv, char* fix, int max) {
+  int i, k, n = 0, need = 1;
+  char* line = fix;
+  for (i = 1; i < argc; i++) {
+    for (k = 0; argv[i][k]; k++) need++;
+    need++;
+  }
+  if (need > max) {
+    line = (char*)kmalloc((uint32_t)need);
+    if (line) max = need;
+    else line = fix;
+  }
   for (i = 1; i < argc; i++) {
     if (n && n < max - 1) line[n++] = ' ';
     for (k = 0; argv[i][k] && n < max - 1; k++) line[n++] = argv[i][k];
   }
   line[n] = 0;
+  return line;
+}
+
+static void join_free(char* line, char* fix) {
+  if (line != fix) kfree(line);
 }
 
 int cmd_command(int argc, char** argv) {
-  char line[256];
-  join_args(argc, argv, line, (int)sizeof(line));
-  return command_line(line);
+  char fix[256];
+  char* line = join_args(argc, argv, fix, (int)sizeof(fix));
+  int rc = command_line(line);
+  join_free(line, fix);
+  return rc;
 }
 
 /* ------------------------------------------------------------------ PRTSC */
@@ -450,9 +469,11 @@ static int tecla_line(const char* s) {
 }
 
 int cmd_tecla(int argc, char** argv) {
-  char line[256];
-  join_args(argc, argv, line, (int)sizeof(line));
-  return tecla_line(line);
+  char fix[256];
+  char* line = join_args(argc, argv, fix, (int)sizeof(fix));
+  int rc = tecla_line(line);
+  join_free(line, fix);
+  return rc;
 }
 
 /* ------------------------------------------------------------------ MOUSE */

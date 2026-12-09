@@ -9820,10 +9820,12 @@ static void tasks_shutdown(void) {
       if (gtasks[i].wake != WAKE_NONE) mod_kill(gtasks[i].cpu.pid);
       if (gtasks[i].stack) task_free(gtasks[i].stack);
       if (gtasks[i].xs_raw) task_free(gtasks[i].xs_raw);
+      if (gtasks[i].argbig) task_free(gtasks[i].argbig);
       task_drv_free(i);
       gtasks[i].used = 0;
       gtasks[i].stack = 0;
       gtasks[i].xs_raw = 0;
+      gtasks[i].argbig = 0;
     } else if (gtasks[i].used) {
       task_reap(i);
     }
