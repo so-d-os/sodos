@@ -56,6 +56,8 @@ struct pe_info {
   uint32_t size_headers;
   uint32_t entry;
   uint32_t ndirs;
+  uint32_t dirs_off;        /* OPT_DIRS, ou 96 num PE32 de IL puro (il32) */
+  int il32;                 /* x64: assembly .NET em PE32 (AnyCPU), so dados */
 };
 
 static int pe_parse(const uint8_t* f, uint32_t fsz, struct pe_info* pi, const char* name) {
@@ -65,6 +67,32 @@ static int pe_parse(const uint8_t* f, uint32_t fsz, struct pe_info* pi, const ch
   lfanew = RD32(f + 0x3C);
   if (lfanew + 24u > fsz || memcmp(f + lfanew, "PE\0\0", 4) != 0) goto bad;
   pi->nt = f + lfanew;
+  pi->il32 = 0;
+  pi->dirs_off = OPT_DIRS;
+#if PE_MACHINE == 0x8664
+  /* assembly do .NET compilado AnyCPU (System.Runtime.dll e outras fachadas):
+   * PE32 com o diretorio do CLR. O Windows x64 carrega esses como IL puro;
+   * aqui viram so dados (sem imports, relocacoes nem entrada) */
+  if (RD16(pi->nt + 4) == 0x14C && lfanew + 24u + 96u + 15u * 8u <= fsz && RD16(pi->nt + 24) == 0x10B &&
+      RD32(pi->nt + 24 + 92) > 14 && RD32(pi->nt + 24 + 96 + 14 * 8) && RD32(pi->nt + 24 + 96 + 14 * 8 + 4)) {
+    pi->nsect = RD16(pi->nt + 6);
+    optsz = RD16(pi->nt + 20);
+    pi->chars = RD16(pi->nt + 22);
+    pi->opt = pi->nt + 24;
+    if (lfanew + 24u + optsz + pi->nsect * 40u > fsz) goto bad;
+    pi->sect = pi->opt + optsz;
+    pi->entry = RD32(pi->opt + 16);
+    pi->image_base = RD32(pi->opt + 28);
+    pi->size_image = RD32(pi->opt + 56);
+    pi->size_headers = RD32(pi->opt + 60);
+    pi->ndirs = RD32(pi->opt + 92);
+    if (pi->ndirs > 16) pi->ndirs = 16;
+    pi->dirs_off = 96;
+    pi->il32 = 1;
+    if (!pi->size_image || pi->size_headers > fsz) goto bad;
+    return 0;
+  }
+#endif
   if (RD16(pi->nt + 4) != PE_MACHINE) {
     wsay(name, RD16(pi->nt + 4) == 0x14C ? ": DLL de 32 bits num programa de 64 bits"
                                          : PE_MACHINE == 0x14C ? ": DLL de 64 bits num programa de 32 bits"
@@ -94,15 +122,31 @@ static void dir_of(const struct pe_info* pi, int i, uint32_t* rva, uint32_t* siz
   *rva = 0;
   *size = 0;
   if ((uint32_t)i >= pi->ndirs) return;
-  *rva = RD32(pi->opt + OPT_DIRS + 8 * i);
-  *size = RD32(pi->opt + OPT_DIRS + 8 * i + 4);
+  *rva = RD32(pi->opt + pi->dirs_off + 8 * i);
+  *size = RD32(pi->opt + pi->dirs_off + 8 * i + 4);
+}
+
+/* Imagem sem relocacoes que ainda assim roda em outro endereco, como no
+ * Windows: sem IMAGE_FILE_RELOCS_STRIPPED e com DYNAMIC_BASE (nada a corrigir),
+ * um assembly do .NET (diretorio do CLR: IL sem codigo nativo absoluto) ou so
+ * recursos (sem entrada nem imports). Ex.: o mscorrc.dll do coreclr pede
+ * 0x180000000, e o WhatsApp.Root.dll (IL) pede 0x140000000, o mesmo do EXE. */
+static int pe_movable(const struct pe_info* pi) {
+  uint32_t irva, isz, crva, csz;
+  if (pi->chars & 1) return 0;
+  if (RD16(pi->opt + 70) & 0x40) return 1;
+  dir_of(pi, 14, &crva, &csz);
+  if (crva && csz) return 1;
+  dir_of(pi, DIR_IMPORT, &irva, &isz);
+  return !pi->entry && (!irva || !isz);
 }
 
 static int relocate(uint8_t* base, const struct pe_info* pi, const char* name) {
   uint32_t rva, size, off = 0;
   int64_t delta = (int64_t)((uint64_t)(uintptr_t)base - pi->image_base);
   dir_of(pi, DIR_BASERELOC, &rva, &size);
-  if (!delta) return 0;
+  if (!delta || pi->il32) return 0;
+  if ((!rva || !size) && pe_movable(pi)) return 0;
   if (!rva || !size || (pi->chars & 1)) {
     wsay(name, ": sem relocacoes (base fixa); precisa de memoria virtual (marco W4)");
     return -1;
@@ -515,11 +559,168 @@ static void* trace_wrap(const char* name, void* fn) {
   return p;
 }
 #endif
+#ifndef __i386__
+/* ---------- rastro de imports x64: SET WINETRACE=<dll> ----------
+ * Cada import da DLL indicada (parte do nome, ex. coremessagingxp) passa por
+ * um trampolim que registra a chamada e, na volta, o RAX: as 3 primeiras
+ * chamadas de cada funcao, ate 800 linhas por processo. O endereco de
+ * retorno vira um gancho do WINE.DLL (o original fica numa pilha-sombra da
+ * thread): uma excecao C++ que atravesse uma chamada rastreada nao desenrola.
+ * So para depurar. */
+struct trec {
+  const char* name;
+  volatile int n;
+};
+#define TSHADOW 64
+struct tshadow {
+  int n;
+  uint64_t ret[TSHADOW];
+  struct trec* rec[TSHADOW];
+  uint64_t arg[TSHADOW];
+};
+static volatile int trace64_lines;
+static struct tshadow* tshadow_get(void) {
+  struct wobj* t = wthread() ? wthread() : wp()->main_thread;
+  if (!t) return 0;
+  if (!t->tshadow) t->tshadow = wzalloc(sizeof(struct tshadow));
+  return (struct tshadow*)t->tshadow;
+}
+void trace64_post(void); /* asm abaixo */
+/* antes: registra e troca o retorno pelo gancho */
+static WINAPI void trace64_pre(struct trec* r, uint64_t* retslot, uint64_t a1) {
+  struct tshadow* s;
+  int n = __sync_fetch_and_add(&r->n, 1);
+  if (n >= 12 || trace64_lines >= 1500) return;
+  s = tshadow_get();
+  if (!s || s->n >= TSHADOW) return;
+  __sync_fetch_and_add(&trace64_lines, 1);
+  s->ret[s->n] = *retslot;
+  s->arg[s->n] = a1;
+  s->rec[s->n++] = r;
+  *retslot = (uint64_t)(uintptr_t)trace64_post;
+}
+/* depois: registra o RAX e devolve o retorno original */
+__attribute__((used)) static WINAPI uint64_t trace64_ret(uint64_t rax) {
+  struct tshadow* s = tshadow_get();
+  struct trec* r;
+  uint64_t ret;
+  struct wmod* m;
+  char t[120];
+  int k = 0;
+  const char* n;
+  if (!s || !s->n) {
+    wlog("WINETRACE: pilha-sombra vazia", "");
+    wexit(0xC0000409);
+  }
+  s->n--;
+  r = s->rec[s->n];
+  ret = s->ret[s->n];
+  m = pe_from_addr(ret);
+  for (n = r->name; *n && k < 80; n++) t[k++] = *n;
+  t[k] = 0;
+  wlog("trace: ", t);
+  wlogx("  rax ", rax);
+  wlogx("  arg1 ", s->arg[s->n]);
+  wlogx("  tid ", *(uint32_t*)(wteb() + TEB_TID));
+  if (m) wlogx("  volta em +", ret - (uint64_t)(uintptr_t)m->base);
+  return ret;
+}
+__asm__(".text\n"
+        ".globl trace64_post\n"
+        "trace64_post:\n"
+        "  pushq %rax\n"
+        "  subq $0x38, %rsp\n"
+        "  movdqu %xmm0, 0x20(%rsp)\n"
+        "  movq %rax, %rcx\n"
+        "  movabsq $trace64_ret, %rax\n"
+        "  callq *%rax\n"
+        "  movq %rax, %r11\n"
+        "  movdqu 0x20(%rsp), %xmm0\n"
+        "  addq $0x38, %rsp\n"
+        "  popq %rax\n"
+        "  jmpq *%r11\n");
+/* 1 se os imports deste modulo devem ser rastreados (uma leitura por modulo) */
+static int trace64_wanted(const char* importer) {
+  char want[40], low[WMOD_NAME];
+  if (k_getenv("WINETRACE", want, (int)sizeof(want)) <= 0 || !want[0]) {
+    /* ou o arquivo D:\WINE\WINETRACE.TXT com o nome (o SET nem sempre chega
+     * ao programa aberto por outro Command) */
+    const char* wine_dir(const char* rel); /* file.c */
+    char path[200];
+    int n;
+    /* wine_dir(rel) cria a pasta rel: aqui so a raiz, e o nome por fora */
+    strcpy(path, wine_dir(""));
+    strcat(path, "\\WINETRACE.TXT");
+    n = k_fload(path, want, (int)sizeof(want) - 1);
+    if (!wp()->trace_said) { /* uma vez por processo: o que leu */
+      wp()->trace_said = 1;
+      wlog("WINETRACE: arquivo ", path);
+      wlogx("  lido ", (uint64_t)(int64_t)n);
+    }
+    if (n <= 0) return 0;
+    want[n] = 0;
+    while (n > 0 && (want[n - 1] == '\n' || want[n - 1] == '\r' || want[n - 1] == ' ')) want[--n] = 0;
+    if (!want[0]) return 0;
+  }
+  wlower(low, importer, (int)sizeof(low));
+  wlower(want, want, (int)sizeof(want));
+  if (!wp()->trace_said) {
+    wp()->trace_said = 1;
+    wlog("WINETRACE: alvo ", want);
+  }
+  return strstr(low, want) != 0;
+}
+static void* trace_wrap64(const char* name, void* fn) {
+  static const uint8_t pre[] = {
+      0x51, 0x52, 0x41, 0x50, 0x41, 0x51,         /* push rcx, rdx, r8, r9 */
+      0x48, 0x83, 0xEC, 0x68,                     /* sub rsp, 0x68 */
+      0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20,         /* movdqu [rsp+20], xmm0 */
+      0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30,         /* xmm1 */
+      0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40,         /* xmm2 */
+      0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,         /* xmm3 */
+      0x48, 0x8D, 0x94, 0x24, 0x88, 0, 0, 0,      /* lea rdx, [rsp+88] (o retorno) */
+      0x4C, 0x8B, 0x84, 0x24, 0x80, 0, 0, 0,      /* mov r8, [rsp+80] (o rcx de entrada) */
+  };
+  static const uint8_t mid[] = {
+      0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30,
+      0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50,
+      0x48, 0x83, 0xC4, 0x68,                     /* add rsp, 0x68 */
+      0x41, 0x59, 0x41, 0x58, 0x5A, 0x59,         /* pop r9, r8, rdx, rcx */
+  };
+  uint8_t* p;
+  struct trec* r;
+  size_t o = 0;
+  uint64_t v;
+  if (!fn || !name) return fn;
+  r = (struct trec*)wzalloc(sizeof(*r));
+  p = (uint8_t*)k_malloc(128);
+  if (!r || !p) return fn;
+  r->name = name;
+  memcpy(p, pre, sizeof(pre));
+  o = sizeof(pre);
+  p[o++] = 0x48; p[o++] = 0xB9; v = (uint64_t)(uintptr_t)r; memcpy(p + o, &v, 8); o += 8;          /* mov rcx, r */
+  p[o++] = 0x48; p[o++] = 0xB8; v = (uint64_t)(uintptr_t)trace64_pre; memcpy(p + o, &v, 8); o += 8; /* mov rax, pre */
+  p[o++] = 0xFF; p[o++] = 0xD0;                                                                     /* call rax */
+  memcpy(p + o, mid, sizeof(mid));
+  o += sizeof(mid);
+  p[o++] = 0x48; p[o++] = 0xB8; v = (uint64_t)(uintptr_t)fn; memcpy(p + o, &v, 8); o += 8;         /* mov rax, fn */
+  p[o++] = 0xFF; p[o++] = 0xE0;                                                                     /* jmp rax */
+  return p;
+}
+#endif
+
 static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
   uint32_t rva, size;
   const uint8_t* d;
+#ifndef __i386__
+  int tr;
+#endif
   dir_of(pi, DIR_IMPORT, &rva, &size);
   if (!rva) return 0;
+#ifndef __i386__
+  tr = trace64_wanted(m->name);
+  if (tr) wlog("WINETRACE: rastreando os imports de ", m->name);
+#endif
   for (d = m->base + rva; RD32(d + 12); d += 20) {
     const char* dll = (const char*)(m->base + RD32(d + 12));
     uint32_t oft = RD32(d), ft = RD32(d + 16);
@@ -566,6 +767,8 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
       }
 #ifdef __i386__
       if (!THUNK_ORD(t)) fn = trace_wrap(fname, fn);
+#else
+      if (tr && !THUNK_ORD(t)) fn = trace_wrap64(fname, fn);
 #endif
       iat[i] = (thunk_t)(uintptr_t)fn;
     }
@@ -782,6 +985,39 @@ static void img_file_free(uint8_t* file, int fsz) {
   else k_free(file);
 }
 
+#ifdef __i386__
+/* Bytes do arquivo que a imagem usa: cabecalhos e o fim da ultima secao. O
+ * resto e "overlay" (instaladores Inno Setup e NSIS guardam ali os dados:
+ * 212 MB no do Lazarus 4.8), que o proprio programa le do disco. 0 = nao deu
+ * para saber, le tudo. */
+static int pe_file_need(const char* path, int fsz) {
+  enum { HN = 65536 };
+  uint8_t* h = (uint8_t*)k_malloc(HN);
+  int n, need = 0;
+  uint32_t pe, opt, nsect, optsz, i, sh;
+  if (!h) return 0;
+  n = k_fread(path, 0, (char*)h, fsz < HN ? fsz : HN);
+  if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') goto out;
+  pe = RD32(h + 0x3C);
+  if (pe + 24 > (uint32_t)n || RD32(h + pe) != 0x00004550u) goto out;
+  nsect = RD16(h + pe + 6);
+  optsz = RD16(h + pe + 20);
+  opt = pe + 24;
+  if (opt + 64 > (uint32_t)n || opt + optsz + 40u * nsect > (uint32_t)n) goto out;
+  sh = RD32(h + opt + 60); /* SizeOfHeaders (igual em PE32 e PE32+) */
+  need = (int)sh;
+  for (i = 0; i < nsect; i++) {
+    const uint8_t* s = h + opt + optsz + 40 * i;
+    uint32_t end = RD32(s + 20) + RD32(s + 16);
+    if (RD32(s + 16) && end > (uint32_t)need) need = (int)end;
+  }
+  if (need <= 0 || need > fsz) need = 0;
+out:
+  k_free(h);
+  return need;
+}
+#endif
+
 struct wmod* pe_load(const char* name, int is_exe) {
   int fixed = 0;
   char path[300];
@@ -789,7 +1025,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
   struct pe_info pi;
   uint8_t* file;
   uint8_t* base;
-  int fsz, i, cached = 0, high = 0;
+  int fsz, i, cached = 0, high = 0, trimmed = 0;
   if (!is_exe) {
     m = pe_find(name);
     if (m) return m;
@@ -821,6 +1057,19 @@ struct wmod* pe_load(const char* name, int is_exe) {
   fsz = k_fsize(path);
   file = (uint8_t*)img_cache_get(path, fsz);
   cached = file != 0;
+#ifdef __i386__
+  /* WINE32: sem memoria compartilhada acima de 4 GB, o arquivo inteiro ia
+   * para a arena baixa e ficava no cache ate o ultimo processo do WINE32
+   * sair (um kill nao chega ao wimg_cache_proc). O instalador do Lazarus
+   * prendia assim 212 MB. Le so o que a imagem usa, fora do cache. */
+  if (!cached && fsz >= (int)IMG_CACHE_MIN) {
+    int need = pe_file_need(path, fsz);
+    if (need > 0 && need < fsz - (int)(1u << 20)) {
+      fsz = need;
+      trimmed = 1;
+    }
+  }
+#endif
   /* grande: lido direto em memoria compartilhada, que vira o cache (acima de
    * 4 GB quando o kernel deixa: Claude.exe, claude.exe e chrome.dll somam
    * 935 MB que antes ocupavam a arena baixa) */
@@ -834,18 +1083,26 @@ struct wmod* pe_load(const char* name, int is_exe) {
     wsay("sem memoria para ", path);
     return 0;
   }
-  if (!cached && k_fload(path, (char*)file, fsz + 1) != fsz) {
+  if (!cached && (trimmed ? k_fread(path, 0, (char*)file, fsz) : k_fload(path, (char*)file, fsz + 1)) != fsz) {
     wsay("erro lendo ", path);
     img_file_free(file, fsz);
     return 0;
   }
-  if (!cached && fsz >= (int)IMG_CACHE_MIN && img_cache_put(path, fsz, file)) cached = 1;
+  if (!cached && !trimmed && fsz >= (int)IMG_CACHE_MIN && img_cache_put(path, fsz, file)) cached = 1;
   if (pe_parse(file, (uint32_t)fsz, &pi, path) != 0) {
     if (!cached) img_file_free(file, fsz);
     return 0;
   }
-  if (!is_exe != !!(pi.chars & 0x2000)) {
-    wsay(path, is_exe ? ": e uma DLL, nao um EXE" : ": nao e uma DLL");
+  /* LoadLibrary de um EXE vale no Windows (mapeia sem chamar a entrada): o
+   * coreclr carrega assim o assembly principal (WhatsApp.Root.dll, IL sem a
+   * marca de DLL) e, se falhar, desiste com 0x8007007E */
+  if (is_exe && pi.il32) {
+    wsay(path, ": EXE do .NET de 32 bits num programa de 64 bits");
+    if (!cached) img_file_free(file, fsz);
+    return 0;
+  }
+  if (is_exe && (pi.chars & 0x2000)) {
+    wsay(path, ": e uma DLL, nao um EXE");
     if (!cached) img_file_free(file, fsz);
     return 0;
   }
@@ -866,6 +1123,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
     if ((!rrva || !rsz || (pi.chars & 1)) && pi.image_base < 0x100000000ull) {
       /* sem relocacoes: so serve no endereco pedido (kernel/wine.h) */
       base = (uint8_t*)k_win_lowmem((unsigned)pi.image_base, pi.size_image);
+      if (!base && pe_movable(&pi)) goto anywhere;
       if (!base) {
         wsay(path, ": base fixa fora da faixa 0x110000-0x9F0000 do SODOS, imagem grande demais ou sem memoria");
         if (!cached) img_file_free(file, fsz);
@@ -877,7 +1135,19 @@ struct wmod* pe_load(const char* name, int is_exe) {
        * 0x140000000, ex.: instaladores NSIS): bloco do hm exatamente ali. O
        * kernel deixa 0x140000000..0x150000000 livre para isso (mm.c). */
       void* (*hm_at)(uint64_t, uint64_t) = (void* (*)(uint64_t, uint64_t))k_dl_sym(0, "k_hmalloc_at", 0);
-      base = hm_at && (pi.image_base & 0xFFFFull) == 0 ? (uint8_t*)hm_at(pi.image_base, pi.size_image) : 0;
+      /* 0x100000000 (todo EXE de 64 bits do Free Pascal/Lazarus): o kernel
+       * da a cada processo quadros proprios ali (vspace.c, k_win_himem), e o
+       * fpc, o ppcx64 e a IDE rodam juntos com a mesma base. Os quadros sao
+       * do kernel e voltam no fim do processo, como os da janela baixa. */
+      void* (*hi_at)(uint64_t, uint64_t) = (void* (*)(uint64_t, uint64_t))k_dl_sym(0, "k_win_himem", 0);
+      base = 0;
+      if (hi_at && pi.image_base >= 0x100000000ull && pi.image_base < 0x104000000ull) {
+        base = (uint8_t*)hi_at(pi.image_base, pi.size_image);
+        if (base) fixed = 1;
+      }
+      if (!base)
+        base = hm_at && (pi.image_base & 0xFFFFull) == 0 ? (uint8_t*)hm_at(pi.image_base, pi.size_image) : 0;
+      if (!base && pe_movable(&pi)) goto anywhere;
       if (!base) {
         wsay(path, hm_at ? ": base fixa e o endereco nao esta livre no SODOS (outro EXE de base fixa rodando, ou sem RAM ali)"
                          : ": sem relocacoes (base fixa acima de 4 GB); o kernel precisa do k_hmalloc_at");
@@ -886,6 +1156,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
       }
       high = 1;
     } else {
+    anywhere:
       /* acima de 4 GB quando der (codigo x64 com relocacoes roda em qualquer
        * endereco): a arena baixa e pouca para 4 processos do Chromium com
        * 260 MB de imagem cada */
@@ -930,9 +1201,10 @@ struct wmod* pe_load(const char* name, int is_exe) {
   strncpy(m->path, path, sizeof(m->path) - 1);
   m->base = base;
   m->size = pi.size_image;
-  m->entry = pi.entry ? (uint64_t)(uintptr_t)(base + pi.entry) : 0;
+  /* EXE carregado como DLL: sem entrada (nao vira DllMain) */
+  m->entry = pi.entry && !pi.il32 && (is_exe || (pi.chars & 0x2000)) ? (uint64_t)(uintptr_t)(base + pi.entry) : 0;
   m->is_dll = !is_exe;
-  m->stack_reserve = (uint32_t)OPT_STACK(pi.opt);
+  m->stack_reserve = pi.il32 ? 0 : (uint32_t)OPT_STACK(pi.opt);
   dir_of(&pi, DIR_EXCEPTION, &m->pdata_rva, &m->pdata_size);
   vm_register_image(base, pi.size_image);
   { /* VirtualQuery responde a protecao de cada secao (o Chromium confere a
@@ -951,6 +1223,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
   }
   wlog("carregado ", path);
   if (wine_debug) wlogx("  base ", (uint64_t)(uintptr_t)base);
+  if (pi.il32) return m; /* IL puro de 32 bits: o coreclr so le os dados */
   if (resolve_imports(m, &pi) != 0) return 0;
   tls_setup(m);
   if (m->is_dll) {

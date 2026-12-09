@@ -34,6 +34,14 @@
  * As tabelas de um espaco nunca voltam ao heap (32 KB por entrada, VS_MAX
  * entradas no maximo): uma CPU que ainda tem o CR3 velho carregado aponta
  * para tabelas validas. A entrada so e reusada quando nenhuma CPU a carrega.
+ *
+ * Janela alta (VS_HI_START..VS_HI_END, vspace.h), para EXE x64 de base fixa
+ * 0x100000000 (Free Pascal). So quando o processo pede: a entrada ganha mais
+ * um PD e NPT_HI PTs (136 KB, tambem nunca devolvidos), e
+ *   PDPT'[4]       -> HPD'
+ *   HPD'[NPT_HI..] = PD do GB 4 global   HPD'[0..NPT_HI-1] -> HPT' (a janela)
+ * A RAM fisica da faixa fica fora do hm (mm.c), entao nenhum bloco do kernel
+ * mora ali e codigo do kernel com o CR3 de um espaco nao se confunde.
  */
 #include <stdint.h>
 #include "vspace.h"
@@ -49,11 +57,14 @@
 #define NPT ((WINE_LOW_END + 0x1FFFFFu) >> 21) /* PTs de 4 KB: 2 MB cada */
 #define VS_MAX 16
 #define VS_RANGES 4
+#define HI_GB ((int)(VS_HI_START >> 30))
+#define NPT_HI ((int)((VS_HI_END - VS_HI_START) >> 21))
+#define HI_TAB_BYTES ((uint32_t)((1 + NPT_HI + 1) * PG))
 
 struct vrange {
   void* raw;
   int high;
-  uint32_t addr, size;
+  uint64_t addr, size;
 };
 struct vspace {
   uint32_t pid; /* 0 = livre */
@@ -62,6 +73,10 @@ struct vspace {
   uint64_t* pdpt;
   uint64_t* pd;
   uint64_t* pt; /* NPT * 512 entradas: pt[va >> 12] */
+  void* hi_raw; /* tabelas da janela alta (0 = nunca pedida nesta entrada) */
+  uint64_t* hpd;
+  uint64_t* hpt; /* NPT_HI * 512 entradas: hpt[(va - VS_HI_START) >> 12] */
+  int hi_on;     /* PDPT'[HI_GB] aponta para hpd */
   struct vrange r[VS_RANGES];
 };
 static struct vspace vs[VS_MAX];
@@ -89,12 +104,12 @@ static uint64_t cr3_read(void) {
 }
 static void cr3_write(uint64_t v) { __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory"); }
 
-/* entrada i (2 MB) do GB 0 global, como entrada de PD */
-static uint64_t g_pde(int i) {
+/* entrada i (2 MB) do GB gb global, como entrada de PD */
+static uint64_t g_pde_gb(int gb, int i) {
   uint64_t* g = (uint64_t*)(uintptr_t)VS_KERNEL_PML4;
   uint64_t e3;
   if (!(g[0] & 1u)) return 0;
-  e3 = tab(g[0])[0];
+  e3 = tab(g[0])[gb];
   if (!(e3 & 1u)) return 0;
   if (e3 & PS) { /* 1 GB */
     uint64_t base = e3 & 0x000FFFFFC0000000ull;
@@ -102,6 +117,7 @@ static uint64_t g_pde(int i) {
   }
   return tab(e3)[i];
 }
+static uint64_t g_pde(int i) { return g_pde_gb(0, i); }
 /* pagina k (4 KB) da entrada de PD global pde, como PTE */
 static uint64_t g_pte(uint64_t pde, int k) {
   if (!(pde & 1u)) return 0;
@@ -135,6 +151,17 @@ static void sync_one(struct vspace* v) {
     }
     v->pd[i] = (uint64_t)(uintptr_t)(v->pt + i * 512) | 3u | (pde & 4u);
   }
+  if (v->hi_on) {
+    for (i = 0; i < 512; i++)
+      v->hpd[i] = i < NPT_HI ? (uint64_t)(uintptr_t)(v->hpt + i * 512) | 3u | (gp[HI_GB] & 4u)
+                             : g_pde_gb(HI_GB, i);
+    v->pdpt[HI_GB] = (uint64_t)(uintptr_t)v->hpd | 3u | (gp[HI_GB] & 4u);
+  }
+}
+
+/* entrada da tabela de paginas do espaco para va (de uma das janelas) */
+static uint64_t* pte_of(struct vspace* v, uint64_t va) {
+  return va >= VS_HI_START ? &v->hpt[(va - VS_HI_START) >> 12] : &v->pt[va >> 12];
 }
 
 static struct vspace* find(uint32_t pid) {
@@ -177,6 +204,7 @@ static struct vspace* create(uint32_t pid, void** spare) {
     }
     for (i = 0; i < (int)(NPT * 512); i++) v->pt[i] = 0;
     for (i = 0; i < VS_RANGES; i++) v->r[i].raw = 0;
+    v->hi_on = 0; /* a janela alta so entra quando pedida (vs_map) */
     sync_one(v);
     v->pid = pid;
     vs_live++;
@@ -185,19 +213,23 @@ static struct vspace* create(uint32_t pid, void** spare) {
   return 0;
 }
 
-int vs_map(uint32_t pid, uint32_t addr, uint32_t size) {
-  struct vspace* v;
+int vs_map(uint32_t pid, uint64_t addr, uint64_t size) {
+  struct vspace* v = 0;
   void* raw;
   void* spare = 0;
-  int high = 0, ri, s;
+  void* hspare = 0;
+  int high = 0, ri, s, hi, flush = 0;
   uint64_t f, a, p;
   if (!pid || (addr & 0xFFFu) || !size) return 0;
-  size = (size + 0xFFFu) & ~0xFFFu;
-  if (addr < WINE_LOW_START || addr >= WINE_LOW_END || size > WINE_LOW_END - addr) return 0;
+  size = (size + 0xFFFu) & ~0xFFFull;
+  hi = addr >= VS_HI_START;
+  if (hi ? addr >= VS_HI_END || size > VS_HI_END - addr
+         : addr < WINE_LOW_START || addr >= WINE_LOW_END || size > WINE_LOW_END - addr)
+    return 0;
   /* quadros fora do lock (o alocador pode demorar); acima de 4 GB se houver */
-  raw = hmalloc((uint64_t)size + PG);
+  raw = hmalloc(size + PG);
   if (raw) high = 1;
-  else raw = umalloc_owned(size + (uint32_t)PG, 0);
+  else raw = umalloc_owned((uint32_t)(size + PG), 0);
   if (!raw) return 0;
   a = ((uint64_t)(uintptr_t)raw + PG - 1) & ~(PG - 1);
   for (p = 0; p < size; p += 8) *(uint64_t*)(uintptr_t)(a + p) = 0;
@@ -205,28 +237,54 @@ int vs_map(uint32_t pid, uint32_t addr, uint32_t size) {
    * despejo de faltas do isr.c so le ali) */
   for (s = 0; s < VS_MAX && !(vs[s].tab_raw && !vs[s].pid && !loaded_somewhere(&vs[s])); s++) {}
   if (s >= VS_MAX) spare = umalloc_owned(TAB_BYTES, 0);
+  /* janela alta: tabelas dela, se a entrada ainda nao tem (sobra volta) */
+  if (hi) hspare = umalloc_owned(HI_TAB_BYTES, 0);
   f = lock();
   v = find(pid);
   if (!v) v = create(pid, &spare);
   if (!v) goto fail;
   for (ri = 0; ri < VS_RANGES && v->r[ri].raw; ri++) {}
   if (ri >= VS_RANGES) goto fail;
+  if (hi && !v->hi_on) {
+    int i;
+    if (!v->hi_raw) {
+      uint64_t t;
+      if (!hspare) goto fail;
+      t = ((uint64_t)(uintptr_t)hspare + PG - 1) & ~(PG - 1);
+      v->hi_raw = hspare;
+      hspare = 0;
+      v->hpd = (uint64_t*)(uintptr_t)t;
+      v->hpt = (uint64_t*)(uintptr_t)(t + PG);
+    }
+    for (i = 0; i < NPT_HI * 512; i++) v->hpt[i] = 0;
+    v->hi_on = 1;
+    sync_one(v);
+    /* PDPT'[4] trocou de entrada presente (o GB 4 global) para o HPD: uma
+     * CPU com este CR3 pode ter a traducao velha em cache */
+    flush = loaded_somewhere(v);
+  }
   for (p = 0; p < size; p += PG)
-    if (v->pt[(addr + p) >> 12] & 1u) goto fail; /* ja mapeada */
-  for (p = 0; p < size; p += PG) v->pt[(addr + p) >> 12] = (a + p) | 3u;
+    if (*pte_of(v, addr + p) & 1u) goto fail; /* ja mapeada */
+  for (p = 0; p < size; p += PG) *pte_of(v, addr + p) = (a + p) | 3u;
   v->r[ri].raw = raw;
   v->r[ri].high = high;
   v->r[ri].addr = addr;
   v->r[ri].size = size;
   /* entradas novas (antes ausentes): a TLB nao guarda ausentes, sem limpeza */
   unlock(f);
+  if (flush) kt_tlb_shootdown();
   if (spare) ufree(spare);
+  if (hspare) ufree(hspare);
   serial_puts("[vspace] pid ");
   serial_hex32(pid);
   serial_puts(": ");
-  serial_hex32(addr);
+  if (addr >> 32) {
+    serial_hex32((uint32_t)(addr >> 32));
+    serial_puts("_");
+  }
+  serial_hex32((uint32_t)addr);
   serial_puts(" +");
-  serial_hex32(size);
+  serial_hex32((uint32_t)size);
   serial_puts(" em espaco proprio\n");
   return 1;
 fail:
@@ -235,7 +293,9 @@ fail:
     vs_live--;
   }
   unlock(f);
+  if (flush) kt_tlb_shootdown();
   if (spare) ufree(spare);
+  if (hspare) ufree(hspare);
   if (high) hfree(raw);
   else ufree(raw);
   serial_puts("[vspace] sem espaco proprio para o pid ");
@@ -264,6 +324,8 @@ void vs_free(uint32_t pid) {
   }
   for (i = 0; i < (int)(NPT * 512); i++)
     if (in_win((uint64_t)i << 12)) v->pt[i] = 0;
+  if (v->hi_on)
+    for (i = 0; i < NPT_HI * 512; i++) v->hpt[i] = 0;
   /* esta CPU sai do espaco agora; as outras saem na proxima troca de tarefa
    * (o vm_pid delas nao acha mais o espaco) e ja nao veem os quadros depois
    * da limpeza da TLB abaixo */

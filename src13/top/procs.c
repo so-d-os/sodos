@@ -15,6 +15,7 @@ static const char* const rotulos[10] = {
 
 static int sel, topo;
 static char sel_nome[32];
+static unsigned sel_pid;
 
 static int cor_item(const struct proc* p) {
   if (p->k.kind == KP_EXE) return COR(AZUL, VERDE_CLARO);
@@ -45,21 +46,35 @@ static void resumo_topo(void) {
   textow(r + 3, c + 3, buf, PW - 6, C_JANELA);
 }
 
-/* Colunas da lista, a partir da coluna 2; o cabecalho usa o mesmo formato. */
-#define FORMATO "%4s %-12.12s %-7s %-9s %-8s %7s %7s %7s %5s"
+/* Colunas da lista, a partir da coluna 2; o cabecalho usa o mesmo formato.
+ * A curta cabe nas 75 colunas do DOS (80x25); com a janela mais larga entra
+ * a coluna THR (threads). */
+#define FORMATO "%4s %-12.12s %-7s %-10s %-8s %7s %7s %7s %4s"
+#define FORMATO_THR "%4s %-12.12s %-7s %-10s %3s %-8s %7s %7s %7s %4s"
+#define LARGO (PW - 3 >= 79)
 /* Coluna da seta de cada ordem: logo antes do titulo. */
-static const int col_ordem[N_ORDENS] = { 64, 6, 2, 19 };
+static int col_ordem(int o) {
+  static const int cols[N_ORDENS] = { 65, 6, 2, 19, 27 };
+  return o == ORD_MEM && LARGO ? cols[o] + 4 : cols[o];
+}
+
+static void linha_fmt(char* buf, const char* pid, const char* nome, const char* tipo,
+                      const char* ativ, const char* thr, const char* base, const char* img,
+                      const char* dad, const char* tot, const char* pc) {
+  if (LARGO) sprintf(buf, FORMATO_THR, pid, nome, tipo, ativ, thr, base, img, dad, tot, pc);
+  else sprintf(buf, FORMATO, pid, nome, tipo, ativ, base, img, dad, tot, pc);
+}
 
 static void cabecalho(int r) {
   char buf[96];
-  sprintf(buf, FORMATO, "PID", "NOME", "TIPO", "ESTADO", "BASE", "IMAGEM", "DADOS", "TOTAL", "%MEM");
+  linha_fmt(buf, "PID", "NOME", "TIPO", "ATIVIDADE", "THR", "BASE", "IMAGEM", "DADOS", "TOTAL", "%MEM");
   linha(r, PC + 1, PW - 2, ' ', C_CABECA);
   texto(r, PC + 2, buf, C_CABECA);
-  poe(r, col_ordem[ordem], G_DOWN, COR(AZUL, BRANCO));
+  poe(r, col_ordem(ordem), G_DOWN, COR(AZUL, BRANCO));
 }
 
 static void item(int r, const struct proc* p, int marcado) {
-  char pid[8], base[12], img[12], dad[12], tot[12], pc[8], buf[96];
+  char pid[8], base[12], img[12], dad[12], tot[12], pc[8], ativ[16], thr[8], buf[96];
   int c = PC + 1, cor = marcado ? C_SELECAO : cor_item(p);
   unsigned pm = permil(p->total_kb, res.ram_kb);
   if (p->k.pid) sprintf(pid, "%u", p->k.pid);
@@ -77,21 +92,39 @@ static void item(int r, const struct proc* p, int marcado) {
     strcpy(tot, "-");
     strcpy(pc, "-");
   }
-  sprintf(buf, FORMATO, pid, p->k.name,
-          nome_tipo(p->k.kind), nome_estado(p->k.state), base, img, dad, tot, pc);
+  fmt_atividade(ativ, p);
+  if (p->tem_cpu) sprintf(thr, "%u", p->threads);
+  else strcpy(thr, "-");
+  linha_fmt(buf, pid, p->k.name, nome_tipo(p->k.kind), ativ, thr, base, img, dad, tot, pc);
   textow(r, c + 1, buf, PW - 3, cor);
   poe(r, c, marcado ? G_ARROW : ' ', marcado ? C_SELECAO : cor);
 }
 
 /* Duas linhas sobre o item escolhido. */
 static void detalhe(int r, const struct proc* p) {
-  char a[16], b[16], l1[96], l2[96];
+  char a[16], b[16], l1[160], l2[160];
   fmt_kb(a, p->k.image_kb);
   fmt_kb(b, p->k.data_kb);
   l2[0] = 0;
   if (p->k.kind == KP_EXE) {
-    sprintf(l1, "%s, pid %u: %s", p->k.name, p->k.pid,
-            p->k.state == 'R' ? "rodando agora" : "esperando o programa que ele chamou terminar");
+    char t[16], u[16];
+    if (!p->tem_cpu) {
+      sprintf(l1, "%s, pid %u: %s", p->k.name, p->k.pid,
+              p->k.state == 'R' ? "e o programa que mostra esta lista"
+                                : "o escalonador nao tem tempo de CPU dele");
+    } else if (!p->medido) {
+      sprintf(l1, "%s, pid %u: %u thread%s; medindo a CPU (2 s)", p->k.name, p->k.pid, p->threads, p->threads == 1 ? "" : "s");
+    } else {
+      fmt_tempo(t, p->cpu_ms);
+      if (p->cpu_pm) {
+        sprintf(l1, "%s, pid %u: %u thread%s, CPU %u,%u%% agora; %s de CPU desde que abriu",
+                p->k.name, p->k.pid, p->threads, p->threads == 1 ? "" : "s", p->cpu_pm / 10, p->cpu_pm % 10, t);
+      } else {
+        fmt_tempo(u, p->ocioso_ms);
+        sprintf(l1, "%s, pid %u: %u thread%s, sem CPU ha %s%s; %s de CPU no total",
+                p->k.name, p->k.pid, p->threads, p->threads == 1 ? "" : "s", p->ocioso_desde_inicio ? "pelo menos " : "", u, t);
+      }
+    }
     sprintf(l2, "Imagem %s em %08X; malloc e pilha %s. Enter mostra no mapa.", a, p->k.base, b);
   } else if (p->k.kind == KP_DLL) {
     sprintf(l1, "%s: biblioteca usada por %u modulo%s", p->k.name, p->k.refs,
@@ -144,12 +177,20 @@ static void desenha(void) {
   if (n_procs) {
     detalhe(r + PH - 3, &procs[sel]);
     strcpy(sel_nome, procs[sel].k.name);
+    sel_pid = procs[sel].k.pid;
   }
 }
 
-/* Depois de reler ou reordenar, volta ao mesmo nome. */
+/* Depois de reler ou reordenar, volta ao mesmo item: pelo pid e nome (ha
+ * muitos Claude.exe; so pelo nome a selecao pulava para o primeiro e a
+ * ordem por atividade muda a cada leitura), ou so pelo nome se ele saiu. */
 static void acha_sel(void) {
   int i;
+  for (i = 0; i < n_procs; i++)
+    if (procs[i].k.pid == sel_pid && !strcmp(procs[i].k.name, sel_nome)) {
+      sel = i;
+      return;
+    }
   for (i = 0; i < n_procs; i++)
     if (!strcmp(procs[i].k.name, sel_nome)) {
       sel = i;
@@ -167,7 +208,12 @@ static void ajuda(void) {
         "F5 ou R            atualiza agora    F10 ou ESC  sai\n"
         "\n"
         "IMAGEM e o codigo carregado; DADOS e malloc e pilha.\n"
-        "A lista se atualiza sozinha a cada 2 segundos.");
+        "A lista se atualiza sozinha a cada 2 segundos.\n"
+        "\n"
+        "ATIVIDADE de um EXE: CPU usada desde a ultima atualizacao (100% =\n"
+        "uma CPU inteira) ou ha quanto tempo ele nao usa CPU. O tempo ocioso\n"
+        "conta so com o TOP aberto. THR: threads. A ordem atividade (F2)\n"
+        "poe os ociosos no fim, o mais antigo por ultimo.");
 }
 
 /* Del/F8: encerra o programa da linha (k_kill) e mostra quanto voltou. */

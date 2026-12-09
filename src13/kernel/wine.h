@@ -106,6 +106,8 @@ void wine_tick(uint64_t ticks_ms);
  * e volta sozinho quando ele termina. */
 #define WINE_LOW_START 0x00110000u
 #define WINE_LOW_END   0x009F0000u
-void* wine_low_alloc(uint32_t addr, uint32_t size);
+/* Tambem atende a janela alta (VS_HI_START..VS_HI_END, vspace.h): EXE x64
+ * de base fixa 0x100000000 (Free Pascal), um espaco proprio por processo. */
+void* wine_low_alloc(uint64_t addr, uint64_t size);
 void wine_low_release_pid(uint32_t pid);
 int gfx_back_move(int to_heap);

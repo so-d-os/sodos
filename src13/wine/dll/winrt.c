@@ -144,6 +144,95 @@ static WINAPI long WindowsSubstringWithSpecifiedLength(struct hstring* h, DWORD 
   return wWindowsCreateString(b + start, n, out);
 }
 
+/* HSTRING_BUFFER (WinUI 3): uma HSTRING alocada que o chamador preenche e
+ * depois "promove"; aqui o buffer ja e a propria HSTRING */
+static WINAPI long WindowsPreallocateStringBuffer(DWORD len, wchar16** buf, void** hbuf) {
+  struct hstring* h;
+  if (!buf || !hbuf) return E_POINTER;
+  *buf = 0;
+  *hbuf = 0;
+  h = (struct hstring*)wzalloc(28 + ((size_t)len + 1) * 2);
+  if (!h) return E_OUTOFMEMORY;
+  h->magic = HS_MAGIC;
+  h->len = len;
+  h->buf = (wchar16*)((uint8_t*)h + 28);
+  h->count = 1;
+  *buf = h->buf;
+  *hbuf = h;
+  return S_OK;
+}
+static WINAPI long WindowsPromoteStringBuffer(struct hstring* hbuf, void** out) {
+  if (!out) return E_POINTER;
+  *out = 0;
+  if (!hbuf) return S_OK;
+  if (!hs_ok(hbuf)) return (long)0x80070057;
+  if (!hbuf->len) { /* vazia e a HSTRING nula */
+    WindowsDeleteString(hbuf);
+    return S_OK;
+  }
+  *out = hbuf;
+  return S_OK;
+}
+static WINAPI long WindowsDeleteStringBuffer(struct hstring* hbuf) { return WindowsDeleteString(hbuf); }
+static WINAPI long WindowsStringHasEmbeddedNull(struct hstring* h, BOOL* has) {
+  DWORD len = 0, i;
+  const wchar16* b = wWindowsGetStringRawBuffer(h, &len);
+  if (!has) return E_POINTER;
+  *has = 0;
+  for (i = 0; i < len; i++)
+    if (!b[i]) *has = 1;
+  return S_OK;
+}
+static int hs_in(const wchar16* set, DWORD n, wchar16 c) {
+  DWORD i;
+  for (i = 0; i < n; i++)
+    if (set[i] == c) return 1;
+  return 0;
+}
+static WINAPI long WindowsTrimStringStart(struct hstring* h, struct hstring* trim, void** out) {
+  DWORD len = 0, tl = 0, i = 0;
+  const wchar16* b = wWindowsGetStringRawBuffer(h, &len);
+  const wchar16* t = wWindowsGetStringRawBuffer(trim, &tl);
+  if (!out) return E_POINTER;
+  while (i < len && hs_in(t, tl, b[i])) i++;
+  return wWindowsCreateString(b + i, len - i, out);
+}
+static WINAPI long WindowsTrimStringEnd(struct hstring* h, struct hstring* trim, void** out) {
+  DWORD len = 0, tl = 0;
+  const wchar16* b = wWindowsGetStringRawBuffer(h, &len);
+  const wchar16* t = wWindowsGetStringRawBuffer(trim, &tl);
+  if (!out) return E_POINTER;
+  while (len && hs_in(t, tl, b[len - 1])) len--;
+  return wWindowsCreateString(b, len, out);
+}
+/* "A`2<B, C<D>>" -> A`2, B, C, D (pre-ordem); as partes saem do CoTaskMemAlloc */
+static WINAPI long RoParseTypeName(struct hstring* name, DWORD* count, void*** parts) {
+  typedef void*(WINAPI * alloc_fn)(size_t);
+  static alloc_fn ta;
+  DWORD len = 0, i, start = 0, n = 0;
+  const wchar16* b = wWindowsGetStringRawBuffer(name, &len);
+  void** out;
+  if (!count || !parts) return E_POINTER;
+  *count = 0;
+  *parts = 0;
+  if (!len) return (long)0x80070057;
+  if (!ta) ta = (alloc_fn)builtin_lookup("CoTaskMemAlloc");
+  out = ta ? (void**)ta(sizeof(void*) * (len + 1)) : 0;
+  if (!out) return E_OUTOFMEMORY;
+  for (i = 0; i <= len; i++) {
+    if (i == len || b[i] == '<' || b[i] == ',' || b[i] == '>') {
+      DWORD s = start, e = i;
+      while (s < e && b[s] == ' ') s++;
+      while (e > s && b[e - 1] == ' ') e--;
+      if (e > s && wWindowsCreateString(b + s, e - s, &out[n]) == S_OK) n++;
+      start = i + 1;
+    }
+  }
+  *count = n;
+  *parts = out;
+  return S_OK;
+}
+
 char* whstring8(void* h) { return wdup16to8(wWindowsGetStringRawBuffer(h, 0)); }
 int wmem_readable(const void* p, size_t n); /* vm.c */
 int whstring_is(void* h) {
@@ -185,12 +274,33 @@ com_handler pkg_handler_for(const char* cls); /* pkg.c */
 /* {00000035-0000-0000-C000-000000000046} */
 static const uint8_t IID_IActivationFactory_[16] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
 
+/* Interfaces que o objeto generico NAO pode fingir ter: quem pergunta usa os
+ * slots com outro sentido. O coreclr (WhatsApp) pergunta IReferenceTracker a
+ * cada objeto WinRT e chama o slot 6 (GetReferenceTrackerManager): caia no
+ * metodo 6 do objeto, que devolvia S_OK sem escrever o ponteiro. */
+static int com_iid_denied(const uint8_t* g) {
+  static const uint8_t deny[][16] = {
+      {0x3A, 0xB1, 0xD3, 0x11, 0x0E, 0x18, 0x89, 0x47, 0xA8, 0xBE, 0x77, 0x12, 0x88, 0x28, 0x93, 0xE6}, /* IReferenceTracker */
+      {0xF8, 0x43, 0xBD, 0x64, 0xEE, 0xBF, 0xC4, 0x4E, 0xB7, 0xEB, 0x29, 0x35, 0x15, 0x8D, 0xAE, 0x21}, /* IReferenceTrackerTarget */
+      {0x03, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46},                                     /* IMarshal */
+      {0x38, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46},                                     /* IWeakReferenceSource */
+  };
+  unsigned i;
+  for (i = 0; g && i < sizeof(deny) / sizeof(deny[0]); i++)
+    if (!memcmp(g, deny[i], 16)) return 1;
+  return 0;
+}
+
 static long com_dispatch(struct comobj* self, int slot, uintptr_t* a) {
   if (slot == 0) { /* QueryInterface(iid, out) */
     if (wine_debug) log_guid("COM QI ", self->name, (const uint8_t*)a[0]);
     if (self->handler) {
       long r = self->handler(self, 0, a);
       if (r != E_NOTIMPL) return r;
+    }
+    if (com_iid_denied((const uint8_t*)a[0])) {
+      *(void**)a[1] = 0;
+      return E_NOINTERFACE;
     }
     *(void**)a[1] = self;
     __sync_fetch_and_add(&self->refs, 1);
@@ -319,11 +429,170 @@ int wtsf_cocreate(const void* clsid, void** out) {
   return 1;
 }
 
+/* ---------- WinRT sem registro (pacote MSIX) ----------
+ * No Windows a classe de um pacote (o app ou um framework como o
+ * WindowsAppRuntime) vem do AppxManifest: <InProcessServer><Path>X.dll</Path>
+ * <ActivatableClass ActivatableClassId="..."/>. A combase carrega X.dll e
+ * chama o DllGetActivationFactory. Aqui: o AppxManifest.xml da pasta do EXE e
+ * os .xml da subpasta Frameworks (os manifests dos frameworks copiados ali).
+ * Sem manifest, o nome da classe: "A.B.C.Classe" tenta A.B.C.dll, A.B.dll... */
+static int manifest_find(const char* file, const char* cls, char* dll, int max) {
+  int fsz = k_fsize(file), found = 0;
+  size_t cl = strlen(cls);
+  char* t;
+  const char* p;
+  const char* path = 0;
+  int plen = 0;
+  if (fsz <= 0 || fsz > (16 << 20)) return 0;
+  t = (char*)k_malloc((unsigned)fsz + 1u);
+  if (!t) return 0;
+  if (k_fload(file, t, fsz + 1) != fsz) {
+    k_free(t);
+    return 0;
+  }
+  t[fsz] = 0;
+  for (p = t; *p; p++) {
+    if (*p != '<' && *p != 'A') continue;
+    if (!strncmp(p, "<Path>", 6)) {
+      path = p + 6;
+      for (plen = 0; path[plen] && path[plen] != '<'; plen++) {
+      }
+    } else if (!strncmp(p, "ActivatableClassId=\"", 20) && !strncmp(p + 20, cls, cl) && p[20 + cl] == '"' && path &&
+               plen > 0 && plen < max) {
+      memcpy(dll, path, (size_t)plen);
+      dll[plen] = 0;
+      found = 1;
+      break;
+    }
+  }
+  k_free(t);
+  return found;
+}
+
+const char* wine_dir(const char* rel); /* file.c */
+/* Windows.*: a DLL do sistema em /d//WINE//SYSTEM32 com o maior prefixo do
+ * nome (Windows.Storage.ApplicationData -> Windows.Storage.dll), como o
+ * registro do Windows faz. As que nao sao nucleo ficam ali (sysdll/). */
+static int winrt_sys_dll_for(const char* cls, char* dll, int max) {
+  char f[200], full[400];
+  const char* sys = wine_dir("SYSTEM32");
+  if (strlen(cls) + 5 >= sizeof(f)) return 0;
+  strcpy(f, cls);
+  for (;;) {
+    char* dot = strrchr(f, '.');
+    if (!dot || dot == f) return 0;
+    *dot = 0;
+    if (strlen(sys) + strlen(f) + 6 >= sizeof(full) || (int)(strlen(sys) + strlen(f) + 6) > max) return 0;
+    strcpy(full, sys);
+    strcat(full, "\\");
+    strcat(full, f);
+    strcat(full, ".dll");
+    if (k_fsize(full) > 0) {
+      strcpy(dll, full);
+      return 1;
+    }
+  }
+}
+
+static int winrt_dll_for(const char* cls, char* dll, int max) {
+  struct wproc* p = wp();
+  char dir[300], f[400];
+  int i, n;
+  struct k_direntl* ents;
+  if (!strncmp(cls, "Windows.", 8)) return winrt_sys_dll_for(cls, dll, max);
+  if (!p->exe || !p->exe->path[0] || strlen(p->exe->path) >= sizeof(dir)) return 0;
+  strcpy(dir, p->exe->path);
+  for (i = (int)strlen(dir) - 1; i >= 0 && dir[i] != '\\'; i--) {
+  }
+  dir[i + 1] = 0;
+  strcpy(f, dir);
+  strcat(f, "AppxManifest.xml");
+  if (manifest_find(f, cls, dll, max)) return 1;
+  strcpy(f, dir);
+  strcat(f, "Frameworks");
+  ents = (struct k_direntl*)k_malloc((unsigned)(sizeof(*ents) * 32u));
+  if (ents) {
+    n = k_dir_long(f, ents, 32);
+    for (i = 0; i < n; i++) {
+      size_t l = strlen(ents[i].name);
+      if (ents[i].dir || l < 5 || strlen(dir) + 11 + l >= sizeof(f)) continue;
+      if (!wstreq(ents[i].name + l - 4, ".xml")) continue;
+      strcpy(f, dir);
+      strcat(f, "Frameworks\\");
+      strcat(f, ents[i].name);
+      if (manifest_find(f, cls, dll, max)) {
+        k_free(ents);
+        return 1;
+      }
+    }
+    k_free(ents);
+  }
+  /* pelo nome, como o C++/WinRT faz sem registro */
+  if (strlen(cls) + 5 < sizeof(f)) {
+    strcpy(f, cls);
+    for (;;) {
+      char* dot = strrchr(f, '.');
+      if (!dot || dot == f) break;
+      *dot = 0;
+      {
+        char full[400];
+        if ((int)strlen(f) + 5 > max || strlen(dir) + strlen(f) + 5 >= sizeof(full)) break;
+        strcpy(full, dir);
+        strcat(full, f);
+        strcat(full, ".dll");
+        if (k_fsize(full) > 0) {
+          strcpy(dll, f);
+          strcat(dll, ".dll");
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* fabrica de verdade, da DLL do pacote; S_OK so se deu */
+static long winrt_real_factory(struct hstring* cls, const char* name, const uint8_t* iid, void** out) {
+  typedef long(WINAPI * dgaf_fn)(void*, void**);
+  typedef long(WINAPI * qi_fn)(void*, const uint8_t*, void**);
+  typedef unsigned long(WINAPI * rel_fn)(void*);
+  char dll[400];
+  struct wmod* m;
+  dgaf_fn f;
+  void* fac = 0;
+  long r;
+  if (!winrt_dll_for(name, dll, (int)sizeof(dll))) return E_NOTIMPL;
+  m = pe_load(dll, 0);
+  f = m ? (dgaf_fn)pe_getproc(m, "DllGetActivationFactory") : 0;
+  if (!f) {
+    wlog("WinRT: DLL da classe nao carregou ou sem DllGetActivationFactory: ", dll);
+    return E_NOTIMPL;
+  }
+  r = f(cls, &fac);
+  if (r < 0 || !fac) {
+    wlog("WinRT: DllGetActivationFactory recusou: ", name);
+    wlogx("  hresult ", (uint64_t)(uint32_t)r);
+    return E_NOTIMPL;
+  }
+  if (wine_debug) wlog("WinRT: fabrica de verdade de ", name);
+  if (!iid || !memcmp(iid, IID_IActivationFactory_, 16)) {
+    *out = fac;
+    return S_OK;
+  }
+  r = ((qi_fn)(*(void***)fac)[0])(fac, iid, out);
+  ((rel_fn)(*(void***)fac)[2])(fac);
+  return r;
+}
+
 static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* iid, void** out) {
   char* name = whstring8(cls);
   struct comobj* o;
   if (!out) return E_POINTER;
-  if (wine_debug) log_guid("RoGetActivationFactory ", name ? name : "?", iid);
+  if (wine_debug || __sync_fetch_and_add(&wp()->ro_trace, 1) < 64) log_guid("RoGetActivationFactory ", name ? name : "?", iid);
+  if (name && winrt_real_factory(cls, name, iid, out) == S_OK) {
+    k_free(name);
+    return S_OK;
+  }
   o = com_new(name ? name : "?", pkg_handler_for(name ? name : ""), 0);
   k_free(name);
   if (o && iid && !memcmp(iid, IID_IActivationFactory_, 16)) o->factory = 1;
@@ -334,7 +603,18 @@ static WINAPI long RoActivateInstance(struct hstring* cls, void** out) {
   char* name = whstring8(cls);
   struct comobj* o;
   if (!out) return E_POINTER;
-  if (wine_debug) wlog("RoActivateInstance ", name ? name : "?");
+  if (wine_debug || __sync_fetch_and_add(&wp()->ro_trace, 1) < 64) wlog("RoActivateInstance ", name ? name : "?");
+  {
+    void* fac = 0;
+    if (name && winrt_real_factory(cls, name, IID_IActivationFactory_, &fac) == S_OK) {
+      typedef long(WINAPI * act_fn)(void*, void**);
+      typedef unsigned long(WINAPI * rel_fn)(void*);
+      long r = ((act_fn)(*(void***)fac)[6])(fac, out);
+      ((rel_fn)(*(void***)fac)[2])(fac);
+      k_free(name);
+      return r;
+    }
+  }
   o = com_new(name ? name : "?", pkg_handler_for(name ? name : ""), 0);
   k_free(name);
   *out = o;
@@ -366,6 +646,13 @@ const struct wine_sym winrt_syms[] = {{"WindowsCreateString", (void*)wWindowsCre
                                       S(WindowsConcatString),
                                       S(WindowsSubstring),
                                       S(WindowsSubstringWithSpecifiedLength),
+                                      S(WindowsPreallocateStringBuffer),
+                                      S(WindowsPromoteStringBuffer),
+                                      S(WindowsDeleteStringBuffer),
+                                      S(WindowsStringHasEmbeddedNull),
+                                      S(WindowsTrimStringStart),
+                                      S(WindowsTrimStringEnd),
+                                      S(RoParseTypeName),
                                       S(RoGetActivationFactory),
                                       S(RoActivateInstance),
                                       S(RoGetErrorReportingFlags),

@@ -37,6 +37,8 @@ static const char* const known[] = {
     /* OpenGL por software (ogl.c, TinyGL) */
     "opengl32", "glu32", "dsound",
     /* Compression API (cabinet.c): o C8x_clinica.exe descompacta o app com LZMS */
+    /* ninput, bcp47langs, xmllite, windowscodecs, rometadata, d3dcompiler_47:
+     * nao sao nucleo do Windows, viram DLLs PE em /d//WINE//SYSTEM32 (sysdll/) */
     "cabinet", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
@@ -54,6 +56,10 @@ static const struct wine_sym* const tables[] = {
                                                              * (fopen/fread/_setjmp do msvcrt para a SDL e a
                                                              * libpng do AssaultCube) sem trocar o crt.c */
 #else
+                                                dotnet_syms, /* dotnet.c: o que o runtime do .NET 8 pede */
+                                                winapp_syms, /* winapp.c: o que o Windows App SDK pede */
+                                                winui_syms,  /* winui.c: o que o WinUI 3 nativo pede */
+                                                alpc_syms,   /* alpc.c: ALPC do ntdll, dentro do processo */
                                                 api64_syms, /* api32.c: o pedaco que o x64 tambem usa */
                                                 kbd_syms,   /* kbd.c: KBDBR.DLL */
                                                 /* por ultimo (so o que nenhuma outra tem): as versoes A do
@@ -87,5 +93,8 @@ void* builtin_lookup(const char* name) {
     for (s = tables[t]; s->name; s++)
       if (s->name[0] == name[0] && strcmp(s->name, name) == 0) return s->fn;
   }
+  /* api-ms-win-crt-private: _o_X e a X da ucrt (o VCRuntime/WinAppSDK
+   * importa _o__initialize_onexit_table, _o_malloc, _o_free...) */
+  if (name[0] == '_' && name[1] == 'o' && name[2] == '_' && name[3]) return builtin_lookup(name + 3);
   return 0;
 }

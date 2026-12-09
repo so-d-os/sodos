@@ -580,6 +580,11 @@ static void hm_init(const struct BootInfo* bi) {
       e &= ~(HM_PAGE - 1u);
       if (e <= b) continue;
       if (!hm_map(pdpt, b, e)) continue;
+      /* janela alta dos EXEs x64 de base fixa 0x100000000 (vspace.h): fica
+       * mapeada, mas fora das arenas. Cada processo que pede ve ali quadros
+       * proprios; nenhum bloco do kernel pode morar nessa faixa. */
+      if (b < VS_HI_END) b = VS_HI_END;
+      if (e <= b) continue;
       rs[n] = b;
       re[n] = e;
       n++;

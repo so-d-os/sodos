@@ -19,7 +19,7 @@ CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns 
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet dotnet winapp winui alpc
 # Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
 # Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
 # malloc da libc guarda estado num static (compartilhado pelos processos no
@@ -45,7 +45,7 @@ CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 kbd mshtml,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 kbd mshtml dotnet winapp winui alpc,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
   $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC))
@@ -101,7 +101,41 @@ $(B)/wow32bin.o: dll/wow32bin.S $(B32)/WINE32.BIN | $(B)
 TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
 
-all: $(B)/WINE.DLL tests
+all: $(B)/WINE.DLL tests sysdll
+
+# DLLs do Windows que nao sao nucleo: PE de verdade (zig), uma por arquivo,
+# instaladas em /d//WINE//SYSTEM32 (make -C wine sysdll-install). O WINE.DLL
+# so traz o nucleo (kernel32, ntdll, user32, ole32...).
+SYSDLL_STUBS = BCP47LANGS XMLLITE WINDOWSCODECS ROMETADATA D3DCOMPILER_47
+SYSDLL = $(patsubst %,$(B)/sysdll/%.DLL,NINPUT WINDOWS.STORAGE WINDOWS.APPLICATIONMODEL $(SYSDLL_STUBS))
+SYSDIR ?= /d/WINE/SYSTEM32
+
+sysdll: $(SYSDLL)
+
+$(B)/sysdll:
+	mkdir -p $@
+
+$(B)/sysdll/NINPUT.DLL: sysdll/ninput.c | $(B)/sysdll
+	$(ZIG) cc -target x86_64-windows-gnu -O2 -s -shared $< -o $@
+	rm -f $(B)/sysdll/NINPUT.pdb $(B)/sysdll/NINPUT.lib
+
+# Windows.Storage (ApplicationData): o winrt.c acha as classes Windows.* pelo prefixo
+$(B)/sysdll/WINDOWS.STORAGE.DLL: sysdll/windows.storage.c sysdll/wrt.h | $(B)/sysdll
+	$(ZIG) cc -target x86_64-windows-gnu -O2 -s -shared $< -o $@
+	rm -f $(B)/sysdll/WINDOWS.STORAGE.pdb $(B)/sysdll/WINDOWS.STORAGE.lib
+
+# Windows.ApplicationModel (CoreApplication; no Windows e o twinapi.appcore.dll)
+$(B)/sysdll/WINDOWS.APPLICATIONMODEL.DLL: sysdll/windows.applicationmodel.c sysdll/wrt.h | $(B)/sysdll
+	$(ZIG) cc -target x86_64-windows-gnu -O2 -s -shared $< -o $@
+	rm -f $(B)/sysdll/WINDOWS.APPLICATIONMODEL.pdb $(B)/sysdll/WINDOWS.APPLICATIONMODEL.lib
+
+$(patsubst %,$(B)/sysdll/%.DLL,$(SYSDLL_STUBS)): $(B)/sysdll/%.DLL: sysdll/stubs.c | $(B)/sysdll
+	$(ZIG) cc -target x86_64-windows-gnu -O2 -s -shared -DDLL_$* $< -o $@
+	rm -f $(B)/sysdll/$*.pdb $(B)/sysdll/$*.lib
+
+sysdll-install: sysdll
+	cp $(SYSDLL) $(SYSDIR)/
+
 
 $(B) $(B)/tests:
 	mkdir -p $@
@@ -163,7 +197,7 @@ $(B)/tests/MSGBOXW.EXE: tests/msgbox.c | $(B)/tests
 clean:
 	rm -rf $(B) $(B32)
 
-.PHONY: all tests clean
+.PHONY: all tests clean sysdll sysdll-install
 
 $(B)/tests/WRT.EXE: tests/wrt.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@

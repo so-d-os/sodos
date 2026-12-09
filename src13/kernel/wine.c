@@ -124,16 +124,20 @@ static void kuser_off(void) {
  * conflitam dentro do mesmo processo. */
 #define LOW_MAX 64
 static struct {
-  uint32_t addr, size, pid;
+  uint64_t addr, size;
+  uint32_t pid;
 } low[LOW_MAX];
-static int low_n;
+static int low_n; /* pedidos na janela baixa (a tela em memoria sai dela) */
+static int hi_n;  /* pedidos na janela alta (VS_HI_START, vspace.h) */
 
-void* wine_low_alloc(uint32_t addr, uint32_t size) {
+void* wine_low_alloc(uint64_t addr, uint64_t size) {
   uint32_t pid = mod_current_pid();
-  int slot = -1, k;
+  int slot = -1, k, hi = addr >= VS_HI_START;
   if (!pid || !size || (addr & 0xFFFu)) return 0;
-  size = (size + 0xFFFu) & ~0xFFFu;
-  if (addr < WINE_LOW_START || addr >= WINE_LOW_END || size > WINE_LOW_END - addr) return 0;
+  size = (size + 0xFFFu) & ~0xFFFull;
+  if (hi ? addr >= VS_HI_END || size > VS_HI_END - addr
+         : addr < WINE_LOW_START || addr >= WINE_LOW_END || size > WINE_LOW_END - addr)
+    return 0;
   for (k = 0; k < LOW_MAX; k++) {
     if (!low[k].size) {
       if (slot < 0) slot = k;
@@ -145,30 +149,36 @@ void* wine_low_alloc(uint32_t addr, uint32_t size) {
   if (slot < 0) return 0;
   /* a tela em memoria sai da janela: codigo do kernel que roda com o CR3 de
    * um espaco veria a imagem do programa no lugar dela */
-  if (!low_n && gfx_back_move(1) != 0) return 0;
+  if (!hi && !low_n && gfx_back_move(1) != 0) return 0;
   if (!vs_map(pid, addr, size)) {
-    if (!low_n) gfx_back_move(0);
+    if (!hi && !low_n) gfx_back_move(0);
     return 0;
   }
   low[slot].addr = addr;
   low[slot].size = size;
   low[slot].pid = pid;
-  low_n++;
+  if (hi) hi_n++;
+  else low_n++;
   kt_vm_set(pid);   /* quem carrega a imagem passa a ver o espaco (ja zerado) */
   return (void*)(uintptr_t)addr;
 }
 
 void wine_low_release_pid(uint32_t pid) {
-  int k, had = 0;
-  if (!low_n) return;
+  int k, had = 0, had_low = 0;
+  if (!low_n && !hi_n) return;
   for (k = 0; k < LOW_MAX; k++)
     if (low[k].size && low[k].pid == pid) {
       low[k].size = 0;
-      low_n--;
+      if (low[k].addr >= VS_HI_START) {
+        hi_n--;
+      } else {
+        low_n--;
+        had_low = 1;
+      }
       had = 1;
     }
   if (had) vs_free(pid);
-  if (!low_n) gfx_back_move(0);
+  if (had_low && !low_n) gfx_back_move(0);
 }
 
 /* ---------- copias do WINE.DLL ---------- */

@@ -132,10 +132,6 @@ static WINAPI uint16_t RtlCaptureStackBackTrace(DWORD skip, DWORD n, void** out,
   if (hash) *hash = 0;
   return 0;
 }
-static WINAPI BOOL RtlDeleteFunctionTable(void* t) {
-  (void)t;
-  return 1;
-}
 
 /* ---------- versao: SODOS diz Windows 10 19045 ---------- */
 static WINAPI uint64_t VerSetConditionMask(uint64_t cond, DWORD type, uint8_t op) {
@@ -718,21 +714,7 @@ static WINAPI BOOL GetModuleHandleExA(DWORD fl, const char* name, HANDLE* out) {
   return r;
 }
 
-/* ---------- pacotes (AppModel): o processo nao roda "empacotado" ---------- */
-#define APPMODEL_ERROR_NO_PACKAGE 15700
-static WINAPI long GetCurrentPackageFullName(DWORD* n, wchar16* buf) {
-  (void)n;
-  (void)buf;
-  return APPMODEL_ERROR_NO_PACKAGE;
-}
-static WINAPI long GetPackageFamilyName(HANDLE p, DWORD* n, wchar16* buf) {
-  (void)p; (void)n; (void)buf;
-  return APPMODEL_ERROR_NO_PACKAGE;
-}
-static WINAPI long GetPackagePathByFullName(const wchar16* full, DWORD* n, wchar16* buf) {
-  (void)full; (void)n; (void)buf;
-  return 1168; /* ERROR_NOT_FOUND */
-}
+/* ---------- pacotes (AppModel): identidade em winapp.c ---------- */
 static WINAPI long GetPackagesByPackageFamily(const wchar16* fam, DWORD* count, wchar16** names, DWORD* len,
                                               wchar16* buf) {
   (void)fam; (void)names; (void)buf;
@@ -1311,7 +1293,7 @@ const struct wine_sym procmisc_syms[] = {
     S(GetProcessHandleCount), S(GetThreadPriorityBoost), S(SetThreadPriorityBoost), S(GetThreadGroupAffinity),
     S(IsThreadAFiber), S(CheckRemoteDebuggerPresent), S(OpenThread), S(SetProcessShutdownParameters),
     S(RegisterApplicationRestart), S(WerRegisterRuntimeExceptionModule), S(RtlGetLastNtStatus),
-    S(RtlCaptureStackBackTrace), S(RtlDeleteFunctionTable), S(VerSetConditionMask), S(VerifyVersionInfoW),
+    S(RtlCaptureStackBackTrace), S(VerSetConditionMask), S(VerifyVersionInfoW),
     S(InitOnceBeginInitialize), S(InitOnceComplete), S(TryAcquireSRWLockShared), S(CreateJobObjectW),
     S(AssignProcessToJobObject), S(SetInformationJobObject), S(QueryInformationJobObject), S(TerminateJobObject),
     S(CreateJobObjectA),
@@ -1320,8 +1302,8 @@ const struct wine_sym procmisc_syms[] = {
     S(PrefetchVirtualMemory), S(VirtualUnlock), S(VirtualFreeEx), S(VirtualProtectEx), S(HeapSetInformation),
     S(HeapCompact), S(HeapLock), S(HeapUnlock), S(HeapValidate), S(HeapWalk), S(GetProcessHeaps),
     S(K32GetProcessMemoryInfo), S(K32GetPerformanceInfo), S(K32QueryWorkingSetEx), S(K32EnumProcessModules),
-    S(K32GetModuleInformation), S(K32GetModuleBaseNameW), S(GetModuleHandleExA), S(GetCurrentPackageFullName),
-    S(GetPackageFamilyName), S(GetPackagePathByFullName), S(GetPackagesByPackageFamily),
+    S(K32GetModuleInformation), S(K32GetModuleBaseNameW), S(GetModuleHandleExA),
+    S(GetPackagesByPackageFamily),
     S(GetThreadPreferredUILanguages), S(ResolveLocaleName), S(GetUserGeoID), S(GetGeoInfoW), S(GetNumberFormatEx),
     S(GetCurrencyFormatEx), S(EnumSystemLocalesW), S(PowerCreateRequest), S(PowerSetRequest), S(PowerClearRequest),
     S(NeedCurrentDirectoryForExePathW), S(lstrcmpiA), S(GetWindowsDirectoryA),

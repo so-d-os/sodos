@@ -402,7 +402,18 @@ int wlow_tight(void) {
     if (k_getenv("WINELOWMIN", v, (int)sizeof(v)) > 0 && v[0] >= '0' && v[0] <= '9') {
       for (i = 0; v[i] >= '0' && v[i] <= '9'; i++) m = m * 10 + (v[i] - '0');
     } else {
+#ifdef __i386__
+      /* WINE32: nao ha memoria acima de 4 GB (wow64_hmalloc e
+       * wow64_vm_reserve devolvem 0), entao "deixar a arena para o kernel"
+       * so fazia tudo falhar. Com 391 MB livres o instalador do Lazarus
+       * (Inno Setup, 32 bits) nao conseguia nem a pilha de 1 MB da thread
+       * principal. Aqui so recua quando a arena esta de fato no fim. Com 64
+       * o heap do instalador parou em 63 MB livres ("Out of memory" do
+       * Delphi a 3/4 da instalacao). */
+      m = 24;
+#else
       m = 400;
+#endif
     }
     min_mb = m;
   }
@@ -688,7 +699,14 @@ void* wheap_alloc(size_t n) {
   if (!p && s && s->off && n < 0xFFFFFFF0u && !wlow_tight()) p = k_malloc((unsigned)n);
   if (!p) p = wh_high_alloc(n);
   if (!p && n < 0xFFFFFFF0u) p = k_malloc((unsigned)n); /* sem HIMEM: tenta a arena baixa */
-  if (!p && wine_debug) wlogx("heap: sem memoria para ", n);
+  if (!p) { /* as 8 primeiras de cada processo sempre */
+    static volatile int nlog;
+    if (wine_debug || __sync_fetch_and_add(&nlog, 1) < 8) {
+      wlogx("heap: sem memoria para ", n);
+      wlogx("  pequeno do processo: ", (uint64_t)(uintptr_t)s);
+      wlogx("  desligado: ", s ? (uint64_t)s->off : 99);
+    }
+  }
   return p;
 }
 size_t wheap_size(void* p) {

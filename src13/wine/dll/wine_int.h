@@ -200,6 +200,9 @@ struct wobj {
   void* param;
   volatile int suspend;
   int wslot;                    /* vaga no registro de esperas (util.c), 1.. */
+  uint32_t tls_gen[TLS_SLOTS];  /* geracao de cada TlsSetValue desta thread (k32.c) */
+  void* tshadow;                /* pilha-sombra do WINETRACE (pe.c) */
+  int impersonating;            /* personifica um cliente (ALPC/COM): OpenThreadToken tem token (sec.c) */
   /* iocp */
   struct iocp_ent* q;
   int qhead, qn, qcap;
@@ -230,6 +233,7 @@ struct wproc {
   DWORD pid;                    /* pid do Windows (unico entre os processos do WINE) */
   struct spawnrec* spawn_rec;   /* processo filho iniciado em paralelo (proc.c) */
   void* dwrite;                 /* estado do DirectWrite deste processo (dwrite.c) */
+  void* dynft;                  /* tabelas de funcao dinamicas, codigo do JIT (exc.c) */
   void* sheap;                  /* blocos pequenos do HeapAlloc acima de 4 GB (util.c) */
   uint8_t* teb;                 /* thread principal */
   struct wmod* mods;
@@ -244,6 +248,7 @@ struct wproc {
   wchar16** wenviron;
   int tls_next;
   uint8_t tls_used[TLS_SLOTS];  /* TlsAlloc */
+  volatile uint32_t tls_gen[TLS_SLOTS]; /* muda no TlsAlloc/TlsFree: zera o indice em todas as threads */
   void (WINAPI* atexit_fn[WATEXIT_MAX])(void);
   int natexit;
   int commode, fmode;
@@ -306,6 +311,11 @@ struct wproc {
   void* ogl;                    /* opengl32 deste processo (ogl.c) */
   void* latoms;                 /* AddAtomA/FindAtomA: atomos locais (api32.c) */
   volatile int prof_touched;    /* gravou algo no WINEAPPDATA: so entao salva o perfil (profsave.c) */
+  volatile int gpa_miss;        /* GetProcAddress que falharam (as primeiras vao para a serial) */
+  volatile int ro_trace;        /* RoGetActivationFactory ja na serial (winrt.c) */
+  int fc_reports;               /* acessos invalidos de primeira chance ja na serial (exc.c) */
+  int trace_said;               /* WINETRACE ja anunciado (pe.c) */
+  int cxx_reports;              /* excecoes C++ ja na serial (exc.c) */
 };
 
 /* Processo corrente: PEB = gs:0x60 (fs:0x30 no WINE32). */
@@ -429,7 +439,7 @@ const uint8_t* pe_find_resource(struct wmod* m, uintptr_t type, uintptr_t name, 
 
 /* ---------- tabelas embutidas ---------- */
 extern const struct wine_sym k32_syms[], crt_syms[], vm_syms[], obj_syms[], exc_syms[], file_syms[],
-    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[], ogl_syms[], ogl_gen_syms[], oglu_syms[];
+    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[], ogl_syms[], ogl_gen_syms[], oglu_syms[], dotnet_syms[], winapp_syms[], winui_syms[], alpc_syms[];
 /* pipe.c */
 HANDLE wpipe_open(const wchar16* name, DWORD flags);
 int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ov);
@@ -508,6 +518,7 @@ struct wobj* wh_get(HANDLE h, int type);           /* type 0 = qualquer */
 struct wobj* wh_raw(HANDLE h);                      /* sem seguir a copia somente leitura */
 DWORD wfile_access(DWORD access);                   /* GENERIC_* -> direitos de arquivo */
 struct wobj* wobj_new(int type);
+void wthread_impersonate(int on); /* sec.c */
 int wh_close(HANDLE h);
 DWORD wwait(int n, struct wobj** objs, int all, DWORD timeout_ms);
 struct wobj* wthread_create_main(void* entry, void* arg, uint32_t stack_reserve);

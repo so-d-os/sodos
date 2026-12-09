@@ -132,6 +132,15 @@ int pergunta(const char* titulo, const char* msg);
 struct proc {
   struct k_proc k;
   unsigned total_kb;   /* imagem + dados */
+  /* Atividade de verdade (k_sched_ctl op 6), so de EXE: o k.state do k_ps
+   * marca 'E' em todo programa que nao e o proprio TOP e nao diz nada. */
+  int tem_cpu;         /* o escalonador conhece o pid */
+  int medido;          /* ha leitura anterior: cpu_pm e ocioso_ms valem */
+  unsigned threads;
+  unsigned cpu_ms;     /* CPU gasta desde que abriu (threads + mundo) */
+  unsigned cpu_pm;     /* milesimos de uma CPU desde a leitura anterior */
+  unsigned ocioso_ms;  /* sem CPU ha quanto tempo (contado so com o TOP aberto) */
+  int ocioso_desde_inicio; /* nao gastou CPU desde que o TOP o viu */
 };
 
 /* Ordens da lista */
@@ -139,7 +148,8 @@ struct proc {
 #define ORD_NOME 1
 #define ORD_PID 2
 #define ORD_TIPO 3
-#define N_ORDENS 4
+#define ORD_CPU 4      /* atividade: quem gasta CPU primeiro, o mais ocioso no fim */
+#define N_ORDENS 5
 
 struct resumo {
   unsigned ram_kb;        /* RAM de verdade (sem as areas reservadas) */
@@ -165,6 +175,10 @@ void mapa_le(int cells, unsigned pid);
 void dados_ordena(void);
 const char* nome_tipo(unsigned kind);
 const char* nome_estado(unsigned state);
+/* Coluna ATIVIDADE: "CPU 12%", "ocioso 5m"; nos outros tipos, o estado. */
+void fmt_atividade(char* out, const struct proc* p);
+/* "45 s", "12 min", "3 h" */
+void fmt_tempo(char* out, unsigned ms);
 const char* nome_ordem(int o);
 /* "123 KB", "4,5 MB", "2,9 GB" */
 void fmt_kb(char* out, unsigned kb);

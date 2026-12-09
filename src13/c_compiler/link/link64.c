@@ -544,6 +544,38 @@ int main(int argc, char** argv) {
     }
   }
 
+  /* LINK64_MAP=arquivo: endereco (offset na imagem) de cada funcao e dado,
+   * locais (static) inclusive, para achar onde um EXE/DLL falhou. */
+  if (getenv("LINK64_MAP")) {
+    FILE* mf = fopen(getenv("LINK64_MAP"), "w");
+    if (mf) {
+      for (i = 0; i < nobj; i++) {
+        for (j = 0; j < objs[i].nsec; j++) {
+          Elf64_Shdr* sh = shdr(i, j);
+          Elf64_Sym* sym;
+          const char* str;
+          uint32_t n, s;
+          if (sh->sh_type != SHT_SYMTAB) continue;
+          sym = (Elf64_Sym*)(objs[i].d + sh->sh_offset);
+          n = (uint32_t)(sh->sh_size / sizeof(Elf64_Sym));
+          str = (const char*)(objs[i].d + shdr(i, (int)sh->sh_link)->sh_offset);
+          for (s = 0; s < n; s++) {
+            const char* nm = str + sym[s].st_name;
+            int t = ELF64_ST_TYPE(sym[s].st_info);
+            int okx;
+            uint32_t rst;
+            if (!nm[0] || sym[s].st_shndx == SHN_UNDEF || (t != STT_FUNC && t != STT_OBJECT)) continue;
+            rst = sym_shndx(i, j, s, &sym[s], &okx);
+            if (!okx || rst >= MAX_SEC || rst == SHN_UNDEF) continue;
+            fprintf(mf, "%08x %08x %c %s\n", sec_off[i][rst] + (uint32_t)sym[s].st_value,
+                    (uint32_t)sym[s].st_size, t == STT_FUNC ? 'T' : 'D', nm);
+          }
+        }
+      }
+      fclose(mf);
+    }
+  }
+
   /* copia secoes */
   for (i = 0; i < nobj; i++) {
     Elf64_Ehdr* eh = objs[i].eh;

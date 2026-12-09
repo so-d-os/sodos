@@ -3226,6 +3226,43 @@ static WINAPI BOOL AdjustWindowRectEx(struct rect* r, DWORD st, BOOL menu, DWORD
   return 1;
 }
 static WINAPI BOOL AdjustWindowRect(struct rect* r, DWORD st, BOOL menu) { return AdjustWindowRectEx(r, st, menu, 0); }
+/* So ha 96 dpi aqui. O LCL do Lazarus (Free Pascal) chama esta e a
+ * GetWindowInfo ao posicionar a janela principal; com 0 + erro 120 ele dava
+ * RaiseLastOSError e a IDE caia logo depois de criar a janela (09/12/26). */
+static WINAPI BOOL AdjustWindowRectExForDpi(struct rect* r, DWORD st, BOOL menu, DWORD ex, DWORD dpi) {
+  (void)dpi;
+  return AdjustWindowRectEx(r, st, menu, ex);
+}
+static WINAPI BOOL IsProcessDPIAware(void) { return 1; }
+/* WINDOWINFO: cbSize, rcWindow, rcClient (tela), dwStyle, dwExStyle,
+ * dwWindowStatus, cxWindowBorders, cyWindowBorders, atomWindowType,
+ * wCreatorVersion (60 bytes) */
+struct winfo {
+  DWORD cb;
+  struct rect win, cli;
+  DWORD style, exstyle, status;
+  DWORD cxb, cyb;
+  uint16_t atom, ver;
+};
+static WINAPI BOOL GetWindowInfo(HANDLE h, struct winfo* wi) {
+  struct wwin* w = win_of(h);
+  int x = 0, y = 0;
+  if (!w || !wi) return 0;
+  if (!GetWindowRect(h, &wi->win)) return 0;
+  to_screen(w, &x, &y);
+  wi->cli.left = x;
+  wi->cli.top = y;
+  wi->cli.right = x + w->w;
+  wi->cli.bottom = y + w->h;
+  wi->style = (DWORD)GetWindowLongPtrW(h, -16);
+  wi->exstyle = (DWORD)w->exstyle;
+  wi->status = GetActiveWindow() == h ? 1 : 0; /* WS_ACTIVECAPTION */
+  wi->cxb = (DWORD)(wi->cli.left - wi->win.left);
+  wi->cyb = (DWORD)(wi->win.bottom - wi->cli.bottom);
+  wi->atom = 0;
+  wi->ver = 0x0400;
+  return 1;
+}
 /* Fonte de interface do NONCLIENTMETRICS. No Windows o CSS `system-ui` do
  * Chromium e a fonte do menu (lfMenuFont); com o nome vazio ele pulava
  * para o proximo da lista do Claude ("Segoe UI" e recusado porque a face
@@ -3611,6 +3648,7 @@ const struct wine_sym gui_syms[] = {
     {"DefWindowProcW", (void*)wDefWindowProcW}, S(SetTimer), S(KillTimer), S(GetSystemMetrics),
     S(GetSystemMetricsForDpi), S(GetDpiForSystem), S(GetDpiForWindow), S(SetProcessDPIAware), S(ChangeWindowMessageFilterEx), S(ChangeWindowMessageFilter), S(GetCaretBlinkTime),
     S(SetProcessDpiAwarenessContext), S(SetProcessDpiAwareness), S(AdjustWindowRectEx), S(AdjustWindowRect),
+    S(AdjustWindowRectExForDpi), S(IsProcessDPIAware), S(GetWindowInfo),
     S(SystemParametersInfoW), S(LoadCursorW), S(LoadIconW), S(LoadImageW), S(DestroyIcon), S(CopyImage),
     S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursorPos), S(SetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
     S(MonitorFromWindow), S(MonitorFromPoint), S(GetMonitorInfoW), S(MessageBeep), S(SetUserObjectInformationW),

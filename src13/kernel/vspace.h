@@ -3,10 +3,21 @@
 #pragma once
 #include <stdint.h>
 
+/* Janela alta: EXE x64 sem relocacoes com base 0x100000000 (todo EXE de 64
+ * bits do Free Pascal: fpc, ppcx64, lazarus). O hm comecava justamente ali,
+ * entao o k_hmalloc_at nunca entregava esse endereco. Agora o mm.c deixa a RAM
+ * fisica desta faixa fora das arenas e cada processo que pede ve ali quadros
+ * proprios, como na janela baixa: a IDE, o fpc e o ppcx64 rodam juntos com a
+ * mesma base. 64 MB: o lazarus.exe 4.8 tem 34 MB de imagem. A faixa nao pode
+ * passar do GB 4 (um PD so por espaco). */
+#define VS_HI_START 0x100000000ull
+#define VS_HI_END   0x104000000ull
+
 /* Mapeia [addr, addr+size) da janela baixa (WINE_LOW_START..WINE_LOW_END,
- * wine.h) em quadros novos e zerados, so no espaco do pid (criado na primeira
- * vez). 1 = ok, 0 = sem memoria, faixa fora da janela ou ja mapeada. */
-int vs_map(uint32_t pid, uint32_t addr, uint32_t size);
+ * wine.h) ou da alta (VS_HI_START..VS_HI_END) em quadros novos e zerados, so
+ * no espaco do pid (criado na primeira vez). 1 = ok, 0 = sem memoria, faixa
+ * fora das janelas ou ja mapeada. */
+int vs_map(uint32_t pid, uint64_t addr, uint64_t size);
 /* Fim do processo: tira o espaco do pid (quadros devolvidos). */
 void vs_free(uint32_t pid);
 /* Quantos espacos existem agora. */

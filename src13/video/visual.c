@@ -5161,6 +5161,11 @@ struct cmd_con {
   int sel;
   int ar, ac, br, bc;
   int view; /* linhas roladas para cima (roda/PgUp); 0 = o fim, com o prompt */
+  /* Linha digitada maior que in[] (colar um comando grande): vai para inbig
+   * (umalloc_top, inmax bytes) e volta para in[] no Enter. cmd_in() da a
+   * que vale. */
+  char* inbig;
+  int inmax;
 };
 
 /* ---------- unidade e pastas de cada Command e de cada programa ----------
@@ -5419,6 +5424,7 @@ static void cons_wipe(struct cmd_con* c) {
   unsigned char* p = (unsigned char*)c;
   int i;
   ca_forget(c);
+  if (c->inbig) ufree(c->inbig); /* o Command novo zera inbig antes */
   for (i = 0; i < (int)sizeof(*c); i++) p[i] = 0;
 }
 
@@ -5457,12 +5463,67 @@ static int desk_refresh(void);
 static int cmd_spawn(const char* path, int argc, char** argv);
 static int cmd_spawn_screen(int (*cmd)(int, char**), int argc, char** argv);
 
+/* Linha digitada: in[CMD_IN] fixo; passando disso, inbig do tamanho que
+ * precisar (ate CMD_IN_BIG), que volta para o fixo quando a linha roda. */
+#define CMD_IN_BIG (64 * 1024)
+static char* cmd_in(struct cmd_con* c) { return c->inbig ? c->inbig : c->in; }
+static int cmd_inmax(struct cmd_con* c) { return c->inbig ? c->inmax : CMD_IN; }
+
+/* Espaco para need caracteres + NUL na linha digitada; 0 se nao deu. */
+static int cmd_in_room(struct cmd_con* c, int need) {
+  int m = cmd_inmax(c), i;
+  char* nb;
+  char* old;
+  if (need + 1 <= m) return 1;
+  if (need + 1 > CMD_IN_BIG) return 0;
+  while (m < need + 1) m *= 2;
+  if (m > CMD_IN_BIG) m = CMD_IN_BIG;
+  nb = (char*)umalloc_top((uint32_t)m);
+  if (!nb) return 0;
+  old = cmd_in(c);
+  for (i = 0; i < c->inlen && i < m - 1; i++) nb[i] = old[i];
+  nb[i] = '\0';
+  if (c->inbig) ufree(c->inbig);
+  c->inbig = nb;
+  c->inmax = m;
+  return 1;
+}
+
+/* Texto de uma linha do Command (cmd_row_text): row[CMD_TXT] na pilha basta,
+ * a nao ser com a linha digitada grande; ai um buffer que so cresce. */
+static char* cmd_rowbig;
+static int cmd_rowbig_n;
+static char* cmd_rowbuf(struct cmd_con* c, char* fix, int* max) {
+  int need = CMD_PMAX + c->inlen + 1;
+  *max = CMD_TXT;
+  if (need <= CMD_TXT) return fix;
+  if (need > cmd_rowbig_n) {
+    char* b = (char*)umalloc_top((uint32_t)need + 256u);
+    if (!b) return fix;
+    if (cmd_rowbig) ufree(cmd_rowbig);
+    cmd_rowbig = b;
+    cmd_rowbig_n = need + 256;
+  }
+  *max = cmd_rowbig_n;
+  return cmd_rowbig;
+}
+
 /* Troca a linha digitada e sai da navegacao no historico (ESC, Enter). */
 static void cmd_set_input(struct cmd_con* c, const char* s) {
-  int i;
+  int i, n = 0;
+  char* p;
   if (!c) return;
-  for (i = 0; i < CMD_IN - 1 && s[i]; i++) c->in[i] = s[i];
-  c->in[i] = '\0';
+  while (s[n]) n++;
+  if (n < CMD_IN) {
+    if (c->inbig) ufree(c->inbig);
+    c->inbig = 0;
+    c->inmax = 0;
+  } else if (!cmd_in_room(c, n)) {
+    n = cmd_inmax(c) - 1;
+  }
+  p = cmd_in(c);
+  for (i = 0; i < n; i++) p[i] = s[i];
+  p[i] = '\0';
   c->inlen = i;
   c->cur = i;
   c->sel = 0;
@@ -5485,30 +5546,52 @@ static void cmd_run_in(struct cmd_con* c, char* buf);
 
 static int cmd_enter(struct wm_win* w) {
   struct cmd_con* c = (struct cmd_con*)w->st;
-  char buf[CMD_IN];
+  char fix[CMD_IN];
+  char* buf = fix;
+  char* p;
   int i;
   if (!c) return 0;
-  if (cmd_is_exit(c->in)) return 1;
-  for (i = 0; i < c->inlen && i < CMD_IN - 1; i++) buf[i] = c->in[i];
-  buf[i] = '\0';
+  p = cmd_in(c);
+  if (cmd_is_exit(p)) return 1;
+  if (c->inbig) {
+    /* linha grande: o proprio inbig vai para a execucao e e solto depois */
+    buf = c->inbig;
+    buf[c->inlen] = '\0';
+    c->inbig = 0;
+    c->inmax = 0;
+  } else {
+    for (i = 0; i < c->inlen && i < CMD_IN - 1; i++) buf[i] = p[i];
+    buf[i] = '\0';
+  }
   cmd_set_input(c, "");
   cmd_run_in(c, buf);
+  if (buf != fix) ufree(buf);
   return 0;
 }
 
 /* COMMAND linha: a linha chega pronta e roda como se fosse digitada (pode ser
- * maior que o campo de digitacao, CMD_IN). */
+ * maior que o campo de digitacao). Ate 255 na pilha; maior, umalloc_top. */
 static void cmd_type_line(struct wm_win* w, const char* line) {
   struct cmd_con* c = (struct cmd_con*)w->st;
-  char buf[256];
-  int i;
+  char fix[256];
+  char* buf = fix;
+  int i, n = 0;
   if (!c || !line) return;
-  for (i = 0; line[i] && i < (int)sizeof(buf) - 1; i++) buf[i] = line[i];
+  while (line[n]) n++;
+  if (n >= (int)sizeof(fix)) {
+    buf = (char*)umalloc_top((uint32_t)n + 1u);
+    if (!buf) {
+      buf = fix;
+      n = (int)sizeof(fix) - 1;
+    }
+  }
+  for (i = 0; i < n; i++) buf[i] = line[i];
   buf[i] = '\0';
   serial_puts("[visual] Command roda: ");
   serial_puts(buf);
   serial_puts("\n");
   cmd_run_in(c, buf);
+  if (buf != fix) ufree(buf);
 }
 
 /* As pastas do Command c passam a ser as em uso. Devolve as de antes, para
@@ -5530,22 +5613,32 @@ static void cmd_prompt(struct cmd_con* c, char* out, int max) {
 /* Prompt + s[0..n) no texto do Command; o que passa de uma linha continua na
  * de baixo (antes era cortado). */
 static void cmd_push_typed(struct cmd_con* c, const char* s, int n) {
-  char t[CMD_PMAX + 256];
+  char fix[CMD_PMAX + 256];
+  char* t = fix;
   char part[CMD_COLS];
-  int len = 0, i = 0, k;
+  int len = 0, i = 0, k, sl = 0, tmax = (int)sizeof(fix);
+  while (sl < n && s[sl]) sl++;
+  if (CMD_PMAX + sl + 1 > tmax) {
+    char* b = (char*)umalloc_top((uint32_t)(CMD_PMAX + sl + 1));
+    if (b) {
+      t = b;
+      tmax = CMD_PMAX + sl + 1;
+    }
+  }
   cmd_prompt(c, t, CMD_PMAX);
   while (t[len]) len++;
-  for (k = 0; k < n && s[k] && len < (int)sizeof(t) - 1; k++) t[len++] = s[k];
+  for (k = 0; k < sl && len < tmax - 1; k++) t[len++] = s[k];
   t[len] = '\0';
   do {
     for (k = 0; k < CMD_COLS - 1 && i < len; k++) part[k] = t[i++];
     part[k] = '\0';
     cmd_push(c, part);
   } while (i < len);
+  if (t != fix) ufree(t);
 }
 
 static void cmd_run_in(struct cmd_con* c, char* buf) {
-  cmd_push_typed(c, buf, 256);
+  cmd_push_typed(c, buf, 0x7fffffff);
   c->ocol = 0;
   if (buf[0]) {
     struct drives_state* dprev = cmd_drv_enter(c);
@@ -5586,9 +5679,10 @@ static int cmd_row_text(struct cmd_con* c, int r, char* out, int max) {
   if (r >= 0 && r < c->n) {
     for (k = 0; c->line[r][k] && n < max - 1; k++) out[n++] = c->line[r][k];
   } else if (r == c->n) {
+    const char* in = cmd_in(c);
     cmd_prompt(c, out, max < CMD_PMAX ? max : CMD_PMAX);
     while (out[n]) n++;
-    for (k = 0; k < c->inlen && n < max - 1; k++) out[n++] = c->in[k];
+    for (k = 0; k < c->inlen && n < max - 1; k++) out[n++] = in[k];
   }
   out[n] = '\0';
   return n;
@@ -5609,11 +5703,13 @@ static int cmd_sel_span(struct cmd_con* c, int* r0, int* c0, int* r1, int* c1) {
 /* Ctrl+C: o trecho marcado vai para a area de transferencia do kernel. */
 static void cmd_clip_copy(struct cmd_con* c) {
   static char out[CLIP_MAX];
-  char row[CMD_TXT];
+  char rowfix[CMD_TXT];
+  int rmax;
+  char* row = cmd_rowbuf(c, rowfix, &rmax);
   int r0, c0, r1, c1, r, n = 0;
   if (!cmd_sel_span(c, &r0, &c0, &r1, &c1)) return;
   for (r = r0; r <= r1; r++) {
-    int len = cmd_row_text(c, r, row, (int)sizeof(row));
+    int len = cmd_row_text(c, r, row, rmax);
     int a = r == r0 ? c0 : 0;
     int b = r == r1 ? c1 : len;
     if (b > len) b = len;
@@ -5637,7 +5733,10 @@ static int cmd_del_sel(struct cmd_con* c) {
   if (a < 0) a = 0;
   if (b > c->inlen) b = c->inlen;
   if (b <= a) return 0;
-  for (i = b; i <= c->inlen; i++) c->in[a + i - b] = c->in[i];
+  {
+    char* in = cmd_in(c);
+    for (i = b; i <= c->inlen; i++) in[a + i - b] = in[i];
+  }
   c->inlen -= b - a;
   c->cur = a;
   return 1;
@@ -5645,11 +5744,15 @@ static int cmd_del_sel(struct cmd_con* c) {
 
 static void cmd_insert(struct cmd_con* c, const char* s, int n) {
   int i;
+  char* in;
   if (c->cur > c->inlen) c->cur = c->inlen;
-  if (n > CMD_IN - 1 - c->inlen) n = CMD_IN - 1 - c->inlen;
   if (n <= 0) return;
-  for (i = c->inlen; i >= c->cur; i--) c->in[i + n] = c->in[i];
-  for (i = 0; i < n; i++) c->in[c->cur + i] = s[i];
+  /* nao coube no in[] fixo: a linha passa para um buffer maior */
+  if (!cmd_in_room(c, c->inlen + n)) n = cmd_inmax(c) - 1 - c->inlen;
+  if (n <= 0) return;
+  in = cmd_in(c);
+  for (i = c->inlen; i >= c->cur; i--) in[i + n] = in[i];
+  for (i = 0; i < n; i++) in[c->cur + i] = s[i];
   c->inlen += n;
   c->cur += n;
 }
@@ -5723,7 +5826,7 @@ static int cmd_paste_pump(struct wm_win* wins) {
   c->view = 0;
   if (cpaste_i >= cpaste_n) cpaste_con = 0;
   /* exit colado fica digitado: fechar a janela e com o Enter de verdade */
-  if (enter && !cmd_is_exit(c->in)) {
+  if (enter && !cmd_is_exit(cmd_in(c))) {
     cmd_enter(w);
   } else if (enter) {
     cpaste_con = 0;
@@ -5763,28 +5866,40 @@ static void tab_cap(char ch) {
 }
 
 static void cmd_tab(struct cmd_con* c) {
-  char buf[CMD_IN];
-  char tail[CMD_IN];
+  char buf_fix[CMD_IN];
+  char tail_fix[CMD_IN];
+  char* buf = buf_fix;
+  char* tail = tail_fix;
+  char* in = cmd_in(c);
+  /* o nome completado pode crescer ate CMD_IN alem do que ja esta digitado */
+  int cap = c->inlen + CMD_IN;
   int len, tl, i;
   if (c->cur > c->inlen) c->cur = c->inlen;
   len = c->cur;
   tl = c->inlen - c->cur;
-  for (i = 0; i < len; i++) buf[i] = c->in[i];
+  if (c->inlen >= CMD_IN / 2) {
+    buf = (char*)umalloc_top((uint32_t)cap * 2u);
+    if (!buf) return;
+    tail = buf + cap;
+  } else {
+    cap = CMD_IN;
+  }
+  for (i = 0; i < len; i++) buf[i] = in[i];
   buf[len] = '\0';
-  for (i = 0; i < tl; i++) tail[i] = c->in[c->cur + i];
+  for (i = 0; i < tl; i++) tail[i] = in[c->cur + i];
   tail[tl] = '\0';
   tab_outn = 0;
   {
     struct drives_state* dprev = cmd_drv_enter(c);   /* nomes da pasta dele */
     shell_set_out(tab_cap);
-    shell_complete(buf, &len, CMD_IN - tl);
+    shell_complete(buf, &len, cap - tl);
     shell_set_out(0);
     drives_state_use(dprev);
   }
   tab_out[tab_outn] = '\0';
   if (tab_outn > 0) {
     /* varios: mostra a linha como estava e a lista, igual ao DOS */
-    cmd_push_typed(c, c->in, c->inlen);
+    cmd_push_typed(c, in, c->inlen);
     {
       struct cmd_con* saved = cons_cap;
       cons_cap = c;
@@ -5795,13 +5910,16 @@ static void cmd_tab(struct cmd_con* c) {
       cons_cap = saved;
     }
   }
-  if (len + tl > CMD_IN - 1) return;
-  for (i = 0; i < len; i++) c->in[i] = buf[i];
-  for (i = 0; i < tl; i++) c->in[len + i] = tail[i];
-  c->inlen = len + tl;
-  c->in[c->inlen] = '\0';
-  c->cur = len;
-  c->sel = 0;
+  if (len + tl <= cap - 1 && cmd_in_room(c, len + tl)) {
+    in = cmd_in(c);
+    for (i = 0; i < len; i++) in[i] = buf[i];
+    for (i = 0; i < tl; i++) in[len + i] = tail[i];
+    c->inlen = len + tl;
+    in[c->inlen] = '\0';
+    c->cur = len;
+    c->sel = 0;
+  }
+  if (buf != buf_fix) ufree(buf);
 }
 
 /* Acento que nao combina (~ e x): o keymap devolve o ~ e guarda o x em
@@ -5836,7 +5954,8 @@ static int cmd_key(struct wm_win* w, char ch) {
     }
     if (c->cur > 0) {
       int i;
-      for (i = c->cur - 1; i < c->inlen; i++) c->in[i] = c->in[i + 1];
+      char* in = cmd_in(c);
+      for (i = c->cur - 1; i < c->inlen; i++) in[i] = in[i + 1];
       c->inlen--;
       c->cur--;
     }
@@ -5954,8 +6073,10 @@ static int dbl_click(int win, int x, int y) {
 
 /* Duplo clique no Command: marca a palavra da linha r sob a coluna k. */
 static void cmd_word(struct cmd_con* c, int r, int k) {
-  char row[CMD_TXT];
-  int len = cmd_row_text(c, r, row, (int)sizeof(row));
+  char rowfix[CMD_TXT];
+  int rmax;
+  char* row = cmd_rowbuf(c, rowfix, &rmax);
+  int len = cmd_row_text(c, r, row, rmax);
   int a, b;
   if (!word_at(row, len, k, &a, &b)) return;
   c->sel = 1;
@@ -6071,7 +6192,9 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
                      uint32_t col_white, uint32_t col_black) {
   struct cmd_con* c = (struct cmd_con*)w->st;
   struct cmd_geo g;
-  char row[CMD_TXT];
+  char rowfix[CMD_TXT];
+  char* row;
+  int rmax;
   int r0 = 0, c0 = 0, r1 = 0, c1 = 0;
   int has;
   int li, k, last;
@@ -6080,6 +6203,7 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
     tty_draw(w, c->tty, focus, title_h, scale);
     return;
   }
+  row = cmd_rowbuf(c, rowfix, &rmax);
   has = cmd_sel_span(c, &r0, &c0, &r1, &c1);
   cmd_geom(w, c, title_h, scale, &g);
   fill_rect(w->x, g.y0, w->w, w->h - title_h, col_black);
@@ -6095,7 +6219,7 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
     int base = li >= g.prompt_row ? (g.poff + li - g.prompt_row) * g.maxc : 0;
     int len, py = g.y0 + li * g.ih;
     if (r > c->n || (r == c->n && li < g.prompt_row)) break;
-    len = cmd_row_text(c, r, row, (int)sizeof(row));
+    len = cmd_row_text(c, r, row, rmax);
     for (k = 0; k < g.maxc; k++) {
       int src = base + k;
       int on = has && (r > r0 || (r == r0 && src >= c0)) && (r < r1 || (r == r1 && src < c1));
@@ -6117,7 +6241,7 @@ static void cmd_draw(struct wm_win* w, int focus, int title_h, int scale,
       int px = g.x0 + (g.plen + c->cur) % g.maxc * g.cell;
       fill_rect(px, py, g.cell > 0 ? g.cell : FONT_W, g.ih > 2 ? g.ih - 2 : g.ih, col_white);
       if (c->cur < c->inlen)
-        draw_char_scaled(px, py, c->in[c->cur], col_black, col_white, scale);
+        draw_char_scaled(px, py, cmd_in(c)[c->cur], col_black, col_white, scale);
     }
   }
 }
@@ -6149,6 +6273,7 @@ static int wm_open_command(struct wm_win* wins, int* focus, int big) {
   if (i < 0) return -1;
   c = (struct cmd_con*)kmalloc(sizeof(struct cmd_con));
   if (!c) return -1;
+  c->inbig = 0; /* kmalloc nao zera: cons_wipe soltaria lixo */
   cons_wipe(c);
   /* Comeca nas pastas em uso (as do desktop) ou nas de quem pediu o Command
    * (COMMAND digitado num Command, launch_drv_note). Antes, as dos Commands
@@ -6804,8 +6929,9 @@ static int task_n;
 #define task_mem(n) umalloc_top((uint32_t)(n))
 #define task_free(p) ufree(p)
 #define TASK_STACK (48 * 1024)
-#define TASK_ARGC 16
+#define TASK_ARGC 16      /* cabem em args sem alocar */
 #define TASK_ARGBUF 192
+#define TASK_ARGV_MAX 31  /* o loader passa ate 31 (pack_user_argv) */
 #define WAKE_NONE  0
 #define WAKE_BUSY  1
 #define WAKE_POLL  2
@@ -6906,6 +7032,10 @@ struct gui_task {
   char path[80];
   char args[TASK_ARGBUF]; /* argc textos seguidos, cada um com o seu NUL */
   struct task_redir* redir; /* "PROG > arquivo" no Command (0 = sem) */
+  /* Linha que nao cabe em args (mais de TASK_ARGBUF bytes ou TASK_ARGC
+   * argumentos: o QEMU com todas as opcoes): os mesmos textos num task_mem
+   * do tamanho dela, solto no task_reap. 0 = vale args. */
+  char* argbig;
 };
 
 static struct gui_win* gwins;
@@ -9118,6 +9248,8 @@ static void task_reap(int ti) {
   t->stack = 0;
   if (t->xs_raw) task_free(t->xs_raw);
   t->xs_raw = 0;
+  if (t->argbig) task_free(t->argbig);
+  t->argbig = 0;
   if (t->tty) {
     if (t->con && t->con->tty == t->tty) t->con->tty = 0;
     task_free(t->tty);
@@ -9343,8 +9475,8 @@ static void cons_puts(const char* s) {
 
 static void task_entry(void) {
   struct gui_task* t = &gtasks[task_cur];
-  char* av[TASK_ARGC + 1];
-  char* p = t->args;
+  char* av[TASK_ARGV_MAX + 1];
+  char* p = t->argbig ? t->argbig : t->args;
   int rc, i;
   for (i = 0; i < t->argc; i++) {
     av[i] = p;
@@ -9463,21 +9595,44 @@ static void task_start(int ti) {
   if (t->wake == WAKE_DEAD) task_reap(ti);
 }
 
-/* Copia o argv para t->args. Sem argv[0], usa o caminho. */
+/* Copia o argv para t->args. Sem argv[0], usa o caminho. Linha maior que
+ * args (bytes ou argumentos): t->argbig do tamanho dela. */
 static void task_set_args(struct gui_task* t, int argc, char** argv) {
-  int k = 0, a;
-  t->argc = 0;
-  for (a = 0; a < argc && a < TASK_ARGC; a++) {
+  int k = 0, a, total = 0, max = TASK_ARGBUF;
+  char* dst = t->args;
+  if (argc > TASK_ARGV_MAX) argc = TASK_ARGV_MAX;
+  t->argbig = 0;
+  for (a = 0; a < argc; a++) {
     const char* s = (argv && argv[a]) ? argv[a] : "";
     int n = 0;
     if (a == 0 && !s[0]) s = t->path;
     while (s[n]) n++;
-    if (k + n + 1 > TASK_ARGBUF) break;
-    while (*s) t->args[k++] = *s++;
-    t->args[k++] = '\0';
+    total += n + 1;
+  }
+  if (total > TASK_ARGBUF || argc > TASK_ARGC) {
+    char* big = (char*)task_mem((uint32_t)total);
+    if (big) {
+      t->argbig = big;
+      dst = big;
+      max = total;
+    } else if (argc > TASK_ARGC) {
+      argc = TASK_ARGC; /* sem memoria: como antes, corta */
+    }
+  }
+  t->argc = 0;
+  for (a = 0; a < argc; a++) {
+    const char* s = (argv && argv[a]) ? argv[a] : "";
+    int n = 0;
+    if (a == 0 && !s[0]) s = t->path;
+    while (s[n]) n++;
+    if (k + n + 1 > max) break;
+    while (*s) dst[k++] = *s++;
+    dst[k++] = '\0';
     t->argc++;
   }
   if (t->argc == 0) {
+    if (t->argbig) task_free(t->argbig);
+    t->argbig = 0;
     wm_copy_str(t->args, TASK_ARGBUF, t->path);
     t->argc = 1;
   }
@@ -9511,6 +9666,7 @@ static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path
   t->con_col = 0;
   t->rsp = 0;
   t->xs_raw = 0;
+  t->argbig = 0;
   /* .EXE de "PROG > arquivo" no Command (exec_redir no kernel.c) */
   t->redir = 0;
   if (con) task_redir_take(t);

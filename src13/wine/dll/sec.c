@@ -886,7 +886,22 @@ static WINAPI BOOL ImpersonateLoggedOnUser(HANDLE t) {
   (void)t;
   return 1;
 }
-static WINAPI BOOL RevertToSelf(void) { return 1; }
+/* Personificacao: o SODOS tem um usuario so, entao o token de quem a thread
+ * personifica e o do processo. O CoreMessagingXP (WinUI 3) personifica o
+ * cliente da porta ALPC e abre o token da thread para saber quem e. Sem
+ * personificar, OpenThreadToken continua ERROR_NO_TOKEN (sys.c). */
+int wthread_impersonating(void) {
+  struct wobj* t = wthread() ? wthread() : wp()->main_thread;
+  return t && t->impersonating;
+}
+void wthread_impersonate(int on) {
+  struct wobj* t = wthread() ? wthread() : wp()->main_thread;
+  if (t) t->impersonating = on;
+}
+static WINAPI BOOL RevertToSelf(void) {
+  wthread_impersonate(0);
+  return 1;
+}
 static WINAPI BOOL CheckTokenMembership(HANDLE tok, const void* sid, BOOL* member) {
   (void)tok;
   (void)sid;
@@ -1073,8 +1088,7 @@ static WINAPI DWORD BuildSecurityDescriptorW(void* owner, void* group, DWORD na,
 
 /* ---------- token (mais) ---------- */
 static WINAPI BOOL SetThreadToken(HANDLE* th, HANDLE tok) {
-  (void)th;
-  (void)tok;
+  if (!th) wthread_impersonate(tok != 0); /* a thread atual */
   return 1;
 }
 static WINAPI BOOL ImpersonateAnonymousToken(HANDLE th) {
@@ -1100,7 +1114,8 @@ static WINAPI long NtOpenProcessTokenEx(HANDLE p, DWORD acc, DWORD attr, HANDLE*
 }
 static WINAPI long NtOpenProcessToken(HANDLE p, DWORD acc, HANDLE* tok) { return NtOpenProcessTokenEx(p, acc, 0, tok); }
 static WINAPI long NtOpenThreadTokenEx(HANDLE t, DWORD acc, BOOL self, DWORD attr, HANDLE* tok) {
-  (void)t; (void)acc; (void)self; (void)attr;
+  (void)t; (void)self; (void)attr;
+  if (wthread_impersonating()) return OpenProcessToken(0, acc, tok) ? 0 : (long)0xC0000022;
   if (tok) *tok = 0;
   return (long)0xC000007C; /* STATUS_NO_TOKEN: a thread nao personifica ninguem */
 }

@@ -270,6 +270,9 @@ static WCDECL int __stdio_common_vsprintf(uint64_t opt, char* buf, size_t n, con
   s.buf = buf;
   s.cap = buf ? n : 0;
   wfmt(&s, fmt, ap, 0);
+  /* _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION (bit 0, o
+   * _vsnprintf): coube exato = n caracteres sem o NUL, devolve n */
+  if ((opt & 3) == 1 && buf && s.len == n) return (int)n;
   if (buf && n) buf[s.len < n ? s.len : n - 1] = 0;
   if (s.len >= n && !(opt & 2)) return buf ? -1 : (int)s.len; /* legado: -1 se cortou */
   return (int)s.len;
@@ -359,11 +362,16 @@ static WCDECL int __stdio_common_vswprintf(uint64_t opt, wchar16* buf, size_t n,
   s.cap = n * 4 + 4;
   if (nf && tmp) wfmt(&s, nf, ap, 1);
   if (buf && n && tmp) {
-    w = wutf8_to_16(tmp, (int)(s.len < s.cap ? s.len : s.cap - 1), buf, (int)n - 1);
-    buf[w] = 0;
+    /* legado (bit 0, o _vsnwprintf do strsafe): cabe n sem o NUL. O
+     * StringCchPrintfW de "%I64x" em 17 (16 + NUL) do AppLifecycle (WinAppSDK)
+     * falhava com STRSAFE_E_INSUFFICIENT_BUFFER. */
+    int room = (opt & 3) == 1 ? (int)n : (int)n - 1;
+    w = wutf8_to_16(tmp, (int)(s.len < s.cap ? s.len : s.cap - 1), buf, room);
+    if ((size_t)w < n) buf[w] = 0;
   }
   k_free(nf);
   k_free(tmp);
+  if ((opt & 3) == 1 && buf && (size_t)w == n && s.len == n) return (int)n;
   if ((size_t)w >= n - 1 && s.len >= n && !(opt & 2)) return -1;
   return (int)s.len;
 }

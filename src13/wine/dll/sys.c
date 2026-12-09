@@ -342,8 +342,16 @@ static WINAPI BOOL OpenProcessToken(HANDLE p, DWORD acc, HANDLE* tok) {
   *tok = o ? wh_new(o) : 0;
   return *tok != 0;
 }
+/* personificando (ALPC/COM, sec.c): o token do processo; senao ERROR_NO_TOKEN */
 static WINAPI BOOL OpenThreadToken(HANDLE t, DWORD acc, BOOL self, HANDLE* tok) {
-  (void)t; (void)acc; (void)self; (void)tok;
+  int wthread_impersonating(void); /* sec.c */
+  (void)t; (void)self;
+  if (wthread_impersonating()) {
+    typedef BOOL(WINAPI * opt_fn)(HANDLE, DWORD, HANDLE*);
+    opt_fn f = (opt_fn)builtin_lookup("OpenProcessToken");
+    if (f) return f((HANDLE)(intptr_t)-1, acc, tok);
+  }
+  if (tok) *tok = 0;
   wset_lasterr(1008); /* ERROR_NO_TOKEN */
   return 0;
 }

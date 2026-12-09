@@ -20,6 +20,7 @@
 
 /* CONTEXT x64 */
 #define CTX_SIZE 1232
+#define CTX_UNW 0x300 /* ate o fim do FltSave: o que o Windows grava no CONTEXT do programa */
 #define CTX_FLAGS 0x30
 #define CTX_MXCSR 0x34
 #define CTX_SEGCS 0x38
@@ -524,6 +525,141 @@ fail:
   return 0;
 }
 
+/* ---------- tabelas de funcao dinamicas ----------
+ * Codigo gerado em tempo de execucao (o JIT do .NET) nao esta em modulo
+ * nenhum: o programa diz onde ficam as RUNTIME_FUNCTION com
+ * RtlAddFunctionTable (tabela pronta) ou RtlInstallFunctionTableCallback
+ * (uma funcao dele acha a entrada de cada pc). Por processo, em wproc.dynft. */
+struct dynft_ent {
+  uint64_t id;     /* a tabela (RtlAddFunctionTable) ou o TableIdentifier */
+  uint64_t base;   /* as RVAs das entradas sao relativas a base */
+  uint64_t lo, hi; /* faixa de codigo [lo, hi) */
+  const uint32_t* table;
+  DWORD n;
+  void* cb;
+  void* cbctx;
+};
+struct dynft {
+  volatile int lock;
+  int count, cap;
+  struct dynft_ent* e;
+};
+typedef void* (WINAPI* dynft_cb)(uint64_t pc, void* ctx);
+
+static void dynft_lock(struct dynft* t) {
+  while (__sync_lock_test_and_set(&t->lock, 1)) k_thread_yield();
+}
+static void dynft_unlock(struct dynft* t) { __sync_lock_release(&t->lock); }
+
+static struct dynft* dynft_get(int create) {
+  struct wproc* p = wp();
+  struct dynft* t = (struct dynft*)p->dynft;
+  if (!t && create) {
+    struct dynft* n = (struct dynft*)wzalloc(sizeof(*n));
+    if (!n) return 0;
+    if (!__sync_bool_compare_and_swap(&p->dynft, 0, n)) k_free(n);
+    t = (struct dynft*)p->dynft;
+  }
+  return t;
+}
+static BOOL dynft_add(const struct dynft_ent* x) {
+  struct dynft* t = dynft_get(1);
+  if (!t) return 0;
+  dynft_lock(t);
+  if (t->count == t->cap) {
+    int cap = t->cap ? t->cap * 2 : 16;
+    struct dynft_ent* ne = (struct dynft_ent*)wzalloc(sizeof(*ne) * (size_t)cap);
+    if (!ne) {
+      dynft_unlock(t);
+      return 0;
+    }
+    if (t->e) {
+      memcpy(ne, t->e, sizeof(*ne) * (size_t)t->count);
+      k_free(t->e);
+    }
+    t->e = ne;
+    t->cap = cap;
+  }
+  t->e[t->count++] = *x;
+  dynft_unlock(t);
+  return 1;
+}
+/* RUNTIME_FUNCTION do pc em codigo dinamico; 0 = nao e de nenhuma tabela */
+static const uint32_t* dynft_lookup(uint64_t pc, uint64_t* base) {
+  struct dynft* t = dynft_get(0);
+  struct dynft_ent x;
+  int i, found = 0;
+  if (!t || !t->count) return 0;
+  dynft_lock(t);
+  for (i = t->count - 1; i >= 0; i--)
+    if (pc >= t->e[i].lo && pc < t->e[i].hi) {
+      x = t->e[i];
+      found = 1;
+      break;
+    }
+  dynft_unlock(t);
+  if (!found) return 0;
+  if (base) *base = x.base;
+  if (x.cb) return (const uint32_t*)((dynft_cb)x.cb)(pc, x.cbctx); /* fora da trava: codigo do programa */
+  {
+    uint32_t rva = (uint32_t)(pc - x.base);
+    DWORD k;
+    for (k = 0; k < x.n; k++)
+      if (rva >= x.table[k * 3] && rva < x.table[k * 3 + 1]) return &x.table[k * 3];
+  }
+  return 0;
+}
+static WINAPI BOOL RtlAddFunctionTable(const uint32_t* tab, DWORD n, uint64_t base) {
+  struct dynft_ent x;
+  DWORD k;
+  uint32_t lo = 0xFFFFFFFFu, hi = 0;
+  if (!tab || !n) return 0;
+  for (k = 0; k < n; k++) {
+    if (tab[k * 3] < lo) lo = tab[k * 3];
+    if (tab[k * 3 + 1] > hi) hi = tab[k * 3 + 1];
+  }
+  memset(&x, 0, sizeof(x));
+  x.id = (uint64_t)(uintptr_t)tab;
+  x.base = base;
+  x.lo = base + lo;
+  x.hi = base + hi;
+  x.table = tab;
+  x.n = n;
+  return dynft_add(&x);
+}
+static WINAPI BOOL RtlInstallFunctionTableCallback(uint64_t id, uint64_t base, DWORD len, void* cb, void* ctx,
+                                                   const wchar16* dll) {
+  struct dynft_ent x;
+  (void)dll;
+  if ((id & 3) != 3 || !cb) return 0; /* o Windows exige os dois bits baixos ligados */
+  memset(&x, 0, sizeof(x));
+  x.id = id;
+  x.base = base;
+  x.lo = base;
+  x.hi = base + len;
+  x.cb = cb;
+  x.cbctx = ctx;
+  return dynft_add(&x);
+}
+static WINAPI BOOL RtlDeleteFunctionTable(const void* id) {
+  struct dynft* t = dynft_get(0);
+  int i;
+  if (!t) return 0;
+  dynft_lock(t);
+  for (i = 0; i < t->count; i++)
+    if (t->e[i].id == (uint64_t)(uintptr_t)id) {
+      t->e[i] = t->e[--t->count];
+      dynft_unlock(t);
+      return 1;
+    }
+  dynft_unlock(t);
+  return 0;
+}
+
+void WINAPI wine_RaiseException(DWORD code, DWORD fl, DWORD n, const uintptr_t* args);
+/* IP "dentro" do RaiseException no CONTEXT do despacho (wine_raise_impl) */
+#define RAISE_IP ((uint64_t)(uintptr_t)wine_RaiseException + 4)
+
 /* um quadro para cima; 0 = nao sabe desempilhar daqui (WINE.DLL, lixo) */
 static int seh_step(DWORD type, struct dispatcher_ctx* d, uint8_t* ctx) {
   uint64_t* g = creg(ctx);
@@ -536,6 +672,13 @@ static int seh_step(DWORD type, struct dispatcher_ctx* d, uint8_t* ctx) {
   d->handler = 0;
   d->hdata = 0;
   d->scope = 0;
+  if (pc == RAISE_IP) { /* quadro do RaiseException: so o endereco de retorno */
+    if (!stk_ok(g[4], 8)) return 0;
+    d->frame = g[4];
+    CRIP(ctx) = *(const uint64_t*)(uintptr_t)g[4];
+    g[4] += 8;
+    return 1;
+  }
   if (pc == (uint64_t)(uintptr_t)wine_seh_call_ret) {
     const uint8_t* r;
     if (!stk_ok(g[4] + 32, 8)) return 0;
@@ -546,7 +689,16 @@ static int seh_step(DWORD type, struct dispatcher_ctx* d, uint8_t* ctx) {
     return 1;
   }
   m = pe_from_addr(pc);
-  if (!m || !m->base) return 0;
+  if (!m || !m->base) {
+    /* codigo do JIT: so com uma tabela dinamica que cubra o pc */
+    uint64_t b = 0;
+    const uint32_t* fe = dynft_lookup(pc, &b);
+    if (!fe) return 0;
+    d->image_base = b;
+    d->fentry = fe;
+    d->handler = vunwind(type, b, pc, fe, ctx, &d->hdata, &d->frame, &bad);
+    return !bad;
+  }
   d->image_base = (uint64_t)(uintptr_t)m->base;
   d->fentry = unw_entry(m, pc);
   if (d->fentry) {
@@ -622,7 +774,11 @@ __attribute__((noreturn, used)) void wine_unwind_impl(uint64_t end_frame, uint64
   struct dispatcher_ctx d;
   int n;
   if (!context) context = own;
-  memcpy(context, cap, CTX_SIZE);
+  /* No CONTEXT de quem chamou, so ate o fim do FltSave (como o
+   * RtlCaptureContext e o RtlpCopyContext do Windows): o Free Pascal reserva
+   * 0x478 bytes para ele no _FPC_local_unwind (exit de dentro de um
+   * try..finally), e os 0x4D0 inteiros apagavam o endereco de retorno. */
+  memcpy(context, cap, CTX_UNW);
   memcpy(newc, cap, CTX_SIZE);
   if (!rec) {
     memset(&local, 0, sizeof(local));
@@ -634,7 +790,17 @@ __attribute__((noreturn, used)) void wine_unwind_impl(uint64_t end_frame, uint64
   memset(&d, 0, sizeof(d));
   d.target_ip = target_ip;
   d.ctx = context;
+  if (wine_debug >= 3) {
+    wlogx("RtlUnwindEx: quadro alvo ", end_frame);
+    wlogx("  ip alvo ", target_ip);
+    wlogx("  rip de quem chamou ", CRIP(newc));
+    wlogx("  rsp de quem chamou ", creg(newc)[4]);
+  }
   for (n = 0; n < 1000; n++) {
+    if (wine_debug >= 3) {
+      wlogx("RtlUnwindEx: passo em ", CRIP(newc));
+      wlogx("  rsp ", creg(newc)[4]);
+    }
     if (!seh_step(UNW_UHANDLER, &d, newc)) {
       wlogx("RtlUnwindEx: nao deu para desempilhar em ", d.control_pc);
       wlogx("  quadro alvo ", end_frame);
@@ -651,13 +817,14 @@ __attribute__((noreturn, used)) void wine_unwind_impl(uint64_t end_frame, uint64
       rec->flags &= ~EH_COLLIDED_UNWIND;
     }
     if (d.frame == end_frame) break;
-    memcpy(context, newc, CTX_SIZE);
+    memcpy(context, newc, CTX_UNW);
   }
   creg(context)[0] = retval;
   CRIP(context) = target_ip;
   restore_ctx(context, rec);
 }
 
+int wmem_readable(const void* p, size_t n); /* vm.c */
 /* 1 = algum handler mandou continuar (o contexto pode ter mudado). */
 static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
   struct wproc* p = wp();
@@ -665,6 +832,77 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
   int i, cont = 0;
   ep.rec = rec;
   ep.ctx = ctx;
+  if (wine_debug >= 3) {
+    wlogx("excecao (primeira chance), codigo ", rec->code);
+    wlogx("  rip ", *(const uint64_t*)(ctx + CTX_RIP));
+    wlogx("  rsp ", *(const uint64_t*)(ctx + CTX_RSP));
+  }
+  /* acesso invalido dentro de um modulo (nao no codigo do JIT, onde o .NET faz
+   * de proposito para o NullReferenceException): os 4 primeiros de cada
+   * processo, antes de qualquer handler. O coreclr relanca os de codigo
+   * nativo como "internal error" e o lugar original se perdia. */
+  if (rec->code == 0xE06D7363u && p->cxx_reports < 6 && rec->nparams >= 4) {
+    /* excecao C++: o nome do primeiro tipo do ThrowInfo e o comeco do objeto */
+    struct wmod* m = pe_from_addr((uint64_t)(uintptr_t)rec->address);
+    const uint8_t* base = (const uint8_t*)(uintptr_t)rec->info[3];
+    const uint32_t* ti = (const uint32_t*)(uintptr_t)rec->info[2];
+    p->cxx_reports++;
+    wlog("excecao C++ lancada em ", m ? m->name : "?");
+    if (m) wlogx("  rva ", (uint64_t)(uintptr_t)rec->address - (uint64_t)(uintptr_t)m->base);
+    if (base && ti && ti[3]) {
+      const uint32_t* cta = (const uint32_t*)(base + ti[3]);
+      if (cta[0]) {
+        const uint32_t* ct = (const uint32_t*)(base + cta[1]);
+        wlog("  tipo ", (const char*)(base + ct[1] + 16));
+      }
+    }
+    if (rec->info[1]) {
+      const uint64_t* o = (const uint64_t*)(uintptr_t)rec->info[1];
+      int k;
+      for (k = 0; k < 6; k++) wlogx("  obj ", o[k]);
+    }
+    { /* quem lancou: enderecos de modulos na pilha (posicao em palavras) */
+      const uint64_t* sp = (const uint64_t*)(uintptr_t)*(const uint64_t*)(ctx + CTX_RSP);
+      uint64_t top = *(uint64_t*)(wteb() + TEB_STACKBASE);
+      int k, shown = 0;
+      for (k = 0; k < 400 && shown < 10 && (uint64_t)(uintptr_t)(sp + k) < top; k++) {
+        struct wmod* mm = pe_from_addr(sp[k]);
+        if (!mm || mm->builtin) continue;
+        wlog("  pilha: ", mm->name);
+        wlogx("    rva ", sp[k] - (uint64_t)(uintptr_t)mm->base);
+        shown++;
+      }
+    }
+  }
+  if (rec->code == 0xC0000005u && p->fc_reports < 4 && pe_from_addr(*(const uint64_t*)(ctx + CTX_RIP))) {
+    p->fc_reports++;
+    exc_report("acesso invalido (primeira chance), codigo ", rec, ctx);
+  } else if (rec->code == 0xC0000005u && p->fc_reports < 2 && rec->nparams >= 2 && rec->info[1] < 0x10000) {
+    /* no codigo do JIT, perto de zero: o valor que virou ponteiro */
+    static const int regs[] = {0x78, 0x80, 0x88, 0x90, 0x98, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0, 0xC8, 0xD0};
+    static const char* const nm[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11"};
+    const uint8_t* ip = (const uint8_t*)(uintptr_t)*(const uint64_t*)(ctx + CTX_RIP);
+    int k;
+    p->fc_reports++;
+    wlogx("acesso invalido no codigo do JIT (primeira chance), endereco ", rec->info[1]);
+    wlogx("  rip ", (uint64_t)(uintptr_t)ip);
+    for (k = 0; k < 12; k++) wlogx(nm[k], *(const uint64_t*)(ctx + regs[k]));
+    { /* o codigo que falhou esta mapeado (acabou de rodar) */
+      uint64_t b0, b1;
+      const uint64_t* sp = (const uint64_t*)(uintptr_t)*(const uint64_t*)(ctx + CTX_RSP);
+      memcpy(&b0, ip - 8, 8);
+      memcpy(&b1, ip, 8);
+      wlogx("  bytes antes ", b0);
+      wlogx("  bytes em rip ", b1);
+      for (k = 0; k < 64; k++) {
+        struct wmod* m = pe_from_addr(sp[k]);
+        if (m && !m->builtin) {
+          wlog("  pilha: ", m->name);
+          wlogx("    rva ", sp[k] - (uint64_t)(uintptr_t)m->base);
+        }
+      }
+    }
+  }
   for (i = 0; i < WVEH_MAX && !cont; i++)
     if (p->veh[i] && ((veh_fn)p->veh[i])(&ep) == -1) cont = 1;
   if (!cont && seh_dispatch(rec, ctx)) cont = 1;
@@ -961,20 +1199,81 @@ __attribute__((noreturn, used)) void wine_raise_impl(DWORD code, DWORD fl, DWORD
                                                      uint8_t* ctx) {
   struct exc_record rec;
   DWORD i;
+  uint64_t ret = CRIP(ctx);
   memset(&rec, 0, sizeof(rec));
   rec.code = code;
   rec.flags = fl & EH_NONCONTINUABLE;
-  rec.address = (void*)(uintptr_t)CRIP(ctx);
+  rec.address = (void*)(uintptr_t)ret;
   if (n > 15) n = 15;
   rec.nparams = args ? n : 0;
   for (i = 0; i < rec.nparams; i++) rec.info[i] = args[i];
+  /* Como no Windows: o CONTEXT esta DENTRO do RaiseException (o retorno
+   * ainda na pilha) e so o ExceptionAddress e o chamador. O coreclr olha o
+   * IP do CONTEXT: no coreclr.dll e "acesso invalido no runtime" e ele
+   * encerrava ("internal error") em vez de lancar o NullReferenceException
+   * que ele mesmo relancou (WhatsApp). seh_step desempilha este quadro. */
+  creg(ctx)[4] -= 8;
+  CRIP(ctx) = RAISE_IP;
   if (!exc_dispatch(&rec, ctx)) exc_fatal(&rec, ctx);
+  if (CRIP(ctx) == RAISE_IP) { /* ninguem mudou: volta ao chamador */
+    CRIP(ctx) = *(const uint64_t*)(uintptr_t)creg(ctx)[4];
+    creg(ctx)[4] += 8;
+  }
   wine_ctx_resume(ctx); /* volta ao chamador (ou onde o handler mandou) */
 }
 static WINAPI void RaiseFailFastException(struct exc_record* rec, uint8_t* ctx, DWORD fl) {
   (void)ctx;
   (void)fl;
   wlogx("RaiseFailFastException, codigo ", rec ? rec->code : 0);
+  { /* onde: o WIL (Windows App SDK) aborta assim e so o chamador diz o motivo */
+    uint64_t who[2];
+    int i, shown = 0;
+    volatile uintptr_t here = 0;
+    const uintptr_t* sp = (const uintptr_t*)&here;
+    uint64_t top = *(uintptr_t*)(wteb() + TEB_STACKBASE);
+    who[0] = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    who[1] = rec ? (uint64_t)(uintptr_t)rec->address : 0;
+    for (i = 0; i < 2; i++) {
+      struct wmod* m = who[i] ? pe_from_addr(who[i]) : 0;
+      wlog(i ? "  endereco no modulo " : "  chamado de ", m ? m->name : "?");
+      wlogx("    rva ", m ? who[i] - (uint64_t)(uintptr_t)m->base : who[i]);
+    }
+    for (i = 0; rec && i < (int)rec->nparams && i < 4; i++) wlogx("  param ", rec->info[i]);
+    { /* PROVISORIO: contexto do dispatcher do CoreMessagingXP nesta thread */
+      struct wmod* cm = who[0] ? pe_from_addr(who[0]) : 0;
+      if (cm && cm->base && wstreq(cm->name, "coremessagingxp.dll")) {
+        uint32_t idx = *(const uint32_t*)(cm->base + 0x120ad0);
+        const uint8_t* c = idx < TLS_SLOTS ? (const uint8_t*)((void**)(wteb() + TEB_TLSSLOTS))[idx] : 0;
+        wlogx("  flag 122601 ", cm->base[0x122601]);
+        wlogx("  flag 122530 ", cm->base[0x122530]);
+        wlogx("  ctx ", (uint64_t)(uintptr_t)c);
+        if (c) {
+          int k;
+          for (k = 0; k < 0x70; k += 8) wlogx("    ctx+ ", ((uint64_t)k << 48) | (*(const uint64_t*)(c + k) & 0xFFFFFFFFFFFFull));
+        }
+      }
+    }
+    for (i = 0; i < 4096 && shown < 48 && (uint64_t)(uintptr_t)(sp + i) < top; i++) {
+      struct wmod* m = pe_from_addr(sp[i]);
+      if (!m || m->builtin) continue;
+      wlog("  pilha: ", m->name);
+      wlogx("    rva ", sp[i] - (uint64_t)(uintptr_t)m->base);
+      wlogx("    posicao ", (uint64_t)i);
+      shown++;
+    }
+    { /* as palavras cruas perto do topo: o chamador pode nao estar num modulo PE */
+      extern const void* wine_driver(void);
+      uint64_t wd = (uint64_t)(uintptr_t)wine_driver;
+      for (i = 0x1e; i < 0x200 && (uint64_t)(uintptr_t)(sp + i) < top; i++) {
+        struct wmod* m = pe_from_addr(sp[i]);
+        if (m && !m->builtin) continue; /* ja listado */
+        if (sp[i] > wd - 0x10000 && sp[i] < wd + 0x300000) {
+          wlogx("  WINE.DLL wine_driver+ ", sp[i] - wd);
+          wlogx("    posicao ", (uint64_t)i);
+        }
+      }
+    }
+  }
   k_puts("wine: o programa abortou (fail fast)\n");
   wterminate(rec ? (int)rec->code : (int)0xC0000409);
 }
@@ -992,7 +1291,8 @@ static WINAPI void* RtlLookupFunctionEntry(uint64_t pc, uint64_t* base, void* hi
   const uint32_t* t;
   uint32_t rva, lo = 0, hi;
   (void)hist;
-  if (!m || !m->pdata_rva) return 0;
+  if (!m) return (void*)dynft_lookup(pc, base);
+  if (!m->pdata_rva) return 0;
   if (base) *base = (uint64_t)(uintptr_t)m->base;
   rva = (uint32_t)(pc - (uint64_t)(uintptr_t)m->base);
   t = (const uint32_t*)(m->base + m->pdata_rva);
@@ -1038,6 +1338,7 @@ const struct wine_sym exc_syms[] = {
     {"RaiseException", (void*)wine_RaiseException}, S(RaiseFailFastException), S(RtlRestoreContext), S(NtContinue),
     {"RtlCaptureContext", (void*)wine_RtlCaptureContext}, S(RtlLookupFunctionEntry),
     S(RtlVirtualUnwind), {"RtlUnwindEx", (void*)wine_RtlUnwindEx},
+    S(RtlAddFunctionTable), S(RtlInstallFunctionTableCallback), S(RtlDeleteFunctionTable),
     {"RtlUnwind", (void*)wine_RtlUnwind}, S(WerSetFlags), S(WerGetFlags), S(SetErrorMode),
     S(GetErrorMode),
     {0, 0}};

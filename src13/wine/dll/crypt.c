@@ -521,6 +521,204 @@ static WINAPI BOOL CryptDestroyHash(HANDLE x) {
   return 1;
 }
 
+/* ---------- BCrypt: hash e HMAC (MD5, SHA-1, SHA-256) ----------
+ * O .NET (WhatsApp) chama BCryptHash com os pseudo-handles do bcrypt.h
+ * (BCRYPT_SHA256_ALG_HANDLE = 0x41...); o FrameworkUdk do WinUI abre o
+ * provedor e faz CreateHash/HashData/FinishHash. */
+#define ST_OK_ 0
+#define ST_INVALID_ ((long)0xC000000D)
+#define ST_NOMEM_ ((long)0xC0000017)
+#define ST_NOTSUP_ ((long)0xC00000BB)
+#define ST_NOTFOUND_ ((long)0xC0000225)
+#define ST_SMALL_ ((long)0xC0000023)
+struct bcalg {
+  uint32_t magic, alg;
+  int hmac;
+};
+struct bchash {
+  uint32_t magic;
+  struct whash in;
+  uint8_t okey[64];
+  int hmac;
+};
+#define BCALG_MAGIC 0x474C4342u
+#define BCHASH_MAGIC 0x48484342u
+static void whash_init(struct whash* h, uint32_t alg) {
+  static const uint32_t md5i[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+  static const uint32_t sha1i[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+  static const uint32_t s256i[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  memset(h, 0, sizeof(*h));
+  h->magic = WHASH_MAGIC;
+  h->alg = alg;
+  memcpy(h->st, alg == CALG_MD5 ? md5i : alg == CALG_SHA1 ? sha1i : s256i,
+         (alg == CALG_MD5 ? 4 : alg == CALG_SHA1 ? 5 : 8) * sizeof(uint32_t));
+}
+/* handle de verdade ou pseudo-handle (0x21 MD5, 0x31 SHA1, 0x41 SHA256; +0x70 = HMAC) */
+static int bc_alg(void* h, uint32_t* alg, int* hmac) {
+  uintptr_t v = (uintptr_t)h;
+  if (v && v < 0x1000) {
+    *hmac = v == 0x91 || v == 0xa1 || v == 0xb1;
+    switch (*hmac ? v - 0x70 : v) {
+      case 0x21: *alg = CALG_MD5; return 1;
+      case 0x31: *alg = CALG_SHA1; return 1;
+      case 0x41: *alg = CALG_SHA_256; return 1;
+      default: return 0;
+    }
+  }
+  if (!h || ((struct bcalg*)h)->magic != BCALG_MAGIC) return 0;
+  *alg = ((struct bcalg*)h)->alg;
+  *hmac = ((struct bcalg*)h)->hmac;
+  return 1;
+}
+static int wname_is(const wchar16* w, const char* s) {
+  while (*s && *w == (wchar16)(uint8_t)*s) {
+    w++;
+    s++;
+  }
+  return !*s && !*w;
+}
+static WINAPI long BCryptOpenAlgorithmProvider(void** h, const wchar16* name, const wchar16* impl, DWORD fl) {
+  struct bcalg* a;
+  uint32_t alg;
+  (void)impl;
+  if (!h || !name) return ST_INVALID_;
+  *h = 0;
+  if (wname_is(name, "MD5")) alg = CALG_MD5;
+  else if (wname_is(name, "SHA1")) alg = CALG_SHA1;
+  else if (wname_is(name, "SHA256")) alg = CALG_SHA_256;
+  else {
+    char* s = wdup16to8(name);
+    wlog("BCryptOpenAlgorithmProvider: algoritmo que o WINE nao tem: ", s ? s : "?");
+    k_free(s);
+    return ST_NOTFOUND_;
+  }
+  a = (struct bcalg*)wzalloc(sizeof(*a));
+  if (!a) return ST_NOMEM_;
+  a->magic = BCALG_MAGIC;
+  a->alg = alg;
+  a->hmac = (fl & 8u) != 0; /* BCRYPT_ALG_HANDLE_HMAC_FLAG */
+  *h = a;
+  return ST_OK_;
+}
+static WINAPI long BCryptCloseAlgorithmProvider(void* h, DWORD fl) {
+  (void)fl;
+  if (h && (uintptr_t)h >= 0x1000 && ((struct bcalg*)h)->magic == BCALG_MAGIC) {
+    ((struct bcalg*)h)->magic = 0;
+    k_free(h);
+  }
+  return ST_OK_;
+}
+static WINAPI long BCryptGetProperty(void* h, const wchar16* prop, uint8_t* out, DWORD n, DWORD* res, DWORD fl) {
+  uint32_t alg = CALG_SHA_256, v;
+  int hmac;
+  (void)fl;
+  if (!prop) return ST_INVALID_;
+  if (!bc_alg(h, &alg, &hmac) && h && ((struct bchash*)h)->magic == BCHASH_MAGIC) alg = ((struct bchash*)h)->in.alg;
+  if (wname_is(prop, "ObjectLength")) v = (uint32_t)sizeof(struct bchash);
+  else if (wname_is(prop, "HashDigestLength")) v = hash_size(alg);
+  else if (wname_is(prop, "BlockLength") || wname_is(prop, "HashBlockLength")) v = 64;
+  else return ST_NOTSUP_;
+  if (res) *res = 4;
+  if (!out) return ST_OK_;
+  if (n < 4) return ST_SMALL_;
+  memcpy(out, &v, 4);
+  return ST_OK_;
+}
+static WINAPI long BCryptCreateHash(void* ah, void** out, uint8_t* obj, DWORD objn, const uint8_t* key, DWORD kn,
+                                    DWORD fl) {
+  struct bchash* h;
+  uint32_t alg;
+  int hmac;
+  (void)obj; (void)objn; (void)fl;
+  if (!out || !bc_alg(ah, &alg, &hmac)) return ST_INVALID_;
+  h = (struct bchash*)wzalloc(sizeof(*h));
+  if (!h) return ST_NOMEM_;
+  h->magic = BCHASH_MAGIC;
+  whash_init(&h->in, alg);
+  if (hmac || (key && kn)) {
+    uint8_t k[64], ipad[64];
+    unsigned i;
+    memset(k, 0, sizeof(k));
+    if (kn > 64) {
+      struct whash t;
+      whash_init(&t, alg);
+      hash_feed(&t, key, kn);
+      hash_finish(&t);
+      memcpy(k, t.out, hash_size(alg));
+    } else if (key && kn) {
+      memcpy(k, key, kn);
+    }
+    for (i = 0; i < 64; i++) {
+      ipad[i] = k[i] ^ 0x36;
+      h->okey[i] = k[i] ^ 0x5c;
+    }
+    hash_feed(&h->in, ipad, 64);
+    h->hmac = 1;
+  }
+  *out = h;
+  return ST_OK_;
+}
+static struct bchash* bchash_of(void* x) {
+  struct bchash* h = (struct bchash*)x;
+  return h && h->magic == BCHASH_MAGIC ? h : 0;
+}
+static WINAPI long BCryptHashData(void* x, const uint8_t* p, DWORD n, DWORD fl) {
+  struct bchash* h = bchash_of(x);
+  (void)fl;
+  if (!h || h->in.done) return ST_INVALID_;
+  if (n) hash_feed(&h->in, p, n);
+  return ST_OK_;
+}
+static WINAPI long BCryptFinishHash(void* x, uint8_t* out, DWORD n, DWORD fl) {
+  struct bchash* h = bchash_of(x);
+  unsigned sz;
+  (void)fl;
+  if (!h || !out) return ST_INVALID_;
+  sz = hash_size(h->in.alg);
+  if (n != sz) return ST_INVALID_;
+  hash_finish(&h->in);
+  if (h->hmac) {
+    struct whash o;
+    whash_init(&o, h->in.alg);
+    hash_feed(&o, h->okey, 64);
+    hash_feed(&o, h->in.out, sz);
+    hash_finish(&o);
+    memcpy(out, o.out, sz);
+  } else {
+    memcpy(out, h->in.out, sz);
+  }
+  return ST_OK_;
+}
+static WINAPI long BCryptDestroyHash(void* x) {
+  struct bchash* h = bchash_of(x);
+  if (!h) return ST_INVALID_;
+  h->magic = 0;
+  k_free(h);
+  return ST_OK_;
+}
+static WINAPI long BCryptDuplicateHash(void* x, void** out, uint8_t* obj, DWORD objn, DWORD fl) {
+  struct bchash* h = bchash_of(x);
+  struct bchash* d;
+  (void)obj; (void)objn; (void)fl;
+  if (!h || !out) return ST_INVALID_;
+  d = (struct bchash*)wzalloc(sizeof(*d));
+  if (!d) return ST_NOMEM_;
+  *d = *h;
+  *out = d;
+  return ST_OK_;
+}
+static WINAPI long BCryptHash(void* ah, const uint8_t* key, DWORD kn, const uint8_t* in, DWORD inn, uint8_t* out,
+                              DWORD outn) {
+  void* h = 0;
+  long r = BCryptCreateHash(ah, &h, 0, 0, key, kn, 0);
+  if (r) return r;
+  r = BCryptHashData(h, in, inn, 0);
+  if (!r) r = BCryptFinishHash(h, out, outn, 0);
+  BCryptDestroyHash(h);
+  return r;
+}
+
 /* ---------- DPAPI (CryptProtectData) ----------
  * O Chromium guarda a chave dos cookies e senhas (os_crypt / safeStorage)
  * protegida pela DPAPI. O SODOS nao tem conta de usuario nem chave mestra:
@@ -590,4 +788,6 @@ const struct wine_sym crypt_syms[] = {
     S(CertEnumCertificatesInStore), S(CertGetCertificateChain), S(CertFreeCertificateChain),
     S(CertVerifyCertificateChainPolicy), S(CryptAcquireContextW), S(CryptReleaseContext),
     S(CryptGenRandom), S(CryptCreateHash), S(CryptHashData), S(CryptGetHashParam), S(CryptDestroyHash),
+    S(BCryptOpenAlgorithmProvider), S(BCryptCloseAlgorithmProvider), S(BCryptGetProperty), S(BCryptCreateHash),
+    S(BCryptHashData), S(BCryptFinishHash), S(BCryptDestroyHash), S(BCryptDuplicateHash), S(BCryptHash),
     {0, 0}};

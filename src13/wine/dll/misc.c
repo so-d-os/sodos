@@ -146,10 +146,6 @@ static WINAPI BOOL SetDllDirectoryW(const wchar16* d) {
   (void)d;
   return 1;
 }
-static WINAPI BOOL RtlAddFunctionTable(void* t, DWORD n, uint64_t base) {
-  (void)t; (void)n; (void)base;
-  return 1;
-}
 /* Idiomas: "en-US" (lista MULTI_SZ). */
 static WINAPI BOOL GetUserPreferredUILanguages(DWORD fl, DWORD* num, wchar16* buf, DWORD* n) {
   static const wchar16 en[] = {'e', 'n', '-', 'U', 'S', 0, 0};
@@ -370,7 +366,18 @@ static WINAPI long NtQueryInformationProcess(HANDLE h, int cls, void* buf, DWORD
   return (long)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
 }
 static WINAPI long NtQuerySystemInformation(int cls, void* buf, DWORD len, DWORD* ret) {
-  (void)cls;
+  /* 58 = SystemRecommendedSharedDataAlignment: a linha de cache. O
+   * CoreMessagingXP (WinUI 3) pede no DllMain e aborta se falhar. */
+  if (cls == 58) {
+    if (ret) *ret = 4;
+    if (!buf || len < 4) return (long)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+    *(DWORD*)buf = 64;
+    return 0;
+  }
+  {
+    static volatile int nlog;
+    if (__sync_fetch_and_add(&nlog, 1) < 32) wlogx("NtQuerySystemInformation: classe sem resposta ", (uint64_t)cls);
+  }
   if (buf) memset(buf, 0, len);
   if (ret) *ret = 0;
   return (long)0xC0000003;
@@ -1132,7 +1139,7 @@ const struct wine_sym misc_syms[] = {
     S(GetProcessId), S(OpenProcess), S(ProcessIdToSessionId), S(WTSGetActiveConsoleSessionId),
     S(QueryFullProcessImageNameW), S(GetActiveProcessorCount), S(GetMaximumProcessorCount),
     S(GetPriorityClass), S(GetProcessTimes), S(SetDefaultDllDirectories), S(AddDllDirectory),
-    S(SetDllDirectoryW), S(RtlAddFunctionTable), S(GetUserPreferredUILanguages),
+    S(SetDllDirectoryW), S(GetUserPreferredUILanguages),
     S(GetUserDefaultUILanguage), S(GetUserDefaultLCID), S(GetUserDefaultLocaleName),
     S(GetTempPath2W), S(GetShortPathNameW), S(GetConsoleScreenBufferInfo), S(SetConsoleCP),
     S(GetConsoleWindow), S(AttachConsole), S(AllocConsole), S(FreeConsole), S(SetStdHandle),

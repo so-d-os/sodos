@@ -124,3 +124,10 @@ pref("webgl.force-enabled", true);
 // paginas sob demanda: toda reserva vira RAM de verdade (acima de 4 GB, do
 // k_hmalloc, teto SET HIMEM).
 pref("javascript.options.wasm_disable_huge_memory", true);
+// Mensagens do JS fora do stdout: num build nao oficial o all.js liga
+// devtools.console.stdout.chrome (console.error, console.warn...) e
+// browser.dom.window.dump.enabled ("JavaScript error:" e dump()), e elas saiam
+// no Command de onde o Firefox foi aberto, no meio do que o usuario fazia.
+// Continuam no Console do navegador (Ctrl+Shift+J).
+pref("devtools.console.stdout.chrome", false, sticky);
+pref("browser.dom.window.dump.enabled", false, sticky);

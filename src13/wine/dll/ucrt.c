@@ -767,6 +767,10 @@ static WCDECL void* u_wfopen(const wchar16* path, const wchar16* mode) {
   r = fopen_w(path, m);
   return r;
 }
+static WCDECL void* u_wfsopen(const wchar16* path, const wchar16* mode, int share) {
+  (void)share;
+  return u_wfopen(path, mode);
+}
 static WCDECL void* u_fopen(const char* path, const char* mode) {
   wchar16* w = to16(path);
   void* r;
@@ -868,6 +872,20 @@ static WCDECL int u_fflush(void* f) {
     return 0;
   }
   return uf_flush(u);
+}
+/* _flushall: os nossos so seguram escrita ate o proximo fwrite grande ou
+ * fclose; nao ha lista de abertos. */
+static WCDECL int u_flushall(void) { return 0; }
+/* _get_stream_buffer_pointers: o basic_filebuf da STL do MSVC usa os campos
+ * _ptr/_base/_cnt do FILE (offsets 0, 8, 16) como area de get/put. Com _cnt
+ * em 0 ela vai sempre ao fgetc/fputc; o pad do nosso FILE fica para isso. */
+static WCDECL int u_get_stream_buffer_pointers(void* f, char*** base, char*** ptr, int** cnt) {
+  uint8_t* p = (uint8_t*)f;
+  if (!f) return U_EINVAL;
+  if (base) *base = (char**)(p + 8);
+  if (ptr) *ptr = (char**)(p + 0);
+  if (cnt) *cnt = (int*)(p + 16);
+  return 0;
 }
 
 static int uf_fill(struct ufile* u) {
@@ -1114,6 +1132,17 @@ static WCDECL unsigned short u_fputwc(unsigned short c, void* f) {
   char b[4];
   int n = wutf16_to_8(&c, 1, b, 4);
   return u_fwrite(b, 1, (size_t)n, f) == (size_t)n ? c : 0xFFFF;
+}
+static WCDECL int u_fputws(const wchar16* s, void* f) {
+  char b[512];
+  size_t i = 0;
+  if (!s) return -1;
+  while (s[i]) {
+    int k = 0;
+    while (s[i] && k < (int)sizeof(b) - 4) k += wutf16_to_8(&s[i++], 1, b + k, 4);
+    if (u_fwrite(b, 1, (size_t)k, f) != (size_t)k) return -1;
+  }
+  return 0;
 }
 static WCDECL unsigned short u_ungetwc(unsigned short c, void* f) {
   if (c < 0x80) return u_ungetc(c, f) < 0 ? 0xFFFF : c;
@@ -2309,6 +2338,16 @@ static WCDECL int u_strerror_s(char* buf, size_t n, int e) {
   buf[n - 1] = 0;
   return 0;
 }
+static WCDECL int u_wcserror_s(wchar16* buf, size_t n, int e) {
+  const char* m = e >= 0 && e < NERR ? errlist[e] : "Unknown error";
+  size_t i;
+  if (!buf || !n) return U_EINVAL;
+  for (i = 0; i + 1 < n && m[i]; i++) buf[i] = (wchar16)(unsigned char)m[i];
+  buf[i] = 0;
+  return 0;
+}
+/* destrutores de thread_local do EXE: o SODOS nao chama na saida da thread */
+static WCDECL void u_register_tls_exe_atexit(void* cb) { (void)cb; }
 static WCDECL void u_perror(const char* s) {
   int e = get_errno();
   const char* m = e >= 0 && e < NERR ? errlist[e] : "Unknown error";
@@ -2413,6 +2452,25 @@ static WCDECL wchar16* u_wsetlocale(int cat, const wchar16* loc) {
 static WCDECL int u_configthreadlocale(int t) {
   (void)t;
   return 2;
+}
+/* .NET 8 (apphost, hostfxr): locale "C" sempre; nada a travar */
+static WCDECL void u_lock_locales(void) {}
+static WCDECL wchar16** u_lc_locale_name(void) {
+  static wchar16* names[6]; /* LC_ALL..LC_TIME: nulos = "C" */
+  return names;
+}
+static unsigned short wclass(wchar16 c);
+/* _pctype do locale "C": a tabela comeca em [-1] (EOF = 0). Todo processo
+ * monta igual, entao a corrida na primeira chamada e inofensiva. */
+static WCDECL const unsigned short* u_pctype(void) {
+  static unsigned short t[257];
+  static volatile int ready;
+  if (!ready) {
+    int c;
+    for (c = 0; c < 128; c++) t[c + 1] = wclass((wchar16)c) & 0x1FF;
+    ready = 1;
+  }
+  return t + 1;
 }
 /* um caractere UTF-8 -> codigo; devolve bytes usados, -2 incompleto, -1 erro */
 static int u8dec(const unsigned char* s, size_t n, unsigned* out) {
@@ -2939,6 +2997,86 @@ static WCDECL int u_strcat_s(char* d, size_t dn, const char* s) {
   memcpy(d + a, s, k + 1);
   return 0;
 }
+/* strncat_s/wcsncat_s: n = _TRUNCATE ((size_t)-1) corta no que couber (STRUNCATE) */
+#define U_STRUNCATE 80
+static WCDECL int u_strncat_s(char* d, size_t dn, const char* s, size_t n) {
+  size_t a, k;
+  if (!d || !dn) return U_EINVAL;
+  if (!s && n) {
+    d[0] = 0;
+    return U_EINVAL;
+  }
+  a = strnlen(d, dn);
+  if (a == dn) {
+    d[0] = 0;
+    return U_EINVAL;
+  }
+  k = s ? strnlen(s, n == (size_t)-1 ? dn : n) : 0;
+  if (a + k >= dn) {
+    if (n == (size_t)-1) {
+      k = dn - a - 1;
+      memcpy(d + a, s, k);
+      d[a + k] = 0;
+      return U_STRUNCATE;
+    }
+    d[0] = 0;
+    return U_ERANGE;
+  }
+  memcpy(d + a, s, k);
+  d[a + k] = 0;
+  return 0;
+}
+static WCDECL int u_wcsncat_s(wchar16* d, size_t dn, const wchar16* s, size_t n) {
+  size_t a = 0, k = 0;
+  if (!d || !dn) return U_EINVAL;
+  if (!s && n) {
+    d[0] = 0;
+    return U_EINVAL;
+  }
+  while (a < dn && d[a]) a++;
+  if (a == dn) {
+    d[0] = 0;
+    return U_EINVAL;
+  }
+  if (s)
+    while (k < (n == (size_t)-1 ? dn : n) && s[k]) k++;
+  if (a + k >= dn) {
+    if (n == (size_t)-1) {
+      k = dn - a - 1;
+      memcpy(d + a, s, k * 2);
+      d[a + k] = 0;
+      return U_STRUNCATE;
+    }
+    d[0] = 0;
+    return U_ERANGE;
+  }
+  memcpy(d + a, s, k * 2);
+  d[a + k] = 0;
+  return 0;
+}
+static WCDECL size_t u_strncnt(const char* s, size_t n) { return strnlen(s, n); }
+static WCDECL int u_iswascii(unsigned short c) { return c < 0x80; }
+/* _itow_s/_ltow_s (long = 32 bits no Windows): negativo so na base 10 */
+static int itow_s(int64_t v, int neg_ok, wchar16* buf, size_t n, int radix) {
+  char tmp[72];
+  int i = 0, k = 0;
+  uint64_t u;
+  if (!buf || !n) return U_EINVAL;
+  buf[0] = 0;
+  if (radix < 2 || radix > 36) return U_EINVAL;
+  u = (neg_ok && v < 0) ? (uint64_t)(-v) : (uint64_t)(uint32_t)v;
+  do {
+    int d = (int)(u % (unsigned)radix);
+    tmp[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    u /= (unsigned)radix;
+  } while (u);
+  if (neg_ok && v < 0) tmp[i++] = '-';
+  if ((size_t)i >= n) return U_ERANGE;
+  while (i) buf[k++] = (wchar16)tmp[--i];
+  buf[k] = 0;
+  return 0;
+}
+static WCDECL int u_itow_s(int v, wchar16* buf, size_t n, int radix) { return itow_s(v, radix == 10, buf, n, radix); }
 
 /* ---------- matematica ---------- */
 #define D1(n) \
@@ -2978,6 +3116,29 @@ static WCDECL float u_rintf(float x) { return rintf(x); }
 
 
 static WCDECL int u_isnan(double x) { return x != x; }
+static WCDECL int u_isnanf(float x) { return x != x; }
+static WCDECL float u_copysignf(float x, float y) { return __builtin_copysignf(x, y); }
+/* ilogb: FP_ILOGB0 = INT_MIN e FP_ILOGBNAN = INT_MAX no UCRT */
+static WCDECL int u_ilogb(double x) {
+  union {
+    double d;
+    uint64_t u;
+  } v = {x};
+  int e = (int)((v.u >> 52) & 0x7FF);
+  uint64_t m = v.u & 0xFFFFFFFFFFFFFull;
+  if (e == 0x7FF) return 0x7FFFFFFF;
+  if (e == 0) {
+    if (!m) return (int)0x80000000;
+    e = -1022;
+    while (!(m & (1ull << 52))) {
+      m <<= 1;
+      e--;
+    }
+    return e;
+  }
+  return e - 1023;
+}
+static WCDECL int u_ilogbf(float x) { return u_ilogb((double)x); }
 static WCDECL int u_finite(double x) { return x == x && x - x == 0; }
 /* Bessel: nenhum programa daqui usa de verdade; aproximacao em serie */
 static double bessel_j(int n, double x) {
@@ -3437,6 +3598,14 @@ const struct wine_sym ucrt_syms[] = {
     N("_aligned_realloc", u_aligned_realloc), N("_heapmin", u_heapmin), N("___lc_codepage_func", u_lc_codepage),
     N("___mb_cur_max_func", u_mb_cur_max), N("setlocale", u_setlocale), N("_wsetlocale", u_wsetlocale),
     N("_configthreadlocale", u_configthreadlocale), N("mbrtowc", u_mbrtowc),
+    /* .NET 8 (apphost, hostfxr, coreclr, clrjit) */
+    N("_lock_locales", u_lock_locales), N("_unlock_locales", u_lock_locales),
+    N("___lc_locale_name_func", u_lc_locale_name), N("__pctype_func", u_pctype), N("_wfsopen", u_wfsopen),
+    N("fputws", u_fputws), N("_flushall", u_flushall), N("_get_stream_buffer_pointers", u_get_stream_buffer_pointers),
+    N("_wcserror_s", u_wcserror_s), N("_register_thread_local_exe_atexit_callback", u_register_tls_exe_atexit),
+    N("strncat_s", u_strncat_s), N("wcsncat_s", u_wcsncat_s), N("__strncnt", u_strncnt), N("iswascii", u_iswascii),
+    N("_itow_s", u_itow_s), N("_ltow_s", u_itow_s), N("_isnanf", u_isnanf), N("_copysignf", u_copysignf),
+    N("ilogb", u_ilogb), N("ilogbf", u_ilogbf),
     N("mbrlen", u_mbrlen), N("mbtowc", u_mbtowc), N("mbstowcs", u_mbstowcs), N("mbsrtowcs", u_mbsrtowcs),
     N("wcrtomb", u_wcrtomb), N("wctomb", u_wctomb), N("wcstombs", u_wcstombs), N("wcsrtombs", u_wcsrtombs),
     N("btowc", u_btowc), N("wctob", u_wctob), N("_mbsinc", u_mbsinc), N("_mbsdec", u_mbsdec),

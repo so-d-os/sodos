@@ -22,6 +22,7 @@
 #include "vt.h"
 #include "smp.h"
 #include "kthread.h"
+#include "vspace.h"
 #include "linkext.h"
 #include "rec.h"
 #include "nvme.h"
@@ -847,6 +848,11 @@ static uint32_t k_getpid(void) {
 }
 /* Memoria num endereco baixo fixo para a imagem de um EXE sem relocacoes. */
 static void* k_win_lowmem(uint32_t addr, uint32_t size) { return wine_low_alloc(addr, size); }
+/* EXE x64 de base fixa 0x100000000 (Free Pascal): quadros so do processo
+ * corrente nessa faixa (vspace.c). 0 = fora da janela, ocupado ou sem RAM. */
+static void* k_win_himem(uint64_t addr, uint64_t size) {
+  return addr >= VS_HI_START ? wine_low_alloc(addr, size) : 0;
+}
 /* Memoria virtual dos programas do Windows (kernel/vmem.c). */
 static uint64_t k_vm_reserve(uint64_t size, uint64_t align, uint64_t at) {
   return at ? vmem_reserve_at(at, size, exp_owner()) : vmem_reserve(size, align, exp_owner());
@@ -890,22 +896,32 @@ static void k_exit(int code) {
   if (kt_in_thread()) kt_thread_exit(code);
   mod_exit(code);
 }
+void puts_k(const char* s);
+/* A linha vai para uma copia (exec_line a corta). Ate 255 caracteres, na
+ * pilha; maior (QEMU com muitas opcoes, vindo do BAT.EXE), um kmalloc do
+ * tamanho dela. Antes passava de 255 cortada, sem aviso. */
 static int k_shell(char* line) {
-  char buf[256];
-  int i = 0;
+  char fix[256];
+  char* buf = fix;
+  int i, n = 0;
   int rc;
   void (*prev)(char);
   if (!line || kt_in_thread()) return 1;
-  while (line[i] && i < (int)sizeof(buf) - 1) {
-    buf[i] = line[i];
-    i++;
+  while (line[n]) n++;
+  if (n >= (int)sizeof(fix)) {
+    buf = (char*)kmalloc((uint32_t)n + 1u);
+    if (!buf) {
+      puts_k("Sem memoria para a linha de comando\n");
+      return 1;
+    }
   }
-  buf[i] = 0;
+  for (i = 0; i <= n; i++) buf[i] = line[i];
   /* No WIN a saida do programa vai pela hook; o comando interno usa putc. */
   prev = shell_get_out();
   if (!prev && con_hook) shell_set_out(con_hook);
   rc = shell_exec_quiet(buf);
   shell_set_out(prev);
+  if (buf != fix) kfree(buf);
   /* Ctrl+C do boot: o lote (BAT.EXE) que chamou tambem para aqui, mesmo
    * sem escrever nada na tela. */
   if (kbd_boot_break()) con_break_poll();
@@ -972,9 +988,8 @@ static int k_exec(const char* path, int argc, char** argv) {
 }
 /* Como k_exec (argv com ponteiros de 8 bytes), mas a saida do programa vai
  * para out, como no k_shell_capture: o WINE roda o GIT.EXE do SODOS para o
- * Claude Desktop e entrega a saida no pipe do processo do Windows. Sem o
- * limite de 255 caracteres da linha do k_shell e sem as regras de aspas do
- * shell (cada argumento vai como veio). */
+ * Claude Desktop e entrega a saida no pipe do processo do Windows. Sem as
+ * regras de aspas do shell (cada argumento vai como veio). */
 static int k_exec_capture(const char* path, int argc, char** argv, char* out, int max, int* len) {
   struct capst saved, *c;
   void (*prev)(char) = shell_get_out();
@@ -2061,6 +2076,7 @@ static const struct kexp table[] = {
   EXP_NOLOCK(k_win_teb),
   EXP_NOLOCK(k_getpid),
   EXP(k_win_lowmem),
+  EXP(k_win_himem),
   EXP(k_vm_reserve),
   EXP(k_vm_commit),
   EXP(k_vm_decommit),

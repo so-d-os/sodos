@@ -353,11 +353,40 @@ void* WINAPI wVirtualAlloc(void* addr, size_t n, DWORD type, DWORD prot) {
   if ((type & MEM_RESERVE) && !((uintptr_t)addr & 0xFFFF)) {
     r = vm_reserve_virt((uintptr_t)addr, n, type, prot);
     if (r) return r->base;
+    /* acima de 4 GB, na RAM alta: o bloco do hm exatamente ali, se livre. O
+     * coreclr (WhatsApp) procura memoria de codigo a menos de 2 GB do
+     * coreclr.dll, de 64 em 64 KB, e a regiao virtual (acima de 1 TB) nao
+     * alcanca */
+    if ((uint64_t)(uintptr_t)addr >= 0x100000000ull) {
+      static void* (*hm_at)(uint64_t, uint64_t);
+      size_t sz = (n + 0xFFFFu) & ~(size_t)0xFFFFu;
+      void* raw;
+      if (!hm_at) hm_at = (void* (*)(uint64_t, uint64_t))k_dl_sym(0, "k_hmalloc_at", 0);
+      raw = hm_at ? hm_at((uint64_t)(uintptr_t)addr, sz) : 0;
+      if (raw && (r = reg_new(sz, VM_PRIVATE, 0)) != 0) {
+        r->raw = raw;
+        r->base = (uint8_t*)raw;
+        r->high = 1;
+        memset(raw, 0, sz);
+        wlock();
+        reg_link(r);
+        if (type & MEM_COMMIT) commit_range(r, r->base, n);
+        wunlock();
+        return raw;
+      }
+      if (raw) k_hfree(raw);
+    }
   }
   if (n >= 0x10000 || !(type & MEM_RESERVE)) {
-    wlogx("VirtualAlloc: endereco recusado ", (uint64_t)(uintptr_t)addr);
-    wlogx("  tamanho ", n);
-    wlogx("  tipo ", type);
+    /* o coreclr tenta milhares de enderecos seguidos: 1o, 2o, 4o, 8o... */
+    static unsigned refused;
+    unsigned k = ++refused;
+    if (!(k & (k - 1))) {
+      wlogx("VirtualAlloc: endereco recusado ", (uint64_t)(uintptr_t)addr);
+      wlogx("  tamanho ", n);
+      wlogx("  tipo ", type);
+      wlogx("  recusas ate aqui ", k);
+    }
   }
   wset_lasterr(ERROR_INVALID_ADDRESS);
   return 0;

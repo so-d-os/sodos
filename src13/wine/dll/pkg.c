@@ -400,7 +400,52 @@ static long pm_handler(struct comobj* self, int slot, uintptr_t* a) {
   return E_NOTIMPL;
 }
 
+/* Windows.Foundation.Metadata.ApiInformation (IApiInformationStatics): o
+ * SODOS se apresenta como Windows 11 22H2 (build 22621, winui.c): contratos
+ * ate a versao dessa build; tipo, metodo, evento e propriedade: "nao tem"
+ * (o programa segue pelo caminho alternativo). O FrameworkUdk do WinUI 3
+ * aborta se a pergunta falhar.
+ * 6 IsTypePresent, 7 IsMethodPresent, 8 ..WithArity, 9 IsEventPresent,
+ * 10 IsPropertyPresent, 11 IsReadOnlyPropertyPresent, 12 IsWriteable..,
+ * 13 IsEnumNamedValuePresent, 14 IsApiContractPresentByMajor,
+ * 15 IsApiContractPresentByMajorAndMinor */
+static int contract_major(const char* name) {
+  static const struct {
+    const char* name;
+    int major;
+  } t[] = {{"Windows.Foundation.UniversalApiContract", 15},
+           {"Windows.Foundation.FoundationContract", 4},
+           {"Windows.Networking.Connectivity.WwanContract", 2},
+           {0, 0}};
+  int i;
+  for (i = 0; t[i].name; i++)
+    if (!strcmp(t[i].name, name)) return t[i].major;
+  return 0;
+}
+static long apiinfo_handler(struct comobj* self, int slot, uintptr_t* a) {
+  (void)self;
+  if (slot >= 6 && slot <= 13) {
+    /* o ultimo argumento e o boolean de saida: 6/9/10/11/12 (2 args),
+     * 7/13 (3), 8 (4) */
+    int outi = slot == 8 ? 3 : (slot == 7 || slot == 13) ? 2 : 1;
+    if (a[outi]) *(uint8_t*)a[outi] = 0;
+    return S_OK;
+  }
+  if (slot == 14 || slot == 15) {
+    char* n = whstring8((void*)a[0]);
+    int have = n ? contract_major(n) : 0;
+    unsigned major = (unsigned)(a[1] & 0xFFFF);
+    uint8_t* out = (uint8_t*)(slot == 14 ? a[2] : a[3]);
+    if (out) *out = have > 0 && major <= (unsigned)have;
+    if (wine_debug) wlog("ApiInformation: contrato ", n ? n : "?");
+    k_free(n);
+    return S_OK;
+  }
+  return E_NOTIMPL;
+}
+
 com_handler pkg_handler_for(const char* cls) {
+  if (wstreq(cls, "Windows.Foundation.Metadata.ApiInformation")) return apiinfo_handler;
   if (wstreq(cls, "Windows.Management.Deployment.PackageManager")) return pm_handler;
   if (wstreq(cls, "Windows.Foundation.Uri")) return urifactory_handler;
   return 0;

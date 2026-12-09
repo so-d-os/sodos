@@ -435,7 +435,12 @@ static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
     }
   }
   if (!f) {
-    if (wine_debug && (uintptr_t)name > 0xFFFF) wlog("GetProcAddress: falta ", name);
+    /* as primeiras 64 de cada processo sempre: o WIL (Windows App SDK) aborta
+     * com 0x8007007F sem dizer o nome */
+    if ((uintptr_t)name > 0xFFFF && (wine_debug || __sync_fetch_and_add(&wp()->gpa_miss, 1) < 64)) {
+      wlog("GetProcAddress: falta ", name);
+      if (m) wlog("  no modulo ", m->name);
+    }
     if ((uintptr_t)name <= 0xFFFF) {
       wlog("GetProcAddress por ordinal falhou, modulo ", m ? m->name : "(handle desconhecido)");
       wlogx("  ordinal ", (uint64_t)(uintptr_t)name);
@@ -517,10 +522,18 @@ static WINAPI BOOL HeapDestroy(HANDLE h) {
 }
 static WINAPI void* HeapAlloc(HANDLE h, DWORD fl, size_t n) {
   void* p;
-  (void)h;
   p = wheap_alloc(n);
   if (p && (fl & 8)) memset(p, 0, n ? n : 1);
-  if (!p) wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+  if (!p) {
+    static volatile int nlog;
+    wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+    if (__sync_fetch_and_add(&nlog, 1) < 8) {
+      struct wmod* m = pe_from_addr((uint64_t)(uintptr_t)__builtin_return_address(0));
+      wlogx("HeapAlloc devolveu nulo, bytes ", n);
+      wlogx("  heap ", (uint64_t)(uintptr_t)h);
+      wlog("  chamado de ", m ? m->name : "?");
+    }
+  }
   return p;
 }
 static WINAPI BOOL HeapFree(HANDLE h, DWORD fl, void* p) {
@@ -694,7 +707,15 @@ static WINAPI void ReleaseSRWLockExclusive(void** l) {
   wsrw_wake((volatile intptr_t*)l);
 }
 
-/* TLS do Windows: TEB->TlsSlots[64]. */
+/* TLS do Windows: TEB->TlsSlots[64]. No Windows TlsAlloc e TlsFree zeram o
+ * indice em TODAS as threads; aqui cada indice tem uma geracao e cada thread
+ * guarda a geracao com que gravou: valor de outra geracao le como 0. Sem
+ * isso, um indice solto por uma DLL e pego por outra (CoreMessagingXP do
+ * WinUI 3) devolvia, nas outras threads, o ponteiro da dona antiga. */
+static uint32_t* tls_thread_gen(void) {
+  struct wobj* t = wthread() ? wthread() : wp()->main_thread;
+  return t ? t->tls_gen : 0;
+}
 static WINAPI DWORD TlsAlloc(void) {
   struct wproc* p = wp();
   DWORD i;
@@ -702,24 +723,34 @@ static WINAPI DWORD TlsAlloc(void) {
   for (i = 0; i < TLS_SLOTS; i++)
     if (!p->tls_used[i]) {
       p->tls_used[i] = 1;
+      p->tls_gen[i]++;
       wunlock();
       ((void**)(wteb() + TEB_TLSSLOTS))[i] = 0;
       return i;
     }
   wunlock();
+  wlog("TlsAlloc: os 64 indices acabaram", "");
   return 0xFFFFFFFFu;
 }
 static WINAPI BOOL TlsFree(DWORD i) {
   if (i >= TLS_SLOTS) return 0;
+  wp()->tls_gen[i]++;
   wp()->tls_used[i] = 0;
   return 1;
 }
 static WINAPI void* TlsGetValue(DWORD i) {
+  uint32_t* g;
   wset_lasterr(0);
-  return i < TLS_SLOTS ? ((void**)(wteb() + TEB_TLSSLOTS))[i] : 0;
+  if (i >= TLS_SLOTS) return 0;
+  g = tls_thread_gen();
+  if (g && g[i] != wp()->tls_gen[i]) return 0; /* gravado antes do TlsAlloc atual */
+  return ((void**)(wteb() + TEB_TLSSLOTS))[i];
 }
 static WINAPI BOOL TlsSetValue(DWORD i, void* v) {
+  uint32_t* g;
   if (i >= TLS_SLOTS) return 0;
+  g = tls_thread_gen();
+  if (g) g[i] = wp()->tls_gen[i];
   ((void**)(wteb() + TEB_TLSSLOTS))[i] = v;
   return 1;
 }
@@ -1269,6 +1300,12 @@ static WINAPI int MultiByteToWideChar(DWORD cp, DWORD fl, const char* s, int n, 
   int len;
   (void)cp;
   (void)fl;
+  /* como o Windows: texto nulo ou vazio e destino nulo com tamanho sao erro
+   * (o JIT do .NET testa o 0 de um WideCharToMultiByte com texto nulo) */
+  if (!s || !n || (max && !d)) {
+    wset_lasterr(87); /* ERROR_INVALID_PARAMETER */
+    return 0;
+  }
   if (n < 0) n = (int)strlen(s) + 1;
   len = wutf8_to_16(s, n, 0, 0);
   if (!max) return len;
@@ -1285,6 +1322,10 @@ static WINAPI int WideCharToMultiByte(DWORD cp, DWORD fl, const wchar16* s, int 
   (void)fl;
   (void)defch;
   if (used) *used = 0;
+  if (!s || !n || (max && !d)) {
+    wset_lasterr(87); /* ERROR_INVALID_PARAMETER */
+    return 0;
+  }
   if (n < 0) n = (int)wstrlen16(s) + 1;
   len = wutf16_to_8(s, n, 0, 0);
   if (!max) return len;
@@ -1303,6 +1344,11 @@ static WINAPI DWORD FormatMessageW(DWORD fl, const void* src, DWORD id, DWORD la
   char num[12];
   DWORD v = id;
   const char* pre = "Erro do Windows ";
+  { /* o codigo que o programa quer explicar costuma ser o erro que o derrubou
+     * (CoreMessagingXP: HRESULT desconhecido -> FormatMessage -> fail fast) */
+    static volatile int nlog;
+    if (__sync_fetch_and_add(&nlog, 1) < 16) wlogx("FormatMessageW, codigo ", id);
+  }
   (void)src;
   (void)lang;
   (void)args;

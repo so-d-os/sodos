@@ -2,32 +2,36 @@
  *   CC BAT.C
  *   BAT SCRIPT.BAT [args...]
  *   SCRIPT.BAT              (o prompt acha o .BAT e chama este EXE)
- * Linha de ate 240 caracteres. Script de ate 32 KB e 256 linhas.
+ * Linha, variavel e script de qualquer tamanho: cada buffer comeca fixo (o
+ * caso comum nao aloca nada) e, quando o texto passa dele, vira um malloc do
+ * tamanho certo, solto quando acaba.
  * Comandos do prompt rodam por k_shell. O codigo deles vira ERRORLEVEL. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <so.h>
 
-#define BAT_MAX (32 * 1024)
-#define BAT_LINES 256
-#define LINE_MAX 240
+#define BAT_MAX (16 * 1024 * 1024) /* so contra arquivo errado (BAT x.iso) */
+#define BAT_LINES 256                /* linhas sem malloc; mais que isso, malloc */
+#define LINE_FIX 512                 /* linha expandida sem malloc */
 #define VAR_N 24
 #define VAR_NAME 16
-#define VAR_VAL 96
+#define VAR_VAL 96                   /* valor sem malloc; maior vai para vbig */
 #define ARG_N 10
-#define ARG_L 80
 
 static int echo_on = 1;
 static int errorlevel = 0;
 
 static char vname[VAR_N][VAR_NAME];
 static char vval[VAR_N][VAR_VAL];
+static char* vbig[VAR_N]; /* valor que nao cabe em vval (malloc) */
 static int nvars = 0;
 
+/* %0..%9 apontam para os textos de quem chamou (argv do main, ou a linha do
+ * CALL, viva enquanto o script chamado roda): sem copia e sem limite. */
 struct bat_args {
   int n;
-  char a[ARG_N][ARG_L];
+  const char* a[ARG_N];
 };
 static struct bat_args args;
 
@@ -76,11 +80,35 @@ static char* trim(char* s) {
 /* Variaveis do lote; sem ela, o ambiente do sistema (k_getenv). */
 static const char* var_get(const char* name) {
   static char sysval[VAR_VAL];
-  int i;
+  static char* sysbig;
+  int i, n;
   for (i = 0; i < nvars; i++)
-    if (ci_eq(vname[i], name)) return vval[i];
-  if (k_getenv(name, sysval, VAR_VAL) >= 0) return sysval;
-  return 0;
+    if (ci_eq(vname[i], name)) return vbig[i] ? vbig[i] : vval[i];
+  n = k_getenv(name, sysval, VAR_VAL);
+  if (n < 0) return 0;
+  if (n < VAR_VAL) return sysval;
+  /* maior que o fixo: le de novo num buffer do tamanho certo */
+  free(sysbig);
+  sysbig = (char*)malloc((size_t)n + 1);
+  if (!sysbig) return sysval;
+  k_getenv(name, sysbig, n + 1);
+  return sysbig;
+}
+
+/* Valor da variavel i: no fixo, ou num malloc quando nao cabe. */
+static void var_put(int i, const char* val) {
+  size_t n = strlen(val);
+  free(vbig[i]);
+  vbig[i] = 0;
+  if (n >= VAR_VAL) {
+    vbig[i] = (char*)malloc(n + 1);
+    if (vbig[i]) {
+      memcpy(vbig[i], val, n + 1);
+      vval[i][0] = 0;
+      return;
+    }
+  }
+  copy_z(vval[i], VAR_VAL, val);
 }
 
 static void var_set(const char* name, const char* val) {
@@ -92,7 +120,7 @@ static void var_set(const char* name, const char* val) {
   if (!key[0]) return;
   for (i = 0; i < nvars; i++) {
     if (ci_eq(vname[i], key)) {
-      copy_z(vval[i], VAR_VAL, val);
+      var_put(i, val);
       errorlevel = 0;
       return;
     }
@@ -103,38 +131,42 @@ static void var_set(const char* name, const char* val) {
     return;
   }
   copy_z(vname[nvars], VAR_NAME, key);
-  copy_z(vval[nvars], VAR_VAL, val);
+  vbig[nvars] = 0;
+  var_put(nvars, val);
   nvars++;
   errorlevel = 0;
 }
 
-static void expand(const char* in, char* out, int max) {
+/* Expande %N%, %1 e %* de in em out (max bytes). Devolve o tamanho do
+ * resultado inteiro, mesmo o que nao coube: >= max quer dizer que cortou. */
+#define PUT(ch) do { char ch_ = (ch); if (o < max - 1) out[o] = ch_; o++; } while (0)
+static int expand(const char* in, char* out, int max) {
   int o = 0;
-  while (*in && o < max - 1) {
+  while (*in) {
     const char* v;
     int a;
     if (*in != '%') {
-      out[o++] = *in++;
+      PUT(*in++);
       continue;
     }
     if (in[1] == '%') {
-      out[o++] = '%';
+      PUT('%');
       in += 2;
       continue;
     }
     if (in[1] >= '0' && in[1] <= '9') {
       int idx = in[1] - '0';
-      v = (idx <= args.n) ? args.a[idx] : "";
+      v = (idx <= args.n && args.a[idx]) ? args.a[idx] : "";
       in += 2;
-      while (*v && o < max - 1) out[o++] = *v++;
+      while (*v) PUT(*v++);
       continue;
     }
     if ((in[1] == '*') && (in[2] == 0 || in[2] == ' ' || in[2] == '\t' || in[2] == '%')) {
       in += 2;
-      for (a = 1; a <= args.n && o < max - 1; a++) {
-        v = args.a[a];
-        if (a > 1 && o < max - 1) out[o++] = ' ';
-        while (*v && o < max - 1) out[o++] = *v++;
+      for (a = 1; a <= args.n; a++) {
+        v = args.a[a] ? args.a[a] : "";
+        if (a > 1) PUT(' ');
+        while (*v) PUT(*v++);
       }
       continue;
     }
@@ -155,14 +187,16 @@ static void expand(const char* in, char* out, int max) {
         v = var_get(name);
         if (!v) v = "";
         in = p + 1;
-        while (*v && o < max - 1) out[o++] = *v++;
+        while (*v) PUT(*v++);
         continue;
       }
     }
-    out[o++] = *in++;
+    PUT(*in++);
   }
-  out[o] = 0;
+  if (max > 0) out[o < max ? o : max - 1] = 0;
+  return o;
 }
+#undef PUT
 
 static char* first_word(char* s, char** rest) {
   char* e;
@@ -220,11 +254,11 @@ static void run_one(const char* src, struct flow* f, int expand_it);
 static void args_set(const char* script, int nuser, char** user) {
   int i;
   memset(&args, 0, sizeof(args));
-  copy_z(args.a[0], ARG_L, script);
+  args.a[0] = script;
   if (nuser > ARG_N - 1) nuser = ARG_N - 1;
   if (nuser < 0) nuser = 0;
   args.n = nuser;
-  for (i = 0; i < nuser; i++) copy_z(args.a[i + 1], ARG_L, user[i] ? user[i] : "");
+  for (i = 0; i < nuser; i++) args.a[i + 1] = user[i] ? user[i] : "";
 }
 
 static void do_set(char* rest) {
@@ -232,7 +266,7 @@ static void do_set(char* rest) {
   int i;
   rest = trim(rest);
   if (!rest[0]) {
-    for (i = 0; i < nvars; i++) printf("%s=%s\n", vname[i], vval[i]);
+    for (i = 0; i < nvars; i++) printf("%s=%s\n", vname[i], vbig[i] ? vbig[i] : vval[i]);
     errorlevel = 0;
     return;
   }
@@ -313,16 +347,46 @@ static void do_if(char* rest, struct flow* f) {
   run_one(rest, f, 0);
 }
 
+static void run_one_in(char* exp, char* line, struct flow* f, int expand_it);
+
+/* A linha expandida e a copia que first_word corta ficam em buffers fixos de
+ * LINE_FIX; uma linha maior ganha um malloc so dela, solto no fim. */
 static void run_one(const char* src, struct flow* f, int expand_it) {
-  char exp[512];
-  char line[512];
+  char exp_fix[LINE_FIX];
+  char line_fix[LINE_FIX];
+  char* exp = exp_fix;
+  char* line = line_fix;
+  int n;
+
+  if (expand_it) n = expand(src, exp, LINE_FIX);
+  else n = (int)strlen(src);
+  if (n >= LINE_FIX) {
+    exp = (char*)malloc((size_t)n + 1);
+    line = (char*)malloc((size_t)n + 1);
+    if (!exp || !line) {
+      free(exp);
+      free(line);
+      printf("sem memoria para uma linha de %d caracteres\n", n);
+      errorlevel = 1;
+      return;
+    }
+    if (expand_it) expand(src, exp, n + 1);
+  }
+  if (!expand_it) memcpy(exp, src, (size_t)n + 1);
+  run_one_in(exp, line, f, expand_it);
+  if (exp != exp_fix) {
+    free(exp);
+    free(line);
+  }
+}
+
+/* exp: a linha (cortada aqui mesmo); line: outro espaco do mesmo tamanho. */
+static void run_one_in(char* exp, char* line, struct flow* f, int expand_it) {
   char* s;
   char* cmd;
   char* rest;
   int quiet = 0;
 
-  if (expand_it) expand(src, exp, (int)sizeof(exp));
-  else copy_z(exp, (int)sizeof(exp), src);
   s = trim(exp);
   if (s[0] == '@') {
     quiet = 1;
@@ -330,12 +394,7 @@ static void run_one(const char* src, struct flow* f, int expand_it) {
   }
   if (!s[0] || s[0] == ':' || is_comment(s)) return;
   if (echo_on && !quiet && expand_it) printf("%s\n", s);
-  if ((int)strlen(s) > 255) {
-    printf("linha longa demais\n");
-    errorlevel = 1;
-    return;
-  }
-  copy_z(line, (int)sizeof(line), s);
+  strcpy(line, s);
   cmd = first_word(line, &rest);
   if (ci_eq(cmd, "rem") || is_comment(cmd)) return;
   if (ci_eq(cmd, "echo") && (ci_eq(rest, "on") || ci_eq(rest, "off"))) {
@@ -421,18 +480,31 @@ static int open_script(const char* path, char* used, int max) {
 }
 
 static int run_loaded(const char* shown, char* text, int depth) {
-  char* lines[BAT_LINES];
+  char* lines_fix[BAT_LINES];
+  char** lines = lines_fix;
   struct flow f;
-  int n = 0;
-  int i;
+  int n = 0, cap = BAT_LINES;
+  int i, rc;
   char* p = text;
+  /* mais linhas que o vetor fixo: um malloc do tamanho do script */
+  for (i = 0; text[i]; i++)
+    if (text[i] == '\n') n++;
+  if (n + 1 > BAT_LINES) {
+    cap = n + 1;
+    lines = (char**)malloc(sizeof(char*) * (size_t)cap);
+    if (!lines) {
+      printf("%s: sem memoria para %d linhas\n", shown, cap);
+      return 1;
+    }
+  }
+  n = 0;
   f.lines = lines;
   f.nlines = 0;
   f.jump = -1;
   f.stop = 0;
   f.code = 0;
   f.depth = depth;
-  while (*p && n < BAT_LINES) {
+  while (*p && n < cap) {
     char* start = p;
     int len = 0;
     while (*p && *p != '\n') {
@@ -441,15 +513,7 @@ static int run_loaded(const char* shown, char* text, int depth) {
     }
     if (*p == '\n') *p++ = 0;
     if (len > 0 && start[len - 1] == '\r') start[--len] = 0;
-    if (len > LINE_MAX) {
-      printf("%s: linha %d longa demais\n", shown, n + 1);
-      return 1;
-    }
     lines[n++] = start;
-  }
-  if (*p) {
-    printf("%s: passa de %d linhas\n", shown, BAT_LINES);
-    return 1;
   }
   f.nlines = n;
   for (i = 0; i < n && !f.stop; i++) {
@@ -458,8 +522,9 @@ static int run_loaded(const char* shown, char* text, int depth) {
     if (f.stop) break;
     if (f.jump >= 0 && f.jump < n) i = f.jump - 1;
   }
-  if (f.stop) return f.code;
-  return errorlevel;
+  rc = f.stop ? f.code : errorlevel;
+  if (lines != lines_fix) free(lines);
+  return rc;
 }
 
 static int run_file(const char* path, int nuser, char** user, int depth) {

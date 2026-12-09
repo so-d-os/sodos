@@ -53,6 +53,86 @@ static void resume(void) {
   }
 }
 
+/* ---- atividade dos programas ----
+ * O k_ps marca como 'R' so o programa que pede a lista (o proprio TOP) e
+ * como 'E' todo o resto, inclusive todo EXE do Windows: a coluna nao dizia
+ * nada. O escalonador (k_sched_ctl op 6, o mesmo do TASKMGR) conta as
+ * threads e a CPU gasta de cada pid, por amostragem no tique. A diferenca
+ * entre duas leituras e o uso agora; sem diferenca, o programa esta ocioso.
+ * O tempo ocioso so conta enquanto o TOP esta aberto. */
+#define ATIV_MAX 512
+typedef int (*sched_fn)(int, unsigned, unsigned, void*, int);
+static sched_fn k_sched;
+static int sched_procurado;
+static struct k_sched_pid kp[ATIV_MAX];
+struct ativ_hist {
+  unsigned pid, cpu_ms, mudou;
+  int desde_inicio;   /* ainda nao gastou CPU desde que o TOP o viu */
+};
+static struct ativ_hist hist[ATIV_MAX], hist_novo[ATIV_MAX];
+static int n_hist;
+static unsigned ant_ms;
+
+static void atividade_le(void) {
+  unsigned agora = k_ms(), dt = agora - ant_ms;
+  int nk = 0, n_novo = 0, i, j, h;
+  if (!sched_procurado) {
+    k_sched = (sched_fn)k_dl_sym(0, "k_sched_ctl", 0);
+    sched_procurado = 1;
+  }
+  if (k_sched) nk = k_sched(6, 0, 0, kp, ATIV_MAX);
+  if (nk < 0) nk = 0;
+  for (i = 0; i < n_procs; i++) {
+    struct proc* p = &procs[i];
+    p->tem_cpu = p->medido = 0;
+    p->threads = p->cpu_ms = p->cpu_pm = p->ocioso_ms = 0;
+    p->ocioso_desde_inicio = 0;
+    if (p->k.kind != KP_EXE || !p->k.pid) continue;
+    for (j = 0; j < nk; j++)
+      if (kp[j].pid == p->k.pid) break;
+    if (j == nk) continue;
+    p->tem_cpu = 1;
+    p->threads = kp[j].threads;
+    p->cpu_ms = kp[j].thr_ms + kp[j].world_ms;
+    for (h = 0; h < n_hist; h++)
+      if (hist[h].pid == p->k.pid) break;
+    /* duas leituras no mesmo ms: fica a historia de antes, sem medir */
+    if (h < n_hist && !dt && p->cpu_ms >= hist[h].cpu_ms) {
+      if (n_novo < ATIV_MAX) hist_novo[n_novo++] = hist[h];
+      continue;
+    }
+    /* pid novo, ou reaproveitado por outro programa (a CPU voltou) */
+    if (h == n_hist || !ant_ms || p->cpu_ms < hist[h].cpu_ms) {
+      if (n_novo < ATIV_MAX) {
+        hist_novo[n_novo].pid = p->k.pid;
+        hist_novo[n_novo].cpu_ms = p->cpu_ms;
+        hist_novo[n_novo].mudou = agora;
+        hist_novo[n_novo].desde_inicio = 1;
+        n_novo++;
+      }
+      continue;
+    }
+    {
+      unsigned d = p->cpu_ms - hist[h].cpu_ms;
+      struct ativ_hist* e = n_novo < ATIV_MAX ? &hist_novo[n_novo++] : 0;
+      p->medido = 1;
+      p->cpu_pm = (unsigned)((unsigned long long)d * 1000u / dt);
+      if (d && !p->cpu_pm) p->cpu_pm = 1; /* gastou um pouco: nao e ocioso */
+      if (e) {
+        e->pid = p->k.pid;
+        e->cpu_ms = p->cpu_ms;
+        e->mudou = d ? agora : hist[h].mudou;
+        e->desde_inicio = d ? 0 : hist[h].desde_inicio;
+        p->ocioso_ms = agora - e->mudou;
+        p->ocioso_desde_inicio = e->desde_inicio;
+      }
+    }
+  }
+  memcpy(hist, hist_novo, (size_t)n_novo * sizeof(hist[0]));
+  n_hist = n_novo;
+  ant_ms = agora;
+}
+
 void dados_le(void) {
   /* Sem limite: se o k_ps encheu o buffer, dobra e le de novo. */
   static struct k_proc* lidos;
@@ -78,6 +158,7 @@ void dados_le(void) {
     procs[i].k = lidos[i];
     procs[i].total_kb = lidos[i].image_kb + lidos[i].data_kb;
   }
+  atividade_le();
   /* O resumo sai do mapa: ele cobre a RAM toda, nao so o que tem dono. */
   mapa_le(1024, 0);
   resume();
@@ -91,6 +172,16 @@ static int compara(const struct proc* a, const struct proc* b) {
     return strcmp(a->k.name, b->k.name);
   case ORD_PID:
     if (a->k.pid != b->k.pid) return a->k.pid < b->k.pid ? -1 : 1;
+    return strcmp(a->k.name, b->k.name);
+  case ORD_CPU:
+    /* EXEs medidos primeiro: mais CPU em cima; ociosos no fim, o mais
+     * antigo por ultimo (os candidatos a encerrar ficam juntos) */
+    if (a->medido != b->medido) return a->medido ? -1 : 1;
+    if (a->medido) {
+      if (a->cpu_pm != b->cpu_pm) return a->cpu_pm > b->cpu_pm ? -1 : 1;
+      if (a->ocioso_ms != b->ocioso_ms) return a->ocioso_ms < b->ocioso_ms ? -1 : 1;
+    }
+    if (a->total_kb != b->total_kb) return a->total_kb > b->total_kb ? -1 : 1;
     return strcmp(a->k.name, b->k.name);
   case ORD_TIPO:
     d = (int)a->k.kind - (int)b->k.kind;
@@ -133,8 +224,39 @@ const char* nome_estado(unsigned state) {
   return "?";
 }
 
+void fmt_tempo(char* out, unsigned ms) {
+  unsigned s = ms / 1000u;
+  if (s < 60) sprintf(out, "%u s", s);
+  else if (s < 3600) sprintf(out, "%u min", s / 60);
+  else sprintf(out, "%u h", s / 3600);
+}
+
+void fmt_atividade(char* out, const struct proc* p) {
+  unsigned s = p->ocioso_ms / 1000u;
+  if (p->k.kind != KP_EXE) {
+    strcpy(out, nome_estado(p->k.state));
+  } else if (!p->tem_cpu) {
+    /* sem entrada no escalonador: so o 'R' do k_ps quer dizer algo */
+    strcpy(out, p->k.state == 'R' ? "rodando" : "-");
+  } else if (!p->medido) {
+    strcpy(out, "medindo");
+  } else if (p->cpu_pm >= 10) {
+    sprintf(out, "CPU %u%%", p->cpu_pm / 10);
+  } else if (p->cpu_pm) {
+    strcpy(out, "CPU <1%");
+  } else if (s < 10) {
+    strcpy(out, "ocioso");
+  } else if (s < 60) {
+    sprintf(out, "ocioso %us", s);
+  } else if (s < 3600) {
+    sprintf(out, "ocioso %um", s / 60);
+  } else {
+    sprintf(out, "ocioso %uh", s / 3600);
+  }
+}
+
 const char* nome_ordem(int o) {
-  static const char* nomes[N_ORDENS] = { "memoria", "nome", "pid", "tipo" };
+  static const char* nomes[N_ORDENS] = { "memoria", "nome", "pid", "tipo", "atividade" };
   return o >= 0 && o < N_ORDENS ? nomes[o] : "?";
 }
 
