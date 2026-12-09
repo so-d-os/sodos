@@ -768,7 +768,11 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
 #ifdef __i386__
       if (!THUNK_ORD(t)) fn = trace_wrap(fname, fn);
 #else
-      if (tr && !THUNK_ORD(t)) fn = trace_wrap64(fname, fn);
+      /* o que le o quadro de quem chamou (unwind, contexto, setjmp) nao
+       * pode ganhar um quadro do rastreador no meio */
+      if (tr && !THUNK_ORD(t) && strncmp(fname, "Rtl", 3) != 0 && strcmp(fname, "RaiseException") != 0 &&
+          strcmp(fname, "_setjmp") != 0 && strcmp(fname, "longjmp") != 0)
+        fn = trace_wrap64(fname, fn);
 #endif
       iat[i] = (thunk_t)(uintptr_t)fn;
     }

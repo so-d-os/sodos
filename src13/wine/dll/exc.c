@@ -935,6 +935,25 @@ static void exc_fatal(const struct exc_record* rec, const uint8_t* ctx) {
   /* obj.c: falha no WINE.DLL com a trava; o wexit a pede de novo */
   wlock_drop_mine("excecao fatal com a trava global na mao; solta. tid ");
   exc_report("excecao nao tratada, codigo ", rec, ctx);
+  {
+    /* rip fora de qualquer modulo (retorno para lixo, pilha pisada): as
+     * palavras em volta do rsp mostram o que pisou e quem chamou */
+    uint64_t rip = *(const uint64_t*)(ctx + CTX_RIP), rsp = *(const uint64_t*)(ctx + CTX_RSP);
+    if (!pe_from_addr(rip) && rsp > 0x200 && wmem_readable((const void*)(uintptr_t)(rsp - 0x180), 0x380)) {
+      int o;
+      wlogx("pilha em volta do rsp, desde ", rsp - 0x180);
+      for (o = -0x180; o < 0x200; o += 8) {
+        uint64_t v = *(const uint64_t*)(uintptr_t)(rsp + (int64_t)o);
+        struct wmod* m = pe_from_addr(v);
+        if (m && m->base) {
+          wlogx("  quadro ", (uint64_t)(int64_t)o);
+          wlog("    modulo ", m->name);
+          wlogx("    +", v - (uint64_t)(uintptr_t)m->base);
+        } else
+          wlogx(o < 0 ? "  - " : "  + ", v);
+      }
+    }
+  }
   k_puts("wine: excecao do Windows nao tratada (detalhes na serial)\n");
   wterminate((int)rec->code);
 }

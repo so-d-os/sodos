@@ -39,7 +39,10 @@ static const char* const known[] = {
     /* Compression API (cabinet.c): o C8x_clinica.exe descompacta o app com LZMS */
     /* ninput, bcp47langs, xmllite, windowscodecs, rometadata, d3dcompiler_47:
      * nao sao nucleo do Windows, viram DLLs PE em /d//WINE//SYSTEM32 (sysdll/) */
-    "cabinet", 0};
+    "cabinet",
+    /* Windows Installer sem produtos (fill.c): o OfficeSetup.exe pede por
+     * ordinal na carga atrasada */
+    "msi", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 static const struct wine_sym* const tables[] = {

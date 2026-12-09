@@ -215,6 +215,8 @@ static uintptr_t notimpl_value(const char* n) {
   if (strncmp(n, "Jet", 3) == 0) return RV_INVALID;
   if (strncmp(n, "HidP_", 5) == 0) return 0xC0110020u; /* HIDP_STATUS_NOT_IMPLEMENTED */
   if (strncmp(n, "NCrypt", 6) == 0) return 0x80090029u; /* NTE_NOT_SUPPORTED */
+  /* Windows Installer: UINT de erro (0 = ERROR_SUCCESS) */
+  if (strncmp(n, "Msi", 3) == 0 || strncmp(n, "msi.dll#", 8) == 0) return RV_ERR;
   return 0;
 }
 /* Uma linha por nome (nao por chamada): o serial e lento, e o GTK chamava
@@ -415,6 +417,21 @@ static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
     if (who && !who->builtin && pe_delay_has(who, m->name, name)) {
       char nm[WMOD_NAME + 12];
       const char* sn = name;
+#ifdef __i386__
+      /* stdcall: o ret do stub precisa tirar os argumentos; por ordinal, o
+       * nome da funcao (ordtab.c) da o tamanho. Sem ele, ret 0 desalinhava a
+       * pilha (OfficeSetup.exe, msi.dll#39 com 6 argumentos). */
+      int nb = -1;
+      if ((uintptr_t)name <= 0xFFFF) {
+        char low[WMOD_NAME];
+        const char* on;
+        wlower(low, m->name, (int)sizeof(low));
+        on = ordinal_name(low, (unsigned)(uintptr_t)name);
+        if (on) nb = w32_argbytes(on);
+      } else {
+        nb = w32_argbytes(name);
+      }
+#endif
       if ((uintptr_t)name <= 0xFFFF) { /* ordinal: "uxtheme.dll#47" */
         unsigned o = (unsigned)(uintptr_t)name;
         char num[8];
@@ -430,7 +447,12 @@ static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
         nm[n] = 0;
         sn = nm;
       }
+#ifdef __i386__
+      f = gen_stub_n(sn, (void*)api_notimpl, nb);
+      if (f && nb < 0) wlog("carga atrasada: tamanho dos argumentos desconhecido (ret 0): ", sn);
+#else
       f = gen_stub(sn, (void*)api_notimpl);
+#endif
       if (f) wlog("carga atrasada sem implementacao (stub devolve 0): ", sn);
     }
   }

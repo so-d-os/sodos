@@ -2061,9 +2061,136 @@ static WINAPI long CreateErrorInfo(void** out) {
   return (long)0x80004001; /* E_NOTIMPL */
 }
 
+/* ---------- Windows Installer (msi.dll) ----------
+ * Um Windows sem nenhum produto MSI registrado: enumeracoes acabam na hora,
+ * consultas respondem "produto/componente desconhecido". O OfficeSetup.exe
+ * (Click-to-Run, 32 bits) procura Office MSI antigo pela carga atrasada da
+ * msi.dll, por ordinal (#39 MsiEnumComponentQualifiersW); com o stub generico
+ * (0 = ERROR_SUCCESS e ret sem bytes) a pilha desalinhava e ele caia num
+ * push_back com o ebx errado. */
+#define MSI_NO_MORE_ITEMS 259u
+#define MSI_UNKNOWN_PRODUCT 1605u
+#define MSI_UNKNOWN_COMPONENT 1607u
+#define MSI_STATE_UNKNOWN (-1) /* INSTALLSTATE_UNKNOWN */
+static WINAPI unsigned MsiCloseHandle(DWORD h) {
+  (void)h;
+  return 0;
+}
+static WINAPI unsigned MsiCloseAllHandles(void) { return 0; }
+static WINAPI unsigned MsiEnumProductsW(DWORD i, wchar16* buf) {
+  (void)i;
+  if (buf) buf[0] = 0;
+  return MSI_NO_MORE_ITEMS;
+}
+static WINAPI unsigned MsiEnumProductsA(DWORD i, char* buf) {
+  (void)i;
+  if (buf) buf[0] = 0;
+  return MSI_NO_MORE_ITEMS;
+}
+static WINAPI unsigned MsiEnumProductsExW(const wchar16* prod, const wchar16* sid, DWORD ctx, DWORD i, wchar16* code,
+                                          DWORD* ictx, wchar16* sidout, DWORD* pcch) {
+  (void)prod; (void)sid; (void)ctx; (void)i; (void)code; (void)ictx; (void)sidout; (void)pcch;
+  return MSI_NO_MORE_ITEMS;
+}
+static WINAPI unsigned MsiEnumRelatedProductsW(const wchar16* up, DWORD r, DWORD i, wchar16* buf) {
+  (void)up; (void)r; (void)i;
+  if (buf) buf[0] = 0;
+  return MSI_NO_MORE_ITEMS;
+}
+static WINAPI unsigned MsiEnumClientsW(const wchar16* comp, DWORD i, wchar16* buf) {
+  (void)comp; (void)i;
+  if (buf) buf[0] = 0;
+  return MSI_UNKNOWN_COMPONENT;
+}
+static WINAPI unsigned MsiEnumComponentQualifiersW(const wchar16* comp, DWORD i, wchar16* q, DWORD* pq, wchar16* app,
+                                                   DWORD* papp) {
+  (void)comp; (void)i; (void)pq; (void)papp;
+  if (q) q[0] = 0;
+  if (app) app[0] = 0;
+  return MSI_UNKNOWN_COMPONENT;
+}
+static WINAPI unsigned MsiGetProductInfoW(const wchar16* prod, const wchar16* prop, wchar16* buf, DWORD* pcch) {
+  (void)prod; (void)prop; (void)pcch;
+  if (buf) buf[0] = 0;
+  return MSI_UNKNOWN_PRODUCT;
+}
+static WINAPI unsigned MsiGetProductInfoExW(const wchar16* prod, const wchar16* sid, DWORD ctx, const wchar16* prop,
+                                            wchar16* buf, DWORD* pcch) {
+  (void)prod; (void)sid; (void)ctx; (void)prop; (void)pcch;
+  if (buf) buf[0] = 0;
+  return MSI_UNKNOWN_PRODUCT;
+}
+static WINAPI int MsiQueryProductStateW(const wchar16* prod) {
+  (void)prod;
+  return MSI_STATE_UNKNOWN;
+}
+static WINAPI int MsiQueryProductStateA(const char* prod) {
+  (void)prod;
+  return MSI_STATE_UNKNOWN;
+}
+static WINAPI int MsiLocateComponentW(const wchar16* comp, wchar16* path, DWORD* pcch) {
+  (void)comp; (void)pcch;
+  if (path) path[0] = 0;
+  return MSI_STATE_UNKNOWN;
+}
+static WINAPI int MsiGetComponentPathW(const wchar16* prod, const wchar16* comp, wchar16* path, DWORD* pcch) {
+  (void)prod; (void)comp; (void)pcch;
+  if (path) path[0] = 0;
+  return MSI_STATE_UNKNOWN;
+}
+/* nivel de interface do processo: devolve o anterior (INSTALLUILEVEL_DEFAULT = 1) */
+static int msi_uilevel = 1;
+static WINAPI int MsiSetInternalUI(int level, void** hwnd) {
+  int old = msi_uilevel;
+  (void)hwnd;
+  if (level != 0) msi_uilevel = level; /* 0 = INSTALLUILEVEL_NOCHANGE */
+  return old;
+}
+static WINAPI unsigned MsiConfigureProductExW(const wchar16* prod, int level, int state, const wchar16* cmd) {
+  (void)prod; (void)level; (void)state; (void)cmd;
+  return MSI_UNKNOWN_PRODUCT;
+}
+static WINAPI unsigned MsiConfigureProductW(const wchar16* prod, int level, int state) {
+  (void)prod; (void)level; (void)state;
+  return MSI_UNKNOWN_PRODUCT;
+}
+static WINAPI unsigned MsiProvideQualifiedComponentExW(const wchar16* comp, const wchar16* qual, DWORD mode,
+                                                       const wchar16* prod, DWORD u1, DWORD u2, wchar16* path,
+                                                       DWORD* pcch) {
+  (void)comp; (void)qual; (void)mode; (void)prod; (void)u1; (void)u2; (void)pcch;
+  if (path) path[0] = 0;
+  return MSI_UNKNOWN_COMPONENT;
+}
+static WINAPI unsigned MsiProvideQualifiedComponentW(const wchar16* comp, const wchar16* qual, DWORD mode,
+                                                     wchar16* path, DWORD* pcch) {
+  (void)comp; (void)qual; (void)mode; (void)pcch;
+  if (path) path[0] = 0;
+  return MSI_UNKNOWN_COMPONENT;
+}
+static WINAPI unsigned MsiOpenDatabaseW(const wchar16* path, const wchar16* persist, DWORD* h) {
+  (void)path; (void)persist;
+  if (h) *h = 0;
+  return 110u; /* ERROR_OPEN_FAILED */
+}
+static WINAPI unsigned MsiOpenPackageW(const wchar16* path, DWORD* h) {
+  (void)path;
+  if (h) *h = 0;
+  return 1619u; /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */
+}
+static WINAPI unsigned MsiInstallProductW(const wchar16* path, const wchar16* cmd) {
+  (void)path; (void)cmd;
+  return 1619u;
+}
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym fill_syms[] = {
     S(GetErrorInfo), S(SetErrorInfo), S(CreateErrorInfo),
+    S(MsiCloseHandle), S(MsiCloseAllHandles), S(MsiEnumProductsW), S(MsiEnumProductsA), S(MsiEnumProductsExW),
+    S(MsiEnumRelatedProductsW), S(MsiEnumClientsW), S(MsiEnumComponentQualifiersW), S(MsiGetProductInfoW),
+    S(MsiGetProductInfoExW), S(MsiQueryProductStateW), S(MsiQueryProductStateA), S(MsiLocateComponentW),
+    S(MsiGetComponentPathW), S(MsiSetInternalUI), S(MsiConfigureProductExW), S(MsiConfigureProductW),
+    S(MsiProvideQualifiedComponentExW), S(MsiProvideQualifiedComponentW), S(MsiOpenDatabaseW), S(MsiOpenPackageW),
+    S(MsiInstallProductW),
     S(NtCreateFile), {"ZwCreateFile", (void*)NtCreateFile}, S(NtReadFile), {"ZwReadFile", (void*)NtReadFile},
     S(NtWriteFile), {"ZwWriteFile", (void*)NtWriteFile},
     S(NtOpenFile), {"ZwOpenFile", (void*)NtOpenFile}, S(NtQueryAttributesFile), S(NtClose), {"ZwClose", (void*)NtClose},
