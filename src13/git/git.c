@@ -103,6 +103,7 @@
  *   CONFIG.TXT e X:\GITCONF.TXT (X = disco do GIT.EXE): chave=valor
  * Repositorios antigos (_GIT) passam para .git sozinhos no primeiro comando. */
 #include "git.h"
+#include <dirall.h>
 
 /* O repositorio fica em .git, como em qualquer git: HEAD, config, refs,
  * logs, objects (pack do clone com .idx e objetos soltos com zlib) e index.
@@ -944,7 +945,7 @@ static int migrate_old(const char* root) {
   char from[PATHMAX + 40], to[PATHMAX + 40];
   int i, n, len;
   char* t;
-  struct k_dirent* ents;
+  struct k_direntl* ents;
   printf("git: passando %s\\%s para %s\\.git (formato padrao)\n", root, OLDDIR, root);
   dotgit_dirs(root);
   for (i = 0; i < 5; i++) {
@@ -979,9 +980,8 @@ static int migrate_old(const char* root) {
   }
   free(t);
   /* objetos locais: _GIT\OBJ\*.OBJ ("tipo tam\0dados") viram objetos soltos */
-  ents = (struct k_dirent*)malloc(sizeof(struct k_dirent) * 1024);
   sprintf(from, "%s\\%s\\OBJ", root, OLDDIR);
-  n = ents ? k_dir(from, ents, 1024) : -1;
+  ents = dir_all(from, &n);
   for (i = 0; i < n; i++) {
     char* z;
     unsigned char sha[20];
@@ -995,7 +995,7 @@ static int migrate_old(const char* root) {
     if (z && obj_write(root, type, z + 1, len - (int)(z + 1 - t), sha) == 0) k_fdelete(to);
     free(t);
   }
-  free(ents);
+  if (ents) free(ents);
   k_rmdir(from);
   for (i = 0; i < 5; i++) {
     sprintf(from, "%s\\%s\\%s", root, OLDDIR, keep[i]);
@@ -1364,9 +1364,8 @@ static int obj_anywhere(const char* root, const unsigned char* sha) {
   int i, n;
   if (obj_exists(root, sha)) return 1;
   sprintf(d, "%s\\.git\\objects\\pack", root);
-  e = (struct k_direntl*)malloc(sizeof(*e) * 64);
+  e = dir_all(d, &n);   /* 3 arquivos por pack: com 64 fixos, ~21 packs */
   if (!e) return 0;
-  n = k_dir_long(d, e, 64);
   for (i = 0; i < n; i++) {
     int l = (int)strlen(e[i].name);
     if (e[i].dir || l < 5 || ci_cmp(e[i].name + l - 4, ".idx") != 0) continue;
@@ -2393,12 +2392,9 @@ static int scan_untracked(struct addst* a, const char* rel, untracked_cb cb) {
   /* k_dir_long: o nome longo inteiro (o k_dirlist dava o apelido 8.3 dos
    * nomes com mais de 31 letras e eles pareciam nao rastreados) */
   {
-    struct k_direntl* ents = (struct k_direntl*)malloc(sizeof(struct k_direntl) * 1024);
-    int ne = ents ? k_dir_long(path, ents, 1024) : -1, ei, o = 0;
-    if (ne < 0) {
-      free(ents);
-      return 0;
-    }
+    int ne, ei, o = 0;
+    struct k_direntl* ents = dir_all(path, &ne);
+    if (!ents) return 0;
     buf = (char*)malloc((size_t)ne * 260 + 2);
     if (!buf) {
       free(ents);

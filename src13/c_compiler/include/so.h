@@ -165,6 +165,24 @@ struct k_kheap_row {
 };
 /* Devolve quantas linhas gravou (maior total primeiro). Kernel antigo: nao existe. */
 int k_kheap(struct k_kheap* info, struct k_kheap_row* rows, int max);
+/* Arena baixa (abaixo de 4 GB, ~1,5 GB para o sistema todo): quanto ha e
+ * quem ocupa, um programa por linha, do que ocupa mais para o que ocupa
+ * menos (MEMAVISO.EXE). Kernels de 2026-12-09 em diante: procure com
+ * k_dl_sym(0, "k_arena", 0). */
+struct k_arena_info {
+  unsigned total_kb, livre_kb;
+  unsigned aviso_kb;             /* SET MEMAVISO (MB): abaixo disto o WIN avisa; 0 = nunca */
+  unsigned reserva_kb;           /* o fim da arena, que so o kernel usa */
+  unsigned kernel_kb, wine_kb;   /* kernel e drivers; memoria comum do WINE */
+  unsigned pad[2];
+};
+struct k_arena_row {
+  char name[32];
+  unsigned pid, baixa_kb;
+  unsigned alta_mb;              /* o que ele tem acima de 4 GB */
+  unsigned blocos;
+};
+int k_arena(struct k_arena_info* info, struct k_arena_row* rows, int max);
 /* Encerra a forca o programa pid (janelas e toda a memoria que reservou) ou,
  * com all=1, todos menos os de inicio e quem chamou (KILLALL). Devolve
  * quantos encerrou; -1 sem o WIN aberto, -2 o WIN nao respondeu.

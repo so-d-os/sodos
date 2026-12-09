@@ -1534,12 +1534,7 @@ static WINAPI BOOL CertGetCertificateContextProperty(const void* c, DWORD id, vo
   wset_lasterr(CRYPT_E_NOT_FOUND);
   return 0;
 }
-static WINAPI BOOL CertGetEnhancedKeyUsage(const void* c, DWORD fl, void* u, DWORD* n) {
-  (void)c; (void)fl; (void)u;
-  if (n) *n = 0;
-  wset_lasterr(CRYPT_E_NOT_FOUND);
-  return 0;
-}
+/* CertGetEnhancedKeyUsage: sig.c (le a extensao do certificado) */
 static WINAPI BOOL CertGetIntendedKeyUsage(DWORD enc, const void* ci, uint8_t* u, DWORD n) {
   (void)enc; (void)ci;
   if (u && n) memset(u, 0, n);
@@ -2182,8 +2177,422 @@ static WINAPI unsigned MsiInstallProductW(const wchar16* path, const wchar16* cm
   return 1619u;
 }
 
+/* ---------- Windows Web Services (webservices.dll, WWSAPI) ----------
+ * Leitor/escritor de XML e SOAP. Ainda nao existe aqui: cada funcao falha
+ * com E_NOTIMPL (e zera a saida), com o tamanho certo de argumentos. Antes
+ * o stub da carga atrasada devolvia 0 (S_OK) com ret 0, e o OfficeSetup.exe
+ * chamava um WS_ERROR nulo. */
+#define WS_NOTIMPL ((long)0x80004001)
+static void ws_note(const char* fn) {
+  static volatile int said;
+  if (!__sync_lock_test_and_set(&said, 1)) wlog("webservices: sem implementacao (E_NOTIMPL): ", fn);
+}
+static WINAPI long WsCreateError(const void* props, DWORD n, void** err) {
+  (void)props; (void)n;
+  if (err) *err = 0;
+  ws_note("WsCreateError");
+  return WS_NOTIMPL;
+}
+static WINAPI long WsCreateHeap(size_t max, size_t trim, const void* props, DWORD n, void** heap, void* err) {
+  (void)max; (void)trim; (void)props; (void)n; (void)err;
+  if (heap) *heap = 0;
+  ws_note("WsCreateHeap");
+  return WS_NOTIMPL;
+}
+static WINAPI long WsCreateReader(const void* props, DWORD n, void** reader, void* err) {
+  (void)props; (void)n; (void)err;
+  if (reader) *reader = 0;
+  ws_note("WsCreateReader");
+  return WS_NOTIMPL;
+}
+static WINAPI long WsCreateWriter(const void* props, DWORD n, void** writer, void* err) {
+  (void)props; (void)n; (void)err;
+  if (writer) *writer = 0;
+  ws_note("WsCreateWriter");
+  return WS_NOTIMPL;
+}
+static WINAPI void WsFreeError(void* e) { (void)e; }
+static WINAPI void WsFreeHeap(void* h) { (void)h; }
+static WINAPI void WsFreeReader(void* r) { (void)r; }
+static WINAPI void WsFreeWriter(void* w) { (void)w; }
+static WINAPI long WsGetErrorProperty(void* e, DWORD id, void* buf, DWORD size) {
+  (void)e; (void)id;
+  if (buf && size) memset(buf, 0, size);
+  return WS_NOTIMPL;
+}
+static WINAPI long WsGetErrorString(void* e, DWORD idx, void* str) {
+  (void)e; (void)idx;
+  if (str) memset(str, 0, sizeof(DWORD) + sizeof(void*)); /* WS_STRING */
+  return WS_NOTIMPL;
+}
+static WINAPI long WsSetInput(void* r, const void* enc, const void* in, const void* props, DWORD n, void* err) {
+  (void)r; (void)enc; (void)in; (void)props; (void)n; (void)err;
+  return WS_NOTIMPL;
+}
+static WINAPI long WsFillReader(void* r, DWORD min, const void* async, void* err) {
+  (void)r; (void)min; (void)async; (void)err;
+  return WS_NOTIMPL;
+}
+static WINAPI long WsReadToStartElement(void* r, const void* local, const void* ns, BOOL* found, void* err) {
+  (void)r; (void)local; (void)ns; (void)err;
+  if (found) *found = 0;
+  return WS_NOTIMPL;
+}
+static WINAPI long WsReadStartElement(void* r, void* err) {
+  (void)r; (void)err;
+  return WS_NOTIMPL;
+}
+static WINAPI long WsReadType(void* r, int mapping, int type, const void* desc, int option, void* heap, void* value,
+                              DWORD size, void* err) {
+  (void)r; (void)mapping; (void)type; (void)desc; (void)option; (void)heap; (void)err;
+  if (value && size) memset(value, 0, size);
+  return WS_NOTIMPL;
+}
+
+/* ---------- oleacc: CLSID_AccPropServices (IAccPropServices) ----------
+ * Anotacoes de acessibilidade (nome, papel... de um HWND ou HMENU para os
+ * leitores de tela). O SODOS nao tem leitor de tela: tudo e aceito e
+ * descartado. O OfficeSetup.exe cria o servico para o splash e aborta com
+ * "Failed to initialize accessibility property service" se a classe nao
+ * existe. GUID e VARIANT vao por valor: com as structs do tamanho certo o
+ * gcc faz o stdcall (i386, quem e chamado tira os bytes) e o ms_abi (x64,
+ * por referencia acima de 8 bytes) como o Windows. */
+struct acc_guid {
+  uint8_t b[16];
+};
+struct acc_variant {
+  uint8_t b[sizeof(void*) == 8 ? 24 : 16];
+};
+static const uint8_t iid_accprop[16] = {0x76, 0xE7, 0x26, 0x6E, 0xF0, 0x04, 0x5D, 0x49,
+                                        0x80, 0xE4, 0x33, 0x30, 0x35, 0x2E, 0x31, 0x69};
+static const uint8_t clsid_accprop[16] = {0x0B, 0x35, 0xF8, 0xB5, 0x48, 0x05, 0xB1, 0x48,
+                                          0xA6, 0xEE, 0x88, 0xBD, 0x00, 0xB4, 0xA5, 0xE7};
+static const uint8_t iid_unknown_acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+struct accprop {
+  const void* vt;
+};
+static WINAPI long ap_qi(struct accprop* o, const uint8_t* iid, void** out) {
+  if (!out) return (long)0x80004003;
+  if (iid && (!memcmp(iid, iid_accprop, 16) || !memcmp(iid, iid_unknown_acc, 16))) {
+    *out = o;
+    return 0;
+  }
+  *out = 0;
+  return (long)0x80004002; /* E_NOINTERFACE */
+}
+static WINAPI unsigned long ap_addref(struct accprop* o) {
+  (void)o;
+  return 2;
+}
+static WINAPI unsigned long ap_release(struct accprop* o) {
+  (void)o;
+  return 1;
+}
+static WINAPI long ap_setpropvalue(struct accprop* o, const uint8_t* id, DWORD idlen, struct acc_guid prop,
+                                   struct acc_variant v) {
+  (void)o; (void)id; (void)idlen; (void)prop; (void)v;
+  return 0;
+}
+static WINAPI long ap_setpropserver(struct accprop* o, const uint8_t* id, DWORD idlen, const void* props, int n,
+                                    void* server, int scope) {
+  (void)o; (void)id; (void)idlen; (void)props; (void)n; (void)server; (void)scope;
+  return 0;
+}
+static WINAPI long ap_clearprops(struct accprop* o, const uint8_t* id, DWORD idlen, const void* props, int n) {
+  (void)o; (void)id; (void)idlen; (void)props; (void)n;
+  return 0;
+}
+static WINAPI long ap_sethwndprop(struct accprop* o, HANDLE hwnd, DWORD obj, DWORD child, struct acc_guid prop,
+                                  struct acc_variant v) {
+  (void)o; (void)hwnd; (void)obj; (void)child; (void)prop; (void)v;
+  return 0;
+}
+static WINAPI long ap_sethwndpropstr(struct accprop* o, HANDLE hwnd, DWORD obj, DWORD child, struct acc_guid prop,
+                                     const wchar16* s) {
+  (void)o; (void)hwnd; (void)obj; (void)child; (void)prop; (void)s;
+  return 0;
+}
+static WINAPI long ap_sethwndpropserver(struct accprop* o, HANDLE hwnd, DWORD obj, DWORD child, const void* props,
+                                        int n, void* server, int scope) {
+  (void)o; (void)hwnd; (void)obj; (void)child; (void)props; (void)n; (void)server; (void)scope;
+  return 0;
+}
+static WINAPI long ap_clearhwndprops(struct accprop* o, HANDLE hwnd, DWORD obj, DWORD child, const void* props,
+                                     int n) {
+  (void)o; (void)hwnd; (void)obj; (void)child; (void)props; (void)n;
+  return 0;
+}
+/* identidade de um HWND: 12 bytes (hwnd, objeto, filho), como o Windows */
+static WINAPI long ap_composehwnd(struct accprop* o, HANDLE hwnd, DWORD obj, DWORD child, uint8_t** id,
+                                  DWORD* len) {
+  typedef void*(WINAPI * alloc_fn)(size_t);
+  alloc_fn ta = (alloc_fn)builtin_lookup("CoTaskMemAlloc");
+  uint8_t* b = ta ? (uint8_t*)ta(12) : 0;
+  DWORD h = (DWORD)(uintptr_t)hwnd;
+  (void)o;
+  if (id) *id = 0;
+  if (len) *len = 0;
+  if (!b || !id || !len) return (long)0x8007000E;
+  memcpy(b, &h, 4);
+  memcpy(b + 4, &obj, 4);
+  memcpy(b + 8, &child, 4);
+  *id = b;
+  *len = 12;
+  return 0;
+}
+static WINAPI long ap_decomposehwnd(struct accprop* o, const uint8_t* id, DWORD len, HANDLE* hwnd, DWORD* obj,
+                                    DWORD* child) {
+  DWORD h = 0;
+  (void)o;
+  if (!id || len < 12) return (long)0x80070057;
+  memcpy(&h, id, 4);
+  if (hwnd) *hwnd = (HANDLE)(uintptr_t)h;
+  if (obj) memcpy(obj, id + 4, 4);
+  if (child) memcpy(child, id + 8, 4);
+  return 0;
+}
+static WINAPI long ap_sethmenuprop(struct accprop* o, HANDLE m, DWORD child, struct acc_guid prop,
+                                   struct acc_variant v) {
+  (void)o; (void)m; (void)child; (void)prop; (void)v;
+  return 0;
+}
+static WINAPI long ap_sethmenupropstr(struct accprop* o, HANDLE m, DWORD child, struct acc_guid prop,
+                                      const wchar16* s) {
+  (void)o; (void)m; (void)child; (void)prop; (void)s;
+  return 0;
+}
+static WINAPI long ap_sethmenupropserver(struct accprop* o, HANDLE m, DWORD child, const void* props, int n,
+                                         void* server, int scope) {
+  (void)o; (void)m; (void)child; (void)props; (void)n; (void)server; (void)scope;
+  return 0;
+}
+static WINAPI long ap_clearhmenuprops(struct accprop* o, HANDLE m, DWORD child, const void* props, int n) {
+  (void)o; (void)m; (void)child; (void)props; (void)n;
+  return 0;
+}
+static WINAPI long ap_composehmenu(struct accprop* o, HANDLE m, DWORD child, uint8_t** id, DWORD* len) {
+  return ap_composehwnd(o, m, 0, child, id, len);
+}
+static WINAPI long ap_decomposehmenu(struct accprop* o, const uint8_t* id, DWORD len, HANDLE* m, DWORD* child) {
+  return ap_decomposehwnd(o, id, len, m, 0, child);
+}
+static const void* const accprop_vt[] = {
+    (void*)ap_qi,          (void*)ap_addref,          (void*)ap_release,          (void*)ap_setpropvalue,
+    (void*)ap_setpropserver, (void*)ap_clearprops,    (void*)ap_sethwndprop,      (void*)ap_sethwndpropstr,
+    (void*)ap_sethwndpropserver, (void*)ap_clearhwndprops, (void*)ap_composehwnd, (void*)ap_decomposehwnd,
+    (void*)ap_sethmenuprop, (void*)ap_sethmenupropstr, (void*)ap_sethmenupropserver, (void*)ap_clearhmenuprops,
+    (void*)ap_composehmenu, (void*)ap_decomposehmenu};
+static struct accprop accprop_obj = {accprop_vt}; /* sem estado: um so para todos */
+/* sys.c, CoCreateInstance: 1 se a classe e esta */
+int wacc_cocreate(const void* clsid, const void* iid, void** out) {
+  if (memcmp(clsid, clsid_accprop, 16)) return 0;
+  return ap_qi(&accprop_obj, iid ? (const uint8_t*)iid : iid_unknown_acc, out) == 0;
+}
+
+/* ---------- kernel32 que o OfficeClickToRun.exe importa na partida ---------- */
+static WINAPI BOOL CopyFileExW(const wchar16* from, const wchar16* to, void* progress, void* data, BOOL* cancel,
+                               DWORD fl) {
+  BOOL(WINAPI * copy)(const wchar16*, const wchar16*, BOOL) =
+      (BOOL(WINAPI*)(const wchar16*, const wchar16*, BOOL))builtin_lookup("CopyFileW");
+  (void)progress; (void)data; (void)cancel;
+  return copy ? copy(from, to, (fl & 1) != 0) : 0; /* COPY_FILE_FAIL_IF_EXISTS */
+}
+/* HRESULT; COPYFILE2_EXTENDED_PARAMETERS: dwSize, dwCopyFlags... */
+static WINAPI long CopyFile2(const wchar16* from, const wchar16* to, const DWORD* params) {
+  if (CopyFileExW(from, to, 0, 0, 0, params && params[0] >= 8 ? params[1] : 0)) return 0;
+  return (long)(int)(0x80070000u | (wget_lasterr() & 0xFFFF));
+}
+static WINAPI uint8_t CreateSymbolicLinkW(const wchar16* link, const wchar16* target, DWORD fl) {
+  (void)link; (void)target; (void)fl;
+  wset_lasterr(1314); /* ERROR_PRIVILEGE_NOT_HELD: como no Windows sem o privilegio */
+  return 0;
+}
+static WINAPI int GetSystemDefaultLocaleName(wchar16* buf, int n) {
+  int(WINAPI * user)(wchar16*, int) = (int(WINAPI*)(wchar16*, int))builtin_lookup("GetUserDefaultLocaleName");
+  return user ? user(buf, n) : 0;
+}
+static WINAPI BOOL K32EnumProcessModulesEx(HANDLE h, HANDLE* mods, DWORD cb, DWORD* need, DWORD filter) {
+  BOOL(WINAPI * f)(HANDLE, HANDLE*, DWORD, DWORD*) =
+      (BOOL(WINAPI*)(HANDLE, HANDLE*, DWORD, DWORD*))builtin_lookup("K32EnumProcessModules");
+  (void)filter;
+  return f ? f(h, mods, cb, need) : 0;
+}
+static WINAPI BOOL K32EnumProcesses(DWORD* ids, DWORD n, DWORD* need) {
+  BOOL(WINAPI * f)(DWORD*, DWORD, DWORD*) = (BOOL(WINAPI*)(DWORD*, DWORD, DWORD*))builtin_lookup("EnumProcesses");
+  return f ? f(ids, n, need) : 0;
+}
+static WINAPI HANDLE OpenSemaphoreA(DWORD acc, BOOL inh, const char* name) {
+  HANDLE(WINAPI * f)(DWORD, BOOL, const wchar16*) =
+      (HANDLE(WINAPI*)(DWORD, BOOL, const wchar16*))builtin_lookup("OpenSemaphoreW");
+  wchar16* w = wdup8to16(name);
+  HANDLE h = f && w ? f(acc, inh, w) : 0;
+  if (w) k_free(w);
+  return h;
+}
+/* relatorio de erros do Windows: sem servico, nada a guardar (S_OK) */
+static WINAPI long WerRegisterMemoryBlock(void* p, DWORD n) { (void)p; (void)n; return 0; }
+static WINAPI long WerUnregisterMemoryBlock(void* p) { (void)p; return 0; }
+static WINAPI long WerRegisterFile(const wchar16* f, int type, DWORD fl) { (void)f; (void)type; (void)fl; return 0; }
+static WINAPI long WerUnregisterFile(const wchar16* f) { (void)f; return 0; }
+static WINAPI long WerUnregisterRuntimeExceptionModule(const wchar16* dll, void* ctx) { (void)dll; (void)ctx; return 0; }
+static WINAPI BOOL GetThreadIOPendingFlag(HANDLE h, BOOL* pending) {
+  (void)h;
+  if (pending) *pending = 0;
+  return 1;
+}
+static WINAPI BOOL IsSystemResumeAutomatic(void) { return 0; }
+static WINAPI BOOL GetVolumePathNamesForVolumeNameW(const wchar16* vol, wchar16* out, DWORD n, DWORD* need) {
+  static const wchar16 d[] = {'D', ':', '\\', 0, 0};
+  (void)vol;
+  if (need) *need = 5;
+  if (!out || n < 5) {
+    wset_lasterr(234); /* ERROR_MORE_DATA */
+    return 0;
+  }
+  memcpy(out, d, sizeof(d));
+  return 1;
+}
+static WINAPI BOOL GetVolumeInformationByHandleW(HANDLE h, wchar16* name, DWORD nn, DWORD* serial, DWORD* maxc,
+                                                 DWORD* flags, wchar16* fs, DWORD fn) {
+  static const wchar16 d[] = {'D', ':', '\\', 0};
+  BOOL(WINAPI * f)(const wchar16*, wchar16*, DWORD, DWORD*, DWORD*, DWORD*, wchar16*, DWORD) =
+      (BOOL(WINAPI*)(const wchar16*, wchar16*, DWORD, DWORD*, DWORD*, DWORD*, wchar16*, DWORD))builtin_lookup(
+          "GetVolumeInformationW");
+  (void)h;
+  return f ? f(d, name, nn, serial, maxc, flags, fs, fn) : 0;
+}
+static WINAPI long NtSetInformationKey(HANDLE k, int cls, void* buf, DWORD n) {
+  (void)k; (void)cls; (void)buf; (void)n;
+  return 0;
+}
+#ifndef __i386__
+/* manifestos: sem SxS, mas a criacao tem de dar certo, senao as
+ * IsolationAware* do programa desistem (o C2RUI.dll do Office nao registrava
+ * a classe da janela). Um handle que nao e nada. O i386 tem as suas no exc32.c. */
+static WINAPI HANDLE CreateActCtxW(const void* ac) {
+  (void)ac;
+  return (HANDLE)(uintptr_t)0x5AC0;
+}
+static WINAPI BOOL ActivateActCtx(HANDLE h, uintptr_t* cookie) {
+  (void)h;
+  if (cookie) *cookie = 0;
+  return 1;
+}
+static WINAPI BOOL DeactivateActCtx(DWORD fl, uintptr_t cookie) {
+  (void)fl; (void)cookie;
+  return 1;
+}
+#endif
+/* Timer queue: uma thread por timer, parada num evento (o "acorde") */
+struct tqtimer {
+  HANDLE ev, thread;
+  void(WINAPI* cb)(void*, uint8_t);
+  void* arg;
+  DWORD due, period;
+  DWORD tid;
+  volatile int closing;
+};
+static DWORD tq_wait(HANDLE h, DWORD ms) {
+  DWORD(WINAPI * f)(HANDLE, DWORD) = (DWORD(WINAPI*)(HANDLE, DWORD))builtin_lookup("WaitForSingleObject");
+  return f ? f(h, ms) : 0xFFFFFFFFu;
+}
+static void tq_close(HANDLE h) {
+  BOOL(WINAPI * f)(HANDLE) = (BOOL(WINAPI*)(HANDLE))builtin_lookup("CloseHandle");
+  if (f && h) f(h);
+}
+static void tq_wake(struct tqtimer* t) {
+  BOOL(WINAPI * f)(HANDLE) = (BOOL(WINAPI*)(HANDLE))builtin_lookup("SetEvent");
+  if (f) f(t->ev);
+}
+static WINAPI DWORD tq_thread(void* arg) {
+  struct tqtimer* t = (struct tqtimer*)arg;
+  DWORD ms = t->due;
+  while (!t->closing) {
+    if (tq_wait(t->ev, ms) == 0) { /* mudaram os tempos ou fecharam */
+      ms = t->due;
+      continue;
+    }
+    if (t->closing) break;
+    ms = t->period ? t->period : 0xFFFFFFFFu;
+    t->cb(t->arg, 1);
+  }
+  tq_close(t->ev);
+  k_free(t);
+  return 0;
+}
+static WINAPI HANDLE CreateTimerQueue(void) { return (HANDLE)(uintptr_t)0x7154; }
+static WINAPI BOOL DeleteTimerQueueEx(HANDLE q, HANDLE done) { (void)q; (void)done; return 1; }
+static WINAPI BOOL CreateTimerQueueTimer(HANDLE* out, HANDLE q, void* cb, void* arg, DWORD due, DWORD period, DWORD fl) {
+  HANDLE(WINAPI * mkev)(void*, BOOL, BOOL, const wchar16*) =
+      (HANDLE(WINAPI*)(void*, BOOL, BOOL, const wchar16*))builtin_lookup("CreateEventW");
+  HANDLE(WINAPI * mkth)(void*, size_t, void*, void*, DWORD, DWORD*) =
+      (HANDLE(WINAPI*)(void*, size_t, void*, void*, DWORD, DWORD*))builtin_lookup("CreateThread");
+  struct tqtimer* t;
+  (void)q;
+  if (!out || !cb || !mkev || !mkth) return 0;
+  *out = 0;
+  t = (struct tqtimer*)wzalloc(sizeof(*t));
+  if (!t) return 0;
+  t->cb = (void(WINAPI*)(void*, uint8_t))cb;
+  t->arg = arg;
+  t->due = due;
+  t->period = (fl & 8) ? 0 : period; /* WT_EXECUTEONLYONCE */
+  t->ev = mkev(0, 0, 0, 0);
+  *out = (HANDLE)t; /* antes da thread: o callback pode apagar o proprio timer */
+  t->thread = t->ev ? mkth(0, 0, (void*)tq_thread, t, 0, &t->tid) : 0;
+  if (!t->thread) {
+    tq_close(t->ev);
+    k_free(t);
+    *out = 0;
+    return 0;
+  }
+  return 1;
+}
+static WINAPI BOOL ChangeTimerQueueTimer(HANDLE q, HANDLE h, DWORD due, DWORD period) {
+  struct tqtimer* t = (struct tqtimer*)h;
+  (void)q;
+  if (!t) return 0;
+  t->due = due;
+  t->period = period;
+  tq_wake(t);
+  return 1;
+}
+/* done: -1 = espera o callback que estiver rodando; evento = avisa */
+static WINAPI BOOL DeleteTimerQueueTimer(HANDLE q, HANDLE h, HANDLE done) {
+  struct tqtimer* t = (struct tqtimer*)h;
+  BOOL(WINAPI * set)(HANDLE) = (BOOL(WINAPI*)(HANDLE))builtin_lookup("SetEvent");
+  DWORD(WINAPI * tid)(void) = (DWORD(WINAPI*)(void))builtin_lookup("GetCurrentThreadId");
+  HANDLE th, ev;
+  int self;
+  (void)q;
+  if (!t) return 0;
+  th = t->thread;
+  ev = t->ev;
+  self = tid && tid() == t->tid;
+  t->closing = 1; /* a thread solta o t: nao mexer mais nele */
+  if (set && !self) set(ev);
+  if (done == INVALID_HANDLE_VALUE) {
+    if (!self) tq_wait(th, 0xFFFFFFFFu);
+  } else if (done && set) set(done);
+  tq_close(th);
+  return 1;
+}
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym fill_syms[] = {
+    S(CopyFileExW), S(CopyFile2), S(CreateSymbolicLinkW), S(GetSystemDefaultLocaleName), S(K32EnumProcessModulesEx),
+    {"EnumProcessModulesEx", (void*)K32EnumProcessModulesEx}, S(K32EnumProcesses), S(OpenSemaphoreA),
+    S(WerRegisterMemoryBlock), S(WerUnregisterMemoryBlock), S(WerRegisterFile), S(WerUnregisterFile),
+    S(WerUnregisterRuntimeExceptionModule), S(GetThreadIOPendingFlag), S(IsSystemResumeAutomatic),
+    S(GetVolumePathNamesForVolumeNameW), S(GetVolumeInformationByHandleW), S(NtSetInformationKey),
+    {"ZwSetInformationKey", (void*)NtSetInformationKey}, S(CreateTimerQueue), S(DeleteTimerQueueEx),
+    S(CreateTimerQueueTimer), S(ChangeTimerQueueTimer), S(DeleteTimerQueueTimer),
+#ifndef __i386__
+    S(CreateActCtxW), S(ActivateActCtx), S(DeactivateActCtx),
+#endif
+    S(WsCreateError), S(WsCreateHeap), S(WsCreateReader), S(WsCreateWriter), S(WsFreeError), S(WsFreeHeap),
+    S(WsFreeReader), S(WsFreeWriter), S(WsGetErrorProperty), S(WsGetErrorString), S(WsSetInput), S(WsFillReader),
+    S(WsReadToStartElement), S(WsReadStartElement), S(WsReadType),
     S(GetErrorInfo), S(SetErrorInfo), S(CreateErrorInfo),
     S(MsiCloseHandle), S(MsiCloseAllHandles), S(MsiEnumProductsW), S(MsiEnumProductsA), S(MsiEnumProductsExW),
     S(MsiEnumRelatedProductsW), S(MsiEnumClientsW), S(MsiEnumComponentQualifiersW), S(MsiGetProductInfoW),
@@ -2256,6 +2665,6 @@ const struct wine_sym fill_syms[] = {
     S(UiaRaiseAutomationPropertyChangedEvent), S(UiaRaiseStructureChangedEvent), S(UiaGetReservedMixedAttributeValue),
     S(UiaGetReservedNotSupportedValue), S(InitPropVariantFromCLSID), S(PSCreateMemoryPropertyStore), S(VariantCompare), S(CertAddStoreToCollection), S(CertControlStore),
     S(CertAddEncodedCertificateToStore), S(CertCompareCertificateName), S(CertFindChainInStore),
-    S(CertGetCertificateContextProperty), S(CertGetEnhancedKeyUsage), S(CertGetIntendedKeyUsage),
+    S(CertGetCertificateContextProperty), S(CertGetIntendedKeyUsage),
     S(CertVerifyTimeValidity), S(CryptAcquireCertificatePrivateKey), S(CryptVerifyCertificateSignatureEx), S(NtQueryObject), {"ZwQueryObject", (void*)NtQueryObject}, S(DisableThreadLibraryCalls), S(HeapQueryInformation), S(UuidCreate),
     {0, 0}};

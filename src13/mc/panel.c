@@ -1,12 +1,12 @@
 /* panel.c - Os dois paineis: ler a pasta, ordenar, desenhar e mover o cursor.
  * Cada painel tem 40 colunas: Nome (17) | Tamanho (7) | Modificado (12). */
 #include "mc.h"
+#include <dirall.h>
 
 struct panel pan[2];
 int act;
 int today;
 
-static struct k_direntl* kd; /* nomes inteiros (k_dir_long), alocado uma vez */
 static int sort_mode;
 
 static const char* months[12] = {
@@ -109,17 +109,28 @@ static void panel_sort(struct panel* p) {
 void panel_init(struct panel* p, int x, const char* path) {
   memset(p, 0, sizeof(*p));
   p->x = x;
-  p->e = (struct ent*)malloc(sizeof(struct ent) * ENT_MAX);
+  p->cap = ENT_INI;
+  p->e = (struct ent*)malloc(sizeof(struct ent) * (size_t)p->cap);
   panel_chdir(p, path);
 }
 
 void panel_load(struct panel* p) {
+  struct k_direntl* kd;
   int n, i;
   p->n = 0;
   p->cur = 0;
   p->top = 0;
   p->bad = 0;
   if (!p->e) return;
+  kd = dir_all(p->path, &n);
+  if (kd && n + 1 > p->cap) {   /* + 1: o ".." */
+    struct ent* e = (struct ent*)malloc(sizeof(struct ent) * (size_t)(n + 1));
+    if (e) {
+      free(p->e);
+      p->e = e;
+      p->cap = n + 1;
+    }
+  }
   if (!is_root(p->path)) {
     memset(&p->e[0], 0, sizeof(struct ent));
     strcpy(p->e[0].name, "..");
@@ -127,13 +138,11 @@ void panel_load(struct panel* p) {
     p->e[0].up = 1;
     p->n = 1;
   }
-  if (!kd) kd = (struct k_direntl*)malloc(sizeof(struct k_direntl) * ENT_MAX);
-  n = kd ? k_dir_long(p->path, kd, ENT_MAX - 1) : -1;
-  if (n < 0) {
+  if (!kd) {
     p->bad = 1;
     n = 0;
   }
-  for (i = 0; i < n && p->n < ENT_MAX; i++) {
+  for (i = 0; i < n && p->n < p->cap; i++) {
     struct ent* e = &p->e[p->n++];
     memset(e, 0, sizeof(*e));
     memcpy(e->name, kd[i].name, sizeof(e->name));
@@ -143,6 +152,7 @@ void panel_load(struct panel* p) {
     e->time = kd[i].time;
     e->dir = kd[i].dir ? 1 : 0;
   }
+  if (kd) free(kd);
   panel_sort(p);
 }
 

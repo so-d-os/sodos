@@ -836,6 +836,16 @@ static const struct env_fix env_fixed[] = {
     {"LOCALAPPDATA", "USERS\\SODOS\\APPDATA\\LOCAL", 1},
     {"ProgramData", "PROGRAMDATA", 1},
     {"ProgramFiles", "PROGRAM FILES", 1},
+    /* as de um processo no Windows de 64 bits (o OfficeSetup.exe monta
+     * "%ProgramW6432%\\Microsoft Office 15\\..."; sem a variavel o caminho
+     * ficava com o "%ProgramW6432%" literal) */
+    {"ProgramFiles(x86)", "PROGRAM FILES", 1},
+    {"ProgramW6432", "PROGRAM FILES", 1},
+    {"CommonProgramFiles", "PROGRAM FILES\\COMMON FILES", 1},
+    {"CommonProgramFiles(x86)", "PROGRAM FILES\\COMMON FILES", 1},
+    {"CommonProgramW6432", "PROGRAM FILES\\COMMON FILES", 1},
+    {"PUBLIC", "USERS\\PUBLIC", 1},
+    {"ALLUSERSPROFILE", "PROGRAMDATA", 1},
     {"USERNAME", "sodos", 0},
     {"COMPUTERNAME", "SODOS", 0},
     {"OS", "Windows_NT", 0},
@@ -1272,6 +1282,12 @@ struct startupinfo {
 static WINAPI void GetStartupInfoA(struct startupinfo* s) {
   memset(s, 0, sizeof(*s));
   s->cb = (DWORD)sizeof(*s);
+  if (wp()->res2) { /* cbReserved2/lpReserved2 que o pai passou (proc.c) */
+    uint32_t n;
+    memcpy(&n, wp()->res2, 4);
+    *(uint16_t*)((uint8_t*)s + (sizeof(void*) == 8 ? 66 : 50)) = (uint16_t)n;
+    *(void**)((uint8_t*)s + (sizeof(void*) == 8 ? 72 : 52)) = wp()->res2 + 4;
+  }
 }
 static WINAPI void GetStartupInfoW(struct startupinfo* s) { GetStartupInfoA(s); }
 struct sysinfo {

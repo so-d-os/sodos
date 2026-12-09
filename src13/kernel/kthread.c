@@ -814,6 +814,15 @@ uint64_t kt_bkl_leave(void) {
   return 0;
 }
 
+/* Fim de um k_* chamado por um programa (bkl_thunk_common); ret = para onde
+ * ele volta. No mundo, o WIN pode tirar a vez aqui (gui_world_leave). */
+void gui_world_leave(uint64_t ret);
+void kt_thunk_leave(uint64_t ret) {
+  struct task* t = cur();
+  if (t == &world && bkl_owner == t && t->bkl_depth == 1) gui_world_leave(ret);
+  (void)kt_bkl_leave();
+}
+
 int kt_bkl_suspend(void) {
   struct task* t = cur();
   if (t->kind != K_WORLD) return 0;
@@ -1044,6 +1053,20 @@ static uint64_t ww_caller;
 uint64_t kt_world_saved_rsp(void) {
   if (world.on_cpu || world.state == T_RUNNING) return 0;
   return world.rsp;
+}
+
+/* Dono do BKL agora (HANG.LOG): tid, 0 = o mundo, -1 = livre. */
+int kt_bkl_owner_tid(void) {
+  struct task* o = bkl_owner;
+  if (!o) return -1;
+  return o == &world ? 0 : o->tid;
+}
+/* RSP salvo do dono do BKL: 0 se livre, se e o mundo ou se esta numa CPU (ai
+ * a foto do NMI mostra a pilha). */
+uint64_t kt_bkl_owner_rsp(void) {
+  struct task* o = bkl_owner;
+  if (!o || o == &world || o->on_cpu || o->state == T_RUNNING) return 0;
+  return o->rsp;
 }
 
 int kt_hang_text(char* out, int max) {

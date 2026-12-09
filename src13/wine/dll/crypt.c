@@ -115,21 +115,22 @@ static void store_add_der(struct wobj* o, HANDLE h, const uint8_t* der, DWORD le
   }
   *tail = n;
 }
-static void store_load_roots(struct wobj* o, HANDLE h) {
+/* cada certificado do CACERT.PEM (tambem as raizes do TLS do WinHTTP, wtls.c) */
+int wcacert_each(void (*fn)(void* u, const uint8_t* der, DWORD len), void* u) {
   static const char beg[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
   int size = k_fsize(CACERT_PATH), count = 0;
   char *t, *p;
   uint8_t* der;
   if (size <= 0) {
     wlog("crypt32: loja ROOT vazia (falta " CACERT_PATH ")", 0);
-    return;
+    return 0;
   }
   t = (char*)k_malloc((unsigned)size + 1);
   der = (uint8_t*)k_malloc((unsigned)size);
   if (!t || !der || k_fload(CACERT_PATH, t, size + 1) != size) {
     if (t) k_free(t);
     if (der) k_free(der);
-    return;
+    return 0;
   }
   t[size] = 0;
   for (p = strstr(t, beg); p; p = strstr(p, beg)) {
@@ -151,13 +152,29 @@ static void store_load_roots(struct wobj* o, HANDLE h) {
       }
     }
     if (n > 16 && der[0] == 0x30) { /* SEQUENCE: um certificado DER */
-      store_add_der(o, h, der, n);
+      fn(u, der, n);
       count++;
     }
     p = e + sizeof(end) - 1;
   }
   k_free(t);
   k_free(der);
+  return count;
+}
+struct root_load {
+  struct wobj* o;
+  HANDLE h;
+};
+static void root_load_one(void* u, const uint8_t* der, DWORD len) {
+  struct root_load* r = (struct root_load*)u;
+  store_add_der(r->o, r->h, der, len);
+}
+static void store_load_roots(struct wobj* o, HANDLE h) {
+  struct root_load r;
+  int count;
+  r.o = o;
+  r.h = h;
+  count = wcacert_each(root_load_one, &r);
   if (wine_debug) wlogx("crypt32: loja ROOT, certificados ", (uint32_t)count);
 }
 /* "ROOT" em UTF-16 ou ANSI, sem diferenca de maiusculas */

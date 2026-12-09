@@ -899,6 +899,14 @@ static WINAPI BOOL GetNamedPipeHandleStateW(HANDLE h, DWORD* state, DWORD* inst,
   if (user && usize) user[0] = 0;
   return 1;
 }
+/* O libuv 1.52 (Node 24) so conhece a versao A: sem ela o canal IPC de um
+ * filho do Node (process.send) nao ficava gravavel e dava "write EPIPE". */
+static WINAPI BOOL GetNamedPipeHandleStateA(HANDLE h, DWORD* state, DWORD* inst, DWORD* maxc, DWORD* timeout,
+                                            char* user, DWORD usize) {
+  if (!GetNamedPipeHandleStateW(h, state, inst, maxc, timeout, 0, 0)) return 0;
+  if (user && usize) user[0] = 0;
+  return 1;
+}
 static WINAPI BOOL GetNamedPipeInfo(HANDLE h, DWORD* flags, DWORD* outsz, DWORD* insz, DWORD* maxi) {
   int x;
   struct pinst* pi = pipe_of(h, &x);
@@ -1067,6 +1075,7 @@ static WINAPI BOOL GetOverlappedResultEx(HANDLE h, struct overlapped* ov, DWORD*
 const struct wine_sym pipe_syms[] = {
     S(CreateNamedPipeW), S(CreateNamedPipeA), S(ConnectNamedPipe), S(DisconnectNamedPipe), S(WaitNamedPipeW),
     S(WaitNamedPipeA), S(PeekNamedPipe), S(SetNamedPipeHandleState), S(GetNamedPipeHandleStateW),
+    S(GetNamedPipeHandleStateA),
     S(GetNamedPipeInfo), S(GetNamedPipeClientProcessId), S(GetNamedPipeServerProcessId), S(TransactNamedPipe),
     S(ImpersonateNamedPipeClient), S(CreatePipe), {"GetOverlappedResult", (void*)GetOverlappedResultPipe},
     S(GetOverlappedResultEx), {0, 0}};

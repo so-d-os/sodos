@@ -890,6 +890,9 @@ extern void boot_mark(int n, uint32_t color);
 
 static void mark_from_tag(const uint8_t* t_fb) {
   if (!t_fb || *(const uint32_t*)(t_fb + 4) < 30 || t_fb[28] != 32 || t_fb[29] != 1) return;
+  /* Acima de 4 GB (RX 570: 0xF900000000) as tabelas do firmware podem nao
+   * mapear o framebuffer: sem marcas ate o multiboot_entry. */
+  if (*(const uint32_t*)(t_fb + 12)) return;
   boot_mark_fb = *(const uint64_t*)(t_fb + 8);
   boot_mark_pitch = *(const uint32_t*)(t_fb + 16);
 }

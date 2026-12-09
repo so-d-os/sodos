@@ -169,7 +169,8 @@ struct ramfile {
 enum { OBJ_NONE, OBJ_EVENT, OBJ_THREAD, OBJ_MUTEX, OBJ_SEM, OBJ_TIMER, OBJ_IOCP, OBJ_FILE, OBJ_FIND,
        OBJ_KEY, OBJ_SOCKET, OBJ_MISC, OBJ_PROCESS, OBJ_SECTION, OBJ_PIPE,
        OBJ_JOB /* procmisc.c: p1 = processos (struct wobj*[]), u1 = quantos | capacidade << 32,
-                * u2 = LimitFlags */ };
+                * u2 = LimitFlags */,
+       OBJ_HTTP /* winhttp.c: p1 = sessao, conexao ou pedido (struct whttp*) */ };
 
 struct iocp_ent {
   DWORD bytes;
@@ -316,6 +317,12 @@ struct wproc {
   int fc_reports;               /* acessos invalidos de primeira chance ja na serial (exc.c) */
   int trace_said;               /* WINETRACE ja anunciado (pe.c) */
   int cxx_reports;              /* excecoes C++ ja na serial (exc.c) */
+  void* tls_roots;              /* x509_store do CACERT.PEM para o TLS do WinHTTP (wtls.c) */
+  volatile int tls_roots_lock;
+  /* STARTUPINFO lpReserved2 (fds 3+ do CRT, o canal IPC do Node): 4 bytes de
+   * tamanho + o bloco. spawn_res2 vai para o filho; res2 veio do pai */
+  uint8_t* spawn_res2;          /* k_malloc_shared */
+  uint8_t* res2;
 };
 
 /* Processo corrente: PEB = gs:0x60 (fs:0x30 no WINE32). */
@@ -478,6 +485,10 @@ extern const struct wine_sym api32_syms[]; /* api32.c (WINE32) */
 extern const struct wine_sym api64_syms[]; /* api32.c, a parte do x64 */
 extern const struct wine_sym kbd_syms[];   /* kbd.c (x64): KBDBR.DLL */
 extern const struct wine_sym cabinet_syms[]; /* cabinet.c: Compression API (LZMS, XPRESS Huffman) */
+extern const struct wine_sym winhttp_syms[]; /* winhttp.c: WinHTTP com HTTPS (wtls.c) */
+extern const struct wine_sym wrpc_syms[];    /* wrpc.c (x64): RPC local entre processos */
+extern const struct wine_sym wsvc_syms[];    /* wsvc.c (x64): servicos (SCM) */
+extern const struct wine_sym wcab_syms[];    /* wcab.c: CAB (LZX) e SetupIterateCabinetW */
 extern const struct wine_sym ucrt_syms[];  /* ucrt.c (x64): antes da crt_syms */
 void* builtin_ordinal(const char* dll, unsigned ord);   /* compat.c */
 
@@ -518,6 +529,9 @@ struct wobj* wh_get(HANDLE h, int type);           /* type 0 = qualquer */
 struct wobj* wh_raw(HANDLE h);                      /* sem seguir a copia somente leitura */
 DWORD wfile_access(DWORD access);                   /* GENERIC_* -> direitos de arquivo */
 struct wobj* wobj_new(int type);
+void whttp_close(struct wobj* o);                     /* winhttp.c: OBJ_HTTP */
+/* crypt.c: cada certificado DER do /d//SODOS//CACERT.PEM; devolve quantos */
+int wcacert_each(void (*fn)(void* u, const uint8_t* der, DWORD len), void* u);
 void wthread_impersonate(int on); /* sec.c */
 int wh_close(HANDLE h);
 DWORD wwait(int n, struct wobj** objs, int all, DWORD timeout_ms);

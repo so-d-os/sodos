@@ -294,7 +294,7 @@ static int speed_test(void) {
  * Um percurso so da cadeia (a "free blocos" escreve cada bloco na serial e
  * para o WIN). Para achar quem enche a arena baixa (02/12/2026: ~1 GB dos
  * processos do Claude). */
-#define DN_SZ 48
+#define DN_SZ 512
 static struct {
   uint32_t size, n;
   uint64_t bytes, last;

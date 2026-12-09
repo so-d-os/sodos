@@ -249,7 +249,9 @@ static int app_crt_on_disk(const char* name) {
   struct wproc* p = wp();
   int i;
   norm_name(n, name);
-  if (!wstreq(n, "vcruntime140.dll") && !wstreq(n, "vcruntime140_1.dll")) return 0;
+  /* msvcp140: a embutida nao tem funcao nenhuma (o OfficeClickToRun.exe caia
+   * em std::_Init_locks, pedida pelo msvcp140_atomic_wait.dll) */
+  if (!wstreq(n, "vcruntime140.dll") && !wstreq(n, "vcruntime140_1.dll") && !wstreq(n, "msvcp140.dll")) return 0;
   if (!p->exe || !p->exe->path[0] || strlen(p->exe->path) + strlen(n) >= sizeof(cand)) return 0;
   strcpy(cand, p->exe->path);
   for (i = (int)strlen(cand) - 1; i >= 0 && cand[i] != '\\'; i--) {
@@ -821,7 +823,7 @@ static void tls_attach_cb(uint8_t* teb, void* arg) { pe_tls_attach((struct wmod*
 static void tls_setup(struct wmod* m) {
   const uint8_t* td = tls_dir(m);
   struct wproc* p = wp();
-  if (!td) return;
+  if (!td || m->tls_index >= 0) return; /* o EXE ja recebeu o seu (pe_load) */
   if (p->tls_next >= TLS_MODS) {
     wsay(m->name, ": TLS demais");
     return;
@@ -1228,6 +1230,9 @@ struct wmod* pe_load(const char* name, int is_exe) {
   wlog("carregado ", path);
   if (wine_debug) wlogx("  base ", (uint64_t)(uintptr_t)base);
   if (pi.il32) return m; /* IL puro de 32 bits: o coreclr so le os dados */
+  /* o EXE fica com o indice 0 do TLS, antes das DLLs dele: compilado com /GA,
+   * ele le [TEB+0x58][0] sem olhar o _tls_index (OfficeClickToRun.exe) */
+  if (is_exe) tls_setup(m);
   if (resolve_imports(m, &pi) != 0) return 0;
   tls_setup(m);
   if (m->is_dll) {

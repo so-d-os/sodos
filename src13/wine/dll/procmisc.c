@@ -10,6 +10,9 @@
 #include <string.h>
 #include "wine_int.h"
 
+#define H_STDOUT ((HANDLE)(uintptr_t)0x14) /* como no file.c e no k32.c */
+#define H_STDERR ((HANDLE)(uintptr_t)0x18)
+
 #define LOOK(t, n) ((t)builtin_lookup(n))
 
 /* ---------- processo e thread ---------- */
@@ -1190,8 +1193,14 @@ static WINAPI long AppPolicyGetThreadInitializationType(HANDLE tok, int* type) {
 /* ---------- console: o que o libuv (Node) usa no stdin/stdout ----------
  * Entrada do console sem eventos pendentes; cursor, cores e titulo aceitos
  * (o console do SODOS e texto corrido). */
+/* so a entrada: a libuv (Node, Electron) descobre por aqui se um console e de
+ * leitura ou de escrita. Com "sim" para a saida, o console.log dava "write
+ * EPIPE" e derrubava o DeepSeek Harness. */
 static WINAPI BOOL GetNumberOfConsoleInputEvents(HANDLE h, DWORD* n) {
-  (void)h;
+  if (h == H_STDOUT || h == H_STDERR) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
   if (n) *n = 0;
   return 1;
 }

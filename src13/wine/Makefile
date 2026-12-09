@@ -19,7 +19,7 @@ CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns 
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet dotnet winapp winui alpc
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt wtls winhttp wcab wxml wrpc wsvc winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet dotnet winapp winui alpc
 # Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
 # Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
 # malloc da libc guarda estado num static (compartilhado pelos processos no
@@ -45,11 +45,29 @@ CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox winrt pkg mf wasapi picker dwrite sig wow64 api32 kbd mshtml dotnet winapp winui alpc,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox mf wasapi picker dwrite wow64 api32 kbd mshtml dotnet winapp winui alpc wrpc wsvc,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
   $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC))
 SRC_ALL_C = $(wildcard dll/*.c)
+
+# Cliente TLS do SODOS (c_compiler/tls, o mesmo da TLS.DLL) para o WinHTTP
+# (dll/winhttp.c, dll/wtls.c): memoria no heap do processo (tls_port_* do
+# wtls.c), sem o k_tcp unico e sem as raizes embutidas (vem do CACERT.PEM).
+# Ver docs/08-winhttp-tls.md.
+TLSDIR = $(CC_DIR)/tls
+TLSSRC = tls crypto x509 p256-m p384
+TLSFLAGS = -DTLS_PORT_EXTERN -DTLS_NO_KTCP -DTLS_NO_BUILTIN_ROOTS
+TLSDEP = $(TLSDIR)/crypto.h $(TLSDIR)/x509.h $(TLSDIR)/tlsport.h $(TLSDIR)/p256-m.h $(TLSDIR)/p384.h \
+  $(CC_DIR)/include/tls.h
+OBJ += $(patsubst %,$(B)/tls_%.o,$(TLSSRC))
+OBJ32 += $(patsubst %,$(B32)/tls_%.o,$(TLSSRC))
+
+$(B)/tls_%.o: $(TLSDIR)/%.c $(TLSDEP) | $(B)
+	gcc $(CFLAGS) $(TLSFLAGS) -c $< -o $@
+
+$(B32)/tls_%.o: $(TLSDIR)/%.c $(TLSDEP) | $(B32)
+	gcc $(CFLAGS32) $(TLSFLAGS) -c $< -o $@
 
 $(B32):
 	mkdir -p $@
@@ -77,7 +95,7 @@ $(B32)/wow32.o: dll/wow32.S | $(B32)
 
 # k_* do WINE32: stubs de 32 bits e o despachante de 64 bits, da mesma lista
 $(B32)/wowk32.S $(B)/wowk64.c: scripts/genwow.py $(CC_DIR)/include/so.h $(SRC_ALL_C) | $(B32) $(B)
-	python3 scripts/genwow.py $(CC_DIR)/include/so.h $(B32)/wowk32.S $(B)/wowk64.c $(patsubst %,dll/%.c,$(filter-out wfont,$(SRC32))) $(patsubst %,$(CC_DIR)/lib/%.c,$(LIBC32_SRC)) $(CC_DIR)/lib/unixdrv.h
+	python3 scripts/genwow.py $(CC_DIR)/include/so.h $(B32)/wowk32.S $(B)/wowk64.c $(patsubst %,dll/%.c,$(filter-out wfont,$(SRC32))) $(patsubst %,$(CC_DIR)/lib/%.c,$(LIBC32_SRC)) $(patsubst %,$(TLSDIR)/%.c,$(TLSSRC)) $(CC_DIR)/lib/unixdrv.h
 
 $(B32)/wowk32.o: $(B32)/wowk32.S
 	gcc -m32 -c $< -o $@

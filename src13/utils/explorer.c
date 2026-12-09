@@ -51,16 +51,21 @@
  */
 #include "winui.c"
 
-#define MAXENT  512
+#define ENT_INI 512     /* a lista comeca com isto e cresce ate caber... */
+#define ENT_TOP 65536   /* ...a pasta inteira (a pasta FAT nao passa disso) */
 #define MAXHIST 32
 #define PATHMAX 260 /* caminho com nomes longos */
 
-static struct k_direntl g_ent[MAXENT]; /* nome inteiro, ate 255 */
-static int g_idx[MAXENT];   /* todas as entradas, ordenadas */
+/* A lista da pasta e de memoria que cresce (ents_room): com os 512 fixos de
+ * antes, os arquivos novos de uma pasta cheia sumiam sem aviso. */
+static struct k_direntl* g_ent; /* nome inteiro, ate 255 */
+static int* g_idx;          /* todas as entradas, ordenadas */
+static int g_cap;           /* quantas cabem nos vetores daqui */
 static int g_n;
+static int* g_tgt;          /* itens da operacao em curso (targets) */
 /* lista mostrada (filtro aplicado): -1 = "..", senao indice em g_ent.
  * g_sel, g_top, g_ren sao posicoes nesta lista. */
-static int g_vis[MAXENT + 1];
+static int* g_vis;
 static int g_nv;
 static struct k_direntl g_up_ent;   /* a linha ".." */
 
@@ -72,7 +77,7 @@ static int g_hpos;
 static int g_sel;
 /* Marcados (Ctrl+A, Shift+setas): por indice em g_ent. Com algum marcado,
  * Copiar/Recortar/Excluir valem para eles; sem nenhum, para o g_sel. */
-static unsigned char g_mark[MAXENT];
+static unsigned char* g_mark;
 static int g_nmark;
 static int g_kmods;         /* modificadores da tecla em curso (GUI_MOD_*) */
 static int g_cols = 1;      /* modo icones: colunas da grade (lista: 1) */
@@ -466,17 +471,31 @@ static int cmp_entries(int a, int b) {
   return (g_sort == 0 && g_rev) ? -c : c;
 }
 
+/* Merge de baixo para cima, estavel: a insercao de antes levava segundos numa
+ * pasta de milhares. g_tgt e o rascunho (cabem g_cap). */
 static void sort_entries(void) {
-  int i, j;
-  for (i = 1; i < g_n; i++) {
-    int v = g_idx[i];
-    j = i - 1;
-    while (j >= 0 && cmp_entries(g_idx[j], v) > 0) {
-      g_idx[j + 1] = g_idx[j];
-      j--;
+  int* src = g_idx;
+  int* dst = g_tgt;
+  int w, lo;
+  for (w = 1; w < g_n; w *= 2) {
+    int* t;
+    for (lo = 0; lo < g_n; lo += 2 * w) {
+      int mid = lo + w < g_n ? lo + w : g_n;
+      int hi = lo + 2 * w < g_n ? lo + 2 * w : g_n;
+      int i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        if (cmp_entries(src[i], src[j]) > 0) dst[k++] = src[j++];
+        else dst[k++] = src[i++];
+      }
+      while (i < mid) dst[k++] = src[i++];
+      while (j < hi) dst[k++] = src[j++];
     }
-    g_idx[j + 1] = v;
+    t = src;
+    src = dst;
+    dst = t;
   }
+  if (src != g_idx)
+    for (lo = 0; lo < g_n; lo++) g_idx[lo] = src[lo];
 }
 
 /* ----------------------------------------------------------------- filtro */
@@ -561,7 +580,7 @@ static void rebuild_view(int pick) {
   int old = (g_sel >= 0 && g_sel < g_nv) ? g_vis[g_sel] : -2;
   int i, best = -1, best_sc = 0;
   if (pick) {   /* o filtro mudou: as marcas escondidas nao valem mais */
-    memset(g_mark, 0, sizeof(g_mark));
+    if (g_mark) memset(g_mark, 0, (size_t)g_cap);
     g_nmark = 0;
   }
   g_nv = 0;
@@ -628,9 +647,56 @@ static void name_set(const char* s) {
   name_changed();
 }
 
+/* Faz caber cap itens na lista (o conteudo se perde). Os vetores velhos nao
+ * sao soltos: quem guardou um sel_ent() antes de reler a pasta ainda le algo
+ * valido, e isso acontece poucas vezes por janela. 0 ok, -1 sem memoria. */
+static int ents_room(int cap) {
+  struct k_direntl* e;
+  int* a;
+  int* v;
+  int* t;
+  unsigned char* m;
+  if (cap <= g_cap) return 0;
+  e = (struct k_direntl*)malloc(sizeof(*e) * (size_t)cap);
+  a = (int*)malloc(sizeof(int) * (size_t)cap);
+  v = (int*)malloc(sizeof(int) * (size_t)(cap + 1));
+  t = (int*)malloc(sizeof(int) * (size_t)cap);
+  m = (unsigned char*)malloc((size_t)cap);
+  if (!e || !a || !v || !t || !m) {
+    if (e) free(e);
+    if (a) free(a);
+    if (v) free(v);
+    if (t) free(t);
+    if (m) free(m);
+    return -1;
+  }
+  memset(m, 0, (size_t)cap);
+  g_ent = e;
+  g_idx = a;
+  g_vis = v;
+  g_tgt = t;
+  g_mark = m;
+  g_cap = cap;
+  g_nv = 0;
+  g_nmark = 0;
+  g_sel = -1;
+  return 0;
+}
+
 static void load_dir(const char* p) {
-  int i;
-  g_n = k_dir_long(p, g_ent, MAXENT);
+  int i, cortada = 0;
+  if (!g_cap && ents_room(ENT_INI) != 0) {
+    set_status("sem memoria para listar a pasta");
+    return;
+  }
+  for (;;) {
+    g_n = k_dir_long(p, g_ent, g_cap);
+    if (g_n < g_cap || g_cap >= ENT_TOP) break;
+    if (ents_room(g_cap * 4) != 0) {   /* fica com o que coube, e avisa */
+      cortada = 1;
+      break;
+    }
+  }
   if (g_n < 0) {
     g_n = 0;
     set_status("erro ao listar a pasta");
@@ -660,7 +726,7 @@ static void load_dir(const char* p) {
   }
   for (i = 0; i < g_n; i++) g_idx[i] = i;
   sort_entries();
-  memset(g_mark, 0, sizeof(g_mark));
+  if (g_mark) memset(g_mark, 0, (size_t)g_cap);
   g_nmark = 0;
   g_sel = -1;
   g_top = 0;
@@ -672,7 +738,8 @@ static void load_dir(const char* p) {
       snprintf(b, sizeof(b), "%d de %d item(ns) em %s (filtro \"%s\")", real_count(), g_n,
                p, g_filt);
     else
-      snprintf(b, sizeof(b), "%d item(ns) em %s", g_n, p);
+      snprintf(b, sizeof(b), "%d item(ns) em %s%s", g_n, p,
+               cortada ? " - ha mais (sem memoria)" : "");
     set_status(b);
   }
 }
@@ -1090,6 +1157,28 @@ static int copy_file(const char* from, const char* to) {
   return r < 0 ? -5 : 0;
 }
 
+/* A pasta inteira em memoria nova (free). 0 = erro em *rc (-3 sem memoria,
+ * -7 nao e pasta): copiar ou mover pela metade, calado, perde arquivo. */
+static struct k_direntl* dir_read(const char* p, int* n, int* rc) {
+  int max = ENT_INI;
+  for (;;) {
+    struct k_direntl* e = (struct k_direntl*)malloc(sizeof(*e) * (size_t)max);
+    *rc = -3;
+    if (!e) return 0;
+    *n = k_dir_long(p, e, max);
+    if (*n >= 0 && (*n < max || max >= ENT_TOP)) {
+      *rc = 0;
+      return e;
+    }
+    free(e);
+    if (*n < 0) {
+      *rc = -7;
+      return 0;
+    }
+    max *= 4;
+  }
+}
+
 /* Copia a pasta from (sem \ no fim) para to, com tudo dentro. 0 ok. */
 static int copy_tree(const char* from, const char* to, int depth) {
   struct k_direntl* ents;
@@ -1097,10 +1186,9 @@ static int copy_tree(const char* from, const char* to, int depth) {
   int n, i, rc = 0;
   if (depth > 16) return -9;
   if (!dir_exists(to) && k_mkdir(to) != 0) return -6;
-  ents = (struct k_direntl*)malloc(sizeof(*ents) * MAXENT);
-  if (!ents) return -3;
   snprintf(lst, sizeof(lst), "%s\\", from);
-  n = k_dir_long(lst, ents, MAXENT);
+  ents = dir_read(lst, &n, &rc);
+  if (!ents) return rc;
   for (i = 0; i < n && rc == 0; i++) {
     char s[PATHMAX];
     char d[PATHMAX];
@@ -1110,7 +1198,7 @@ static int copy_tree(const char* from, const char* to, int depth) {
     rc = ents[i].dir ? copy_tree(s, d, depth + 1) : copy_file(s, d);
   }
   free(ents);
-  return n < 0 ? -7 : rc;
+  return rc;
 }
 
 /* Apaga a pasta p (sem \ no fim) com tudo dentro. 0 ok. */
@@ -1119,10 +1207,9 @@ static int del_tree(const char* p, int depth) {
   char lst[PATHMAX];
   int n, i, rc = 0;
   if (depth > 16) return -9;
-  ents = (struct k_direntl*)malloc(sizeof(*ents) * MAXENT);
-  if (!ents) return -3;
   snprintf(lst, sizeof(lst), "%s\\", p);
-  n = k_dir_long(lst, ents, MAXENT);
+  ents = dir_read(lst, &n, &rc);
+  if (!ents) return rc;
   for (i = 0; i < n && rc == 0; i++) {
     char s[PATHMAX];
     if (!strcmp(ents[i].name, ".") || !strcmp(ents[i].name, "..")) continue;
@@ -1198,7 +1285,7 @@ static int dnd_transfer(const char* src, int isdir, const char* dst, int desk) {
 
 /* ------------------------------------------------------------- marcas */
 static void marks_clear(void) {
-  memset(g_mark, 0, sizeof(g_mark));
+  if (g_mark) memset(g_mark, 0, (size_t)g_cap);
   g_nmark = 0;
 }
 
@@ -1438,8 +1525,8 @@ static int clip_count(void) {
 
 /* Ctrl+C (cut 0) / Ctrl+X (cut 1) */
 static void clip_files(int cut) {
-  static int t[MAXENT];
-  int n = targets(t, MAXENT), i, o = 0, uo = 0;
+  int* t = g_tgt;
+  int n = targets(t, g_cap), i, o = 0, uo = 0;
   char* b;
   char* u;
   char st[120];
@@ -1580,8 +1667,8 @@ static void paste_into(const char* dst) {
 static int g_del_perm;
 
 static void delete_sel(void) {
-  static int t[MAXENT];
-  int n = targets(t, MAXENT), i, ok = 0, bad = 0, rc = 0;
+  int* t = g_tgt;
+  int n = targets(t, g_cap), i, ok = 0, bad = 0, rc = 0;
   char st[300];
   if (!n) {
     set_status("nada selecionado");
@@ -2186,8 +2273,8 @@ static void dk_open(int kind, const char* title, const char* msg) {
 }
 
 static void ask_delete(void) {
-  static int t[MAXENT];
-  int n = targets(t, MAXENT);
+  int* t = g_tgt;
+  int n = targets(t, g_cap);
   int perm = g_del_perm || in_trash(g_path);
   char m[400], nm[300];
   struct k_direntl* e;

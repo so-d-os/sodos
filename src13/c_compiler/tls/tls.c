@@ -1,22 +1,20 @@
-/* tls.c - cliente TLS minimo para a TLS.DLL: TLS 1.3 (RFC 8446) e, quando o
- * servidor nao fala 1.3, TLS 1.2 (RFC 5246) com ECDHE.
+/* tls.c - cliente TLS minimo (TLS.DLL e WINE.DLL): TLS 1.3 (RFC 8446) e,
+ * quando o servidor nao fala 1.3, TLS 1.2 (RFC 5246) com ECDHE.
  * 1.3: TLS_AES_128_GCM_SHA256. 1.2: ECDHE-ECDSA/RSA-AES128-GCM-SHA256.
  * Grupos x25519 e secp256r1 (P-256), SNI. O certificado e conferido (nome,
- * cadeia, assinatura); se nao confere a conexao segue e tls_cert_ok diz 0. */
-#include <stdlib.h>
+ * cadeia, assinatura); se nao confere a conexao segue e tls_conn_cert_ok diz 0.
+ *
+ * Tudo de uma conexao fica na struct tls_conn (nada de static mutavel: no
+ * WINE.DLL o static e o mesmo para todos os processos). O transporte e as
+ * raizes vem de quem chama. A interface antiga (tls_connect...) e uma
+ * conexao global sobre k_tcp_*; -DTLS_NO_KTCP a deixa de fora. */
 #include <string.h>
-#include <stdio.h>
 #include <so.h>
 #include <tls.h>
 #include "crypto.h"
 #include "p256-m.h"
 #include "x509.h"
-
-/* o p256-m pede um gerador; so e usado se o servidor exigir P-256 */
-int p256_generate_random(uint8_t* output, unsigned output_size) {
-  k_random(output, (int)output_size);
-  return 0;
-}
+#include "tlsport.h"
 
 #define REC_MAX (16384 + 256 + 5)
 
@@ -27,90 +25,174 @@ typedef struct {
   u8 secret[32];
 } dir_keys;
 
-static struct {
-  int open;
+struct tls_conn {
+  char host[256];
+  tls_send_fn io_send;
+  tls_recv_fn io_recv;
+  void* user;
+  const x509_store* roots;
+  int open;           /* handshake feito e sem close_notify */
+  int peer_closed;    /* o transporte disse que o outro lado fechou */
+  int intr;           /* o transporte foi interrompido (-3) */
+  int version;        /* 0x0304 / 0x0303 */
   u8 in[REC_MAX + 64];
   int in_len;
+  u8 rec[REC_MAX + 64];               /* registro lido no handshake */
+  u8 out[16384 + 5 + 8 + 1 + 16];     /* registro cifrado a mandar */
   u8* hs;             /* mensagens de handshake ainda nao processadas */
   int hs_len, hs_cap;
-  u8* app;            /* texto claro do ultimo registro de dados */
+  u8 app[REC_MAX + 64]; /* texto claro do ultimo registro de dados */
   int app_pos, app_len;
   dir_keys rd, wr;
   sha256_ctx transcript;
   int v12;            /* 1 = esta conexao e TLS 1.2 */
   char err[96];
-} T;
+  /* certificado */
+  u8* cert_msg;
+  int cert_msg_len, cv_scheme, cv_sig_len, have_cv, cert_ok;
+  u8 cv_sig[512], cv_th[32];
+  /* TLS 1.2: o ServerKeyExchange assina client_random || server_random || params */
+  u8 ske_signed[64 + 4 + 133];
+  int ske_signed_len;
+  char sec_label[96];
+};
 
-static void transcript_hash(u8 out[32]);
-
-static u8* cert_msg;
-static int cert_msg_len, cv_scheme, cv_sig_len, have_cv, cert_ok;
-static u8 cv_sig[512], cv_th[32];
-/* TLS 1.2: o ServerKeyExchange assina client_random || server_random || params */
-static u8 ske_signed[64 + 4 + 133];
-static int ske_signed_len;
-static char sec_label[96];
-
-static void cert_reset(void) {
-  cert_msg_len = 0;
-  cv_scheme = 0;
-  cv_sig_len = 0;
-  have_cv = 0;
-  cert_ok = 0;
-  sec_label[0] = 0;
+/* ---------- textos sem snprintf (o WINE.DLL nao tem a libc) ---------- */
+static void str_set(char* d, int max, const char* s) {
+  int i = 0;
+  while (s && s[i] && i < max - 1) {
+    d[i] = s[i];
+    i++;
+  }
+  d[i] = 0;
 }
-
-static void save_cert_msg(const u8* p, int n) {
-  u8* b;
-  if (n < 1 || n > 65536) return;
-  b = (u8*)realloc(cert_msg, (size_t)n);
-  if (!b) return;
-  memcpy(b, p, (size_t)n);
-  cert_msg = b;
-  cert_msg_len = n;
+static void str_add(char* d, int max, const char* s) {
+  int n = (int)strlen(d);
+  if (n < max) str_set(d + n, max - n, s);
 }
-
-static void save_cert_verify(const u8* p, int n) {
-  int sl;
-  if (n < 4) return;
-  transcript_hash(cv_th);
-  cv_scheme = (p[0] << 8) | p[1];
-  sl = (p[2] << 8) | p[3];
-  if (sl < 1 || sl > (int)sizeof(cv_sig) || 4 + sl > n) return;
-  memcpy(cv_sig, p + 4, (size_t)sl);
-  cv_sig_len = sl;
-  have_cv = 1;
-}
-
-static void note_certificate(const char* host) {
-  char why[64];
-  why[0] = 0;
-  cert_ok = 0;
-  if (have_cv && !T.v12 &&
-      x509_tls_check(host, cert_msg, cert_msg_len, cv_scheme, cv_sig, cv_sig_len, cv_th, why,
-                     (int)sizeof(why)) == 0) {
-    cert_ok = 1;
-    strcpy(sec_label, "HTTPS");
-  } else if (have_cv && T.v12 &&
-             x509_tls12_check(host, cert_msg, cert_msg_len, cv_scheme, cv_sig, cv_sig_len,
-                              ske_signed, ske_signed_len, why, (int)sizeof(why)) == 0) {
-    cert_ok = 1;
-    strcpy(sec_label, "HTTPS (TLS 1.2)");
-  } else {
-    snprintf(sec_label, sizeof(sec_label), "HTTPS, certificado NAO verificado%s%s",
-             why[0] ? ": " : "", why);
+static void str_add_int(char* d, int max, int v) {
+  char b[16];
+  int k = 0, n = 0;
+  unsigned u = v < 0 ? (unsigned)-v : (unsigned)v;
+  do {
+    b[k++] = (char)('0' + u % 10);
+    u /= 10;
+  } while (u);
+  if (v < 0) b[k++] = '-';
+  {
+    char o[16];
+    while (k) o[n++] = b[--k];
+    o[n] = 0;
+    str_add(d, max, o);
   }
 }
+static void str_add_hex4(char* d, int max, int v) {
+  static const char hx[] = "0123456789abcdef";
+  char o[7];
+  o[0] = '0';
+  o[1] = 'x';
+  o[2] = hx[(v >> 12) & 15];
+  o[3] = hx[(v >> 8) & 15];
+  o[4] = hx[(v >> 4) & 15];
+  o[5] = hx[v & 15];
+  o[6] = 0;
+  str_add(d, max, o);
+}
 
-static int fail(const char* msg) {
-  strncpy(T.err, msg, sizeof(T.err) - 1);
-  T.err[sizeof(T.err) - 1] = 0;
+/* ---------- gerador ----------
+ * RDSEED/RDRAND da CPU (so nos builds com gcc: o cc do SODOS nao monta essas
+ * instrucoes) e o k_random do kernel (TSC + PIT), juntos por HKDF-SHA256. */
+#if defined(__GNUC__) && !defined(__SOCC__)
+/* cpuid a mao: o WINE.DLL compila com -nostdinc (sem o cpuid.h do gcc) */
+static void cpuid2(unsigned leaf, unsigned sub, unsigned r[4]) {
+  __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+static int hw_flags = -1; /* bit 0 RDRAND, bit 1 RDSEED; igual em todo processo */
+static int hw_detect(void) {
+  unsigned r[4];
+  int f = 0;
+  if (hw_flags >= 0) return hw_flags;
+  cpuid2(0, 0, r);
+  {
+    unsigned maxleaf = r[0];
+    cpuid2(1, 0, r);
+    if (r[2] & (1u << 30)) f |= 1;
+    if (maxleaf >= 7) {
+      cpuid2(7, 0, r);
+      if (r[1] & (1u << 18)) f |= 2;
+    }
+  }
+  hw_flags = f;
+  return f;
+}
+static int hw_word(unsigned* v) {
+  int f = hw_detect(), i;
+  unsigned char ok;
+  if (f & 2)
+    for (i = 0; i < 64; i++) {
+      __asm__ volatile("rdseed %0; setc %1" : "=r"(*v), "=qm"(ok) : : "cc");
+      if (ok) return 1;
+    }
+  if (f & 1)
+    for (i = 0; i < 16; i++) {
+      __asm__ volatile("rdrand %0; setc %1" : "=r"(*v), "=qm"(ok) : : "cc");
+      if (ok) return 1;
+    }
+  return 0;
+}
+static void hw_entropy(u8* out, int n) {
+  while (n > 0) {
+    unsigned v;
+    int k = n < 4 ? n : 4;
+    if (!hw_word(&v)) {
+      k_random(out, n);
+      return;
+    }
+    memcpy(out, &v, (size_t)k);
+    out += k;
+    n -= k;
+  }
+}
+#else
+static void hw_entropy(u8* out, int n) { k_random(out, n); }
+#endif
+
+__export void tls_random(void* outv, int n) {
+  static const char info[] = "SODOS tls_random";
+  u8 ikm[64], salt[32], prk[32];
+  u8* out = (u8*)outv;
+  hw_entropy(ikm, 32);
+  k_random(ikm + 32, 32);
+  k_random(salt, 32);
+  hkdf_extract(salt, 32, ikm, 64, prk);
+  while (n > 0) {
+    int k = n > 4096 ? 4096 : n;
+    hkdf_expand(prk, (const u8*)info, (int)sizeof(info) - 1, out, k);
+    out += k;
+    n -= k;
+    if (n > 0) {
+      u8 next[32];
+      hkdf_extract(salt, 32, prk, 32, next);
+      memcpy(prk, next, 32);
+    }
+  }
+  memset(ikm, 0, sizeof ikm);
+  memset(prk, 0, sizeof prk);
+}
+
+/* o p256-m pede um gerador; so e usado se o servidor exigir P-256 */
+int p256_generate_random(uint8_t* output, unsigned output_size) {
+  tls_random(output, (int)output_size);
+  return 0;
+}
+
+/* ---------- erros ---------- */
+static int fail(tls_conn* c, const char* msg) {
+  str_set(c->err, (int)sizeof(c->err), msg);
   return -1;
 }
 
-__export const char* tls_error(void) { return T.err; }
-
-static int fail_alert(int desc) {
+static int fail_alert(tls_conn* c, int desc) {
   const char* name = "desconhecido";
   if (desc == 0) name = "close_notify";
   else if (desc == 10) name = "unexpected_message";
@@ -126,8 +208,61 @@ static int fail_alert(int desc) {
   else if (desc == 109) name = "missing_extension";
   else if (desc == 112) name = "unrecognized_name";
   else if (desc == 120) name = "no_application_protocol";
-  snprintf(T.err, sizeof(T.err), "alerta TLS %d (%s)", desc, name);
+  str_set(c->err, (int)sizeof(c->err), "alerta TLS ");
+  str_add_int(c->err, (int)sizeof(c->err), desc);
+  str_add(c->err, (int)sizeof(c->err), " (");
+  str_add(c->err, (int)sizeof(c->err), name);
+  str_add(c->err, (int)sizeof(c->err), ")");
   return -1;
+}
+
+/* ---------- certificado ---------- */
+static void transcript_hash(tls_conn* c, u8 out[32]);
+
+static void save_cert_msg(tls_conn* c, const u8* p, int n) {
+  u8* b;
+  if (n < 1 || n > 65536) return;
+  b = (u8*)TLS_REALLOC(c->cert_msg, (size_t)n);
+  if (!b) return;
+  memcpy(b, p, (size_t)n);
+  c->cert_msg = b;
+  c->cert_msg_len = n;
+}
+
+static void save_cert_verify(tls_conn* c, const u8* p, int n) {
+  int sl;
+  if (n < 4) return;
+  transcript_hash(c, c->cv_th);
+  c->cv_scheme = (p[0] << 8) | p[1];
+  sl = (p[2] << 8) | p[3];
+  if (sl < 1 || sl > (int)sizeof(c->cv_sig) || 4 + sl > n) return;
+  memcpy(c->cv_sig, p + 4, (size_t)sl);
+  c->cv_sig_len = sl;
+  c->have_cv = 1;
+}
+
+static void note_certificate(tls_conn* c) {
+  char why[64];
+  why[0] = 0;
+  c->cert_ok = 0;
+  if (c->have_cv && !c->v12 &&
+      x509_tls_check(c->host, c->cert_msg, c->cert_msg_len, c->cv_scheme, c->cv_sig, c->cv_sig_len,
+                     c->cv_th, c->roots, why, (int)sizeof(why)) == 0) {
+    c->cert_ok = 1;
+    str_set(c->sec_label, (int)sizeof(c->sec_label), "HTTPS");
+  } else if (c->have_cv && c->v12 &&
+             x509_tls12_check(c->host, c->cert_msg, c->cert_msg_len, c->cv_scheme, c->cv_sig,
+                              c->cv_sig_len, c->ske_signed, c->ske_signed_len, c->roots, why,
+                              (int)sizeof(why)) == 0) {
+    c->cert_ok = 1;
+    str_set(c->sec_label, (int)sizeof(c->sec_label), "HTTPS (TLS 1.2)");
+  } else {
+    str_set(c->sec_label, (int)sizeof(c->sec_label), "HTTPS, certificado NAO verificado");
+    if (why[0]) {
+      str_add(c->sec_label, (int)sizeof(c->sec_label), ": ");
+      str_add(c->sec_label, (int)sizeof(c->sec_label), why);
+    }
+  }
 }
 
 /* ---------- key schedule ---------- */
@@ -169,9 +304,9 @@ static void prf12(const u8* secret, int slen, const char* label, const u8* seed,
   }
 }
 
-static void transcript_hash(u8 out[32]) {
-  sha256_ctx c = T.transcript;
-  sha256_final(&c, out);
+static void transcript_hash(tls_conn* c, u8 out[32]) {
+  sha256_ctx t = c->transcript;
+  sha256_final(&t, out);
 }
 
 static void set_keys(dir_keys* k, const u8 secret[32]) {
@@ -189,42 +324,49 @@ static void nonce_for(const dir_keys* k, u8 nonce[12]) {
   for (i = 0; i < 8; i++) nonce[11 - i] ^= (u8)(k->seq >> (8 * i));
 }
 
-/* ---------- rede ---------- */
-static int net_send(const u8* p, int n) {
-  int r = k_tcp_send(p, n);
-  if (r == -3) return fail("interrompido");
-  return r == n ? 0 : fail("falha ao enviar");
+/* ---------- transporte ---------- */
+static int net_send(tls_conn* c, const u8* p, int n) {
+  int r = c->io_send(c->user, p, n);
+  if (r == -3) {
+    c->intr = 1;
+    return fail(c, "interrompido");
+  }
+  return r == n ? 0 : fail(c, "falha ao enviar");
 }
 
-/* garante pelo menos n bytes em T.in */
-static int fill(int n) {
-  while (T.in_len < n) {
-    int r = k_tcp_recv(T.in + T.in_len, (int)sizeof(T.in) - T.in_len);
+/* garante pelo menos n bytes em c->in; -3 = interrompido */
+static int fill(tls_conn* c, int n) {
+  while (c->in_len < n) {
+    int r = c->io_recv(c->user, c->in + c->in_len, (int)sizeof(c->in) - c->in_len);
     if (r == -3) {
-      fail("interrompido");
+      c->intr = 1;
+      fail(c, "interrompido");
       return -3;
     }
-    if (r == 0) return fail("servidor fechou a conexao");
-    if (r < 0) return fail("tempo esgotado ou conexao perdida");
-    T.in_len += r;
+    if (r == 0) {
+      c->peer_closed = 1;
+      return fail(c, "servidor fechou a conexao");
+    }
+    if (r < 0) return fail(c, "tempo esgotado ou conexao perdida");
+    c->in_len += r;
   }
   return 0;
 }
 
-/* le um registro: *type, payload copiado em out (ate REC_MAX) */
-static int read_record(int* type, u8* out, int* len) {
+/* le um registro: *type, cabecalho + payload copiados em out (ate REC_MAX) */
+static int read_record(tls_conn* c, int* type, u8* out, int* len) {
   int n, f;
-  f = fill(5);
+  f = fill(c, 5);
   if (f < 0) return f;
-  n = (T.in[3] << 8) | T.in[4];
-  if (n > REC_MAX - 5) return fail("registro grande demais");
-  f = fill(5 + n);
+  n = (c->in[3] << 8) | c->in[4];
+  if (n > REC_MAX - 5) return fail(c, "registro grande demais");
+  f = fill(c, 5 + n);
   if (f < 0) return f;
-  *type = T.in[0];
-  memcpy(out, T.in, (size_t)(5 + n));
+  *type = c->in[0];
+  memcpy(out, c->in, (size_t)(5 + n));
   *len = n;
-  memmove(T.in, T.in + 5 + n, (size_t)(T.in_len - 5 - n));
-  T.in_len -= 5 + n;
+  memmove(c->in, c->in + 5 + n, (size_t)(c->in_len - 5 - n));
+  c->in_len -= 5 + n;
   return 0;
 }
 
@@ -240,44 +382,44 @@ static void aad12(u8 aad[13], u64 seq, int type, int len) {
 }
 
 /* decifra rec (cabecalho + payload) no lugar; devolve tipo interno e tamanho */
-static int open_record(u8* rec, int n, int* inner, u8** plain, int* plen) {
+static int open_record(tls_conn* c, u8* rec, int n, int* inner, u8** plain, int* plen) {
   u8 nonce[12], tag[16];
   int m;
-  if (T.v12) {
+  if (c->v12) {
     /* AES-GCM do 1.2: sal (4) || nonce explicito (8) no inicio do registro */
     u8 aad[13];
     int clen = n - 8 - 16;
-    if (clen < 0) return fail("registro cifrado curto");
-    memcpy(nonce, T.rd.iv, 4);
+    if (clen < 0) return fail(c, "registro cifrado curto");
+    memcpy(nonce, c->rd.iv, 4);
     memcpy(nonce + 4, rec + 5, 8);
-    aad12(aad, T.rd.seq, rec[0], clen);
-    gcm_crypt(&T.rd.gcm, nonce, aad, 13, rec + 13, rec + 13, clen, tag, 1);
-    if (ct_memcmp(tag, rec + 13 + clen, 16) != 0) return fail("etiqueta GCM invalida");
-    T.rd.seq++;
+    aad12(aad, c->rd.seq, rec[0], clen);
+    gcm_crypt(&c->rd.gcm, nonce, aad, 13, rec + 13, rec + 13, clen, tag, 1);
+    if (ct_memcmp(tag, rec + 13 + clen, 16) != 0) return fail(c, "etiqueta GCM invalida");
+    c->rd.seq++;
     *inner = rec[0];
     *plain = rec + 13;
     *plen = clen;
     return 0;
   }
-  if (n < 17) return fail("registro cifrado curto");
-  nonce_for(&T.rd, nonce);
-  gcm_crypt(&T.rd.gcm, nonce, rec, 5, rec + 5, rec + 5, n - 16, tag, 1);
-  if (ct_memcmp(tag, rec + 5 + n - 16, 16) != 0) return fail("etiqueta GCM invalida");
-  T.rd.seq++;
+  if (n < 17) return fail(c, "registro cifrado curto");
+  nonce_for(&c->rd, nonce);
+  gcm_crypt(&c->rd.gcm, nonce, rec, 5, rec + 5, rec + 5, n - 16, tag, 1);
+  if (ct_memcmp(tag, rec + 5 + n - 16, 16) != 0) return fail(c, "etiqueta GCM invalida");
+  c->rd.seq++;
   m = n - 16;
   while (m > 0 && rec[5 + m - 1] == 0) m--;
-  if (m == 0) return fail("registro sem tipo");
+  if (m == 0) return fail(c, "registro sem tipo");
   *inner = rec[5 + m - 1];
   *plain = rec + 5;
   *plen = m - 1;
   return 0;
 }
 
-static int send_encrypted(int inner, const u8* data, int n) {
-  static u8 rec[16384 + 5 + 8 + 1 + 16];
+static int send_encrypted(tls_conn* c, int inner, const u8* data, int n) {
+  u8* rec = c->out;
   u8 nonce[12];
   int len = n + 1 + 16;
-  if (T.v12) {
+  if (c->v12) {
     u8 aad[13];
     int i;
     len = 8 + n + 16;
@@ -287,26 +429,26 @@ static int send_encrypted(int inner, const u8* data, int n) {
     rec[3] = (u8)(len >> 8);
     rec[4] = (u8)len;
     /* nonce explicito = numero de sequencia */
-    for (i = 0; i < 8; i++) rec[5 + i] = (u8)(T.wr.seq >> (56 - 8 * i));
-    memcpy(nonce, T.wr.iv, 4);
+    for (i = 0; i < 8; i++) rec[5 + i] = (u8)(c->wr.seq >> (56 - 8 * i));
+    memcpy(nonce, c->wr.iv, 4);
     memcpy(nonce + 4, rec + 5, 8);
-    memcpy(rec + 13, data, (size_t)n);
-    aad12(aad, T.wr.seq, inner, n);
-    gcm_crypt(&T.wr.gcm, nonce, aad, 13, rec + 13, rec + 13, n, rec + 13 + n, 0);
-    T.wr.seq++;
-    return net_send(rec, 5 + len);
+    memmove(rec + 13, data, (size_t)n);
+    aad12(aad, c->wr.seq, inner, n);
+    gcm_crypt(&c->wr.gcm, nonce, aad, 13, rec + 13, rec + 13, n, rec + 13 + n, 0);
+    c->wr.seq++;
+    return net_send(c, rec, 5 + len);
   }
   rec[0] = 23;
   rec[1] = 3;
   rec[2] = 3;
   rec[3] = (u8)(len >> 8);
   rec[4] = (u8)len;
-  memcpy(rec + 5, data, (size_t)n);
+  memmove(rec + 5, data, (size_t)n);
   rec[5 + n] = (u8)inner;
-  nonce_for(&T.wr, nonce);
-  gcm_crypt(&T.wr.gcm, nonce, rec, 5, rec + 5, rec + 5, n + 1, rec + 5 + n + 1, 0);
-  T.wr.seq++;
-  return net_send(rec, 5 + len);
+  nonce_for(&c->wr, nonce);
+  gcm_crypt(&c->wr.gcm, nonce, rec, 5, rec + 5, rec + 5, n + 1, rec + 5 + n + 1, 0);
+  c->wr.seq++;
+  return net_send(c, rec, 5 + len);
 }
 
 /* ---------- handshake ---------- */
@@ -419,7 +561,7 @@ static int build_client_hello(u8* out, int max, const char* host, const u8 rnd[3
 /* 0 = ServerHello 1.3, 1 = HelloRetryRequest, 2 = ServerHello 1.2, -1 = erro.
  * key recebe 32 bytes (x25519) ou 64 (X||Y de P-256, sem o prefixo 04).
  * srnd recebe o server_random (o 1.2 usa no PRF e na assinatura). */
-static int parse_server_hello(const u8* m, int n, int* group, u8* key, int* keylen,
+static int parse_server_hello(tls_conn* c, const u8* m, int n, int* group, u8* key, int* keylen,
                               u8* cookie, int* cookie_len, int cookie_max, u8 srnd[32]) {
   static const u8 downgrade[8] = { 0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01 };
   int legacy, suite;
@@ -428,31 +570,31 @@ static int parse_server_hello(const u8* m, int n, int* group, u8* key, int* keyl
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
   };
   int p = 4, sid, end, got_ver = 0, got_key = 0, is_hrr;
-  if (n < 4 + 2 + 32 + 1) return fail("ServerHello curto");
+  if (n < 4 + 2 + 32 + 1) return fail(c, "ServerHello curto");
   legacy = (m[p] << 8) | m[p + 1];
   p += 2;
   is_hrr = memcmp(m + p, hrr, 32) == 0;
   memcpy(srnd, m + p, 32);
   p += 32;
   sid = m[p++];
-  if (p + sid > n) return fail("ServerHello truncado");
+  if (p + sid > n) return fail(c, "ServerHello truncado");
   p += sid;
-  if (p + 5 > n) return fail("ServerHello truncado");
+  if (p + 5 > n) return fail(c, "ServerHello truncado");
   suite = (m[p] << 8) | m[p + 1];
   p += 3;
   /* sem extensoes: so pode ser 1.2 */
   end = p + 2 <= n ? p + 2 + ((m[p] << 8) | m[p + 1]) : p;
   p += 2;
-  if (end > n) return fail("extensoes truncadas");
+  if (end > n) return fail(c, "extensoes truncadas");
   *cookie_len = 0;
   while (p + 4 <= end) {
     int type = (m[p] << 8) | m[p + 1];
     int len = (m[p + 2] << 8) | m[p + 3];
     const u8* d = m + p + 4;
-    if (p + 4 + len > end) return fail("extensao truncada");
+    if (p + 4 + len > end) return fail(c, "extensao truncada");
     if (type == 43 && len == 2 && d[0] == 3 && d[1] == 4) got_ver = 1;
     if (type == 44 && is_hrr) {
-      if (len > cookie_max) return fail("cookie do servidor grande demais");
+      if (len > cookie_max) return fail(c, "cookie do servidor grande demais");
       memcpy(cookie, d, (size_t)len);
       *cookie_len = len;
     }
@@ -480,118 +622,124 @@ static int parse_server_hello(const u8* m, int n, int* group, u8* key, int* keyl
   if (!got_ver) {
     /* TLS 1.2 */
     if (legacy != 0x0303) {
-      snprintf(T.err, sizeof(T.err), "servidor so fala TLS antigo (0x%04x)", legacy);
+      str_set(c->err, (int)sizeof(c->err), "servidor so fala TLS antigo (");
+      str_add_hex4(c->err, (int)sizeof(c->err), legacy);
+      str_add(c->err, (int)sizeof(c->err), ")");
       return -1;
     }
-    if (memcmp(srnd + 24, downgrade, 8) == 0) return fail("tentativa de rebaixar a versao TLS");
+    if (memcmp(srnd + 24, downgrade, 8) == 0) return fail(c, "tentativa de rebaixar a versao TLS");
     if (suite != 0xc02b && suite != 0xc02f) {
-      snprintf(T.err, sizeof(T.err), "servidor TLS 1.2 escolheu a cifra 0x%04x", suite);
+      str_set(c->err, (int)sizeof(c->err), "servidor TLS 1.2 escolheu a cifra ");
+      str_add_hex4(c->err, (int)sizeof(c->err), suite);
       return -1;
     }
     return 2;
   }
-  if (suite != 0x1301) return fail("servidor escolheu outra cifra");
-  if (!got_key) return fail(is_hrr ? "HelloRetryRequest sem grupo" : "servidor sem chave de troca");
+  if (suite != 0x1301) return fail(c, "servidor escolheu outra cifra");
+  if (!got_key) return fail(c, is_hrr ? "HelloRetryRequest sem grupo" : "servidor sem chave de troca");
   return is_hrr ? 1 : 0;
 }
 
-static int hs_append(const u8* p, int n) {
-  if (T.hs_len + n > T.hs_cap) {
-    int cap = T.hs_cap ? T.hs_cap : 8192;
+static int hs_append(tls_conn* c, const u8* p, int n) {
+  if (c->hs_len + n > c->hs_cap) {
+    int cap = c->hs_cap ? c->hs_cap : 8192;
     u8* nb;
-    while (cap < T.hs_len + n) cap *= 2;
-    nb = (u8*)realloc(T.hs, (size_t)cap);
-    if (!nb) return fail("sem memoria");
-    T.hs = nb;
-    T.hs_cap = cap;
+    while (cap < c->hs_len + n) cap *= 2;
+    nb = (u8*)TLS_REALLOC(c->hs, (size_t)cap);
+    if (!nb) return fail(c, "sem memoria");
+    c->hs = nb;
+    c->hs_cap = cap;
   }
-  memcpy(T.hs + T.hs_len, p, (size_t)n);
-  T.hs_len += n;
+  memcpy(c->hs + c->hs_len, p, (size_t)n);
+  c->hs_len += n;
   return 0;
 }
 
-static void hs_consume(int n) {
-  memmove(T.hs, T.hs + n, (size_t)(T.hs_len - n));
-  T.hs_len -= n;
+static void hs_consume(tls_conn* c, int n) {
+  memmove(c->hs, c->hs + n, (size_t)(c->hs_len - n));
+  c->hs_len -= n;
 }
 
-static int send_handshake(u8* rec, const u8* msg, int n) {
+static int send_handshake(tls_conn* c, const u8* msg, int n) {
+  u8* rec = c->out;
   rec[0] = 22;
   rec[1] = 3;
   /* ClientHello sai como 3.1 (compatibilidade); depois de negociado o 1.2,
    * o OpenSSL antigo recusa registro que nao seja 3.3 (alerta 70) */
-  rec[2] = T.v12 ? 3 : 1;
+  rec[2] = c->v12 ? 3 : 1;
   put16(rec + 3, n);
   memcpy(rec + 5, msg, (size_t)n);
-  return net_send(rec, 5 + n);
+  return net_send(c, rec, 5 + n);
 }
 
 /* TLS 1.2 depois do ServerHello: Certificate, ServerKeyExchange (ECDHE),
  * [CertificateRequest], ServerHelloDone; manda ClientKeyExchange, CCS e
  * Finished; confere o Finished do servidor. Chaves AES-128-GCM pelo PRF. */
-static int handshake12(const char* host, u8* rec, const u8 crnd[32], const u8 srnd[32],
-                       const u8 xpriv[32], const u8 xpub[32]) {
+static int handshake12(tls_conn* c, const u8 crnd[32], const u8 srnd[32], const u8 xpriv[32],
+                       const u8 xpub[32]) {
   static const u8 ccs[6] = { 20, 3, 3, 0, 1, 1 };
+  u8* rec = c->rec;
   u8 spub[64], ppriv[32], ppub[64], pre[32], master[48], seed[64], kb[40], th[32];
   u8 msg[4 + 1 + 65];
   int curve = 0, need_cert = 0, done = 0, got_ccs = 0, type, len, i;
 
-  T.v12 = 1;
-  have_cv = 0;
+  c->v12 = 1;
+  c->have_cv = 0;
   while (!done) {
-    while (T.hs_len >= 4) {
-      int mt = T.hs[0];
-      int mlen = (T.hs[1] << 16) | (T.hs[2] << 8) | T.hs[3];
-      const u8* b = T.hs + 4;
-      if (T.hs_len < 4 + mlen) break;
+    while (c->hs_len >= 4) {
+      int mt = c->hs[0];
+      int mlen = (c->hs[1] << 16) | (c->hs[2] << 8) | c->hs[3];
+      const u8* b = c->hs + 4;
+      if (c->hs_len < 4 + mlen) break;
       if (mt == 11) {
-        save_cert_msg(b, mlen);
+        save_cert_msg(c, b, mlen);
       } else if (mt == 12) {
         int plen, q, sl;
-        if (mlen < 4 || b[0] != 3) return fail("ServerKeyExchange sem curva nomeada");
+        if (mlen < 4 || b[0] != 3) return fail(c, "ServerKeyExchange sem curva nomeada");
         curve = (b[1] << 8) | b[2];
         plen = b[3];
-        if (4 + plen + 4 > mlen) return fail("ServerKeyExchange truncado");
+        if (4 + plen + 4 > mlen) return fail(c, "ServerKeyExchange truncado");
         if (curve == 0x001d && plen == 32) memcpy(spub, b + 4, 32);
         else if (curve == 0x0017 && plen == 65 && b[4] == 4) memcpy(spub, b + 5, 64);
         else {
-          snprintf(T.err, sizeof(T.err), "servidor TLS 1.2 pediu o grupo %d", curve);
+          str_set(c->err, (int)sizeof(c->err), "servidor TLS 1.2 pediu o grupo ");
+          str_add_int(c->err, (int)sizeof(c->err), curve);
           return -1;
         }
-        memcpy(ske_signed, crnd, 32);
-        memcpy(ske_signed + 32, srnd, 32);
-        memcpy(ske_signed + 64, b, (size_t)(4 + plen));
-        ske_signed_len = 64 + 4 + plen;
+        memcpy(c->ske_signed, crnd, 32);
+        memcpy(c->ske_signed + 32, srnd, 32);
+        memcpy(c->ske_signed + 64, b, (size_t)(4 + plen));
+        c->ske_signed_len = 64 + 4 + plen;
         q = 4 + plen;
-        cv_scheme = (b[q] << 8) | b[q + 1];
+        c->cv_scheme = (b[q] << 8) | b[q + 1];
         sl = (b[q + 2] << 8) | b[q + 3];
-        if (sl < 1 || sl > (int)sizeof(cv_sig) || q + 4 + sl > mlen)
-          return fail("assinatura do ServerKeyExchange truncada");
-        memcpy(cv_sig, b + q + 4, (size_t)sl);
-        cv_sig_len = sl;
-        have_cv = 1;
+        if (sl < 1 || sl > (int)sizeof(c->cv_sig) || q + 4 + sl > mlen)
+          return fail(c, "assinatura do ServerKeyExchange truncada");
+        memcpy(c->cv_sig, b + q + 4, (size_t)sl);
+        c->cv_sig_len = sl;
+        c->have_cv = 1;
       } else if (mt == 13) {
         need_cert = 1;
       } else if (mt == 14) {
         done = 1;
       }
-      sha256_update(&T.transcript, T.hs, 4 + mlen);
-      hs_consume(4 + mlen);
+      sha256_update(&c->transcript, c->hs, 4 + mlen);
+      hs_consume(c, 4 + mlen);
       if (done) break;
     }
     if (done) break;
-    if (read_record(&type, rec, &len) < 0) return -1;
-    if (type == 21) return fail_alert(len >= 2 ? rec[6] : 0);
-    if (type != 22) return fail("registro inesperado no handshake TLS 1.2");
-    if (hs_append(rec + 5, len) < 0) return -1;
+    if (read_record(c, &type, rec, &len) < 0) return -1;
+    if (type == 21) return fail_alert(c, len >= 2 ? rec[6] : 0);
+    if (type != 22) return fail(c, "registro inesperado no handshake TLS 1.2");
+    if (hs_append(c, rec + 5, len) < 0) return -1;
   }
-  if (!curve) return fail("servidor TLS 1.2 sem ECDHE");
+  if (!curve) return fail(c, "servidor TLS 1.2 sem ECDHE");
 
   /* Certificate vazio se pediram o do cliente; depois ClientKeyExchange */
   if (need_cert) {
     static const u8 empty[7] = { 11, 0, 0, 3, 0, 0, 0 };
-    if (send_handshake(rec, empty, 7) < 0) return -1;
-    sha256_update(&T.transcript, empty, 7);
+    if (send_handshake(c, empty, 7) < 0) return -1;
+    sha256_update(&c->transcript, empty, 7);
   }
   msg[0] = 16;
   msg[1] = 0;
@@ -602,16 +750,16 @@ static int handshake12(const char* host, u8* rec, const u8 crnd[32], const u8 sr
     memcpy(msg + 5, xpub, 32);
     x25519(pre, xpriv, spub);
   } else {
-    if (p256_gen_keypair(ppriv, ppub) != 0) return fail("falha ao gerar chave P-256");
+    if (p256_gen_keypair(ppriv, ppub) != 0) return fail(c, "falha ao gerar chave P-256");
     msg[2] = 0;
     msg[3] = 66;
     msg[4] = 65;
     msg[5] = 4;
     memcpy(msg + 6, ppub, 64);
-    if (p256_ecdh_shared_secret(pre, ppriv, spub) != 0) return fail("chave P-256 do servidor invalida");
+    if (p256_ecdh_shared_secret(pre, ppriv, spub) != 0) return fail(c, "chave P-256 do servidor invalida");
   }
-  if (send_handshake(rec, msg, 4 + msg[3]) < 0) return -1;
-  sha256_update(&T.transcript, msg, 4 + msg[3]);
+  if (send_handshake(c, msg, 4 + msg[3]) < 0) return -1;
+  sha256_update(&c->transcript, msg, 4 + msg[3]);
 
   /* master secret e chaves */
   memcpy(seed, crnd, 32);
@@ -620,72 +768,73 @@ static int handshake12(const char* host, u8* rec, const u8 crnd[32], const u8 sr
   memcpy(seed, srnd, 32);
   memcpy(seed + 32, crnd, 32);
   prf12(master, 48, "key expansion", seed, 64, kb, 40);
-  gcm_init(&T.wr.gcm, kb);
-  gcm_init(&T.rd.gcm, kb + 16);
-  memcpy(T.wr.iv, kb + 32, 4);
-  memcpy(T.rd.iv, kb + 36, 4);
-  T.wr.seq = 0;
-  T.rd.seq = 0;
+  gcm_init(&c->wr.gcm, kb);
+  gcm_init(&c->rd.gcm, kb + 16);
+  memcpy(c->wr.iv, kb + 32, 4);
+  memcpy(c->rd.iv, kb + 36, 4);
+  c->wr.seq = 0;
+  c->rd.seq = 0;
 
-  if (net_send(ccs, 6) < 0) return -1;
+  if (net_send(c, ccs, 6) < 0) return -1;
   {
     u8 fin[4 + 12];
     fin[0] = 20;
     fin[1] = 0;
     fin[2] = 0;
     fin[3] = 12;
-    transcript_hash(th);
+    transcript_hash(c, th);
     prf12(master, 48, "client finished", th, 32, fin + 4, 12);
-    if (send_encrypted(22, fin, 16) < 0) return -1;
-    sha256_update(&T.transcript, fin, 16);
+    if (send_encrypted(c, 22, fin, 16) < 0) return -1;
+    sha256_update(&c->transcript, fin, 16);
   }
 
   /* [NewSessionTicket], ChangeCipherSpec e o Finished cifrado do servidor */
   for (;;) {
-    if (read_record(&type, rec, &len) < 0) return -1;
+    if (read_record(c, &type, rec, &len) < 0) return -1;
     if (type == 20) {
       got_ccs = 1;
       continue;
     }
-    if (type == 21 && !got_ccs) return fail_alert(len >= 2 ? rec[6] : 0);
-    if (type != 21 && type != 22) return fail("registro inesperado no fim do TLS 1.2");
+    if (type == 21 && !got_ccs) return fail_alert(c, len >= 2 ? rec[6] : 0);
+    if (type != 21 && type != 22) return fail(c, "registro inesperado no fim do TLS 1.2");
     if (!got_ccs) {
       /* NewSessionTicket em claro: so entra no transcript */
-      if (hs_append(rec + 5, len) < 0) return -1;
+      if (hs_append(c, rec + 5, len) < 0) return -1;
     } else {
       int inner, plen;
       u8* plain;
-      if (open_record(rec, len, &inner, &plain, &plen) < 0) return -1;
-      if (inner == 21) return fail_alert(plen >= 2 ? plain[1] : 0);
-      if (hs_append(plain, plen) < 0) return -1;
+      if (open_record(c, rec, len, &inner, &plain, &plen) < 0) return -1;
+      if (inner == 21) return fail_alert(c, plen >= 2 ? plain[1] : 0);
+      if (hs_append(c, plain, plen) < 0) return -1;
     }
-    while (T.hs_len >= 4) {
-      int mlen = (T.hs[1] << 16) | (T.hs[2] << 8) | T.hs[3];
-      if (T.hs_len < 4 + mlen) break;
-      if (T.hs[0] == 20) {
+    while (c->hs_len >= 4) {
+      int mlen = (c->hs[1] << 16) | (c->hs[2] << 8) | c->hs[3];
+      if (c->hs_len < 4 + mlen) break;
+      if (c->hs[0] == 20) {
         u8 want[12];
-        if (!got_ccs || mlen != 12) return fail("Finished do servidor fora de ordem");
-        transcript_hash(th);
+        if (!got_ccs || mlen != 12) return fail(c, "Finished do servidor fora de ordem");
+        transcript_hash(c, th);
         prf12(master, 48, "server finished", th, 32, want, 12);
-        if (ct_memcmp(want, T.hs + 4, 12) != 0) return fail("Finished do servidor invalido");
-        T.hs_len = 0;
+        if (ct_memcmp(want, c->hs + 4, 12) != 0) return fail(c, "Finished do servidor invalido");
+        c->hs_len = 0;
         for (i = 0; i < 32; i++) {
           pre[i] = 0;
           ppriv[i] = 0;
         }
         memset(master, 0, sizeof master);
         memset(kb, 0, sizeof kb);
-        note_certificate(host);
+        c->version = 0x0303;
+        note_certificate(c);
         return 0;
       }
-      sha256_update(&T.transcript, T.hs, 4 + mlen);
-      hs_consume(4 + mlen);
+      sha256_update(&c->transcript, c->hs, 4 + mlen);
+      hs_consume(c, 4 + mlen);
     }
   }
 }
 
-static int handshake(const char* host) {
-  static u8 rec[REC_MAX + 64];
+static int handshake(tls_conn* c) {
+  u8* rec = c->rec;
   u8 xpriv[32], xpub[32], ppriv[32], ppub[64], spub[65], shared[32];
   u8 rnd[32], sid[32], cookie[256], srnd[32];
   u8 zeros[32], early[32], derived[32], hs_secret[32], master[32];
@@ -695,29 +844,30 @@ static int handshake(const char* host) {
   int got_finished = 0;
   int have_p256 = 0;
 
-  T.v12 = 0;
-  k_random(xpriv, 32);
+  c->v12 = 0;
+  tls_random(xpriv, 32);
   x25519_base(xpub, xpriv);
-  k_random(rnd, 32);
-  k_random(sid, 32);
-  chn = build_client_hello(ch, (int)sizeof(ch), host, rnd, sid, xpub, 0, 0, 0);
-  if (chn < 0 || send_handshake(rec, ch, chn) < 0) return chn < 0 ? fail("ClientHello grande demais") : -1;
-  sha256_init(&T.transcript);
-  sha256_update(&T.transcript, ch, chn);
+  tls_random(rnd, 32);
+  tls_random(sid, 32);
+  chn = build_client_hello(ch, (int)sizeof(ch), c->host, rnd, sid, xpub, 0, 0, 0);
+  if (chn < 0) return fail(c, "ClientHello grande demais");
+  if (send_handshake(c, ch, chn) < 0) return -1;
+  sha256_init(&c->transcript);
+  sha256_update(&c->transcript, ch, chn);
 
   /* ServerHello em claro. Pode ser um HelloRetryRequest pedindo P-256. */
   for (;;) {
     int kind, mlen;
-    if (read_record(&type, rec, &len) < 0) return -1;
+    if (read_record(c, &type, rec, &len) < 0) return -1;
     if (type == 20) continue;
-    if (type == 21) return fail_alert(len >= 2 ? rec[6] : 0);
-    if (type != 22) return fail("esperava ServerHello");
-    if (hs_append(rec + 5, len) < 0) return -1;
-    if (T.hs_len < 4) continue;
-    mlen = (T.hs[1] << 16) | (T.hs[2] << 8) | T.hs[3];
-    if (T.hs[0] != 2) return fail("esperava ServerHello");
-    if (T.hs_len < 4 + mlen) continue;
-    kind = parse_server_hello(T.hs, 4 + mlen, &group, spub, &klen, cookie, &cookie_len,
+    if (type == 21) return fail_alert(c, len >= 2 ? rec[6] : 0);
+    if (type != 22) return fail(c, "esperava ServerHello");
+    if (hs_append(c, rec + 5, len) < 0) return -1;
+    if (c->hs_len < 4) continue;
+    mlen = (c->hs[1] << 16) | (c->hs[2] << 8) | c->hs[3];
+    if (c->hs[0] != 2) return fail(c, "esperava ServerHello");
+    if (c->hs_len < 4 + mlen) continue;
+    kind = parse_server_hello(c, c->hs, 4 + mlen, &group, spub, &klen, cookie, &cookie_len,
                               (int)sizeof(cookie), srnd);
     if (kind < 0) return -1;
     if (kind == 1) {
@@ -725,161 +875,175 @@ static int handshake(const char* host) {
       const u8* use_x = 0;
       const u8* use_p = 0;
       static const u8 ccs[6] = { 20, 3, 3, 0, 1, 1 };
-      if (retried) return fail("HelloRetryRequest repetido");
+      if (retried) return fail(c, "HelloRetryRequest repetido");
       retried = 1;
       if (group == 0x001d) use_x = xpub;
       else if (group == 0x0017) {
         if (!have_p256) {
-          if (p256_gen_keypair(ppriv, ppub) != 0) return fail("falha ao gerar chave P-256");
+          if (p256_gen_keypair(ppriv, ppub) != 0) return fail(c, "falha ao gerar chave P-256");
           have_p256 = 1;
         }
         use_p = ppub;
       } else {
-        snprintf(T.err, sizeof(T.err), "servidor pediu o grupo %d, nao suportado", group);
+        str_set(c->err, (int)sizeof(c->err), "servidor pediu o grupo ");
+        str_add_int(c->err, (int)sizeof(c->err), group);
+        str_add(c->err, (int)sizeof(c->err), ", nao suportado");
         return -1;
       }
       /* transcript: message_hash(ClientHello1) || HRR || ClientHello2 */
-      transcript_hash(th);
-      sha256_init(&T.transcript);
+      transcript_hash(c, th);
+      sha256_init(&c->transcript);
       mh[0] = 254;
       mh[1] = 0;
       mh[2] = 0;
       mh[3] = 32;
       memcpy(mh + 4, th, 32);
-      sha256_update(&T.transcript, mh, 36);
-      sha256_update(&T.transcript, T.hs, 4 + mlen);
-      hs_consume(4 + mlen);
-      chn = build_client_hello(ch, (int)sizeof(ch), host, rnd, sid, use_x, use_p,
-                              cookie_len ? cookie : 0, cookie_len);
-      if (chn < 0) return fail("ClientHello grande demais");
-      if (net_send(ccs, 6) < 0) return -1;
-      if (send_handshake(rec, ch, chn) < 0) return -1;
-      sha256_update(&T.transcript, ch, chn);
+      sha256_update(&c->transcript, mh, 36);
+      sha256_update(&c->transcript, c->hs, 4 + mlen);
+      hs_consume(c, 4 + mlen);
+      chn = build_client_hello(ch, (int)sizeof(ch), c->host, rnd, sid, use_x, use_p,
+                               cookie_len ? cookie : 0, cookie_len);
+      if (chn < 0) return fail(c, "ClientHello grande demais");
+      if (net_send(c, ccs, 6) < 0) return -1;
+      if (send_handshake(c, ch, chn) < 0) return -1;
+      sha256_update(&c->transcript, ch, chn);
       continue;
     }
-    sha256_update(&T.transcript, T.hs, 4 + mlen);
-    hs_consume(4 + mlen);
-    if (kind == 2) return handshake12(host, rec, rnd, srnd, xpriv, xpub);
+    sha256_update(&c->transcript, c->hs, 4 + mlen);
+    hs_consume(c, 4 + mlen);
+    if (kind == 2) {
+      int r = handshake12(c, rnd, srnd, xpriv, xpub);
+      memset(xpriv, 0, sizeof xpriv);
+      return r;
+    }
     break;
   }
 
   if (group == 0x001d) x25519(shared, xpriv, spub);
   else if (group == 0x0017) {
     if (!have_p256 || p256_ecdh_shared_secret(shared, ppriv, spub) != 0)
-      return fail("chave P-256 do servidor invalida");
-  } else return fail("servidor sem chave de troca");
+      return fail(c, "chave P-256 do servidor invalida");
+  } else return fail(c, "servidor sem chave de troca");
   memset(zeros, 0, 32);
   hkdf_extract(0, 0, zeros, 32, early);
   sha256("", 0, th);
   expand_label(early, "derived", th, 32, derived, 32);
   hkdf_extract(derived, 32, shared, 32, hs_secret);
-  transcript_hash(th);
+  transcript_hash(c, th);
   expand_label(hs_secret, "c hs traffic", th, 32, c_hs, 32);
   expand_label(hs_secret, "s hs traffic", th, 32, s_hs, 32);
   sha256("", 0, th);
   expand_label(hs_secret, "derived", th, 32, derived, 32);
   hkdf_extract(derived, 32, zeros, 32, master);
-  set_keys(&T.rd, s_hs);
-  set_keys(&T.wr, c_hs);
+  set_keys(&c->rd, s_hs);
+  set_keys(&c->wr, c_hs);
 
   /* EncryptedExtensions, Certificate, CertificateVerify, Finished (cifrados) */
   while (!got_finished) {
-    while (T.hs_len >= 4) {
-      int mt = T.hs[0];
-      int mlen = (T.hs[1] << 16) | (T.hs[2] << 8) | T.hs[3];
-      if (T.hs_len < 4 + mlen) break;
-      if (mt == 13) return fail("servidor pede certificado do cliente");
-      if (mt == 11) save_cert_msg(T.hs + 4, mlen);
-      if (mt == 15) save_cert_verify(T.hs + 4, mlen);
+    while (c->hs_len >= 4) {
+      int mt = c->hs[0];
+      int mlen = (c->hs[1] << 16) | (c->hs[2] << 8) | c->hs[3];
+      if (c->hs_len < 4 + mlen) break;
+      if (mt == 13) return fail(c, "servidor pede certificado do cliente");
+      if (mt == 11) save_cert_msg(c, c->hs + 4, mlen);
+      if (mt == 15) save_cert_verify(c, c->hs + 4, mlen);
       if (mt == 20) {
         u8 fkey[32], want[32];
-        transcript_hash(th);
+        transcript_hash(c, th);
         expand_label(s_hs, "finished", 0, 0, fkey, 32);
         hmac_sha256(fkey, 32, th, 32, want);
-        if (mlen != 32 || ct_memcmp(want, T.hs + 4, 32) != 0) return fail("Finished do servidor invalido");
+        if (mlen != 32 || ct_memcmp(want, c->hs + 4, 32) != 0)
+          return fail(c, "Finished do servidor invalido");
         got_finished = 1;
       }
-      sha256_update(&T.transcript, T.hs, 4 + mlen);
-      hs_consume(4 + mlen);
+      sha256_update(&c->transcript, c->hs, 4 + mlen);
+      hs_consume(c, 4 + mlen);
       if (got_finished) break;
     }
     if (got_finished) break;
-    if (read_record(&type, rec, &len) < 0) return -1;
+    if (read_record(c, &type, rec, &len) < 0) return -1;
     if (type == 20) continue;  /* ChangeCipherSpec de compatibilidade */
-    if (type == 21) return fail_alert(len >= 2 ? rec[6] : 0);
-    if (type != 23) return fail("registro inesperado no handshake");
+    if (type == 21) return fail_alert(c, len >= 2 ? rec[6] : 0);
+    if (type != 23) return fail(c, "registro inesperado no handshake");
     {
       int inner, plen;
       u8* plain;
-      if (open_record(rec, len, &inner, &plain, &plen) < 0) return -1;
-      if (inner == 21) return fail_alert(plen >= 2 ? plain[1] : 0);
-      if (inner != 22) return fail("dados antes do fim do handshake");
-      if (hs_append(plain, plen) < 0) return -1;
+      if (open_record(c, rec, len, &inner, &plain, &plen) < 0) return -1;
+      if (inner == 21) return fail_alert(c, plen >= 2 ? plain[1] : 0);
+      if (inner != 22) return fail(c, "dados antes do fim do handshake");
+      if (hs_append(c, plain, plen) < 0) return -1;
     }
   }
 
   /* segredos de aplicacao: transcript ate o Finished do servidor */
-  transcript_hash(th);
+  transcript_hash(c, th);
   expand_label(master, "c ap traffic", th, 32, c_ap, 32);
   expand_label(master, "s ap traffic", th, 32, s_ap, 32);
 
   {
     static const u8 ccs[6] = { 20, 3, 3, 0, 1, 1 };
     u8 fin[4 + 32], fkey[32];
-    if (net_send(ccs, 6) < 0) return -1;
+    if (net_send(c, ccs, 6) < 0) return -1;
     expand_label(c_hs, "finished", 0, 0, fkey, 32);
     fin[0] = 20;
     fin[1] = 0;
     fin[2] = 0;
     fin[3] = 32;
     hmac_sha256(fkey, 32, th, 32, fin + 4);
-    if (send_encrypted(22, fin, 36) < 0) return -1;
+    if (send_encrypted(c, 22, fin, 36) < 0) return -1;
   }
-  set_keys(&T.rd, s_ap);
-  set_keys(&T.wr, c_ap);
-  T.hs_len = 0;
+  set_keys(&c->rd, s_ap);
+  set_keys(&c->wr, c_ap);
+  c->hs_len = 0;
   for (i = 0; i < 32; i++) {
     xpriv[i] = 0;
     ppriv[i] = 0;
+    shared[i] = 0;
+    master[i] = 0;
+    hs_secret[i] = 0;
   }
-  note_certificate(host);
+  c->version = 0x0304;
+  note_certificate(c);
   return 0;
 }
 
-__export int tls_connect(const char* host, int port) {
-  tls_close();
-  cert_reset();
-  T.err[0] = 0;
-  if (!host || !host[0] || strlen(host) > 200) return fail("host invalido");
-  {
-    int c = k_tcp_connect(host, port);
-    if (c == -3) {
-      k_tcp_close();
-      return fail("interrompido");
-    }
-    if (c != 0) return fail("nao conectou (DNS/TCP)");
+/* ---------- interface reentrante ---------- */
+__export tls_conn* tls_new(const char* host, tls_send_fn send, tls_recv_fn recv, void* user,
+                           const x509_store* roots) {
+  tls_conn* c;
+  if (!host || !send || !recv || strlen(host) > 200) return 0;
+  c = (tls_conn*)TLS_MALLOC(sizeof(tls_conn));
+  if (!c) return 0;
+  memset(c, 0, sizeof(*c));
+  str_set(c->host, (int)sizeof(c->host), host);
+  c->io_send = send;
+  c->io_recv = recv;
+  c->user = user;
+  c->roots = roots;
+  return c;
+}
+
+__export int tls_handshake(tls_conn* c) {
+  if (!c) return -1;
+  if (c->open || c->version) return fail(c, "handshake repetido");
+  c->err[0] = 0;
+  if (!c->host[0]) return fail(c, "host invalido");
+  if (handshake(c) < 0) {
+    c->hs_len = 0;
+    return c->intr ? -3 : -1;
   }
-  T.open = 1;
-  if (handshake(host) < 0) {
-    k_tcp_close();
-    T.open = 0;
-    return -1;
-  }
-  if (!T.app) T.app = (u8*)malloc(REC_MAX + 64);
-  if (!T.app) {
-    tls_close();
-    return fail("sem memoria");
-  }
+  c->open = 1;
   return 0;
 }
 
-__export int tls_send(const void* data, int len) {
+__export int tls_write(tls_conn* c, const void* data, int len) {
   const u8* p = (const u8*)data;
   int left = len;
-  if (!T.open) return fail("sem conexao");
+  if (!c) return -1;
+  if (!c->open) return fail(c, "sem conexao");
   while (left > 0) {
     int n = left > 16384 ? 16384 : left;
-    if (send_encrypted(23, p, n) < 0) return -1;
+    if (send_encrypted(c, 23, p, n) < 0) return c->intr ? -3 : -1;
     p += n;
     left -= n;
   }
@@ -887,69 +1051,190 @@ __export int tls_send(const void* data, int len) {
 }
 
 /* KeyUpdate do servidor: so a chave de leitura muda */
-static void key_update_read(void) {
+static void key_update_read(tls_conn* c) {
   u8 next[32];
-  expand_label(T.rd.secret, "traffic upd", 0, 0, next, 32);
-  set_keys(&T.rd, next);
+  expand_label(c->rd.secret, "traffic upd", 0, 0, next, 32);
+  set_keys(&c->rd, next);
 }
 
-__export int tls_recv(void* data, int cap) {
+__export int tls_read(tls_conn* c, void* data, int cap) {
   int type, len, inner, plen, n;
   u8* plain;
-  if (!T.open) return T.err[0] ? -1 : 0;
-  while (T.app_pos >= T.app_len) {
+  if (!c) return -1;
+  while (c->app_pos >= c->app_len) {
+    if (!c->open) return c->err[0] ? -1 : 0;
     {
-      int rr = read_record(&type, T.app, &len);
+      int rr = read_record(c, &type, c->app, &len);
       if (rr == -3) return -3;
       if (rr < 0) {
-        if (strcmp(T.err, "servidor fechou a conexao") == 0) {
-          T.open = 0;
+        c->app_pos = c->app_len = 0;
+        if (c->peer_closed) {
+          /* fechou sem close_notify: fim dos dados, como o Windows faz */
+          c->open = 0;
+          c->err[0] = 0;
           return 0;
         }
         return -1;
       }
     }
+    c->app_pos = c->app_len = 0;
     if (type == 20) continue;
-    if (type != 23 && !(T.v12 && (type == 21 || type == 22))) return fail("registro inesperado");
-    if (open_record(T.app, len, &inner, &plain, &plen) < 0) return -1;
+    if (type != 23 && !(c->v12 && (type == 21 || type == 22))) return fail(c, "registro inesperado");
+    if (open_record(c, c->app, len, &inner, &plain, &plen) < 0) return -1;
     if (inner == 23) {
       /* 1.3: texto a partir do byte 5; 1.2: depois do nonce explicito (13) */
-      T.app_pos = (int)(plain - T.app);
-      T.app_len = T.app_pos + plen;
+      c->app_pos = (int)(plain - c->app);
+      c->app_len = c->app_pos + plen;
     } else if (inner == 21) {
       if (plen >= 2 && plain[1] == 0) {  /* close_notify */
-        T.open = 0;
-        k_tcp_close();
+        c->open = 0;
         return 0;
       }
-      return fail_alert(plen >= 2 ? plain[1] : 0);
+      return fail_alert(c, plen >= 2 ? plain[1] : 0);
     } else if (inner == 22) {
       /* NewSessionTicket (4) e ignorado; KeyUpdate (24) troca a chave */
-      if (!T.v12 && plen >= 4 && plain[0] == 24) key_update_read();
+      if (!c->v12 && plen >= 4 && plain[0] == 24) key_update_read(c);
     }
   }
-  n = T.app_len - T.app_pos;
+  n = c->app_len - c->app_pos;
   if (n > cap) n = cap;
-  memcpy(data, T.app + T.app_pos, (size_t)n);
-  T.app_pos += n;
+  memcpy(data, c->app + c->app_pos, (size_t)n);
+  c->app_pos += n;
   return n;
 }
 
-__export void tls_close(void) {
-  if (T.open) {
+__export int tls_pending(const tls_conn* c) { return c ? c->app_len - c->app_pos : 0; }
+
+__export void tls_shutdown(tls_conn* c) {
+  if (c && c->open) {
     static const u8 close_notify[2] = { 1, 0 };
-    send_encrypted(21, close_notify, 2);
-    k_tcp_close();
+    send_encrypted(c, 21, close_notify, 2);
+    c->open = 0;
   }
-  T.open = 0;
-  T.in_len = 0;
-  T.hs_len = 0;
-  T.app_pos = 0;
-  T.app_len = 0;
 }
 
-__export int tls_cert_ok(void) { return cert_ok; }
+__export void tls_free(tls_conn* c) {
+  if (!c) return;
+  TLS_FREE(c->hs);
+  TLS_FREE(c->cert_msg);
+  memset(c, 0, sizeof(*c)); /* chaves e texto claro */
+  TLS_FREE(c);
+}
+
+__export const char* tls_conn_error(const tls_conn* c) { return c ? c->err : "sem conexao"; }
+__export int tls_conn_cert_ok(const tls_conn* c) { return c ? c->cert_ok : 0; }
+__export const char* tls_conn_security(const tls_conn* c) {
+  return c && c->sec_label[0] ? c->sec_label : "HTTPS, certificado NAO verificado";
+}
+__export int tls_conn_version(const tls_conn* c) { return c ? c->version : 0; }
+
+static int rd24(const u8* p) { return (p[0] << 16) | (p[1] << 8) | p[2]; }
+
+/* Certificate: [contexto (1.3)] || lista u24 || (cert u24 || DER [|| ext u16])* */
+__export const unsigned char* tls_peer_cert(const tls_conn* c, int* len) {
+  int p, list, cl;
+  if (len) *len = 0;
+  if (!c || !c->cert_msg || c->cert_msg_len < 7) return 0;
+  p = c->v12 ? 0 : 1 + c->cert_msg[0];
+  if (p + 6 > c->cert_msg_len) return 0;
+  list = rd24(c->cert_msg + p);
+  cl = rd24(c->cert_msg + p + 3);
+  if (cl < 1 || p + 3 + list > c->cert_msg_len || 3 + cl > list) return 0;
+  if (len) *len = cl;
+  return c->cert_msg + p + 6;
+}
+
+/* ---------- interface antiga: uma conexao global sobre k_tcp_* ---------- */
+#ifndef TLS_NO_KTCP
+static tls_conn* G;
+static int g_tcp;           /* k_tcp aberto */
+static char g_err[96];
+static int g_cert_ok;
+static char g_sec[96];
+
+static int kt_send(void* u, const void* d, int n) {
+  int r = k_tcp_send(d, n);
+  (void)u;
+  return r;
+}
+static int kt_recv(void* u, void* d, int cap) {
+  (void)u;
+  return k_tcp_recv(d, cap);
+}
+static int g_fail(const char* msg) {
+  str_set(g_err, (int)sizeof(g_err), msg);
+  return -1;
+}
+static void g_keep_err(void) {
+  if (G) str_set(g_err, (int)sizeof(g_err), G->err);
+}
+static void g_tcp_close(void) {
+  if (g_tcp) k_tcp_close();
+  g_tcp = 0;
+}
+
+__export const char* tls_error(void) { return g_err; }
+
+__export int tls_connect(const char* host, int port) {
+  int r;
+  tls_close();
+  g_err[0] = 0;
+  g_cert_ok = 0;
+  g_sec[0] = 0;
+  if (!host || !host[0] || strlen(host) > 200) return g_fail("host invalido");
+  r = k_tcp_connect(host, port);
+  if (r == -3) {
+    k_tcp_close();
+    return g_fail("interrompido");
+  }
+  if (r != 0) return g_fail("nao conectou (DNS/TCP)");
+  g_tcp = 1;
+  G = tls_new(host, kt_send, kt_recv, 0, x509_default_roots());
+  if (!G) {
+    g_tcp_close();
+    return g_fail("sem memoria");
+  }
+  if (tls_handshake(G) != 0) {
+    g_keep_err();
+    tls_free(G);
+    G = 0;
+    g_tcp_close();
+    return -1;
+  }
+  g_cert_ok = G->cert_ok;
+  str_set(g_sec, (int)sizeof(g_sec), G->sec_label);
+  return 0;
+}
+
+__export int tls_send(const void* data, int len) {
+  int r;
+  if (!G || !G->open) return g_fail("sem conexao");
+  r = tls_write(G, data, len);
+  if (r < 0) g_keep_err();
+  return r;
+}
+
+__export int tls_recv(void* data, int cap) {
+  int r;
+  if (!G) return g_err[0] ? -1 : 0;
+  r = tls_read(G, data, cap);
+  if (r < 0) g_keep_err();
+  if (r == 0) g_tcp_close();
+  return r;
+}
+
+__export void tls_close(void) {
+  if (G) {
+    if (g_tcp) tls_shutdown(G);
+    tls_free(G);
+    G = 0;
+  }
+  g_tcp_close();
+}
+
+__export int tls_cert_ok(void) { return g_cert_ok; }
 
 __export const char* tls_security(void) {
-  return sec_label[0] ? sec_label : "HTTPS, certificado NAO verificado";
+  return g_sec[0] ? g_sec : "HTTPS, certificado NAO verificado";
 }
+#endif

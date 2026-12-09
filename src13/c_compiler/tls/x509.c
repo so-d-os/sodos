@@ -7,6 +7,7 @@
 #include "p256-m.h"
 #include "p384.h"
 #include "roots.h"
+#include "tlsport.h"
 #include <so.h>
 #include <string.h>
 
@@ -635,24 +636,71 @@ static int tls_sig_ok(const pubkey* key, int scheme, const u8* sig, int sig_len,
   return 0;
 }
 
-static pubkey root_key[160];
-static const u8* root_issuer_match[160];
-static int root_issuer_len[160];
-static int nroots = -1;
+/* ---------- loja de raizes ----------
+ * Cada raiz guarda a chave publica ja lida e uma copia do subject (o DER
+ * pode sumir depois do x509_store_add). Sem static: no WINE.DLL o static e
+ * o mesmo para todos os processos. */
+struct x509_root {
+  pubkey key;
+  u8* subject;
+  int subject_len;
+};
+struct x509_store {
+  struct x509_root* r;
+  int n, cap;
+};
 
-static void load_roots(void) {
-  int i;
-  if (nroots >= 0) return;
-  nroots = 0;
-  for (i = 0; i < ca_root_n && nroots < 160; i++) {
-    certinfo c;
-    if (parse_cert(ca_roots[i].der, ca_roots[i].len, &c) != 0) continue;
-    root_key[nroots] = c.key;
-    root_issuer_match[nroots] = c.subject;
-    root_issuer_len[nroots] = c.subject_len;
-    nroots++;
-  }
+__export x509_store* x509_store_new(void) {
+  x509_store* s = (x509_store*)TLS_MALLOC(sizeof(x509_store));
+  if (s) memset(s, 0, sizeof(*s));
+  return s;
 }
+
+__export int x509_store_add(x509_store* s, const u8* der, int len) {
+  certinfo c;
+  struct x509_root* r;
+  if (!s || !der || len < 1 || parse_cert(der, len, &c) != 0 || c.subject_len < 1) return -1;
+  if (s->n == s->cap) {
+    int cap = s->cap ? s->cap * 2 : 64;
+    struct x509_root* nr = (struct x509_root*)TLS_REALLOC(s->r, sizeof(struct x509_root) * (size_t)cap);
+    if (!nr) return -1;
+    s->r = nr;
+    s->cap = cap;
+  }
+  r = &s->r[s->n];
+  r->subject = (u8*)TLS_MALLOC((size_t)c.subject_len);
+  if (!r->subject) return -1;
+  memcpy(r->subject, c.subject, (size_t)c.subject_len);
+  r->subject_len = c.subject_len;
+  r->key = c.key;
+  s->n++;
+  return 0;
+}
+
+__export int x509_store_count(const x509_store* s) { return s ? s->n : 0; }
+
+__export void x509_store_free(x509_store* s) {
+  int i;
+  if (!s) return;
+  for (i = 0; i < s->n; i++) TLS_FREE(s->r[i].subject);
+  TLS_FREE(s->r);
+  TLS_FREE(s);
+}
+
+#ifndef TLS_NO_BUILTIN_ROOTS
+/* as raizes do roots.c, lidas uma vez (TLS.DLL: um processo por copia) */
+__export const x509_store* x509_default_roots(void) {
+  static x509_store* def;
+  int i;
+  if (def) return def;
+  def = x509_store_new();
+  if (!def) return 0;
+  for (i = 0; i < ca_root_n; i++) x509_store_add(def, ca_roots[i].der, ca_roots[i].len);
+  return def;
+}
+#else
+__export const x509_store* x509_default_roots(void) { return 0; }
+#endif
 
 static int key_eq(const pubkey* a, const pubkey* b) {
   if (a->kind != b->kind || a->kind == 0) return 0;
@@ -661,23 +709,23 @@ static int key_eq(const pubkey* a, const pubkey* b) {
   return memcmp(a->xy, b->xy, a->kind == 2 ? 64 : 96) == 0;
 }
 
-static int root_ok(const certinfo* top) {
+static int root_ok(const certinfo* top, const x509_store* roots) {
   int i, any = 0;
-  load_roots();
+  if (!roots) return 0;
   /* copia cruzada de uma raiz: a chave publica e a de uma ancora, mesmo que
    * quem assinou essa copia nao esteja mais na lista. */
-  for (i = 0; i < nroots; i++)
-    if (key_eq(&top->key, &root_key[i])) return 1;
-  for (i = 0; i < nroots; i++) {
-    if (root_issuer_len[i] == top->issuer_len &&
-        memcmp(root_issuer_match[i], top->issuer, (size_t)top->issuer_len) == 0) {
+  for (i = 0; i < roots->n; i++)
+    if (key_eq(&top->key, &roots->r[i].key)) return 1;
+  for (i = 0; i < roots->n; i++) {
+    if (roots->r[i].subject_len == top->issuer_len &&
+        memcmp(roots->r[i].subject, top->issuer, (size_t)top->issuer_len) == 0) {
       any = 1;
-      if (sig_ok(top, &root_key[i])) return 1;
+      if (sig_ok(top, &roots->r[i].key)) return 1;
     }
   }
   if (any) return 0;
-  for (i = 0; i < nroots; i++)
-    if (sig_ok(top, &root_key[i])) return 1;
+  for (i = 0; i < roots->n; i++)
+    if (sig_ok(top, &roots->r[i].key)) return 1;
   return 0;
 }
 
@@ -685,8 +733,8 @@ static int read_u24(const u8* p) { return (p[0] << 16) | (p[1] << 8) | p[2]; }
 
 /* tls12: Certificate do TLS 1.2 (sem contexto nem extensoes por certificado) */
 static int chain_check(const char* host, const u8* msg, int msg_len, int tls12, int scheme,
-                       const u8* sig, int sig_len, const u8* data, int dlen, char* why,
-                       int why_max) {
+                       const u8* sig, int sig_len, const u8* data, int dlen,
+                       const x509_store* roots, char* why, int why_max) {
   certinfo chain[6];
   int nc = 0, p, i, ctx, list, end;
   if (!msg || msg_len < 4 || !sig || sig_len < 1) {
@@ -754,7 +802,7 @@ static int chain_check(const char* host, const u8* msg, int msg_len, int tls12, 
       return -1;
     }
   }
-  if (!root_ok(&chain[nc - 1])) {
+  if (!root_ok(&chain[nc - 1], roots)) {
     why_set(why, why_max, "raiz desconhecida");
     return -1;
   }
@@ -763,7 +811,7 @@ static int chain_check(const char* host, const u8* msg, int msg_len, int tls12, 
 }
 
 int x509_tls_check(const char* host, const u8* msg, int msg_len, int scheme, const u8* sig,
-                   int sig_len, const u8 th[32], char* why, int why_max) {
+                   int sig_len, const u8 th[32], const x509_store* roots, char* why, int why_max) {
   /* CertificateVerify: 64 vezes 0x20, o texto de 33 bytes, um 0x00 e o hash */
   u8 content[64 + 33 + 1 + 32];
   memset(content, 0x20, 64);
@@ -771,11 +819,12 @@ int x509_tls_check(const char* host, const u8* msg, int msg_len, int scheme, con
   content[97] = 0;
   memcpy(content + 98, th, 32);
   return chain_check(host, msg, msg_len, 0, scheme, sig, sig_len, content, (int)sizeof content,
-                     why, why_max);
+                     roots, why, why_max);
 }
 
 int x509_tls12_check(const char* host, const u8* msg, int msg_len, int scheme, const u8* sig,
-                     int sig_len, const u8* signed_data, int signed_len, char* why, int why_max) {
-  return chain_check(host, msg, msg_len, 1, scheme, sig, sig_len, signed_data, signed_len, why,
-                     why_max);
+                     int sig_len, const u8* signed_data, int signed_len, const x509_store* roots,
+                     char* why, int why_max) {
+  return chain_check(host, msg, msg_len, 1, scheme, sig, sig_len, signed_data, signed_len, roots,
+                     why, why_max);
 }

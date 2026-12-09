@@ -19,9 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <so.h>
+#include <dirall.h>
 
 #define PATH_LEN 260
-#define MAX_DIRENT 1024
 #define MAX_DEPTH 16
 
 static int letter;          /* letra do pendrive ('U'...), 0 sem ele */
@@ -135,12 +135,9 @@ static int cmd_dir(const char* arg) {
   if (!(letter = find_letter(0))) return 1;
   on_pen(arg ? arg : "", p);
   strip_slash(p);
-  e = (struct k_direntl*)k_malloc(MAX_DIRENT * (unsigned)sizeof(struct k_direntl));
-  if (!e) return 1;
-  n = k_dir_long(p, e, MAX_DIRENT);
-  if (n < 0) {
-    printf("Nao e pasta: %s\n", p);
-    k_free(e);
+  e = dir_all(p, &n);
+  if (!e) {
+    printf(n == -2 ? "Sem memoria para listar %s\n" : "Nao e pasta: %s\n", p);
     return 1;
   }
   printf("Pasta %s\n", p);
@@ -159,7 +156,7 @@ static int cmd_dir(const char* arg) {
   printf("  %d itens, ", n);
   show_size(sum);
   printf("\n");
-  k_free(e);
+  free(e);
   return 0;
 }
 
@@ -209,9 +206,12 @@ static void copy_tree(const char* src, const char* dst, int depth) {
     return;
   }
   n_dirs++;
-  e = (struct k_direntl*)k_malloc(MAX_DIRENT * (unsigned)sizeof(struct k_direntl));
-  if (!e) return;
-  n = k_dir_long(src, e, MAX_DIRENT);
+  e = dir_all(src, &n);
+  if (!e) {
+    printf("  nao consegui listar a pasta %s%s\n", src, n == -2 ? " (sem memoria)" : "");
+    n_err++;
+    return;
+  }
   for (i = 0; i < n; i++) {
     char s[PATH_LEN], d[PATH_LEN];
     if (strlen(src) + strlen(e[i].name) + 2 >= PATH_LEN ||
@@ -228,7 +228,7 @@ static void copy_tree(const char* src, const char* dst, int depth) {
       break;
     }
   }
-  k_free(e);
+  free(e);
 }
 
 static int cmd_copy(const char* a, const char* b) {

@@ -294,6 +294,12 @@ static void aes_tables(void) {
     te2[i] = ROR(t, 16);
     te3[i] = ROR(t, 24);
   }
+  /* no WINE.DLL estas tabelas sao de todos os processos: duas threads podem
+   * monta-las juntas (gravam os mesmos valores), mas o aes_ready so pode
+   * aparecer depois delas */
+#if defined(__GNUC__) && !defined(__SOCC__)
+  __sync_synchronize();
+#endif
   aes_ready = 1;
 }
 

@@ -93,7 +93,7 @@ ctx_switch:
 ; ---------------------------------------------------------------------------
 ; bkl_thunk_common: toda funcao k_* chamada por um programa passa por aqui
 ; (kexports.c gera um thunk "mov r11, alvo; jmp bkl_thunk_common" por
-; export). Pega o BKL (kt_bkl_enter), chama o alvo e solta (kt_bkl_leave).
+; export). Pega o BKL (kt_bkl_enter), chama o alvo e solta (kt_thunk_leave).
 ;
 ; O endereco de retorno fica na pilha de quem chamou (nada de pilha lateral):
 ; as tarefas do WIN trocam de pilha no meio de um k_* e o mod_exit pode
@@ -104,7 +104,7 @@ ctx_switch:
 ; ---------------------------------------------------------------------------
 global bkl_thunk_common
 extern kt_bkl_enter
-extern kt_bkl_leave
+extern kt_thunk_leave
 
 bkl_thunk_common:
   push rbp
@@ -151,7 +151,8 @@ bkl_thunk_common:
   mov rsp, rbp
   push rax
   push rdx                ; rsp = rbp - 16
-  call kt_bkl_leave
+  mov rdi, [rbp + 8]      ; para onde o programa volta
+  call kt_thunk_leave
   pop rdx
   pop rax
   pop rbp

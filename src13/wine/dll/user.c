@@ -31,7 +31,7 @@ struct wgui* gui_get(void) {
   if (!g) {
     g = (struct wgui*)wzalloc(sizeof(*g));
     if (g) {
-      for (i = 0; i < 20; i++) {
+      for (i = 0; i < 21; i++) {
         g->stock[i].magic = GDI_MAGIC;
         g->stock[i].stock = 1;
         g->stock[i].kind = i <= 5 ? G_BRUSH : i <= 8 ? G_PEN : G_FONT;
@@ -43,7 +43,10 @@ struct wgui* gui_get(void) {
       g->stock[8].null = 1;          /* NULL_PEN */
       g->stock[18].kind = G_BRUSH;   /* DC_BRUSH */
       g->stock[18].color = 0xFFFFFF;
-      g->stock[19].kind = G_BITMAP;  /* bitmap padrao do DC de memoria */
+      g->stock[19].kind = G_PEN;     /* DC_PEN (o bitmap padrao era o 19: o
+                                      * GetStockObject(DC_PEN) do Office virava bitmap) */
+      g->stock[19].color = 0x000000;
+      g->stock[20].kind = G_BITMAP;  /* bitmap padrao do DC de memoria */
       p->user = g;
     }
   }
@@ -322,8 +325,22 @@ static WINAPI BOOL GetClassInfoExW(HANDLE inst, const wchar16* name, struct wndc
 static WINAPI BOOL GetClassInfoW(HANDLE inst, const wchar16* name, void* out) {
   struct wndclassexw ex;
   ex.size = sizeof(ex);
+  struct wndclassw* w = (struct wndclassw*)out;
   if (!GetClassInfoExW(inst, name, &ex)) return 0;
-  memcpy(out, (uint8_t*)&ex + 4, sizeof(struct wndclassw));
+  /* campo a campo: no x64 o WNDCLASSW tem 4 bytes de alinhamento depois do
+   * style, e a copia de &ex + 4 deixava tudo 4 bytes fora do lugar. O LCL do
+   * Lazarus registra a subclasse com a estrutura que veio daqui, e o
+   * lpszMenuName torto derrubava o RegisterClassW (09/12/2026). */
+  w->style = ex.style;
+  w->proc = ex.proc;
+  w->cls_extra = ex.cls_extra;
+  w->wnd_extra = ex.wnd_extra;
+  w->inst = ex.inst;
+  w->icon = ex.icon;
+  w->cursor = ex.cursor;
+  w->bg = ex.bg;
+  w->menu = ex.menu;
+  w->name = ex.name;
   return 1;
 }
 static WINAPI int GetClassNameW(HANDLE h, wchar16* buf, int n) {
@@ -1261,6 +1278,16 @@ struct wwin* win_create(DWORD ex, const wchar16* cls, const wchar16* title, DWOR
     int k = wutf16_to_8(w->text, -1, t8, 95);
     t8[k] = 0;
     wlog("CreateWindow ", t8);
+  }
+  if (wine_debug >= 3 && parent && (uintptr_t)cls >= 0x10000) { /* filhas: classe, tipo, posicao */
+    char t8[64];
+    int k = wutf16_to_8(cls, -1, t8, 63);
+    t8[k] = 0;
+    wlog("CreateWindow filha da classe ", t8);
+    wlogx("  tipo ", (uint64_t)c->kind);
+    wlogx("  estilo ", style);
+    wlogx("  x<<32|y ", (uint64_t)(uint32_t)x << 32 | (uint32_t)y);
+    wlogx("  cx<<32|cy ", (uint64_t)(uint32_t)w->w << 32 | (uint32_t)w->h);
   }
   if (!wsend(w, WM_NCCREATE, 0, (intptr_t)&cs) || wsend(w, WM_CREATE, 0, (intptr_t)&cs) == -1) {
     if (wine_debug) wlogx("CreateWindow: o programa recusou no WM_NCCREATE/WM_CREATE, estilo ", style);

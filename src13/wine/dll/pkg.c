@@ -361,8 +361,9 @@ static long pm_handler(struct comobj* self, int slot, uintptr_t* a) {
   if (slot == 0) {
     const DWORD* iid = (const DWORD*)a[0];
     struct comobj* f;
-    /* IUnknown, IInspectable, IAgileObject: o proprio objeto */
-    if (iid[0] == 0 || iid[0] == 0xAF86E2E0u || iid[0] == 0x94EA2B94u) return E_NOTIMPL;
+    /* IUnknown, IInspectable, IAgileObject: o proprio objeto; e a fabrica
+     * (IActivationFactory) responde por ela mesma */
+    if (iid[0] == 0 || iid[0] == 0xAF86E2E0u || iid[0] == 0x94EA2B94u || self->factory) return E_NOTIMPL;
     f = com_new("PackageManager", pm_handler, self->data);
     if (!f) return E_OUTOFMEMORY;
     f->u[0] = iid[0];
@@ -449,4 +450,34 @@ com_handler pkg_handler_for(const char* cls) {
   if (wstreq(cls, "Windows.Management.Deployment.PackageManager")) return pm_handler;
   if (wstreq(cls, "Windows.Foundation.Uri")) return urifactory_handler;
   return 0;
+}
+
+/* i386 (winrt.c, com_argc): quantos argumentos depois do this tem o metodo
+ * do slot, nas interfaces atendidas aqui; -1 = nao se sabe. No x64 nao se
+ * usa (quem chama limpa a pilha). */
+int pkg_argc_for(struct comobj* self, int slot) {
+  com_handler h = self->handler;
+  if (slot < 6) return -1; /* IUnknown/IInspectable: winrt.c */
+  if (h == iterable_handler) return slot == 6 || slot == 7 ? 1 : slot == 8 ? 3 : slot == 9 ? 4 : -1;
+  if (h == iter_handler) return slot <= 8 ? 1 : slot == 9 ? 3 : -1;
+  if (h == result_handler) return slot <= 9 ? 1 : -1;
+  if (h == asyncinfo_handler) return slot <= 8 ? 1 : slot <= 10 ? 0 : -1;
+  if (h == asyncop_handler) return slot <= 10 ? 1 : -1;
+  if (h == uri_handler) return 1; /* propriedades (get_X(out)) */
+  if (h == urifactory_handler) return slot == 6 ? 2 : slot == 7 ? 3 : -1;
+  if (h == apiinfo_handler) {
+    static const signed char n[] = {2, 3, 4, 2, 2, 2, 2, 3, 3, 4}; /* 6..15 */
+    return slot <= 15 ? n[slot - 6] : -1;
+  }
+  if (h == pm_handler && (self->u[0] == 0x9A7D4B65u || self->u[0] == 0)) {
+    /* IPackageManager: 6 Add(uri,deps,opts,out) 7 Update(4) 8 Remove(name,out)
+     * 9 Stage(uri,deps,out) 10 Register(uri,deps,opts,out) 11 FindPackages(out)
+     * 12 BySid(sid,out) 13 ByNamePublisher(3) 14 BySidNamePublisher(4)
+     * 15 FindUsers(name,out) 16 SetPackageState(name,state) 17 FindPackage(name,out)
+     * 18 CleanupForUser(name,sid,out) 19 ByFamily(family,out) 20 BySidFamily(3)
+     * 21 FindPackageForUser(sid,name,out) */
+    static const signed char n[] = {4, 4, 2, 3, 4, 1, 2, 3, 4, 2, 2, 2, 3, 2, 3, 3};
+    return slot <= 21 ? n[slot - 6] : -1;
+  }
+  return -1;
 }

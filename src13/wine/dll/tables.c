@@ -42,14 +42,17 @@ static const char* const known[] = {
     "cabinet",
     /* Windows Installer sem produtos (fill.c): o OfficeSetup.exe pede por
      * ordinal na carga atrasada */
-    "msi", 0};
+    "msi",
+    /* Windows Web Services (fill.c): ainda so falha com E_NOTIMPL */
+    "webservices", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 static const struct wine_sym* const tables[] = {
 #ifndef __i386__
+                                                wrpc_syms, wsvc_syms, /* RPC local e servicos */
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif
-                                                picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms, cabinet_syms,
+                                                picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms, cabinet_syms, winhttp_syms, wcab_syms,
                                                 crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms, mshtml_syms, ogl_syms, ogl_gen_syms, oglu_syms,
 #ifdef __i386__
                                                 api32_syms, /* api32.c: so o WINE32 */

@@ -522,6 +522,7 @@ int wfile_flush(struct wobj* f) {
 static char* sdup(const char* s);
 static int ram_delete(const char* path);
 
+void wdirscan_close(struct wobj* d); /* nt.c */
 void wfile_close(struct wobj* f) {
   if (f->type == OBJ_FILE && f->watch_ov) wdir_watch_cancel(f); /* vigia de pasta: cancelado */
   if (f->type == OBJ_FILE && f->ram) {
@@ -568,6 +569,7 @@ void wfile_close(struct wobj* f) {
   }
   if (f->data) wheap_free(f->data);
   if (f->path) k_free(f->path);
+  if (f->type == OBJ_FILE && f->is_dir) wdirscan_close(f); /* p2 = a varredura da pasta */
   if (f->p2) k_free(f->p2);
   f->data = 0;
   f->path = 0;
@@ -843,6 +845,27 @@ static WINAPI HANDLE CreateFileW(const wchar16* name, DWORD acc, DWORD share, vo
   (void)tmpl;
   n[len] = 0;
   return open_file(n, acc, disp, fl);
+}
+/* CreateFile2 (o STL do MSVC e os logs do Click-to-Run usam): o mesmo que
+ * o CreateFileW com os campos de CREATEFILE2_EXTENDED_PARAMETERS. Era so do
+ * x64 (winapp.c); no WINE32 caia no stub e o OfficeSetup.exe nao gravava
+ * nada. */
+struct cf2_params {
+  DWORD size, attrs, flags, qos;
+  void* sa;
+  HANDLE tmpl;
+};
+static WINAPI HANDLE CreateFile2(const wchar16* name, DWORD acc, DWORD share, DWORD disp,
+                                 const struct cf2_params* ext) {
+  DWORD fl = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+  void* sa = 0;
+  HANDLE tmpl = 0;
+  if (ext) {
+    fl = ext->attrs | ext->flags | ext->qos;
+    sa = ext->sa;
+    tmpl = ext->tmpl;
+  }
+  return CreateFileW(name, acc, share, sa, disp, fl, tmpl);
 }
 
 struct overlapped {
@@ -1171,6 +1194,7 @@ static WINAPI BOOL GetFileAttributesExW(const wchar16* name, int level, struct a
   uint32_t size = 0;
   DWORD a = attrs_of(wfpath16(name, p, (int)sizeof(p)), &size);
   (void)level;
+  if (wine_debug) wlog(a == INVALID_ATTRS ? "GetFileAttributesEx (nao existe) " : "GetFileAttributesEx ", p);
   if (a == INVALID_ATTRS) {
     wset_lasterr(ERROR_FILE_NOT_FOUND);
     return 0;
@@ -1490,6 +1514,8 @@ static int find_fill(struct wobj* f, struct find_dataw* d) {
   return 0;
 }
 
+int wfind_next(struct wobj* f, void* d) { return find_fill(f, (struct find_dataw*)d); }
+
 static WINAPI HANDLE FindFirstFileW(const wchar16* spec, struct find_dataw* d) {
   char p[300];
   char* slash;
@@ -1539,6 +1565,14 @@ static WINAPI HANDLE FindFirstFileW(const wchar16* spec, struct find_dataw* d) {
     k_free(f);
     wset_lasterr(ERROR_PATH_NOT_FOUND);
     return INVALID_HANDLE_VALUE;
+  }
+  if (n < max) { /* guarda so o que a pasta tem (eram 137 KB para 10 arquivos) */
+    struct k_direntl* e2 = (struct k_direntl*)wheap_alloc(sizeof(*ents) * (size_t)(n ? n : 1));
+    if (e2) {
+      memcpy(e2, ents, sizeof(*ents) * (size_t)n);
+      k_free(ents);
+      ents = e2;
+    }
   }
   f->data = (uint8_t*)ents;
   f->size = (uint32_t)n;
@@ -1892,7 +1926,7 @@ const struct wine_sym file_syms[] = {
     S(CreateFileA), S(CreateFileW), S(ReadFile), S(WriteFile), S(WriteConsoleA), S(WriteConsoleW),
     S(SetFilePointerEx), S(SetFilePointer), S(GetFileSizeEx), S(GetFileSize), S(SetEndOfFile),
     S(FlushFileBuffers), S(GetFileType), S(LockFileEx), S(UnlockFileEx), S(GetFileAttributesA),
-    S(GetFileAttributesW), S(GetFileAttributesExW), S(SetFileAttributesW),
+    S(GetFileAttributesW), S(GetFileAttributesExW), S(CreateFile2), S(SetFileAttributesW),
     S(GetFileInformationByHandle), S(GetFileInformationByHandleEx), S(GetFileTime), S(SetFileTime),
     S(DeleteFileW), S(DeleteFileA), S(MoveFileExW), S(MoveFileW), S(CopyFileW), S(CreateDirectoryW),
     S(CreateDirectoryA), S(RemoveDirectoryW), S(FindFirstFileW), S(FindFirstFileExW),

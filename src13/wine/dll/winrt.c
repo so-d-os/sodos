@@ -29,15 +29,17 @@ struct hstring {
   wchar16 data[1];
 };
 #define HS_MAGIC 0x52545348u
+/* texto logo depois do cabecalho: 28 no x64, 24 no i386 */
+#define HS_DATA ((size_t) & ((struct hstring*)0)->data)
 #define HS_REF 1u
 
 static int hs_ok(const struct hstring* h) {
-  if (!wptr_ok(h) || (uintptr_t)h <= 0x100000 || ((uintptr_t)h & 7)) return 0;
+  if (!wptr_ok(h) || (uintptr_t)h <= 0x100000 || ((uintptr_t)h & (sizeof(void*) - 1))) return 0;
   if (h->magic == HS_MAGIC) return 1;
   /* de fora (windows-rs): referencia, ou alocada com o texto logo depois */
   if (h->len > 0x1000000u || !wptr_ok(h->buf)) return 0;
   if (h->flags == HS_REF) return 1;
-  return h->flags == 0 && h->buf == (const wchar16*)((const uint8_t*)h + 28) && h->count > 0;
+  return h->flags == 0 && h->buf == (const wchar16*)((const uint8_t*)h + HS_DATA) && h->count > 0;
 }
 
 long WINAPI wWindowsCreateString(const wchar16* src, DWORD len, void** out) {
@@ -46,12 +48,12 @@ long WINAPI wWindowsCreateString(const wchar16* src, DWORD len, void** out) {
   *out = 0;
   if (!len) return S_OK; /* HSTRING nulo = string vazia */
   if (!src) return E_POINTER;
-  h = (struct hstring*)wzalloc(28 + ((size_t)len + 1) * 2);
+  h = (struct hstring*)wzalloc(HS_DATA + ((size_t)len + 1) * 2);
   if (!h) return E_OUTOFMEMORY;
   h->flags = 0;
   h->magic = HS_MAGIC;
   h->len = len;
-  h->buf = (wchar16*)((uint8_t*)h + 28);
+  h->buf = (wchar16*)((uint8_t*)h + HS_DATA);
   h->count = 1;
   memcpy(h->buf, src, (size_t)len * 2);
   *out = h;
@@ -151,11 +153,11 @@ static WINAPI long WindowsPreallocateStringBuffer(DWORD len, wchar16** buf, void
   if (!buf || !hbuf) return E_POINTER;
   *buf = 0;
   *hbuf = 0;
-  h = (struct hstring*)wzalloc(28 + ((size_t)len + 1) * 2);
+  h = (struct hstring*)wzalloc(HS_DATA + ((size_t)len + 1) * 2);
   if (!h) return E_OUTOFMEMORY;
   h->magic = HS_MAGIC;
   h->len = len;
-  h->buf = (wchar16*)((uint8_t*)h + 28);
+  h->buf = (wchar16*)((uint8_t*)h + HS_DATA);
   h->count = 1;
   *buf = h->buf;
   *hbuf = h;
@@ -335,10 +337,12 @@ static long com_dispatch(struct comobj* self, int slot, uintptr_t* a) {
     *(int*)a[0] = 0;
     return S_OK;
   }
-  if (self->handler) {
+  if (self->handler && !(slot == 6 && self->factory)) {
     long r = self->handler(self, slot, a);
     if (r != E_NOTIMPL) return r;
   }
+  /* pedida como IActivationFactory, o slot 6 e ActivateInstance antes do
+   * handler da classe (o do PackageManager le o 6 como AddPackageAsync) */
   if (slot == 6 && self->factory && a[0]) {
     /* IActivationFactory::ActivateInstance de uma classe que o SODOS nao tem:
      * uma instancia generica (os metodos dela respondem E_NOTIMPL). Com o
@@ -378,6 +382,7 @@ unimpl:
 }
 
 /* Um ponto de entrada por slot: a vtable diz qual metodo foi chamado. */
+#ifndef __i386__
 #define SLOT(n)                                                                                        \
   static WINAPI long com_slot##n(struct comobj* self, uintptr_t a1, uintptr_t a2, uintptr_t a3,       \
                                  uintptr_t a4, uintptr_t a5, uintptr_t a6) {                          \
@@ -391,6 +396,76 @@ SLOT(20) SLOT(21) SLOT(22) SLOT(23) SLOT(24) SLOT(25) SLOT(26) SLOT(27) SLOT(28)
 SLOT(30) SLOT(31) SLOT(32) SLOT(33) SLOT(34) SLOT(35) SLOT(36) SLOT(37) SLOT(38) SLOT(39)
 SLOT(40) SLOT(41) SLOT(42) SLOT(43) SLOT(44) SLOT(45) SLOT(46) SLOT(47)
 #define V(n) (void*)com_slot##n
+#else
+/* i386: stdcall, quem e chamado tira os argumentos, e o tanto depende do
+ * metodo. Cada slot e um trampolim (push n; jmp comum); o comum chama o
+ * com_dispatch32 com o ponteiro para o this na pilha e tira os bytes que
+ * ele disser: 4 do this mais 4 por argumento (com_argc). */
+int pkg_argc_for(struct comobj* self, int slot); /* pkg.c */
+/* argumentos depois do this; -1 = nao se sabe */
+static int com_argc(struct comobj* self, int slot) {
+  int n;
+  if (slot == 0) return 2;                  /* QueryInterface(iid, out) */
+  if (slot == 1 || slot == 2) return 0;     /* AddRef, Release */
+  if (slot == 6 && self->factory) return 1; /* ActivateInstance(out) */
+  n = pkg_argc_for(self, slot);
+  if (n >= 0) return n;
+  if (!self->plain) {
+    if (slot == 3) return 2;              /* GetIids(count, iids) */
+    if (slot == 4 || slot == 5) return 1; /* GetRuntimeClassName, GetTrustLevel */
+  }
+  return -1;
+}
+__attribute__((used, cdecl, noinline, noclone)) static long com_dispatch32(int slot, uintptr_t* st, int* popb) {
+  struct comobj* self = (struct comobj*)st[0];
+  uintptr_t a[6];
+  int n = com_argc(self, slot);
+  memcpy(a, st + 1, sizeof(a));
+  if (n < 0) {
+    char t[100];
+    int o = 0, i;
+    for (i = 0; self->name[i] && o < 80; i++) t[o++] = self->name[i];
+    t[o] = 0;
+    wlog("COM i386: aridade desconhecida (supoe 0 argumentos): ", t);
+    wlogx("  slot ", (uint64_t)slot);
+    n = 0;
+  }
+  *popb = 4 * (1 + n);
+  return com_dispatch(self, slot, a);
+}
+__asm__(".text\n"
+        "com_slot_common:\n"
+        "  pushl %ebp\n"             /* pilha: ebp, slot, retorno, this, args */
+        "  movl %esp, %ebp\n"
+        "  subl $4, %esp\n"          /* popb em -4(%ebp) */
+        "  leal -4(%ebp), %eax\n"
+        "  pushl %eax\n"
+        "  leal 12(%ebp), %eax\n"    /* &this */
+        "  pushl %eax\n"
+        "  pushl 4(%ebp)\n"          /* slot */
+        "  call com_dispatch32\n"
+        "  movl -4(%ebp), %ecx\n"
+        "  movl %ebp, %esp\n"
+        "  popl %ebp\n"              /* pilha: slot, retorno, this, args */
+        "  movl 4(%esp), %edx\n"
+        "  leal 8(%esp,%ecx), %esp\n"
+        "  jmp *%edx\n");
+#define SLOT(n) __asm__(".text\ncom_slot32_" #n ":\n  pushl $" #n "\n  jmp com_slot_common\n");
+SLOT(0) SLOT(1) SLOT(2) SLOT(3) SLOT(4) SLOT(5) SLOT(6) SLOT(7) SLOT(8) SLOT(9)
+SLOT(10) SLOT(11) SLOT(12) SLOT(13) SLOT(14) SLOT(15) SLOT(16) SLOT(17) SLOT(18) SLOT(19)
+SLOT(20) SLOT(21) SLOT(22) SLOT(23) SLOT(24) SLOT(25) SLOT(26) SLOT(27) SLOT(28) SLOT(29)
+SLOT(30) SLOT(31) SLOT(32) SLOT(33) SLOT(34) SLOT(35) SLOT(36) SLOT(37) SLOT(38) SLOT(39)
+SLOT(40) SLOT(41) SLOT(42) SLOT(43) SLOT(44) SLOT(45) SLOT(46) SLOT(47)
+extern char com_slot32_0[], com_slot32_1[], com_slot32_2[], com_slot32_3[], com_slot32_4[], com_slot32_5[],
+    com_slot32_6[], com_slot32_7[], com_slot32_8[], com_slot32_9[], com_slot32_10[], com_slot32_11[],
+    com_slot32_12[], com_slot32_13[], com_slot32_14[], com_slot32_15[], com_slot32_16[], com_slot32_17[],
+    com_slot32_18[], com_slot32_19[], com_slot32_20[], com_slot32_21[], com_slot32_22[], com_slot32_23[],
+    com_slot32_24[], com_slot32_25[], com_slot32_26[], com_slot32_27[], com_slot32_28[], com_slot32_29[],
+    com_slot32_30[], com_slot32_31[], com_slot32_32[], com_slot32_33[], com_slot32_34[], com_slot32_35[],
+    com_slot32_36[], com_slot32_37[], com_slot32_38[], com_slot32_39[], com_slot32_40[], com_slot32_41[],
+    com_slot32_42[], com_slot32_43[], com_slot32_44[], com_slot32_45[], com_slot32_46[], com_slot32_47[];
+#define V(n) (void*)com_slot32_##n
+#endif
 static void* com_vtbl[COM_SLOTS] = {V(0),  V(1),  V(2),  V(3),  V(4),  V(5),  V(6),  V(7),  V(8),  V(9),
                                     V(10), V(11), V(12), V(13), V(14), V(15), V(16), V(17), V(18), V(19),
                                     V(20), V(21), V(22), V(23), V(24), V(25), V(26), V(27), V(28), V(29),
@@ -416,9 +491,11 @@ com_handler pkg_handler_for(const char* cls); /* pkg.c */
  * com REGDB_E_CLASSNOTREG o app_clinica.exe abortava (panic em
  * keyboard_layout.rs). Basta o objeto e o QueryInterface (ITfSource); o
  * AdviseSink responde E_NOTIMPL e o plugin segue sem o aviso. */
+#ifndef __i386__
 /* {33C53A50-F456-4884-B049-85FD643ECFED} */
 static const uint8_t CLSID_TF_InputProcessorProfiles_[16] = {0x50, 0x3A, 0xC5, 0x33, 0x56, 0xF4, 0x84, 0x48,
                                                              0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED};
+/* i386: stub32.c (os metodos do TSF nao tem aridade conhecida em com_argc) */
 int wtsf_cocreate(const void* clsid, void** out) {
   struct comobj* o;
   if (memcmp(clsid, CLSID_TF_InputProcessorProfiles_, 16)) return 0;
@@ -428,6 +505,7 @@ int wtsf_cocreate(const void* clsid, void** out) {
   *out = o;
   return 1;
 }
+#endif
 
 /* ---------- WinRT sem registro (pacote MSIX) ----------
  * No Windows a classe de um pacote (o app ou um framework como o
@@ -584,6 +662,17 @@ static long winrt_real_factory(struct hstring* cls, const char* name, const uint
   return r;
 }
 
+#ifdef __i386__
+/* i386: o objeto generico nao serve para classe sem handler (os metodos dela
+ * nao tem aridade em com_argc e o stdcall desalinharia a pilha): "classe
+ * nao registrada", que o programa trata (o OfficeSetup.exe com UISettings) */
+static long winrt_not_registered(char* name, void** out) {
+  wlog("WinRT: classe indisponivel no WINE32: ", name ? name : "?");
+  k_free(name);
+  *out = 0;
+  return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
+}
+#endif
 static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* iid, void** out) {
   char* name = whstring8(cls);
   struct comobj* o;
@@ -593,6 +682,9 @@ static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* ii
     k_free(name);
     return S_OK;
   }
+#ifdef __i386__
+  if (!pkg_handler_for(name ? name : "")) return winrt_not_registered(name, out);
+#endif
   o = com_new(name ? name : "?", pkg_handler_for(name ? name : ""), 0);
   k_free(name);
   if (o && iid && !memcmp(iid, IID_IActivationFactory_, 16)) o->factory = 1;
@@ -615,6 +707,9 @@ static WINAPI long RoActivateInstance(struct hstring* cls, void** out) {
       return r;
     }
   }
+#ifdef __i386__
+  if (!pkg_handler_for(name ? name : "")) return winrt_not_registered(name, out);
+#endif
   o = com_new(name ? name : "?", pkg_handler_for(name ? name : ""), 0);
   k_free(name);
   *out = o;
@@ -628,10 +723,45 @@ static WINAPI long RoOriginateError(long hr, void* msg) {
   (void)msg;
   return hr;
 }
+/* "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}"; nulo = GUID zero. O nome de uma
+ * classe (ProgID) continua sendo recusado. Antes recusava tudo: as tarefas da
+ * instalacao do Office ficavam todas com o GUID zero e nada andava. */
+static int guid_parse(const wchar16* s, uint8_t* out) {
+  static const uint8_t pos[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+  uint8_t g[16];
+  int i = 0, k;
+  memset(g, 0, 16);
+  if (*s++ != '{') return 0;
+  for (k = 0; k < 32; k++, s++) {
+    int c, v;
+    if (k == 8 || k == 12 || k == 16 || k == 20)
+      if (*s++ != '-') return 0;
+    c = *s;
+    v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+    if (v < 0) return 0;
+    i = pos[k / 2];
+    g[i] = (uint8_t)(g[i] << 4 | v);
+  }
+  if (s[0] != '}' || s[1]) return 0;
+  memcpy(out, g, 16);
+  return 1;
+}
 static WINAPI long CLSIDFromString(const wchar16* s, uint8_t* out) {
-  (void)s;
+  if (!out) return (long)0x80070057;
   memset(out, 0, 16);
+  if (!s || guid_parse(s, out)) return 0;
   return (long)0x800401F3; /* CO_E_CLASSSTRING */
+}
+static WINAPI long IIDFromString(const wchar16* s, uint8_t* out) {
+  if (!out) return (long)0x80070057;
+  memset(out, 0, 16);
+  if (!s || guid_parse(s, out)) return 0;
+  return (long)0x80070057; /* E_INVALIDARG */
+}
+static WINAPI long ProgIDFromCLSID(const void* clsid, wchar16** out) {
+  (void)clsid;
+  if (out) *out = 0;
+  return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
 
 #define S(n) {#n, (void*)n}
@@ -657,5 +787,5 @@ const struct wine_sym winrt_syms[] = {{"WindowsCreateString", (void*)wWindowsCre
                                       S(RoActivateInstance),
                                       S(RoGetErrorReportingFlags),
                                       S(RoOriginateError),
-                                      S(CLSIDFromString),
+                                      S(CLSIDFromString), S(IIDFromString), S(ProgIDFromCLSID),
                                       {0, 0}};

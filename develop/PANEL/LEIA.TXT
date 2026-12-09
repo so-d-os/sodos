@@ -1,0 +1,228 @@
+PANEL.EXE - painel de IA do SODOS (chat com a API DeepSeek)
+===========================================================
+
+O que e
+-------
+Uma janela docada na lateral direita do WIN, no estilo do AIPANEL: um chat
+com a API no formato OpenAI (DeepSeek por padrao) que tambem age no sistema
+(roda comando, grava arquivo e abre programa) e mostra a resposta letra por
+letra, conforme o stream SSE chega.
+
+E o AIPANEL com mais recursos:
+
+  - rolagem da conversa: roda do rato, setas, PgUp/PgDn, Home/End, com
+    barra de rolagem;
+  - sessoes gravadas sozinhas em SESSOES\dd-mm-aa-hhmmss.SES; F2 abre a
+    lista, Enter carrega, Del (duas vezes) apaga e aparece uma previa da
+    primeira pergunta;
+  - anexos: F4 abre um navegador de pastas e anexa um arquivo ou uma pasta
+    (o conteudo vai no system prompt a cada pergunta, ate 32 KB); F5 tira;
+  - imagem: Ctrl+PrintScreen deixa o print na area de transferencia; Ctrl+V
+    anexa o PNG e o envia junto com a pergunta (multimodal), se o modelo
+    aceitar imagem; F6 tira;
+  - F1 mostra a ajuda dentro do painel;
+  - o system prompt leva o contexto do SODOS (pasta, listagem, CPUs,
+    memoria, discos e rede), como no AGENT2.
+
+De onde veio
+------------
+Escrito para o SODOS, a partir do AIPANEL (src13/utils/ai_panel.c) e do
+AGENT2 (develop/AGENT2/AGENT2.C, sessoes e anexos). A tela e a API do WIN
+(GUI.DLL + widgets). Nao e port de nenhum programa de fora.
+
+O cliente da API e o src13/c_compiler/agent/ai_client.c, o mesmo do
+AIPANEL e do AGENT.EXE (fonte unica): copie esse arquivo para
+D:\DEVELOP\PANEL\AI_CLIENT.C (veja Instalacao) e o PANEL.C o inclui.
+
+Licenca
+-------
+Mesma do resto do repositorio do SODOS (codigo do projeto).
+
+Como compilar
+-------------
+Dentro do SODOS, na pasta dos fontes:
+
+    cd \develop\panel
+    build          (BUILD.BAT: compila tudo, sem o MAKE.EXE)
+    make           (MAKEFILE: so recompila o que mudou)
+
+O BUILD.BAT copia o AI_CLIENT.C do src13 sozinho quando voce compila de
+dentro do repositorio (D:\SOURCE\SODOS\DEVELOP\PANEL); o MAKEFILE tem uma
+regra que faz o mesmo. No disco instalado, ele ja vem junto.
+
+Direto:
+
+    cc -I D:\ -L D:\ -o PANEL.EXE PANEL.C D:\GUI.DLL D:\IMG.DLL
+
+No repositorio (Linux, a partir de src13/):
+
+    make -C c_compiler out/PANEL.EXE
+
+O PANEL.EXE sai em c_compiler/out/ e vai para a raiz do D: pelo
+install/componentes/programas.lst.
+
+Instalacao no disco
+-------------------
+Os fontes vao para D:\DEVELOP\PANEL (ao lado de MAKE e CURL). Dentro do
+SODOS, com o repositorio em D:\SOURCE\SODOS, rode:
+
+    D:\SOURCE\SODOS\DEVELOP\PANEL\INSTALA.BAT
+
+Ele cria D:\DEVELOP\PANEL, copia PANEL.C, BUILD.BAT, MAKEFILE, LEIA.TXT,
+AI_CLIENT.C e PANEL.EXE e ja compila o PANEL.EXE na pasta instalada. Pela
+API do SODOS tambem da:
+
+    curl "http://192.168.15.16:8797/exec?cmd=D:\SOURCE\SODOS\DEVELOP\PANEL\INSTALA.BAT"
+
+Depois, se quiser recompilar na pasta instalada:
+
+    cd \DEVELOP\PANEL
+    build
+
+A copia manual e a mesma coisa:
+
+    copy develop\PANEL\PANEL.C               D:\DEVELOP\PANEL\
+    copy src13\c_compiler\agent\ai_client.c  D:\DEVELOP\PANEL\AI_CLIENT.C
+    copy develop\PANEL\BUILD.BAT             D:\DEVELOP\PANEL\
+    copy develop\PANEL\MAKEFILE              D:\DEVELOP\PANEL\
+    copy develop\PANEL\LEIA.TXT              D:\DEVELOP\PANEL\
+
+Para o disco receber esses arquivos sozinho, acrescente ao
+install/componentes/src.lst (mesmo modelo das outras ferramentas):
+
+    copia  develop/PANEL/PANEL.C       D:\DEVELOP\PANEL\
+    copia  src13/c_compiler/agent/ai_client.c D:\DEVELOP\PANEL\
+    copia  develop/PANEL/BUILD.BAT     D:\DEVELOP\PANEL\
+    copia  develop/PANEL/MAKEFILE      D:\DEVELOP\PANEL\
+    copia  develop/PANEL/LEIA.TXT      D:\DEVELOP\PANEL\
+
+O PANEL.EXE sai no c_compiler/out pelo programas.lst. A regra
+$(O)/PANEL.EXE ja existe no src13/c_compiler/Makefile, mas o alvo "all"
+ainda nao lista o PANEL.EXE: por enquanto compile com
+
+    make -C c_compiler out/PANEL.EXE
+
+ou acrescente $(O)/PANEL.EXE a lista do "all".
+
+Como abrir
+----------
+O PANEL precisa do WIN (GUI.DLL): abra pelo Explorer ou pelo menu Iniciar.
+Na linha de comando do WIN tambem vale "panel". O programa sai sozinho com
+uma mensagem se o WIN nao estiver disponivel.
+
+Configuracao
+------------
+O mesmo AGENT.CFG do AGENT.EXE, procurado na pasta atual, D:\, U:\ ou C:\;
+uma chave=valor por linha:
+
+    key=sk-...              chave da API
+    deepseek=sk-...         idem, ja com a url do DeepSeek
+    url=https://...         endereco da API (formato OpenAI)
+    model=deepseek-chat     modelo
+    sessoes=D:\CAMINHO      outra pasta para as sessoes
+
+Sem key o painel abre, mas so avisa "falta key no AGENT.CFG" ao enviar.
+Sem rede (comando "net" no SODOS) a resposta falha e o erro aparece na
+conversa.
+
+Teclas
+------
+    Enter       envia a mensagem
+    Esc         texto vazio: fecha; com texto: apaga o ultimo caractere
+    F1          ajuda
+    F2          sessoes salvas
+    F3          conversa nova (a atual fica salva)
+    F4          anexar arquivo ou pasta
+    F5          tirar os anexos
+    F6          tirar a imagem anexada
+    Ctrl+V      anexa a imagem do clipboard (ou cola texto)
+    F10         sair
+    Setas       rolam a conversa
+    PgUp/PgDn   rolam uma tela
+    Ctrl+Home   comeco da conversa
+    Ctrl+End    fim da conversa (o Home/End sozinhos andam no texto)
+
+Nas telas de sessoes e de anexos: setas/PgUp/PgDn/Home/End escolhem, Enter
+abre (ou anexa), Espaco anexa, Backspace sobe de pasta, Del apaga a sessao
+(duas vezes), Esc volta. Tambem da para clicar com o rato.
+
+Sessoes
+-------
+Cada conversa nova ganha SESSOES\dd-mm-aa-hhmmss.SES na pasta de onde o
+PANEL foi aberto (ou sessoes= do AGENT.CFG). O arquivo e regravado depois
+de cada resposta e ao sair. O formato e o mesmo do AGENT2:
+
+    PANEL SESSAO 1
+    data=23/11/26 19:15:30
+    modelo=deepseek-chat
+    arquivo=D:\X\Y.C
+    pasta=D:\X\SRC
+    #M 1 18
+    texto da pergunta
+    #M 0 42
+    texto da resposta...
+
+#M <papel> <bytes>: 1 = voce, 0 = SODOS, 2 = sistema, 3 = saida de comando
+(esta vai para o modelo, mas nao aparece na tela).
+
+Anexos
+------
+F4 lista as unidades e as pastas; Enter entra na pasta ou anexa o arquivo,
+Espaco anexa a pasta marcada, a linha "." anexa a pasta aberta, Backspace
+sobe, Esc sai. Ate 8 anexos por conversa.
+
+A cada pergunta o conteudo e lido de novo e vai no system prompt:
+
+    - arquivo: ate 12 KB do texto;
+    - pasta: a listagem e o texto dos arquivos dela (ate 4 KB cada; EXE,
+      OBJ, DLL, imagens e outros binarios ficam de fora);
+    - no total ate 32 KB por pergunta; o que nao couber e avisado ao modelo.
+
+Imagem do clipboard (Ctrl+V)
+----------------------------
+Ctrl+PrintScreen (janela) grava o PNG em D:\TEMP e deixa a imagem na area de
+transferencia. Com o foco no painel, Ctrl+V pega o PNG do clipboard
+(k_clip_img), mostra a previa acima do campo e o envia junto com a proxima
+pergunta no formato multimodal da OpenAI (content array com image_url data
+URL). Ctrl+V troca a imagem; F6 tira. Se o clipboard tiver texto e nao
+imagem, o Ctrl+V cola o texto no campo. Da para enviar so a imagem: com o
+campo vazio, Enter manda a pergunta "[imagem]".
+
+O modelo configurado no AGENT.CFG precisa aceitar imagem; num modelo so de
+texto a API responde erro (aparece na conversa). A imagem vai ate 8 MB.
+
+Acoes
+-----
+A resposta pode terminar com um bloco, como no AGENT/AIPANEL:
+
+    ```cmd
+    dir
+    ```
+    ```write D:\CAMINHO\ARQUIVO.EXT
+    conteudo
+    ```
+    ```open D:\PROGRAMA.EXE
+    ```
+
+O PANEL executa o bloco (k_shell_capture, k_fsave ou k_win_launch), devolve
+o resultado ao modelo e pergunta de novo, ate ele responder sem bloco
+(limite de 8 passos). As ferramentas nativas (tool_calls) da API tambem
+sao aceitas.
+
+Diferencas para o AIPANEL
+-------------------------
+  - painel com rolagem (o AIPANEL mostra so o fim da conversa);
+  - sessoes salvas, com lista, previa e remocao (o AIPANEL nao salva);
+  - anexos de arquivo e pasta (o AIPANEL nao tem);
+  - ajuda na propria janela;
+  - usa o mesmo ai_client.c e o mesmo AGENT.CFG, entao a conversa e
+    configuravel do mesmo jeito.
+
+Arquivos
+--------
+    PANEL.C      fonte principal (tela, conversa, sessoes, anexos)
+    AI_CLIENT.C  copia do src13/c_compiler/agent/ai_client.c (o BUILD.BAT
+                 busca no repositorio; no disco instalado ja vem junto)
+    BUILD.BAT    compila tudo com o cc do SODOS
+    MAKEFILE     recompila so o que mudou, com o MAKE.EXE
+    LEIA.TXT     este arquivo

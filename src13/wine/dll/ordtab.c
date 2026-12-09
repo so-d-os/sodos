@@ -153,7 +153,7 @@ static const struct ordname ord_comctl32[] = {
     {328, "DPA_Create"}, {329, "DPA_Destroy"}, {330, "DPA_Grow"}, {331, "DPA_Clone"}, {332, "DPA_GetPtr"},
     {333, "DPA_GetPtrIndex"}, {334, "DPA_InsertPtr"}, {335, "DPA_SetPtr"}, {336, "DPA_DeletePtr"},
     {337, "DPA_DeleteAllPtrs"}, {338, "DPA_Sort"}, {339, "DPA_Search"}, {340, "DPA_CreateEx"},
-    {341, "SendNotify"}, {342, "SendNotifyEx"}, {350, "StrChrA"}, {351, "StrRChrA"}, {352, "StrCmpNA"},
+    {341, "SendNotify"}, {342, "SendNotifyEx"}, {344, "TaskDialog"}, {345, "TaskDialogIndirect"}, {350, "StrChrA"}, {351, "StrRChrA"}, {352, "StrCmpNA"},
     {353, "StrCmpNIA"}, {354, "StrStrA"}, {355, "StrStrIA"}, {356, "StrCSpnA"}, {357, "StrToIntA"},
     {358, "StrChrW"}, {359, "StrRChrW"}, {360, "StrCmpNW"}, {361, "StrCmpNIW"}, {362, "StrStrW"},
     {363, "StrStrIW"}, {364, "StrCSpnW"}, {365, "StrToIntW"}, {366, "StrChrIA"}, {367, "StrChrIW"},

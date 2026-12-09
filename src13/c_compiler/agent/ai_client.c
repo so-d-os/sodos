@@ -738,9 +738,42 @@ static const char* TOOLS_JSON =
     "\"required\":[\"program\"]}}}"
     "],\"tool_choice\":\"auto\"";
 
-static int build_json_t(const ai_cfg_t* c, const ai_msg_t* msgs, int n, str_t* j,
-                        int with_tools) {
+/* ---------- base64 (imagem no content array da API) ---------- */
+static const char b64tab[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void s_b64(str_t* s, const unsigned char* p, int n) {
   int i;
+  for (i = 0; i + 2 < n; i += 3) {
+    unsigned v = ((unsigned)p[i] << 16) | ((unsigned)p[i + 1] << 8) | (unsigned)p[i + 2];
+    s_addc(s, b64tab[(v >> 18) & 63]);
+    s_addc(s, b64tab[(v >> 12) & 63]);
+    s_addc(s, b64tab[(v >> 6) & 63]);
+    s_addc(s, b64tab[v & 63]);
+  }
+  if (i < n) {
+    unsigned v = (unsigned)p[i] << 16;
+    int rem = n - i;
+    if (rem == 2) v |= (unsigned)p[i + 1] << 8;
+    s_addc(s, b64tab[(v >> 18) & 63]);
+    s_addc(s, b64tab[(v >> 12) & 63]);
+    s_addc(s, rem == 2 ? b64tab[(v >> 6) & 63] : '=');
+    s_addc(s, '=');
+  }
+}
+
+/* Indice da ultima mensagem "user" (a pergunta atual), -1 se nao ha. */
+static int ultimo_user(const ai_msg_t* msgs, int n) {
+  int i, k = -1;
+  for (i = 0; i < n; i++)
+    if (!strcmp(msgs[i].role, "user")) k = i;
+  return k;
+}
+
+static int build_json_t(const ai_cfg_t* c, const ai_msg_t* msgs, int n, str_t* j,
+                        int with_tools, const unsigned char* png, int png_len) {
+  int i, iu;
+  iu = (png && png_len > 0) ? ultimo_user(msgs, n) : -1;
   s_clear(j);
   s_add(j, "{\"model\":");
   json_str(j, c->model);
@@ -750,7 +783,16 @@ static int build_json_t(const ai_cfg_t* c, const ai_msg_t* msgs, int n, str_t* j
     s_add(j, "{\"role\":\"");
     s_add(j, msgs[i].role);
     s_add(j, "\",\"content\":");
-    json_str(j, msgs[i].text);
+    if (i == iu) {
+      s_add(j, "[{\"type\":\"text\",\"text\":");
+      json_str(j, msgs[i].text);
+      s_add(j, "},{\"type\":\"image_url\",\"image_url\":{\"url\":"
+               "\"data:image/png;base64,");
+      s_b64(j, png, png_len);
+      s_add(j, "\"}}]");
+    } else {
+      json_str(j, msgs[i].text);
+    }
     s_addc(j, '}');
   }
   s_addc(j, ']');
@@ -760,13 +802,14 @@ static int build_json_t(const ai_cfg_t* c, const ai_msg_t* msgs, int n, str_t* j
 }
 
 static int build_json(const ai_cfg_t* c, const ai_msg_t* msgs, int n, str_t* j) {
-  return build_json_t(c, msgs, n, j, 0);
+  return build_json_t(c, msgs, n, j, 0, 0, 0);
 }
 
 /* ---------- conversa ---------- */
 static int chat_core(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
                      void (*on_token)(void* ud, const char* s, int n), void* ud,
-                     int with_tools, ai_tool_t* tools, int max_tools) {
+                     int with_tools, ai_tool_t* tools, int max_tools,
+                     const unsigned char* png, int png_len) {
   url_t u;
   char req[1024];
   char buf[4096];
@@ -787,7 +830,7 @@ static int chat_core(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
   resp.tools = tools;
   resp.max_tools = max_tools;
   resp_tools_init:;
-  if (build_json_t(c, msgs, n, &json, with_tools) <= 0) {
+  if (build_json_t(c, msgs, n, &json, with_tools, png, png_len) <= 0) {
     set_err("sem memoria para o pedido");
     return -1;
   }
@@ -869,11 +912,18 @@ send_err:
 
 int ai_chat(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
             void (*on_token)(void* ud, const char* s, int n), void* ud) {
-  return chat_core(c, msgs, n, on_token, ud, 0, 0, 0);
+  return chat_core(c, msgs, n, on_token, ud, 0, 0, 0, 0, 0);
 }
 
 int ai_chat_tools(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
                   void (*on_token)(void* ud, const char* s, int n), void* ud,
                   ai_tool_t* tools, int max_tools) {
-  return chat_core(c, msgs, n, on_token, ud, 1, tools, max_tools);
+  return chat_core(c, msgs, n, on_token, ud, 1, tools, max_tools, 0, 0);
+}
+
+int ai_chat_tools_img(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
+                      const unsigned char* png, int png_len,
+                      void (*on_token)(void* ud, const char* s, int n), void* ud,
+                      ai_tool_t* tools, int max_tools) {
+  return chat_core(c, msgs, n, on_token, ud, 1, tools, max_tools, png, png_len);
 }

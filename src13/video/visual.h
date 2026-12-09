@@ -235,6 +235,8 @@ int win_vram_info(struct k_vram* v);
 /* Encerra a forca o programa pid (com a janela e a memoria) ou, com all=1,
  * todos menos os de inicio e quem pediu. Quantas tarefas; -1 sem WIN. */
 int win_kill(uint32_t pid, int all);
+/* Arena baixa abaixo disto (MB): o WIN abre o MEMAVISO.EXE. 0 = nunca. */
+uint32_t win_mem_aviso_mb(void);
 /* Do isr: pede o encerramento do processo pid sem esperar (o laco do WIN
  * atende). 1 se ficou na fila; 0 sem WIN. */
 int win_kill_async(uint32_t pid);

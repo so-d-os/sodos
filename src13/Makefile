@@ -3,6 +3,11 @@ CC=gcc
 LD=ld
 AS=nasm
 
+# Opcoes so desta maquina (fora do git). EFISTUB=1: o GRUB UEFI entra pelo
+# efi_entry e o efistub poe a tela no modo do TELA.CFG. O PC da RX 570 precisa
+# (sem ele a tela fica nos 1024x768 do GRUB); o notebook Lenovo 83NS nao sobe com ele.
+-include local.mk
+
 # Layout fisico do boot.  Estes valores sao o contrato entre boot.asm,
 # stage2.asm, linker.ld e tools/validate_layout.sh.
 KERNEL_LOAD       := 0x01000000
@@ -127,8 +132,8 @@ check-layout: boot.bin stage2.bin kernel.elf kernel.bin app.bin
 
 
 # Cabecalho e stub Multiboot2. elf64 com codigo bits 32, igual ao kernel_entry.
-kernel/multiboot_header.o: kernel/multiboot_header.asm
-	$(AS) -f elf64 kernel/multiboot_header.asm -o kernel/multiboot_header.o
+kernel/multiboot_header.o: kernel/multiboot_header.asm $(wildcard local.mk)
+	$(AS) -f elf64 $(if $(EFISTUB),-DEFISTUB) kernel/multiboot_header.asm -o kernel/multiboot_header.o
 
 # Diagnostico de video com os boot services vivos (so no kernel_multiboot.elf).
 kernel/efistub.o: kernel/efistub.c kernel/efistub.h

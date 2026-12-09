@@ -2665,6 +2665,12 @@ static WINAPI DWORD LocaleNameToLCID(const wchar16* name, DWORD fl) {
   (void)fl;
   if (!name || !*name || wname_is(name, "en-US") || wname_is(name, "en")) return 0x409;
   if (wname_is(name, "pt-BR")) return 0x416;
+  /* "x-none" (cultura neutra do Office) nao e localidade: com 0x409 o Click-to-Run
+   * baixava o i641033.cab no lugar do i640.cab */
+  if ((name[0] | 32) == 'x' && name[1] == '-') {
+    wset_lasterr(87); /* ERROR_INVALID_PARAMETER */
+    return 0;
+  }
   return 0x409;
 }
 static WINAPI int LCIDToLocaleName(DWORD lcid, wchar16* out, int n, DWORD fl) {

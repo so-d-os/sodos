@@ -180,6 +180,11 @@ static int try_log(char letter, const char* line) {
 }
 
 /* Uma linha por boot: data/hora (RTC, UTC), versao e as CPUs ligadas. */
+/* Data e hora deste boot, AAAAMMDD-HHMMSS (vazio sem relogio): o nome dos
+ * logs por boot, o mesmo da pasta LOG/SERIAL (kernel.c, serial_log_history). */
+static char boot_stamp[16];
+const char* version_boot_stamp(void) { return boot_stamp; }
+
 void version_boot_log(void) {
   static const char order[] = {'D', 'U', 'Z'};
   char line[200];
@@ -189,6 +194,12 @@ void version_boot_log(void) {
   for (i = 0; i < ncpu; i++)
     if (smp_cpu_stat(i, &st) == 0 && st.online) on++;
 
+  boot_stamp[0] = 0;
+  if (d > 0 && t >= 0) {
+    cat_u(boot_stamp, (int)sizeof boot_stamp, (unsigned)d, 8);
+    cat(boot_stamp, (int)sizeof boot_stamp, "-");
+    cat_u(boot_stamp, (int)sizeof boot_stamp, (unsigned)t, 6);
+  }
   line[0] = 0;
   if (d > 0) {
     cat_u(line, (int)sizeof line, (unsigned)(d / 10000), 4);

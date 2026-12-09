@@ -99,6 +99,61 @@ void dstat_io(uint32_t drive, int write, uint32_t count) {
   if (f & 0x200) __asm__ volatile ("sti" ::: "memory");
 }
 
+/* HANG.LOG (hang.c): o caminho que a trava do disco esta usando e quem mexeu
+ * no disco nos ultimos 2 min. Sem o ds_lk, so leitura: uma CPU parada no NMI
+ * pode estar com ele. */
+struct ds_txt { char* p; int n, max; };
+static void dt_s(struct ds_txt* o, const char* s) {
+  while (*s && o->n < o->max - 1) o->p[o->n++] = *s++;
+}
+static void dt_u(struct ds_txt* o, uint32_t v, int w) {
+  char b[11];
+  int n = 0;
+  do b[n++] = (char)('0' + v % 10u); while (v /= 10u);
+  for (; w > n; w--) dt_s(o, " ");
+  while (n) {
+    char c[2] = { b[--n], 0 };
+    dt_s(o, c);
+  }
+}
+static void dt_txt(struct ds_txt* o, const char* s, int max) {
+  int i;
+  for (i = 0; i < max && s[i]; i++) {
+    char c[2] = { (unsigned char)s[i] < 32 ? '?' : s[i], 0 };
+    dt_s(o, c);
+  }
+}
+int dstat_hang_text(char* buf, int max) {
+  struct ds_txt o = { buf, 0, max };
+  uint32_t now = (uint32_t)irq_ticks();
+  int i, any = 0;
+  if (max <= 0) return 0;
+  dt_s(&o, "caminho com a trava do disco: ");
+  dt_txt(&o, ds_cur[0] ? ds_cur : "(nenhum)", DS_PATH);
+  dt_s(&o, "\r\ndisco nos ultimos 2 min (s atras; comandos e KB desde a 1a vez):\r\n"
+           "    pid drv  1a s ult s  ops-L    KB-L  ops-G    KB-G quem, caminho\r\n");
+  for (i = 0; i < DS_N; i++) {
+    const struct ds_row* r = &ds[i];
+    if (!r->first_ms || now - r->last_ms > 120000u) continue;
+    any = 1;
+    dt_u(&o, r->pid, 7);
+    dt_u(&o, r->drive, 4);
+    dt_u(&o, (now - r->first_ms) / 1000u, 6);
+    dt_u(&o, (now - r->last_ms) / 1000u, 6);
+    dt_u(&o, r->rd_ops, 7);
+    dt_u(&o, r->rd_sec / 2u, 8);
+    dt_u(&o, r->wr_ops, 7);
+    dt_u(&o, r->wr_sec / 2u, 8);
+    dt_s(&o, " ");
+    dt_txt(&o, r->who, (int)sizeof r->who);
+    dt_s(&o, ", ");
+    dt_txt(&o, r->path[0] ? r->path : "-", DS_PATH);
+    dt_s(&o, "\r\n");
+  }
+  if (!any) dt_s(&o, "  (nada)\r\n");
+  return o.n;
+}
+
 static void out(const char* s) {
   puts_k(s);
   serial_puts(s);

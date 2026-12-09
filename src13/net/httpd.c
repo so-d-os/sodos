@@ -4,6 +4,7 @@
  * POST /click         mesmo que o mouse com clique */
 #include "linkext.h"
 #include "httpd.h"
+#include "irq.h"
 #include "net.h"
 #include "shell.h"
 #include "visual.h"
@@ -175,7 +176,14 @@ static int run_cmd(const char* cmd, char* out, int* outn, int max) {
    * ou programa que estiver rodando quando o pedido chega: o cd da API
    * mudava a pasta dele. O Command aberto pelo COMMAND da API comeca nelas. */
   dprev = drives_state_use(0);
-  shell_exec_line(line);
+  {
+    /* prazo do programa que ela abrir no laco do WIN (gui_world_leave) */
+    extern volatile uint32_t api_exec_t0;
+    uint32_t antes = api_exec_t0, agora = (uint32_t)irq_ticks();
+    if (!antes) api_exec_t0 = agora ? agora : 1u;
+    shell_exec_line(line);
+    api_exec_t0 = antes;
+  }
   drives_state_use(dprev);
   poll_lock = 1;
   in_cmd = nested;

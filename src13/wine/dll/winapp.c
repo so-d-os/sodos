@@ -920,20 +920,7 @@ static WINAPI long GetIdForPackageDependencyContext(void* ctx, wchar16** id) {
 }
 
 /* ---------- arquivos e caminhos ---------- */
-static WINAPI HANDLE CreateFile2(const wchar16* name, DWORD access, DWORD share, DWORD disp, void* ext) {
-  /* CREATEFILE2_EXTENDED_PARAMETERS: tamanho, atributos, flags, QoS, seguranca, modelo */
-  DWORD attrs = 0x80u;
-  void* sec = 0;
-  HANDLE tmpl = 0;
-  API(f, "CreateFileW", HANDLE(WINAPI*)(const wchar16*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE));
-  if (ext) {
-    const uint8_t* e = (const uint8_t*)ext;
-    attrs = *(const DWORD*)(e + 4) | *(const DWORD*)(e + 8) | *(const DWORD*)(e + 12);
-    sec = *(void* const*)(e + 16);
-    tmpl = *(HANDLE const*)(e + 24);
-  }
-  return f ? f(name, access, share, sec, disp, attrs, tmpl) : (HANDLE)(intptr_t)-1;
-}
+/* CreateFile2: file.c (x64 e i386) */
 /* sem \ nem : */
 static WINAPI BOOL PathIsFileSpecW(const wchar16* p) {
   if (!p) return 0;
@@ -1193,7 +1180,7 @@ const struct wine_sym winapp_syms[] = {
     S(FindPackagesByPackageFamily), S(PackageFamilyNameFromFullName), S(PackageIdFromFullName),
     S(VerifyPackageFamilyName), S(VerifyPackageFullName), S(TryCreatePackageDependency),
     S(DeletePackageDependency), S(AddPackageDependency), S(RemovePackageDependency),
-    S(GetResolvedPackageFullNameForPackageDependency), S(GetIdForPackageDependencyContext), S(CreateFile2), S(PathIsFileSpecW),
+    S(GetResolvedPackageFullNameForPackageDependency), S(GetIdForPackageDependencyContext), S(PathIsFileSpecW),
     S(PathCchRemoveFileSpec), S(SHCreateStreamOnFileEx), S(GetVolumeNameForVolumeMountPointW), S(RemoveDllDirectory),
     S(QueryActCtxW), S(RegOpenCurrentUser), S(RegSetKeyValueW), S(GetRestrictedErrorInfo), S(SetRestrictedErrorInfo),
     S(RoFailFastWithErrorContext), S(RoOriginateErrorW), S(RoOriginateLanguageException), S(RoTransformError),

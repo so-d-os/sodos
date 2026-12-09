@@ -33,6 +33,15 @@ int ai_chat_tools(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
                   void (*on_token)(void* ud, const char* s, int n), void* ud,
                   ai_tool_t* tools, int max_tools);
 
+/* Igual a ai_chat_tools, mas a ultima mensagem "user" leva tambem uma imagem
+ * PNG no formato multimodal da OpenAI (content array com image_url data URL).
+ * png NULL ou png_len 0 = igual a ai_chat_tools. O modelo precisa aceitar
+ * imagem; num modelo so de texto a API responde erro. */
+int ai_chat_tools_img(const ai_cfg_t* c, const ai_msg_t* msgs, int n,
+                      const unsigned char* png, int png_len,
+                      void (*on_token)(void* ud, const char* s, int n), void* ud,
+                      ai_tool_t* tools, int max_tools);
+
 /* padroes: url do DeepSeek, model=deepseek-chat, key vazia */
 void ai_cfg_defaults(ai_cfg_t* c);
 

@@ -156,6 +156,14 @@ static void button_paint(struct wwin* w) {
 
 static intptr_t button_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   int type = (int)(w->style & 0xF);
+  if (wine_debug >= 3 && (m == WM_PAINT || m == WM_ERASEBKGND || m == 0xF7 || m == 0x1602)) { /* PROVISORIO */
+    static int n;
+    if (n++ < 40) {
+      wlogx("button_proc msg ", m);
+      wlogx("  hwnd ", (uint64_t)(uintptr_t)w);
+      wlogx("  wp ", wp_);
+    }
+  }
   switch (m) {
     case WM_PAINT: button_paint(w); return 0;
     case WM_ERASEBKGND: return 1;

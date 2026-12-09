@@ -49,7 +49,52 @@ struct inh_spec {
   int mode; /* 0 = nada, 1 = lista, 2 = tudo */
   const HANDLE* list;
   DWORD count;
+  const uint8_t* res2; /* lpReserved2 do STARTUPINFO */
+  DWORD res2n;
 };
+
+/* lpReserved2 (formato do CRT da Microsoft): int n; uint8_t marcas[n];
+ * HANDLE h[n]. O libuv passa por ai os fds 3+ do filho; o Node usa o 3 como
+ * canal IPC (fork, stdio "ipc") e, sem ele, o process.send dava "write EPIPE".
+ * Os fds 0 a 2 ficam de fora: vao pelo hStd* de sempre. Copia com o tamanho
+ * na frente (k_malloc_shared), ou 0 se nao ha fd 3+. */
+#define RES2_MAX 256
+static uint8_t* res2_copy(const uint8_t* b, DWORD n) {
+  int cnt, i;
+  uint32_t need;
+  uint8_t* r;
+  if (!b || n < 4) return 0;
+  memcpy(&cnt, b, 4);
+  if (cnt <= 3 || cnt > RES2_MAX) return 0;
+  need = 4 + (uint32_t)cnt * (1 + (uint32_t)sizeof(HANDLE));
+  if (n < need) return 0;
+  r = (uint8_t*)k_malloc_shared(4 + need);
+  if (!r) return 0;
+  memcpy(r, &need, 4);
+  memcpy(r + 4, b, need);
+  for (i = 0; i < 3; i++) {
+    r[8 + i] = 0;
+    memset(r + 8 + cnt + i * sizeof(HANDLE), 0xFF, sizeof(HANDLE));
+  }
+  return r;
+}
+static void res2_drop(uint8_t** r) {
+  if (*r) k_free_shared(*r);
+  *r = 0;
+}
+/* no filho, com os handles ja herdados: tira os que nao tem objeto aqui */
+static void res2_check(uint8_t* r) {
+  int cnt, i;
+  memcpy(&cnt, r + 4, 4);
+  for (i = 3; i < cnt; i++) {
+    uint8_t* hp = r + 8 + cnt + i * sizeof(HANDLE);
+    HANDLE h;
+    memcpy(&h, hp, sizeof(h));
+    if ((r[8 + i] & 1) && wh_get(h, 0)) continue;
+    r[8 + i] = 0;
+    memset(hp, 0xFF, sizeof(HANDLE));
+  }
+}
 
 /* std: hStdInput/Output/Error do STARTUPINFO (0 = sem). Vao para p->spawn_std
  * so depois de pegar a vez: antes, um CreateProcess de outra thread (o Claude
@@ -137,6 +182,7 @@ static HANDLE spawn(const char* cmdline, DWORD* err, const struct inh_spec* spec
   p->spawn_inh = spec && spec->mode ? inh_snapshot(p, spec) : 0;
   p->spawn_env = env;
   p->spawn_dir = dir;
+  p->spawn_res2 = spec && spec->mode ? res2_copy(spec->res2, spec->res2n) : 0;
   __sync_lock_test_and_set(&p->spawn_req, 2);
   k_futex_wake(&p->exit_req, -1);
   wlog("processo filho: ", line_shown(cmdline));
@@ -395,8 +441,10 @@ struct spawnrec {
   uint32_t envlen;
   char* dir;                /* diretorio inicial (k_malloc_shared) */
   HANDLE std[3];            /* STARTF_USESTDHANDLES: stdin/out/err no filho */
+  uint8_t* res2;            /* lpReserved2 (res2_copy) */
   int sodos;                /* filho e programa do SODOS: o carregador roda com k_exec_capture */
   uint32_t pkpid, ckpid;    /* pid do SODOS do pai e do filho (wspawn_pid_gone) */
+  char longpath[300];       /* o EXE de verdade, se o WIN abriu o portador (launch_path) */
 };
 
 /* O Chromium fecha no pai, logo depois do CreateProcess, handles que so o
@@ -539,6 +587,17 @@ int wspawn_claim(int* argc, char*** argv) {
       if (wine_debug) wlogx("stdio herdado sem objeto, volta ao console: ", (uint64_t)(uintptr_t)p->std[i]);
       p->std[i] = 0;
     }
+  if (r->res2) {
+    uint32_t n2;
+    memcpy(&n2, r->res2, 4);
+    p->res2 = (uint8_t*)k_malloc(4 + n2);
+    if (p->res2) {
+      memcpy(p->res2, r->res2, 4 + n2);
+      res2_check(p->res2);
+      wlogx("heranca: fds do CRT (lpReserved2), bytes ", n2);
+    }
+    res2_drop(&r->res2);
+  }
   av = (char**)k_malloc(256 * sizeof(char*));
   if (!line || !av) {
     wlog("processo filho: sem memoria para a linha de comando", 0);
@@ -554,7 +613,11 @@ int wspawn_claim(int* argc, char*** argv) {
      * o argv[0] e a linha de comando que o programa ve. No carregador de um
      * programa do SODOS (r->sodos) o argv[0] fica o programa pedido: o EXE
      * que o WIN abriu e so o portador (wsodos_job). */
-    if (n > 0 && !r->sodos) av[0] = (*argv)[0];
+    if (n > 0 && !r->sodos) {
+      char* real = r->longpath[0] ? (char*)k_malloc((unsigned)strlen(r->longpath) + 1) : 0;
+      if (real) strcpy(real, r->longpath);
+      av[0] = real ? real : (*argv)[0];
+    }
     p->cmd_argv0 = a0 && a0[0] ? a0 : 0;
   }
   *argc = n;
@@ -664,7 +727,7 @@ static void spawn_orphan(struct spawnrec* r) {
     r->inh = 0;
     if (r->env) k_free_shared(r->env);
     if (r->dir) k_free_shared(r->dir);
-    r->env = r->dir = 0;
+    r->env = r->dir = 0; res2_drop(&r->res2);
     r->used = 0;
   }
 }
@@ -791,10 +854,39 @@ void wproc_terminate_wait(struct wobj** objs, int n, uint32_t wait_ms) {
   }
 }
 
+/* A tarefa do WIN guarda 79 letras do caminho (gui_task.path): um EXE mais
+ * fundo era cortado e nao abria (o servico ClickToRunSvc do Office fica em
+ * ...\\Common Files\\Microsoft Shared\\ClickToRun). O filho acha o programa pela
+ * linha de comando do registro, nao por este caminho, entao serve qualquer
+ * arquivo MZ/PE: um de mentira com o mesmo nome em /d////WINE////RUN. */
+#define WIN_PATH_MAX 79
+static const char* launch_path(const char* path, char* buf, int max) {
+  const char* b = strrchr(path, '\\');
+  char dir[80];
+  if (strlen(path) <= WIN_PATH_MAX || !b) return path;
+  strncpy(dir, wine_dir("RUN"), sizeof(dir) - 1);
+  dir[sizeof(dir) - 1] = 0;
+  if (strlen(dir) + strlen(b) > WIN_PATH_MAX) b = "\\WINSPAWN.EXE";
+  if ((int)(strlen(dir) + strlen(b)) >= max) return path;
+  strcpy(buf, dir);
+  strcat(buf, b);
+  if (k_fsize(buf) <= 0) {
+    char h[512];
+    memset(h, 0, sizeof(h));
+    memcpy(h, "MZ", 2);
+    h[0x3C] = 0x40;
+    memcpy(h + 0x40, "PE\0\0\x64\x86", 6);
+    if (k_fsave(buf, h, (int)sizeof(h)) < 0) return path;
+  }
+  wlog("processo filho: caminho longo, abre pelo portador ", buf);
+  return buf;
+}
 /* Pede ao WIN para abrir o filho. 1 = iniciado em paralelo, 0 = nao deu. */
 int k_win_launch_arg(const char* exe, const char* arg);
 static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const char* cmd, int sodos) {
   struct spawnrec* r = 0;
+  char lbuf[100];
+  const char* lpath;
   char arg[32];
   int i, id;
   uint64_t t0 = wnow_ms();
@@ -831,6 +923,8 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
   }
   r->dir = p->spawn_dir;
   p->spawn_dir = 0;
+  r->res2 = p->spawn_res2;
+  p->spawn_res2 = 0;
   memcpy(r->std, p->spawn_std, sizeof(r->std));
   memset(p->spawn_std, 0, sizeof(p->spawn_std));
   if (r->inh) {
@@ -850,7 +944,9 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
     while (k) arg[j++] = t[--k];
     arg[j] = 0;
   }
-  while (k_win_launch_arg(path, arg) != 0) {
+  lpath = launch_path(path, lbuf, (int)sizeof(lbuf));
+  if (lpath != path && strlen(path) < sizeof(r->longpath)) strcpy(r->longpath, path);
+  while (k_win_launch_arg(lpath, arg) != 0) {
     if (wnow_ms() - t0 > 3000) { /* WIN fora do ar ou fila presa */
       wlog("processo filho: o WIN nao aceitou abrir em 3 s, roda aninhado e sem pipes: ", path);
       sp_lock();
@@ -858,7 +954,7 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
       r->inh = 0;
       if (r->env) k_free_shared(r->env);
       if (r->dir) k_free_shared(r->dir);
-      r->env = r->dir = 0;
+      r->env = r->dir = 0; res2_drop(&r->res2);
       r->used = 0;
       sp_unlock();
       return 0;
@@ -880,7 +976,7 @@ static int spawn_async(struct wproc* p, struct wobj* o, const char* path, const 
         r->inh = 0;
         if (r->env) k_free_shared(r->env);
         if (r->dir) k_free_shared(r->dir);
-        r->env = r->dir = 0;
+        r->env = r->dir = 0; res2_drop(&r->res2);
         r->used = 0;
         gone = 1;
       }
@@ -1225,6 +1321,7 @@ void wspawn_world_service(void) {
   if (p->spawn_env) k_free_shared(p->spawn_env);
   if (p->spawn_dir) k_free_shared(p->spawn_dir);
   p->spawn_env = p->spawn_dir = 0;
+  res2_drop(&p->spawn_res2);
   k_free(cmd);
   k_free(whole);
   wlock();
@@ -1342,6 +1439,12 @@ static WINAPI BOOL CreateProcessW(const wchar16* app, wchar16* cmd, void* pa, vo
   spec.mode = inh ? 2 : 0;
   spec.list = 0;
   spec.count = 0;
+  spec.res2 = 0;
+  spec.res2n = 0;
+  if (inh && si) { /* STARTUPINFO: cbReserved2 66 e lpReserved2 72 no x64; 50 e 52 no x86 */
+    spec.res2 = *(const uint8_t* const*)((const uint8_t*)si + (sizeof(void*) == 8 ? 72 : 52));
+    spec.res2n = *(const uint16_t*)((const uint8_t*)si + (sizeof(void*) == 8 ? 66 : 50));
+  }
   if (inh && (fl & 0x80000u) && si) { /* EXTENDED_STARTUPINFO_PRESENT */
     const void* al = *(void* const*)((const uint8_t*)si + (sizeof(void*) == 8 ? 104 : 68)); /* lpAttributeList */
     spec.list = wattr_handles(al, &spec.count);

@@ -5,8 +5,6 @@
 static const struct wine_sym none[] = {{0, 0}};
 
 const struct wine_sym picker_syms[] = {{0, 0}};
-const struct wine_sym winrt_syms[] = {{0, 0}};
-const struct wine_sym sig_syms[] = {{0, 0}};
 const struct wine_sym mf_syms[] = {{0, 0}};
 const struct wine_sym dwrite_syms[] = {{0, 0}};
 const struct wine_sym mshtml_syms[] = {{0, 0}};
@@ -30,7 +28,6 @@ int wie_cocreate(const void* clsid, const void* iid, void** out) {
   return wpicker_create(clsid, out);
 }
 void waudio_pid_gone(uint32_t kpid) { (void)kpid; }
-int wine_noverify(void) { return 0; }
 /* bash do Claude Code (bashbox.c): nao existe no WINE32 */
 int wbash_wanted(void) { return 0; }
 int wbash_terminate(HANDLE h, DWORD code) {

@@ -771,6 +771,11 @@ static WCDECL void* u_wfsopen(const wchar16* path, const wchar16* mode, int shar
   (void)share;
   return u_wfopen(path, mode);
 }
+static WCDECL void* u_fopen(const char* path, const char* mode);
+static WCDECL void* u_fsopen(const char* path, const char* mode, int share) {
+  (void)share;
+  return u_fopen(path, mode);
+}
 static WCDECL void* u_fopen(const char* path, const char* mode) {
   wchar16* w = to16(path);
   void* r;
@@ -3410,6 +3415,105 @@ static WCDECL size_t u_wcsftime(wchar16* out, size_t max, const wchar16* f, cons
   return (size_t)k;
 }
 
+/* o que o <locale> do msvcp140.dll de verdade pede (time_get/time_put) */
+static WCDECL size_t u_Strftime(char* out, size_t max, const char* f, const struct mstm* tm, void* names) {
+  (void)names;
+  return u_strftime(out, max, f, tm);
+}
+static WCDECL size_t u_Wcsftime(wchar16* out, size_t max, const wchar16* f, const struct mstm* tm, void* names) {
+  (void)names;
+  return u_wcsftime(out, max, f, tm);
+}
+/* ":Sun:Sunday:Mon:Monday..."; quem chama solta com o free do CRT */
+static void name_list(char* o, const char* const* sh, const char* const* lg, int n) {
+  int i;
+  *o = 0;
+  for (i = 0; i < n; i++) {
+    strcat(o, ":");
+    strcat(o, sh[i]);
+    strcat(o, ":");
+    strcat(o, lg[i]);
+  }
+}
+static wchar16* name_list_w(const char* s) {
+  wchar16 *w = to16(s), *d;
+  if (!w) return 0;
+  d = wdup_prog(w);
+  k_free(w);
+  return d;
+}
+static WCDECL char* u_Getdays(void) {
+  char t[256];
+  name_list(t, wd_short, wd_long, 7);
+  return dup_prog(t);
+}
+static WCDECL char* u_Getmonths(void) {
+  char t[256];
+  name_list(t, mo_short, mo_long, 12);
+  return dup_prog(t);
+}
+static WCDECL wchar16* u_W_Getdays(void) {
+  char t[256];
+  name_list(t, wd_short, wd_long, 7);
+  return name_list_w(t);
+}
+static WCDECL wchar16* u_W_Getmonths(void) {
+  char t[256];
+  name_list(t, mo_short, mo_long, 12);
+  return name_list_w(t);
+}
+/* a tabela so volta para o _Strftime/_Wcsftime, que nao olham */
+static WCDECL void* u_Gettnames(void) {
+  void* p = umalloc(1024);
+  if (p) memset(p, 0, 1024);
+  return p;
+}
+static WCDECL void* u_set_new_handler(void* h) {
+  (void)h;
+  return 0;
+}
+
+/* programas compilados com /J (char sem sinal): so muda o CHAR_MAX do lconv */
+/* entra na lista do _initterm_e: precisa devolver 0, senao o DllMain recusa */
+static WCDECL int u_initialize_lconv_for_unsigned_char(void) { return 0; }
+static WCDECL int u_wmemcpy_s(wchar16* d, size_t dn, const wchar16* s2, size_t n) {
+  if (!n) return 0;
+  if (!d || !s2 || n > dn) {
+    if (d && dn) memset(d, 0, dn * 2);
+    return !d || !s2 ? 22 : 34; /* EINVAL, ERANGE */
+  }
+  memcpy(d, s2, n * 2);
+  return 0;
+}
+static WCDECL long long u_wtoi64(const wchar16* s) { return u_wcstoll(s, 0, 10); }
+static int u64tow(uint64_t v, int neg, wchar16* out, size_t n, int radix) {
+  wchar16 t[72];
+  size_t k = 0, i = 0;
+  if (!out || !n) return 22;
+  out[0] = 0;
+  if (radix < 2 || radix > 36) return 22;
+  do {
+    unsigned g = (unsigned)(v % (unsigned)radix);
+    t[k++] = (wchar16)(g < 10 ? '0' + g : 'a' + g - 10);
+    v /= (unsigned)radix;
+  } while (v);
+  if (neg) t[k++] = '-';
+  if (k + 1 > n) return 34;
+  while (k) out[i++] = t[--k];
+  out[i] = 0;
+  return 0;
+}
+static WCDECL int u_ui64tow_s(uint64_t v, wchar16* out, size_t n, int radix) { return u64tow(v, 0, out, n, radix); }
+static WCDECL int u_i64tow_s(int64_t v, wchar16* out, size_t n, int radix) {
+  int neg = radix == 10 && v < 0;
+  return u64tow(neg ? 0 - (uint64_t)v : (uint64_t)v, neg, out, n, radix);
+}
+static WCDECL double u_nan(const char* tag) {
+  volatile double z = 0;
+  (void)tag;
+  return z / z;
+}
+
 /* ---------- console (conio) ---------- */
 static WCDECL int u_getch(void) { return wcon_getc(); }
 static WCDECL unsigned short u_getwch(void) { return (unsigned short)wcon_getc(); }
@@ -3647,6 +3751,11 @@ const struct wine_sym ucrt_syms[] = {
     N("_localtime64_s", u_gmtime64_s), N("_mktime64", u_mktime64), N("_mkgmtime64", u_mktime64),
     N("_difftime64", u_difftime64), N("_ctime64", u_ctime64), N("_ftime64", u_ftime64),
     N("_ftime64_s", u_ftime64_s), S(strftime), S(wcsftime),
+    N("__initialize_lconv_for_unsigned_char", u_initialize_lconv_for_unsigned_char), N("wmemcpy_s", u_wmemcpy_s),
+    N("_wtoi64", u_wtoi64), N("_ui64tow_s", u_ui64tow_s), N("_i64tow_s", u_i64tow_s), N("nan", u_nan),
+    N("_Strftime", u_Strftime), N("_Wcsftime", u_Wcsftime), N("_Getdays", u_Getdays), N("_Getmonths", u_Getmonths),
+    N("_W_Getdays", u_W_Getdays), N("_W_Getmonths", u_W_Getmonths), N("_Gettnames", u_Gettnames),
+    N("_W_Gettnames", u_Gettnames), N("_set_new_handler", u_set_new_handler), N("_fsopen", u_fsopen),
     /* conio */
     N("_getch", u_getch), N("_getche", u_getch), N("_getwch", u_getwch), N("_getwche", u_getwch),
     N("_putch", u_putch), N("_putwch", u_putwch), N("_ungetch", u_ungetch), N("_ungetwch", u_ungetch),

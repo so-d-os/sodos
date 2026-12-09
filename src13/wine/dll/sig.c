@@ -68,7 +68,7 @@ struct bitblob {
   const uint8_t* pb;
   DWORD unused;
 };
-struct cert_info {          /* CERT_INFO x64: 208 bytes */
+struct cert_info {          /* CERT_INFO: 208 bytes no x64, 112 no x86 */
   DWORD version;
   struct blob serial;
   struct algid sigalg;
@@ -81,7 +81,7 @@ struct cert_info {          /* CERT_INFO x64: 208 bytes */
   DWORD next;
   void* exts;
 };
-_Static_assert(sizeof(struct cert_info) == 208, "CERT_INFO");
+_Static_assert(sizeof(struct cert_info) == (sizeof(void*) == 8 ? 208 : 112), "CERT_INFO"); /* x64 / x86 */
 
 /* OID DER -> "1.2.840.113549.1.1.1" */
 static void oid_str(const uint8_t* p, size_t len, char* out, int max) {
@@ -220,6 +220,11 @@ struct sigmsg {
   struct blob issuer;
   uint8_t serial_le[40];
   DWORD serial_len;
+  const uint8_t* auth;   /* conteudo de [0] authenticatedAttributes (SET OF Attribute) */
+  DWORD auth_len;
+  const uint8_t* unauth; /* conteudo de [1] unauthenticatedAttributes */
+  DWORD unauth_len;
+  struct blob enc_hash;  /* encryptedDigest */
 };
 
 static struct cert_ctx* store_add(struct wobj* store, HANDLE h, const uint8_t* der, size_t len) {
@@ -295,6 +300,25 @@ static int pkcs7_load(const uint8_t* der, size_t len, struct wobj* store, HANDLE
     qe = si.val + si.len;
     if (!der_next(&q, qe, &t)) return 0;
     if (!der_next(&q, qe, &ias) || ias.tag != 0x30) return 0;
+    {
+      /* depois do issuerAndSerialNumber: digestAlgorithm, [0] atributos
+       * autenticados, digestEncryptionAlgorithm, encryptedDigest, [1]
+       * atributos nao autenticados */
+      const uint8_t* r = q;
+      struct tlv x;
+      while (der_next(&r, qe, &x)) {
+        if (x.tag == 0xA0) {
+          msg->auth = x.val;
+          msg->auth_len = (DWORD)x.len;
+        } else if (x.tag == 0xA1) {
+          msg->unauth = x.val;
+          msg->unauth_len = (DWORD)x.len;
+        } else if (x.tag == 0x04) {
+          msg->enc_hash.cb = (DWORD)x.len;
+          msg->enc_hash.pb = x.val;
+        }
+      }
+    }
     q = ias.val;
     qe = ias.val + ias.len;
     if (!der_next(&q, qe, &iss) || !der_next(&q, qe, &ser) || ser.len > sizeof(msg->serial_le)) return 0;
@@ -334,6 +358,19 @@ static uint8_t* find_pkcs7(const uint8_t* data, uint64_t size, size_t* len) {
       }
     }
     return 0;
+  }
+  /* CAB assinado (o v64.cab da CDN do Office): cabecalho com reserva
+   * (flags & 4); a reserva do cabecalho comeca com {0x00100000, offset do
+   * PKCS#7 no arquivo, tamanho} */
+  if (size > 60 && memcmp(data, "MSCF", 4) == 0 && (R16(data + 30) & 4) && R16(data + 36) >= 12) {
+    uint32_t off = R32(data + 40 + 4), clen = R32(data + 40 + 8);
+    uint8_t* raw;
+    if (!off || clen < 16 || (uint64_t)off + clen > size || data[off] != 0x30) return 0;
+    raw = (uint8_t*)k_malloc(clen);
+    if (!raw) return 0;
+    memcpy(raw, data + off, clen);
+    *len_out = clen;
+    return raw;
   }
   /* PE com Authenticode: diretorio de seguranca (indice 4) aponta, por
    * offset de arquivo, para WIN_CERTIFICATE {len, rev, tipo, PKCS#7} */
@@ -526,6 +563,219 @@ struct signer_info { /* CMSG_SIGNER_INFO */
     void* attrs;
   } auth, unauth;
 };
+/* ---------- atributos do SignerInfo (CRYPT_ATTRIBUTES) ----------
+ * SET OF Attribute { OID, SET OF valor } -> CRYPT_ATTRIBUTES: os vetores de
+ * CRYPT_ATTRIBUTE e de blobs primeiro (alinhados), depois os textos dos OIDs
+ * e os valores (DER inteiro de cada valor, como o Windows). Com out NULL so
+ * devolve o tamanho. O OfficeSetup.exe le assim os parametros de instalacao
+ * de uma assinatura aninhada (1.3.6.1.4.1.311.2.4.1). */
+struct cblob {
+  DWORD cb;
+  uint8_t* pb;
+};
+struct cattr {
+  char* oid;
+  DWORD n;
+  struct cblob* v;
+};
+struct cattrs {
+  DWORD n;
+  struct cattr* a;
+};
+static DWORD attrs_put(const uint8_t* p, DWORD len, struct cattrs* out, uint8_t* mem) {
+  const uint8_t* end = p + len;
+  const uint8_t* q;
+  struct tlv at, oid, set, v;
+  DWORD na = 0, nv = 0, nb = 0, total;
+  struct cattr* ca;
+  struct cblob* cb;
+  uint8_t* bytes;
+  char o[80];
+  /* conta */
+  for (q = p; q < end && der_next(&q, end, &at);) {
+    const uint8_t* r = at.val;
+    const uint8_t* re = at.val + at.len;
+    if (at.tag != 0x30 || !der_next(&r, re, &oid) || oid.tag != 6 || !der_next(&r, re, &set)) continue;
+    oid_str(oid.val, oid.len, o, (int)sizeof(o));
+    na++;
+    nb += (DWORD)strlen(o) + 1;
+    {
+      const uint8_t* s = set.val;
+      const uint8_t* se = set.val + set.len;
+      while (s < se && der_next(&s, se, &v)) {
+        nv++;
+        nb += (DWORD)v.rawlen;
+      }
+    }
+  }
+  total = na * (DWORD)sizeof(struct cattr) + nv * (DWORD)sizeof(struct cblob) + nb;
+  total = (total + (DWORD)sizeof(void*) - 1) & ~((DWORD)sizeof(void*) - 1);
+  if (!out) return total;
+  ca = (struct cattr*)mem;
+  cb = (struct cblob*)(ca + na);
+  bytes = (uint8_t*)(cb + nv);
+  out->n = na;
+  out->a = na ? ca : 0;
+  for (q = p; q < end && der_next(&q, end, &at);) {
+    const uint8_t* r = at.val;
+    const uint8_t* re = at.val + at.len;
+    size_t ol;
+    if (at.tag != 0x30 || !der_next(&r, re, &oid) || oid.tag != 6 || !der_next(&r, re, &set)) continue;
+    oid_str(oid.val, oid.len, o, (int)sizeof(o));
+    ol = strlen(o) + 1;
+    memcpy(bytes, o, ol);
+    ca->oid = (char*)bytes;
+    bytes += ol;
+    ca->n = 0;
+    ca->v = cb;
+    {
+      const uint8_t* s = set.val;
+      const uint8_t* se = set.val + set.len;
+      while (s < se && der_next(&s, se, &v)) {
+        memcpy(bytes, v.raw, v.rawlen);
+        cb->cb = (DWORD)v.rawlen;
+        cb->pb = bytes;
+        bytes += v.rawlen;
+        cb++;
+        ca->n++;
+      }
+    }
+    ca++;
+  }
+  return total;
+}
+
+/* ---------- mensagem a decodificar (CryptMsgOpenToDecode) ---------- */
+struct msgdec {
+  uint8_t* buf;
+  DWORD len, cap;
+};
+static WINAPI HANDLE CryptMsgOpenToDecode(DWORD enc, DWORD fl, DWORD type, HANDLE prov, void* recip, void* stream) {
+  struct wobj* o = wobj_new(OBJ_MISC);
+  struct msgdec* md = (struct msgdec*)wzalloc(sizeof(struct msgdec));
+  (void)enc; (void)fl; (void)type; (void)prov; (void)recip;
+  if (stream) wlog("CryptMsgOpenToDecode: modo de fluxo (stream) nao implementado", 0);
+  if (!o || !md) {
+    wset_lasterr(8);
+    return 0;
+  }
+  o->p1 = 0;
+  o->p2 = md;
+  return wh_new(o);
+}
+static WINAPI BOOL CryptMsgUpdate(HANDLE h, const uint8_t* data, DWORD n, BOOL final) {
+  struct wobj* o = wh_get(h, OBJ_MISC);
+  struct msgdec* md = o ? (struct msgdec*)o->p2 : 0;
+  if (!md) {
+    wset_lasterr(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+  if (n) {
+    if (md->len + n > md->cap) {
+      DWORD cap = md->cap ? md->cap : 4096;
+      uint8_t* nb;
+      while (cap < md->len + n) cap *= 2;
+      nb = (uint8_t*)(md->buf ? k_realloc(md->buf, cap) : k_malloc(cap));
+      if (!nb) {
+        wset_lasterr(8);
+        return 0;
+      }
+      md->buf = nb;
+      md->cap = cap;
+    }
+    memcpy(md->buf + md->len, data, n);
+    md->len += n;
+  }
+  if (final) {
+    /* o buffer fica com a mensagem: os certificados e atributos apontam para ele */
+    struct wobj* store = wobj_new(OBJ_MISC);
+    struct sigmsg* sm = (struct sigmsg*)wzalloc(sizeof(*sm));
+    HANDLE hs;
+    if (!store || !sm) {
+      wset_lasterr(8);
+      return 0;
+    }
+    hs = wh_new(store);
+    if (!pkcs7_load(md->buf, md->len, store, hs, sm)) {
+      wlog("CryptMsgUpdate: PKCS#7 que o SODOS nao le", 0);
+      wset_lasterr(0x8009310Bu); /* CRYPT_E_ASN1_BADTAG */
+      return 0;
+    }
+    o->p1 = sm;
+  }
+  return 1;
+}
+
+/* ---------- CryptDecodeObject: SPC_SP_OPUS_INFO ----------
+ * SpcSpOpusInfo ::= SEQUENCE { programName [0] EXPLICIT SpcString OPTIONAL,
+ *                              moreInfo [1] EXPLICIT SpcLink OPTIONAL }
+ * SpcString ::= CHOICE { unicode [0] IMPLICIT BMPString, ascii [1] IMPLICIT IA5String }
+ * O OfficeSetup.exe tira daqui "~_culture_en-us_..._productreleaseid_...". */
+struct opus_info {
+  wchar16* program;
+  void* more_info;
+  void* publisher_info;
+};
+static WINAPI BOOL CryptDecodeObject(DWORD enc, const char* type, const uint8_t* pb, DWORD cb, DWORD fl, void* out,
+                                     DWORD* pcb) {
+  int opus = (uintptr_t)type == 2007 || ((uintptr_t)type > 0xFFFF && !strcmp(type, "1.3.6.1.4.1.311.2.1.12"));
+  const uint8_t* p = pb;
+  const uint8_t* end = pb + cb;
+  struct tlv seq, t, s;
+  const uint8_t* name = 0;
+  DWORD nlen = 0;
+  int bmp = 0;
+  DWORD need, i;
+  (void)enc;
+  (void)fl;
+  if (!opus) {
+    static volatile int said;
+    if (!__sync_lock_test_and_set(&said, 1))
+      wlog("CryptDecodeObject: tipo sem decodificador no SODOS: ", (uintptr_t)type > 0xFFFF ? type : "(numero)");
+    wset_lasterr(ERROR_FILE_NOT_FOUND); /* o que o Windows da para um tipo sem decodificador */
+    return 0;
+  }
+  if (!pcb || !der_next(&p, end, &seq) || seq.tag != 0x30) {
+    wset_lasterr(0x8009310Bu);
+    return 0;
+  }
+  p = seq.val;
+  end = seq.val + seq.len;
+  while (p < end && der_next(&p, end, &t)) {
+    if (t.tag == 0xA0) { /* programName */
+      const uint8_t* q = t.val;
+      if (der_next(&q, t.val + t.len, &s) && (s.tag == 0x80 || s.tag == 0x81)) {
+        name = s.val;
+        nlen = (DWORD)s.len;
+        bmp = s.tag == 0x80;
+      }
+    }
+  }
+  if (bmp) nlen /= 2;
+  need = (DWORD)sizeof(struct opus_info) + (name ? (nlen + 1) * 2 : 0);
+  if (!out) {
+    *pcb = need;
+    return 1;
+  }
+  if (*pcb < need) {
+    *pcb = need;
+    wset_lasterr(ERROR_MORE_DATA);
+    return 0;
+  }
+  {
+    struct opus_info* oi = (struct opus_info*)out;
+    memset(oi, 0, sizeof(*oi));
+    if (name) {
+      wchar16* w = (wchar16*)(oi + 1);
+      for (i = 0; i < nlen; i++) w[i] = bmp ? (wchar16)((name[2 * i] << 8) | name[2 * i + 1]) : name[i];
+      w[nlen] = 0;
+      oi->program = w;
+    }
+  }
+  *pcb = need;
+  return 1;
+}
+
 static WINAPI BOOL CryptMsgGetParam(HANDLE hmsg, DWORD type, DWORD idx, void* data, DWORD* size) {
   struct wobj* o = wh_get(hmsg, OBJ_MISC);
   struct sigmsg* sm = o ? (struct sigmsg*)o->p1 : 0;
@@ -536,8 +786,11 @@ static WINAPI BOOL CryptMsgGetParam(HANDLE hmsg, DWORD type, DWORD idx, void* da
     return 0;
   }
   if (type == 6) { /* CMSG_SIGNER_INFO_PARAM */
-    DWORD need = sizeof(struct signer_info) + sm->issuer.cb + sm->serial_len;
+    DWORD na = sm->auth ? attrs_put(sm->auth, sm->auth_len, 0, 0) : 0;
+    DWORD nu = sm->unauth ? attrs_put(sm->unauth, sm->unauth_len, 0, 0) : 0;
+    DWORD need = (DWORD)sizeof(struct signer_info) + na + nu + sm->issuer.cb + sm->serial_len + sm->enc_hash.cb;
     struct signer_info* si = (struct signer_info*)data;
+    uint8_t* m;
     if (!data) {
       *size = need;
       return 1;
@@ -549,14 +802,46 @@ static WINAPI BOOL CryptMsgGetParam(HANDLE hmsg, DWORD type, DWORD idx, void* da
     }
     memset(si, 0, sizeof(*si));
     si->version = 1;
+    m = (uint8_t*)(si + 1);
+    if (sm->auth) attrs_put(sm->auth, sm->auth_len, (struct cattrs*)&si->auth, m);
+    m += na;
+    if (sm->unauth) attrs_put(sm->unauth, sm->unauth_len, (struct cattrs*)&si->unauth, m);
+    m += nu;
     si->issuer.cb = sm->issuer.cb;
-    si->issuer.pb = (uint8_t*)(si + 1);
-    memcpy((uint8_t*)(si + 1), sm->issuer.pb, sm->issuer.cb);
+    si->issuer.pb = m;
+    memcpy(m, sm->issuer.pb, sm->issuer.cb);
+    m += sm->issuer.cb;
     si->serial.cb = sm->serial_len;
-    si->serial.pb = (uint8_t*)(si + 1) + sm->issuer.cb;
-    memcpy((uint8_t*)(si + 1) + sm->issuer.cb, sm->serial_le, sm->serial_len);
+    si->serial.pb = m;
+    memcpy(m, sm->serial_le, sm->serial_len);
+    m += sm->serial_len;
+    si->enc_hash.cb = sm->enc_hash.cb;
+    si->enc_hash.pb = m;
+    if (sm->enc_hash.cb) memcpy(m, sm->enc_hash.pb, sm->enc_hash.cb);
     si->hash_alg.oid = "2.16.840.1.101.3.4.2.1"; /* sha256 */
     si->enc_alg.oid = "1.2.840.113549.1.1.1";    /* rsa */
+    *size = need;
+    return 1;
+  }
+  if (type == 9 || type == 10) { /* CMSG_SIGNER_AUTH_ATTR_PARAM, CMSG_SIGNER_UNAUTH_ATTR_PARAM */
+    const uint8_t* ap = type == 9 ? sm->auth : sm->unauth;
+    DWORD alen = type == 9 ? sm->auth_len : sm->unauth_len;
+    DWORD need;
+    if (!ap) {
+      wset_lasterr(0x8009100Du); /* CRYPT_E_ATTRIBUTES_MISSING */
+      return 0;
+    }
+    need = (DWORD)sizeof(struct cattrs) + attrs_put(ap, alen, 0, 0);
+    if (!data) {
+      *size = need;
+      return 1;
+    }
+    if (*size < need) {
+      *size = need;
+      wset_lasterr(ERROR_MORE_DATA);
+      return 0;
+    }
+    attrs_put(ap, alen, (struct cattrs*)data, (uint8_t*)data + sizeof(struct cattrs));
     *size = need;
     return 1;
   }
@@ -680,10 +965,29 @@ static struct cert_ctx* signer_of_file(const char* path, struct wobj** st_out) {
 }
 
 /* WTD_STATEACTION_VERIFY: o programa pega o assinante pelos WTHelper* (o
- * instalador do Zoom confere o nome assim, 05/12/26). Estruturas do Windows
- * x64: CRYPT_PROVIDER_DATA (pasSigners em 128), CRYPT_PROVIDER_SGNR
- * (pasCertChain em 16, 64 bytes) e CRYPT_PROVIDER_CERT (pCert em 8, 88). */
+ * instalador do Zoom confere o nome assim, 05/12/26): CRYPT_PROVIDER_DATA,
+ * CRYPT_PROVIDER_SGNR e CRYPT_PROVIDER_CERT com os deslocamentos abaixo. */
 #define WVT_CHAIN 6
+/* deslocamentos do Windows x64 / x86 (o WINE32 tinha os do x64 e o
+ * OfficeSetup.exe nao achava o assinante do v64.cab: "Office signature not
+ * found") */
+#define WP8 (sizeof(void*) == 8)
+#define WTD_UNION (WP8 ? 32 : 20)       /* WINTRUST_DATA.dwUnionChoice */
+#define WTD_FILE (WP8 ? 40 : 24)        /* .pFile */
+#define WTD_ACTION (WP8 ? 48 : 28)      /* .dwStateAction */
+#define WTD_STATE (WP8 ? 56 : 32)       /* .hWVTStateData */
+#define WFI_PATH (WP8 ? 8 : 4)          /* WINTRUST_FILE_INFO.pcwszFilePath */
+#define CPD_SIZE (WP8 ? 240 : 132)      /* CRYPT_PROVIDER_DATA.cbStruct */
+#define CPD_WTD (WP8 ? 8 : 4)           /* .pWintrustData */
+#define CPD_CSSIGNERS (WP8 ? 120 : 64)  /* .csSigners */
+#define CPD_PASSIGNERS (WP8 ? 128 : 68) /* .pasSigners */
+#define SGNR_SIZE (WP8 ? 64 : 44)       /* CRYPT_PROVIDER_SGNR */
+#define SGNR_CSCHAIN 12
+#define SGNR_PASCHAIN 16
+#define CERT_SIZE (WP8 ? 88 : 60)       /* CRYPT_PROVIDER_CERT */
+#define CERT_PCERT (WP8 ? 8 : 4)
+#define CERT_TRUSTEDROOT (WP8 ? 20 : 12)
+#define CERT_SELFSIGNED (WP8 ? 24 : 16)
 struct wvt_state {
   uint8_t data[256];             /* CRYPT_PROVIDER_DATA */
   uint8_t sgnr[64];              /* CRYPT_PROVIDER_SGNR */
@@ -713,20 +1017,21 @@ static void* wvt_state_new(const void* wtd, struct cert_ctx** chain, int n) {
   void* p;
   int i;
   if (!s) return 0;
-  *(DWORD*)(s->data + 0) = 240;
-  *(const void**)(s->data + 8) = wtd;
-  *(DWORD*)(s->data + 120) = 1;               /* csSigners */
+  *(DWORD*)(s->data + 0) = CPD_SIZE;
+  memcpy(s->data + CPD_WTD, &wtd, sizeof(wtd));
+  *(DWORD*)(s->data + CPD_CSSIGNERS) = 1;
   p = s->sgnr;
-  memcpy(s->data + 128, &p, sizeof(p));       /* pasSigners */
-  *(DWORD*)(s->sgnr + 0) = 64;
-  *(DWORD*)(s->sgnr + 12) = (DWORD)n;         /* csCertChain */
+  memcpy(s->data + CPD_PASSIGNERS, &p, sizeof(p));
+  *(DWORD*)(s->sgnr + 0) = SGNR_SIZE;
+  *(DWORD*)(s->sgnr + SGNR_CSCHAIN) = (DWORD)n;
   p = s->cert;
-  memcpy(s->sgnr + 16, &p, sizeof(p));        /* pasCertChain */
+  memcpy(s->sgnr + SGNR_PASCHAIN, &p, sizeof(p));
   for (i = 0; i < n; i++) {
-    *(DWORD*)(s->cert[i] + 0) = 88;
-    memcpy(s->cert[i] + 8, &chain[i], sizeof(chain[i])); /* pCert */
-    if (i == n - 1 && n > 1) *(DWORD*)(s->cert[i] + 20) = 1; /* fTrustedRoot */
-    if (blob_eq(&chain[i]->info->issuer, &chain[i]->info->subject)) *(DWORD*)(s->cert[i] + 24) = 1; /* fSelfSigned */
+    uint8_t* c = (uint8_t*)s->cert + CERT_SIZE * i; /* vetor com o passo do Windows */
+    *(DWORD*)(c + 0) = CERT_SIZE;
+    memcpy(c + CERT_PCERT, &chain[i], sizeof(chain[i]));
+    if (i == n - 1 && n > 1) *(DWORD*)(c + CERT_TRUSTEDROOT) = 1;
+    if (blob_eq(&chain[i]->info->issuer, &chain[i]->info->subject)) *(DWORD*)(c + CERT_SELFSIGNED) = 1;
   }
   return s;
 }
@@ -737,16 +1042,16 @@ static WINAPI long WinVerifyTrust(HANDLE w, const void* action, void* data) {
     /* WINTRUST_DATA x64: dwUnionChoice 32, pFile 40, dwStateAction 48,
      * hWVTStateData 56; WINTRUST_FILE_INFO: pcwszFilePath 8 */
     uint8_t* wtd = (uint8_t*)data;
-    DWORD act = wtd ? *(DWORD*)(wtd + 48) : 0;
+    DWORD act = wtd ? *(DWORD*)(wtd + WTD_ACTION) : 0;
     if (wtd && act == 2) { /* WTD_STATEACTION_CLOSE */
-      void* st = *(void**)(wtd + 56);
+      void* st = *(void**)(wtd + WTD_STATE);
       if (st) k_free(st);
-      *(void**)(wtd + 56) = 0;
+      *(void**)(wtd + WTD_STATE) = 0;
       return 0;
     }
     wlog("AVISO: WinVerifyTrust respondeu OK SEM conferir a assinatura (WINE_NOVERIFY=1)", 0);
-    if (wtd && *(DWORD*)(wtd + 32) == 1 && *(void**)(wtd + 40)) { /* WTD_CHOICE_FILE */
-      const wchar16* fp = *(const wchar16**)(*(uint8_t**)(wtd + 40) + 8);
+    if (wtd && *(DWORD*)(wtd + WTD_UNION) == 1 && *(void**)(wtd + WTD_FILE)) { /* WTD_CHOICE_FILE */
+      const wchar16* fp = *(const wchar16**)(*(uint8_t**)(wtd + WTD_FILE) + WFI_PATH);
       if (fp) {
         char path[300];
         struct cert_ctx* c;
@@ -775,7 +1080,7 @@ static WINAPI long WinVerifyTrust(HANDLE w, const void* action, void* data) {
           wlogx("  WinVerifyTrust: certificados na cadeia ", nch);
           wlog("  WinVerifyTrust: topo da cadeia ", cn);
         }
-        if (act == 1) *(void**)(wtd + 56) = wvt_state_new(data, chain, nch); /* WTD_STATEACTION_VERIFY */
+        if (act == 1) *(void**)(wtd + WTD_STATE) = wvt_state_new(data, chain, nch); /* WTD_STATEACTION_VERIFY */
       }
     }
     return 0;
@@ -787,16 +1092,94 @@ static WINAPI long WinVerifyTrustEx(HANDLE w, const void* action, void* data) { 
 static WINAPI void* WTHelperProvDataFromStateData(HANDLE s) { return (void*)s; }
 static WINAPI void* WTHelperGetProvSignerFromChain(void* prov, DWORD idx, BOOL counter, DWORD cidx) {
   (void)cidx;
-  if (!prov || counter || idx >= *(DWORD*)((uint8_t*)prov + 120)) return 0;
-  return *(uint8_t**)((uint8_t*)prov + 128) + 64 * idx;
+  if (!prov || counter || idx >= *(DWORD*)((uint8_t*)prov + CPD_CSSIGNERS)) return 0;
+  return *(uint8_t**)((uint8_t*)prov + CPD_PASSIGNERS) + SGNR_SIZE * idx;
 }
 static WINAPI void* WTHelperGetProvCertFromChain(void* sgnr, DWORD idx) {
-  if (!sgnr || idx >= *(DWORD*)((uint8_t*)sgnr + 12)) return 0;
-  return *(uint8_t**)((uint8_t*)sgnr + 16) + 88 * idx;
+  if (!sgnr || idx >= *(DWORD*)((uint8_t*)sgnr + SGNR_CSCHAIN)) return 0;
+  return *(uint8_t**)((uint8_t*)sgnr + SGNR_PASCHAIN) + CERT_SIZE * idx;
+}
+
+/* ---------- CertGetEnhancedKeyUsage ----------
+ * Extensao extKeyUsage (2.5.29.37) do certificado -> CERT_ENHKEY_USAGE
+ * { cUsageIdentifier, rgpszUsageIdentifier } com os OIDs em texto. Sem a
+ * extensao: CRYPT_E_NOT_FOUND (vale para todos os usos). O OfficeSetup.exe
+ * confere aqui o uso do assinante do v64.cab. */
+struct enhkey_usage {
+  DWORD n;
+  char** oids;
+};
+static WINAPI BOOL CertGetEnhancedKeyUsage(const struct cert_ctx* c, DWORD fl, struct enhkey_usage* u, DWORD* size) {
+  static const uint8_t eku_oid[5] = {0x06, 0x03, 0x55, 0x1D, 0x25};
+  const uint8_t* p;
+  const uint8_t* end;
+  const uint8_t* hit = 0;
+  struct tlv t, seq, oid;
+  DWORD n = 0, bytes = 0, need, i;
+  char o[80];
+  (void)fl;
+  if (!c || !size || !c->encoded) {
+    wset_lasterr(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+  end = c->encoded + c->length;
+  for (p = c->encoded; p + 5 <= end; p++)
+    if (!memcmp(p, eku_oid, 5)) {
+      hit = p + 5;
+      break;
+    }
+  if (!hit) {
+    wset_lasterr(0x80092004u); /* CRYPT_E_NOT_FOUND */
+    return 0;
+  }
+  p = hit;
+  if (!der_next(&p, end, &t)) goto bad;
+  if (t.tag == 0x01 && !der_next(&p, end, &t)) goto bad; /* critical */
+  if (t.tag != 0x04) goto bad;
+  p = t.val;
+  if (!der_next(&p, t.val + t.len, &seq) || seq.tag != 0x30) goto bad;
+  for (p = seq.val; p < seq.val + seq.len && der_next(&p, seq.val + seq.len, &oid);)
+    if (oid.tag == 6) {
+      oid_str(oid.val, oid.len, o, (int)sizeof(o));
+      n++;
+      bytes += (DWORD)strlen(o) + 1;
+    }
+  need = (DWORD)sizeof(struct enhkey_usage) + n * (DWORD)sizeof(char*) + bytes;
+  if (!u) {
+    *size = need;
+    return 1;
+  }
+  if (*size < need) {
+    *size = need;
+    wset_lasterr(ERROR_MORE_DATA);
+    return 0;
+  }
+  {
+    char** arr = (char**)(u + 1);
+    char* str = (char*)(arr + n);
+    u->n = n;
+    u->oids = n ? arr : 0;
+    i = 0;
+    for (p = seq.val; p < seq.val + seq.len && der_next(&p, seq.val + seq.len, &oid);)
+      if (oid.tag == 6) {
+        size_t l;
+        oid_str(oid.val, oid.len, o, (int)sizeof(o));
+        l = strlen(o) + 1;
+        memcpy(str, o, l);
+        arr[i++] = str;
+        str += l;
+      }
+  }
+  *size = need;
+  return 1;
+bad:
+  wset_lasterr(0x8009310Bu); /* CRYPT_E_ASN1_BADTAG */
+  return 0;
 }
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym sig_syms[] = {S(CryptQueryObject), S(CryptMsgGetParam), S(CryptMsgClose),
+                                    S(CryptMsgOpenToDecode), S(CryptMsgUpdate), S(CryptDecodeObject), S(CertGetEnhancedKeyUsage),
                                     S(CertFindCertificateInStore), S(CertGetNameStringW), S(CertNameToStrW),
                                     S(WinVerifyTrust), S(WinVerifyTrustEx), S(WTHelperProvDataFromStateData),
                                     S(WTHelperGetProvSignerFromChain), S(WTHelperGetProvCertFromChain), {0, 0}};

@@ -66,9 +66,7 @@ struct wsock {
   struct overlapped* r_ov;
   char* r_buf;
   uint32_t r_len;
-  struct overlapped* s_ov;
-  const char* s_buf;
-  uint32_t s_len;
+  struct wsend* sq;         /* WSASend esperando espaco, na ordem */
   struct wsock* next;
   struct wobj* obj;
   /* WSAEventSelect */
@@ -82,6 +80,26 @@ struct wsock {
   int last_st;              /* ultimo k_sock_poll visto pelo select (rastro) */
   int lport;                /* porta do bind (ordem do host) */
   int listening;            /* listen: k e uma porta do TCP local */
+  struct waccept* aq;       /* AcceptEx esperando uma conexao, na ordem */
+};
+/* Um WSASend pendente. No Windows um envio sobreposto so termina com todos os
+ * bytes de todos os pedacos entregues, e o programa nao confere (a libuv manda
+ * uma resposta HTTP em varios pedacos). Antes saia so o comeco do primeiro
+ * pedaco, e o DeepSeek Harness recebia respostas truncadas. */
+struct wsend {
+  struct wsend* next;
+  struct overlapped* ov;
+  uint32_t nb, i, off;      /* pedacos; o que vem agora e quanto dele ja foi */
+  uint32_t total;           /* bytes ja entregues */
+  struct wsabuf b[1];
+};
+/* um AcceptEx pendente */
+struct waccept {
+  struct waccept* next;
+  struct overlapped* ov;
+  uintptr_t s;              /* soquete que o programa ja criou para a conexao */
+  uint8_t* buf;
+  DWORD rlen, llen;         /* bytes para dados e para o endereco local em buf */
 };
 
 struct wnet {
@@ -462,11 +480,98 @@ static void count_io(struct wsock* s, int rx, int n) {
   }
 }
 
+/* manda o que couber dos pedacos: 1 = tudo, 0 = encheu, -1 = a conexao caiu */
+static int send_some(struct wsock* s, const struct wsabuf* b, uint32_t nb, uint32_t* i, uint32_t* off,
+                     uint32_t* total) {
+  while (*i < nb) {
+    uint32_t left = b[*i].len - *off;
+    int n;
+    if (!left) {
+      ++*i;
+      *off = 0;
+      continue;
+    }
+    n = sk_send(s->k, (const char*)b[*i].buf + *off, (int)left);
+    count_io(s, 0, n);
+    if (n == -2) return -1;
+    if (n <= 0) return 0;
+    *off += (uint32_t)n;
+    *total += (uint32_t)n;
+  }
+  return 1;
+}
+static void send_cancel(struct wsock* s, struct overlapped* ov, int* n) {
+  struct wsend** pp = &s->sq;
+  while (*pp) {
+    struct wsend* w = *pp;
+    if (ov && w->ov != ov) {
+      pp = &w->next;
+      continue;
+    }
+    *pp = w->next;
+    complete(s, w->ov, ST_CANCELLED, 0);
+    k_free(w);
+    if (n) ++*n;
+  }
+}
+static void put_addr(struct sockaddr_in4* a, unsigned ip, int port);
+/* AcceptEx: cada conexao que chegou vai para o pedido mais antigo */
+static void accept_step(struct wsock* s) {
+  while (s->aq) {
+    struct waccept* a = s->aq;
+    struct wobj* o;
+    struct wsock* n;
+    struct overlapped* ov = a->ov;
+    int lp, rp, ck = lb_accept(s->k);
+    if (!ck) return;
+    s->aq = a->next;
+    o = wh_get((HANDLE)a->s, OBJ_SOCKET);
+    n = o ? (struct wsock*)o->p2 : 0;
+    if (!n) { /* o programa fechou o soquete que ia receber a conexao */
+      lb_close(ck);
+      k_free(a);
+      complete(s, ov, ST_CANCELLED, 0);
+      continue;
+    }
+    n->k = ck;
+    n->connected = 1;
+    if (a->buf && a->llen >= 16) {
+      lb_info(ck, &lp, &rp);
+      put_addr((struct sockaddr_in4*)(a->buf + a->rlen), 0x7F000001u, lp);
+      put_addr((struct sockaddr_in4*)(a->buf + a->rlen + a->llen), 0x7F000001u, rp);
+    }
+    if (wine_debug) wlogx("rede local: conexao aceita (AcceptEx) na porta ", (uint64_t)s->lport);
+    k_free(a);
+    complete(s, ov, 0, 0);
+  }
+}
+/* tira um pedido (ov = 0: todos); com a trava dos soquetes */
+static int accept_cancel(struct wsock* s, struct overlapped* ov) {
+  struct waccept** pp = &s->aq;
+  int n = 0;
+  while (*pp) {
+    struct waccept* a = *pp;
+    if (ov && a->ov != ov) {
+      pp = &a->next;
+      continue;
+    }
+    *pp = a->next;
+    complete(s, a->ov, ST_CANCELLED, 0);
+    k_free(a);
+    n++;
+  }
+  return n;
+}
+
 /* Anda as operacoes pendentes de um soquete. */
 static void sock_step(struct wsock* s) {
   int st;
   if (!s->k) return;
   st = sk_poll(s->k);
+  if (s->aq) {
+    if (st & 1) accept_step(s);
+    return;
+  }
   if (s->c_ov) {
     if (st & 8) {
       struct overlapped* ov = s->c_ov;
@@ -494,14 +599,15 @@ static void sock_step(struct wsock* s) {
       complete(s, ov, n < 0 ? ST_RESET : 0, n < 0 ? 0 : (uint32_t)n);
     }
   }
-  if (s->s_ov && (st & (2 | 4))) {
-    int n = sk_send(s->k, s->s_buf, (int)s->s_len);
-    count_io(s, 0, n);
-    if (n != -1) {
-      struct overlapped* ov = s->s_ov;
-      s->s_ov = 0;
-      complete(s, ov, n < 0 ? ST_RESET : 0, n < 0 ? 0 : (uint32_t)n);
-    }
+  while (s->sq && (st & (2 | 4))) {
+    struct wsend* w = s->sq;
+    int r = send_some(s, w->b, w->nb, &w->i, &w->off, &w->total);
+    struct overlapped* ov = w->ov;
+    uint32_t total = w->total;
+    if (!r) break; /* sem espaco: continua depois */
+    s->sq = w->next;
+    k_free(w);
+    complete(s, ov, r < 0 ? ST_RESET : 0, r < 0 ? 0 : total);
   }
 }
 
@@ -568,7 +674,7 @@ void wnet_poll(void) {
   if (!wgtrylock(&n->poll_busy)) return;
   /* sem operacao pendente nao ha o que conferir: nada de chamar o kernel */
   for (s = n->socks; s; s = s->next)
-    if (s->c_ov || s->r_ov || s->s_ov || s->ev) pending = 1;
+    if (s->c_ov || s->r_ov || s->sq || s->ev || s->aq) pending = 1;
   if (pending) {
     k_net_pump();
     for (s = n->socks; s; s = s->next) {
@@ -848,7 +954,8 @@ void wsock_close(struct wobj* o) {
   /* operacoes pendentes terminam canceladas */
   if (s->c_ov) complete(s, s->c_ov, ST_CANCELLED, 0);
   if (s->r_ov) complete(s, s->r_ov, ST_CANCELLED, 0);
-  if (s->s_ov) complete(s, s->s_ov, ST_CANCELLED, 0);
+  send_cancel(s, 0, 0);
+  accept_cancel(s, 0);
   if (s->k && wine_debug) {
     wlogx("rede: fechado soquete ", (uint64_t)s->k);
     wlogx("  bytes enviados ", s->tx);
@@ -1035,7 +1142,8 @@ static WINAPI int WSASend(uintptr_t s, struct wsabuf* bufs, DWORD nb, DWORD* sen
                           struct overlapped* ov, void* fn) {
   NTR("WSASend", s);
   struct wsock* k = sock_of(s, 0);
-  int n;
+  uint32_t i = 0, off = 0, total = 0;
+  int r;
   (void)fn;
   (void)flags;
   if (!k) return SOCKET_ERROR;
@@ -1044,31 +1152,60 @@ static WINAPI int WSASend(uintptr_t s, struct wsabuf* bufs, DWORD nb, DWORD* sen
     wset_lasterr(WSAENOTCONN);
     return SOCKET_ERROR;
   }
-  for (;;) {
-    n = bufs[0].len ? sk_send(k->k, bufs[0].buf, (int)bufs[0].len) : 0;
-    count_io(k, 0, n);
-    if (!ov) ntrace(n >= 0 ? "rede# send aceitou (soquete<<32|n) " : "rede# send cheio (soquete<<32|pedido) ", k, n >= 0 ? n : (int64_t)bufs[0].len);
-    if (n >= 0) {
-      if (sent) *sent = (DWORD)n;
-      if (ov) {
-        ov->internal = 0;
-        ov->internal_high = (uintptr_t)n;
-        if (!k->skip_ok) complete(k, ov, 0, (uint32_t)n);
-      }
+  if (ov) { /* so termina com tudo entregue, na ordem dos pedidos */
+    struct wsend* w;
+    wglock(net_lockw());
+    r = k->sq ? 0 : send_some(k, bufs, nb, &i, &off, &total);
+    if (r > 0) {
+      if (sent) *sent = total;
+      ov->internal = 0;
+      ov->internal_high = total;
+      if (!k->skip_ok) complete(k, ov, 0, total);
+      wgunlock(net_lockw());
       return 0;
     }
-    if (n == -2) {
+    if (r < 0) {
+      wgunlock(net_lockw());
       wset_lasterr(WSAECONNRESET);
       return SOCKET_ERROR;
     }
-    if (ov) {
-      if (ov->event) watcher_start();
-      ov->internal = 0x103;
-      k->s_buf = bufs[0].buf;
-      k->s_len = bufs[0].len;
-      k->s_ov = ov;
-      wsignal();
-      wset_lasterr(ERROR_IO_PENDING);
+    w = (struct wsend*)wzalloc(sizeof(*w) + (size_t)nb * sizeof(struct wsabuf));
+    if (!w) {
+      wgunlock(net_lockw());
+      wset_lasterr(WSAENOBUFS);
+      return SOCKET_ERROR;
+    }
+    w->ov = ov;
+    w->nb = nb;
+    w->i = i;
+    w->off = off;
+    w->total = total;
+    memcpy(w->b, bufs, (size_t)nb * sizeof(struct wsabuf)); /* a lista pode sumir na volta; os dados nao */
+    ov->internal = 0x103; /* STATUS_PENDING */
+    {
+      struct wsend** pp = &k->sq;
+      while (*pp) pp = &(*pp)->next;
+      *pp = w;
+    }
+    wgunlock(net_lockw());
+    if (ov->event) watcher_start();
+    wsignal();
+    wset_lasterr(ERROR_IO_PENDING);
+    return SOCKET_ERROR;
+  }
+  for (;;) {
+    r = k->sq ? 0 : send_some(k, bufs, nb, &i, &off, &total);
+    ntrace(total ? "rede# send aceitou (soquete<<32|n) " : "rede# send cheio (soquete<<32|pedido) ", k, total ? (int64_t)total : (int64_t)bufs[0].len);
+    if (r > 0 || (!r && total && k->nonblock)) { /* tudo, ou o que coube sem bloquear */
+      if (sent) *sent = total;
+      return 0;
+    }
+    if (r < 0) {
+      if (total) { /* parte foi: o proximo envio ve o erro */
+        if (sent) *sent = total;
+        return 0;
+      }
+      wset_lasterr(WSAECONNRESET);
       return SOCKET_ERROR;
     }
     if (k->nonblock) {
@@ -1198,12 +1335,8 @@ static WINAPI BOOL CancelIoEx(HANDLE h, struct overlapped* ov) {
     complete(k, v, ST_CANCELLED, 0);
     n++;
   }
-  if (k->s_ov && (!ov || k->s_ov == ov)) {
-    struct overlapped* v = k->s_ov;
-    k->s_ov = 0;
-    complete(k, v, ST_CANCELLED, 0);
-    n++;
-  }
+  send_cancel(k, ov, &n);
+  n += accept_cancel(k, ov);
   wgunlock(net_lockw());
   if (!n) {
     wset_lasterr(1168);
@@ -1337,12 +1470,59 @@ static WINAPI BOOL AcceptEx_stub(void) {
   wset_lasterr(WSAEOPNOTSUPP);
   return 0;
 }
+/* AcceptEx: a libuv (Node, Electron) so aceita conexoes por aqui. So o TCP
+ * local; a conexao chega pelo wnet_poll. Os dados iniciais (rlen) nao sao
+ * esperados: o pedido termina com 0 bytes e o programa le depois. */
+static WINAPI BOOL AcceptEx(uintptr_t ls, uintptr_t as, void* buf, DWORD rlen, DWORD llen, DWORD alen, DWORD* got,
+                            struct overlapped* ov) {
+  struct wsock* k = sock_of(ls, 0);
+  struct wsock* n = k ? sock_of(as, 0) : 0;
+  struct waccept *a, **pp;
+  (void)alen;
+  if (!k || !n) return 0;
+  if (!k->listening || !ov) {
+    wset_lasterr(WSAEINVAL);
+    return 0;
+  }
+  a = (struct waccept*)wzalloc(sizeof(*a));
+  if (!a) {
+    wset_lasterr(WSAENOBUFS);
+    return 0;
+  }
+  if (got) *got = 0;
+  a->ov = ov;
+  a->s = as;
+  a->buf = (uint8_t*)buf;
+  a->rlen = rlen;
+  a->llen = llen;
+  ov->internal = 0x103; /* STATUS_PENDING */
+  wglock(net_lockw());
+  for (pp = &k->aq; *pp; pp = &(*pp)->next) {
+  }
+  *pp = a;
+  wgunlock(net_lockw());
+  if ((uintptr_t)ov->event & ~(uintptr_t)1) watcher_start();
+  wsignal(); /* quem espera na porta passa a vigiar a rede */
+  wset_lasterr(ERROR_IO_PENDING);
+  return 0;
+}
+static WINAPI void GetAcceptExSockaddrs(void* buf, DWORD rlen, DWORD llen, DWORD alen, void** local, int* lsz,
+                                        void** remote, int* rsz) {
+  (void)alen;
+  if (local) *local = (uint8_t*)buf + rlen;
+  if (remote) *remote = (uint8_t*)buf + rlen + llen;
+  if (lsz) *lsz = 16;
+  if (rsz) *rsz = 16;
+}
 static WINAPI int WSAIoctl(uintptr_t s, DWORD code, const DWORD* in, DWORD inlen, void* out, DWORD outlen,
                            DWORD* ret, void* ov, void* fn) {
   NTR("WSAIoctl", s);
   (void)ov; (void)fn;
   if (code == 0xC8000006u && in && out && outlen >= 8) { /* SIO_GET_EXTENSION_FUNCTION_POINTER */
-    *(void**)out = in[0] == 0x25A207B9u ? (void*)ConnectEx : (void*)AcceptEx_stub;
+    *(void**)out = in[0] == 0x25A207B9u   ? (void*)ConnectEx
+                   : in[0] == 0xB5367DF1u ? (void*)AcceptEx
+                   : in[0] == 0xB5367DF2u ? (void*)GetAcceptExSockaddrs
+                                          : (void*)AcceptEx_stub;
     if (ret) *ret = 8;
     return 0;
   }
@@ -1858,7 +2038,7 @@ const struct wine_sym net_syms[] = {
     S(WSAStartup), S(WSACleanup), S(WSAGetLastError), S(WSASetLastError), S(WSASocketW),
     {"socket", (void*)ms_socket}, S(closesocket), {"shutdown", (void*)ms_shutdown},
     {"bind", (void*)ms_bind}, {"setsockopt", (void*)ms_setsockopt},
-    {"getsockopt", (void*)ms_getsockopt}, S(ioctlsocket), S(ConnectEx),
+    {"getsockopt", (void*)ms_getsockopt}, S(ioctlsocket), S(ConnectEx), S(AcceptEx), S(GetAcceptExSockaddrs),
     {"connect", (void*)ms_connect}, S(WSARecv), S(WSASend), {"recv", (void*)ms_recv},
     {"send", (void*)ms_send}, S(WSAGetOverlappedResult), S(GetOverlappedResult), S(CancelIoEx),
     S(CancelIo), S(SetFileCompletionNotificationModes), S(getsockname), S(getpeername),

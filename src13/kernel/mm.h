@@ -79,6 +79,12 @@ uint32_t usize(void* ptr);
 /* Libera tudo que o programa 'owner' deixou alocado ao sair. */
 void ufree_owner(uint32_t owner);
 void um_stats(uint32_t* total, uint32_t* used, uint32_t* free_bytes, uint32_t* largest);
+/* Da mesma arena, sem andar os blocos (o um_stats anda todos): bytes livres,
+ * total e o fim dela que so o kernel usa (um_cabe, mm.c). */
+uint32_t um_livre(void);
+uint32_t um_total(void);
+uint32_t um_reservado(void);
+void um_isenta(uint32_t owner); /* o pid que tambem usa esse fim (MEMAVISO.EXE) */
 
 /* RAM acima de 4 GB, mapeada em identidade por mm_init.  Ponteiros de 64 bits:
  * so o kernel usa (programas x32 nao alcancam esses enderecos). */

@@ -1652,6 +1652,107 @@ static int k_kheap(struct km_info* info, struct km_row* rows, int max) {
   return km_report(info, rows, max);
 }
 
+/* Quem ocupa a arena baixa (MEMAVISO.EXE; struct k_arena* no so.h): um
+ * programa por linha, o que ocupa mais primeiro. */
+struct arena_info {
+  uint32_t total_kb, livre_kb, aviso_kb, reserva_kb, kernel_kb, wine_kb, pad[2];
+};
+struct arena_row {
+  char name[32];
+  uint32_t pid, baixa_kb, alta_mb, blocos;
+};
+#define AR_MAX 256
+static struct {
+  int n, ult;
+  uint32_t pid[AR_MAX], nb[AR_MAX];
+  uint64_t lo[AR_MAX], hi[AR_MAX], klo, wlo;
+} ar;
+static char ar_nm[AR_MAX][32];
+
+static void ar_add(uint32_t pid, const char* nome) {
+  int i, k;
+  if (!pid) return;
+  for (i = 0; i < ar.n; i++)
+    if (ar.pid[i] == pid) break;
+  if (i == AR_MAX) return;
+  if (i == ar.n) {
+    ar.n++;
+    ar.pid[i] = pid;
+    ar.lo[i] = ar.hi[i] = 0;
+    ar.nb[i] = 0;
+    ar_nm[i][0] = 0;
+  }
+  if (!nome || !nome[0]) return;
+  for (k = 0; k < 31 && nome[k]; k++) ar_nm[i][k] = nome[k];
+  for (; k < 32; k++) ar_nm[i][k] = 0;
+}
+
+static void ar_walk(void* arg, int area, uint64_t addr, uint64_t size, int used, uint32_t owner) {
+  int i;
+  (void)arg;
+  (void)addr;
+  if (!used || area == 0) return;
+  if (area == 1 && (!owner || KM_IS(owner))) { ar.klo += size; return; }
+  if (area == 1 && WINE_SHARED_IS(owner)) { ar.wlo += size; return; }
+  i = ar.ult;
+  if (i >= ar.n || ar.pid[i] != owner) {
+    for (i = 0; i < ar.n; i++)
+      if (ar.pid[i] == owner) break;
+    if (i == ar.n) return;
+    ar.ult = i;
+  }
+  if (area == 1) {
+    ar.lo[i] += size;
+    ar.nb[i]++;
+  } else {
+    ar.hi[i] += size;
+  }
+}
+
+static int k_arena(struct arena_info* info, struct arena_row* rows, int max) {
+  static char nm[64][32];
+  static uint32_t pids[64];
+  int i, j, n, k = 0;
+  ar.n = ar.ult = 0;
+  ar.klo = ar.wlo = 0;
+  top_load_mods();
+  for (i = 0; i < top_nmod; i++)
+    if (!top_mod[i].is_dll) ar_add(top_mod[i].pid, top_mod[i].name);
+  n = win_task_list(nm, pids, 64);
+  for (i = 0; i < n; i++) {
+    for (j = 0; j < ar.n; j++)
+      if (ar.pid[j] == pids[i]) break;
+    if (j == ar.n) ar_add(pids[i], nm[i]);
+  }
+  n = wine_pid_list(pids, nm, 64); /* o nome do EXE do Windows vale mais */
+  for (i = 0; i < n; i++) ar_add(pids[i], nm[i]);
+  mm_walk(ar_walk, 0);
+  if (info) {
+    info->total_kb = um_total() >> 10;
+    info->livre_kb = um_livre() >> 10;
+    info->aviso_kb = win_mem_aviso_mb() << 10;
+    info->reserva_kb = um_reservado() >> 10;
+    info->kernel_kb = to_kb(ar.klo);
+    info->wine_kb = to_kb(ar.wlo);
+    info->pad[0] = info->pad[1] = 0;
+  }
+  if (!rows) return 0;
+  while (k < max) {
+    int best = -1;
+    for (i = 0; i < ar.n; i++)
+      if (ar.pid[i] && (best < 0 || ar.lo[i] > ar.lo[best])) best = i;
+    if (best < 0) break;
+    for (j = 0; j < 32; j++) rows[k].name[j] = ar_nm[best][j];
+    rows[k].pid = ar.pid[best];
+    rows[k].baixa_kb = to_kb(ar.lo[best]);
+    rows[k].alta_mb = (uint32_t)(ar.hi[best] >> 20);
+    rows[k].blocos = ar.nb[best];
+    ar.pid[best] = 0;
+    k++;
+  }
+  return k;
+}
+
 /* Programas, DLLs, partes do kernel e servicos. Devolve quantos gravou. */
 static int k_ps(struct k_proc* out, int max) {
   int i, n = 0;
@@ -2092,6 +2193,7 @@ static const struct kexp table[] = {
   EXP(k_meminfo),
   EXP(k_ps),
   EXP(k_kheap),
+  EXP(k_arena),
   EXP(k_kill),
   EXP(k_memmap),
   EXP(k_vram),

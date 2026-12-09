@@ -20,12 +20,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <so.h>
+#include <dirall.h>
 
 #define SRC_ROOT "Z:\\SAVE"
 #define STABLE_MS 10000u
 #define SCAN_MS 1000u
 #define MAX_TRACK 256
-#define MAX_DIRENT 512
 #define MAX_DEPTH 8
 #define PATH_LEN 260
 
@@ -156,9 +156,8 @@ static void scan(const char* dir, int depth) {
   struct k_direntl* ents;
   int n, i;
   if (depth > MAX_DEPTH) return;
-  ents = (struct k_direntl*)k_malloc(MAX_DIRENT * (unsigned)sizeof(struct k_direntl));
+  ents = dir_all(dir, &n);
   if (!ents) return;
-  n = k_dir_long(dir, ents, MAX_DIRENT);
   for (i = 0; i < n; i++) {
     char p[PATH_LEN];
     struct track* t;
@@ -186,7 +185,7 @@ static void scan(const char* dir, int depth) {
     }
     t->seen = 1;
   }
-  k_free(ents);
+  free(ents);
 }
 
 static void pass(void) {
@@ -219,10 +218,24 @@ static void pass(void) {
   }
 }
 
+/* Outro DISKSYNC rodando? (o kernel ja abre um com SET DISKSYNC=1; um segundo
+ * aberto pela API rodava no laco do WIN e prendia o desktop, 09/12/2026) */
+static int already(void) {
+  static struct k_proc ps[256];
+  int n = k_ps(ps, 256), i, k = 0;
+  for (i = 0; i < n; i++)
+    if (strcmp(ps[i].name, "DISKSYNC.EXE") == 0) k++;
+  return k > 1;
+}
+
 int main(void) {
   int was_u = -1;
   if (!wanted()) {
     printf("DISKSYNC: use SET DISKSYNC=1 (o kernel abre o servico sozinho).\n");
+    return 1;
+  }
+  if (already()) {
+    printf("DISKSYNC: ja esta rodando (Ctrl+F12 mostra).\n");
     return 1;
   }
   k_mkdir(SRC_ROOT);

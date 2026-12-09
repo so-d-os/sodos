@@ -1319,7 +1319,7 @@ static int starts_with(const char* name, const char* prefix) {
 }
 
 /* Tab: candidatos do ultimo token. dir=1 e pasta (mostra e completa com \). */
-#define TAB_ITEMS 512
+#define TAB_ITEMS 8192   /* 360 KB por um instante: pasta cheia completa tambem */
 #define TAB_HITS  128
 struct tab_hit {
   char name[32];

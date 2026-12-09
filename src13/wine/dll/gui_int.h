@@ -292,7 +292,7 @@ struct wgui {
   struct wwin* capture;
   struct wwin* active;
   int mouse_down;
-  struct wgdi stock[20];
+  struct wgdi stock[21]; /* 0..19 do GetStockObject (18 DC_BRUSH, 19 DC_PEN); 20 = bitmap padrao do DC de memoria */
   struct wgdi sysbrush[31];
   /* bandeja (Shell_NotifyIconW, so com SET BANDEJA=1): id no kernel = indice + 1 */
   struct wtray {

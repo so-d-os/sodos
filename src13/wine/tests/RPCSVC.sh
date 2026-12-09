@@ -1,0 +1,4 @@
+#!/bin/sh
+# Gera build/tests/RPCSVC64.EXE (so 64 bits: o de 32 falha de proposito)
+cd "$(dirname "$0")/.." || exit 1
+sh tests/build-pe.sh tests/rpcsvc.c RPCSVC "kernel32:CreateFileA,WriteFile,SetFilePointer,CloseHandle,DeleteFileA,ExitProcess,Sleep,GetLastError,GetTickCount,GetCurrentProcessId,GetCommandLineA,GetModuleFileNameW,CreateThread,WaitForSingleObject advapi32:OpenSCManagerW,OpenServiceW,CreateServiceW,StartServiceW,QueryServiceStatus,QueryServiceConfigW,ControlService,DeleteService,CloseServiceHandle,StartServiceCtrlDispatcherW,RegisterServiceCtrlHandlerExW,SetServiceStatus rpcrt4:RpcServerUseProtseqEpW,RpcServerRegisterIf2,RpcServerListen,RpcMgmtStopServerListening,RpcStringBindingComposeW,RpcBindingFromStringBindingW,RpcStringFreeW,RpcBindingFree,RpcMgmtIsServerListening,NdrClientCall2"

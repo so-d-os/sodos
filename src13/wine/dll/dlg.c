@@ -910,6 +910,57 @@ static int msgbox_fallback(const wchar16* text, const wchar16* cap, DWORD type) 
   return 1;
 }
 
+/* A caixa do MessageBox e do TaskDialog: devolve o id do botao; -2 = a janela
+ * nao abriu. */
+static int box_run(HANDLE owner, const wchar16* text, const wchar16* cap, const wchar16* const* labels, const int* ids,
+                   int nb, int def) {
+  static const wchar16 dlgcls[] = {'#', '3', '2', '7', '7', '0', 0};
+  static const wchar16 stcls[] = {'S', 't', 'a', 't', 'i', 'c', 0};
+  static const wchar16 btcls[] = {'B', 'u', 't', 't', 'o', 'n', 0};
+  static const wchar16 error[] = {'E', 'r', 'r', 'o', 'r', 0};
+  int i, tw, th, bh = 26, cw, ch, total = 0, x, bw[8];
+  struct wwin* d;
+  struct rect r;
+  dlgproc_fn proc = msgbox_proc;
+  if (nb > 8) nb = 8;
+  for (i = 0; i < nb; i++) {
+    bw[i] = text_width(labels[i], -1) + 28;
+    if (bw[i] < 88) bw[i] = 88;
+    if (bw[i] > 260) bw[i] = 260;
+    total += bw[i] + 8;
+  }
+  if (!text) text = (const wchar16*)u"";
+  tw = text_width(text, -1);
+  if (tw > 420) tw = 420;
+  if (tw < 160) tw = 160;
+  r.left = 0;
+  r.top = 0;
+  r.right = tw;
+  r.bottom = 10000;
+  th = text_box(0, 0, &r, text, -1, 0, 0, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+  cw = tw + 48;
+  if (cw < total + 24) cw = total + 24;
+  ch = th + 30 + 24 + bh + 20;
+  d = win_create(0, dlgcls, cap ? cap : error, WS_POPUP | WS_CAPTION, 0, 0, cw, ch, win_of(owner), 0, 0);
+  if (!d) return -2;
+  memcpy(d->extra + DWLP_DLGPROC, &proc, sizeof(proc));
+  /* fundo branco em cima e cinza na faixa dos botoes, como no Windows */
+  {
+    static const wchar16 empty[] = {0};
+    struct wwin* white = win_create(0, stcls, empty, WS_CHILD | WS_VISIBLE | 6, 0, 0, cw, ch - bh - 22, d, 0xFFFF, 0);
+    (void)white;
+  }
+  win_create(0, stcls, text, WS_CHILD | WS_VISIBLE | 0x80, 24, 24, tw + 4, th + 4, d, 0xFFFE, 0);
+  x = cw - total - 4;
+  for (i = 0; i < nb; i++) {
+    struct wwin* b = win_create(0, btcls, labels[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | (i == def ? 1u : 0u), x,
+                                ch - bh - 11, bw[i], bh, d, (uintptr_t)ids[i], 0);
+    x += bw[i] + 8;
+    if (b && i == def) win_set_focus(b);
+  }
+  return (int)dialog_run(d);
+}
+
 static WINAPI int MessageBoxW(HANDLE owner, const wchar16* text, const wchar16* cap, DWORD type) {
   static const wchar16 s_ok[] = {'O', 'K', 0}, s_cancel[] = {'C', 'a', 'n', 'c', 'e', 'l', 0},
                        s_yes[] = {'&', 'Y', 'e', 's', 0}, s_no[] = {'&', 'N', 'o', 0},
@@ -917,15 +968,8 @@ static WINAPI int MessageBoxW(HANDLE owner, const wchar16* text, const wchar16* 
                        s_ignore[] = {'&', 'I', 'g', 'n', 'o', 'r', 'e', 0},
                        s_try[] = {'&', 'T', 'r', 'y', ' ', 'A', 'g', 'a', 'i', 'n', 0},
                        s_cont[] = {'&', 'C', 'o', 'n', 't', 'i', 'n', 'u', 'e', 0};
-  static const wchar16 dlgcls[] = {'#', '3', '2', '7', '7', '0', 0};
-  static const wchar16 stcls[] = {'S', 't', 'a', 't', 'i', 'c', 0};
-  static const wchar16 btcls[] = {'B', 'u', 't', 't', 'o', 'n', 0};
-  static const wchar16 error[] = {'E', 'r', 'r', 'o', 'r', 0};
   const wchar16* labels[3];
-  int ids[3], nb = 0, i, tw, th, bw = 88, bh = 26, cw, ch, def;
-  struct wwin* d;
-  struct rect r;
-  dlgproc_fn proc = msgbox_proc;
+  int ids[3], nb = 0, i, def;
   {
     char* t8 = wdup16to8(text);
     char* c8 = wdup16to8(cap);
@@ -945,36 +989,9 @@ static WINAPI int MessageBoxW(HANDLE owner, const wchar16* text, const wchar16* 
   }
   def = (int)((type >> 8) & 3);
   if (def >= nb) def = 0;
-  if (!text) text = (const wchar16*)u"";
-  if (!text_ready()) return msgbox_fallback(text, cap, type);
-  tw = text_width(text, -1);
-  if (tw > 420) tw = 420;
-  if (tw < 160) tw = 160;
-  r.left = 0;
-  r.top = 0;
-  r.right = tw;
-  r.bottom = 10000;
-  th = text_box(0, 0, &r, text, -1, 0, 0, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-  cw = tw + 48;
-  if (cw < nb * (bw + 8) + 24) cw = nb * (bw + 8) + 24;
-  ch = th + 30 + 24 + bh + 20;
-  d = win_create(0, dlgcls, cap ? cap : error, WS_POPUP | WS_CAPTION, 0, 0, cw, ch, win_of(owner), 0, 0);
-  if (!d) return msgbox_fallback(text, cap, type);
-  memcpy(d->extra + DWLP_DLGPROC, &proc, sizeof(proc));
-  /* fundo branco em cima e cinza na faixa dos botoes, como no Windows */
-  {
-    static const wchar16 empty[] = {0};
-    struct wwin* white = win_create(0, stcls, empty, WS_CHILD | WS_VISIBLE | 6, 0, 0, cw, ch - bh - 22, d, 0xFFFF, 0);
-    (void)white;
-  }
-  win_create(0, stcls, text, WS_CHILD | WS_VISIBLE | 0x80, 24, 24, tw + 4, th + 4, d, 0xFFFE, 0);
-  for (i = 0; i < nb; i++) {
-    int x = cw - (nb - i) * (bw + 8) - 4;
-    struct wwin* b = win_create(0, btcls, labels[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | (i == def ? 1u : 0u), x,
-                                ch - bh - 11, bw, bh, d, (uintptr_t)ids[i], 0);
-    if (b && i == def) win_set_focus(b);
-  }
-  return (int)dialog_run(d);
+  if (!text_ready()) return msgbox_fallback(text ? text : (const wchar16*)u"", cap, type);
+  i = box_run(owner, text, cap, labels, ids, nb, def);
+  return i == -2 ? msgbox_fallback(text ? text : (const wchar16*)u"", cap, type) : i;
 }
 static WINAPI int MessageBoxA(HANDLE w, const char* text, const char* cap, DWORD type) {
   wchar16* t = wdup8to16(text ? text : "");
@@ -983,6 +1000,108 @@ static WINAPI int MessageBoxA(HANDLE w, const char* text, const char* cap, DWORD
   k_free(t);
   k_free(c);
   return r;
+}
+/* ---------- TaskDialog (comctl32 6) ----------
+ * As caixas de dialogo do Electron (dialog.showMessageBox) e do Chromium
+ * passam por aqui. Vira a caixa do MessageBox com os botoes pedidos: sem
+ * icone, sem opcoes de marcar e sem barra de progresso. */
+struct td_button {
+  int id;
+  const wchar16* text;
+} __attribute__((packed));
+struct td_config { /* TASKDIALOGCONFIG: sem alinhamento */
+  DWORD size;
+  HANDLE owner, inst;
+  DWORD flags, common;
+  const wchar16* title;
+  void* icon;
+  const wchar16 *main, *content;
+  DWORD nbuttons;
+  const struct td_button* buttons;
+  int def;
+  DWORD nradio;
+  const struct td_button* radio;
+  int radio_def;
+  const wchar16 *check, *expanded;
+} __attribute__((packed));
+static const wchar16* td_text(const wchar16* s) { return (uintptr_t)s < 0x10000 ? 0 : s; }
+/* so a primeira linha (o resto e a nota do "command link"); memoria nova */
+static wchar16* td_label(const wchar16* s) {
+  size_t n = 0;
+  wchar16* d;
+  while (s && s[n] && s[n] != '\n' && s[n] != '\r' && n < 60) n++;
+  d = (wchar16*)wzalloc((n + 1) * 2);
+  if (d && n) memcpy(d, s, n * 2);
+  return d;
+}
+static int td_run(HANDLE owner, const wchar16* title, const wchar16* main, const wchar16* content,
+                  const struct td_button* btn, DWORD nbtn, DWORD common, int def_id) {
+  static const struct {
+    DWORD bit;
+    int id;
+    const char* text;
+  } std[] = {{1, 1, "OK"}, {2, 6, "Sim"}, {4, 7, "N\xC3\xA3o"}, {16, 4, "Repetir"}, {8, 2, "Cancelar"}, {32, 8, "Fechar"}};
+  wchar16* labels[8];
+  wchar16* text;
+  int ids[8], nb = 0, i, def = 0, r;
+  size_t a, b;
+  title = td_text(title);
+  main = td_text(main);
+  content = td_text(content);
+  for (i = 0; btn && i < (int)nbtn && nb < 8; i++) {
+    ids[nb] = btn[i].id;
+    labels[nb] = td_label(td_text(btn[i].text));
+    if (labels[nb]) nb++;
+  }
+  for (i = 0; i < 6 && nb < 8; i++)
+    if (common & std[i].bit) {
+      ids[nb] = std[i].id;
+      labels[nb] = wdup8to16(std[i].text);
+      if (labels[nb]) nb++;
+    }
+  if (!nb) {
+    ids[0] = 1;
+    labels[0] = wdup8to16("OK");
+    nb = labels[0] ? 1 : 0;
+  }
+  for (i = 0; i < nb; i++)
+    if (ids[i] == def_id) def = i;
+  a = main ? wstrlen16(main) : 0;
+  b = content ? wstrlen16(content) : 0;
+  text = (wchar16*)wzalloc((a + b + 4) * 2);
+  if (text) {
+    if (a) memcpy(text, main, a * 2);
+    if (a && b) text[a] = text[a + 1] = '\n';
+    if (b) memcpy(text + a + (a ? 2 : 0), content, b * 2);
+  }
+  {
+    char* c8 = wdup16to8(title);
+    char* t8 = wdup16to8(text);
+    wlog("TaskDialog: ", c8 ? c8 : "");
+    wlog("  ", t8 ? t8 : "");
+    k_free(c8);
+    k_free(t8);
+  }
+  r = nb && text_ready() ? box_run(owner, text, title, (const wchar16* const*)labels, ids, nb, def) : -2;
+  for (i = 0; i < nb; i++) k_free(labels[i]);
+  if (text) k_free(text);
+  return r <= 0 ? 2 : r; /* fechada no X = IDCANCEL */
+}
+static WINAPI long TaskDialogIndirect(const struct td_config* c, int* button, int* radio, BOOL* check) {
+  int r;
+  if (!c || c->size < 60) return (long)(int)0x80070057;
+  if (radio) *radio = c->radio_def;
+  if (check) *check = (c->flags & 0x100) != 0; /* TDF_VERIFICATION_FLAG_CHECKED */
+  r = td_run(c->owner, c->title, c->main, c->content, c->buttons, c->nbuttons, c->common, c->def);
+  if (button) *button = r;
+  return 0;
+}
+static WINAPI long TaskDialog(HANDLE owner, HANDLE inst, const wchar16* title, const wchar16* main,
+                              const wchar16* content, int common, void* icon, int* button) {
+  int r = td_run(owner, title, main, content, 0, 0, (DWORD)common, 0);
+  (void)inst; (void)icon;
+  if (button) *button = r;
+  return 0;
 }
 static WINAPI int MessageBoxExW(HANDLE w, const wchar16* t, const wchar16* c, DWORD type, uint16_t lang) {
   (void)lang;
@@ -1029,5 +1148,5 @@ const struct wine_sym dlg_syms[] = {
     S(CreateDialogIndirectParamW), S(CreateDialogParamW), S(EndDialog), S(GetDlgItem), S(SetDlgItemTextW),
     S(GetDlgItemTextW), S(SetDlgItemInt), S(GetDlgItemInt), S(SendDlgItemMessageW), S(CheckDlgButton),
     S(IsDlgButtonChecked), S(CheckRadioButton), S(MapDialogRect), S(GetDialogBaseUnits), S(GetNextDlgTabItem),
-    S(GetNextDlgGroupItem), S(MessageBoxW), S(MessageBoxA), S(MessageBoxExW), S(LoadStringW), S(LoadStringA),
+    S(GetNextDlgGroupItem), S(MessageBoxW), S(MessageBoxA), S(TaskDialogIndirect), S(TaskDialog), S(MessageBoxExW), S(LoadStringW), S(LoadStringA),
     S(PropertySheetW), S(CreatePropertySheetPageW), S(DestroyPropertySheetPage), {0, 0}};

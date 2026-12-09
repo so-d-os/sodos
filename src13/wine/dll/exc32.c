@@ -197,24 +197,54 @@ static int stack_ok(const uint32_t* fr) {
   return wptr_ok(fr);
 }
 
+/* Handler do registro do despachante (o RtlpExceptionHandler do Windows):
+ * uma excecao nova dentro de um handler passa por ele e segue a busca. */
+static int __attribute__((cdecl)) disp_frame_handler(void* rec, void* frame, void* ctx, void* disp) {
+  (void)rec; (void)frame; (void)ctx; (void)disp;
+  return 1; /* ExceptionContinueSearch */
+}
+
 static int seh_dispatch(struct exc_record* rec, uint8_t* ctx) {
   uint32_t* fr = *(uint32_t**)(wteb() + TEB_EXCLIST);
   int n = 0;
   while ((uintptr_t)fr != END_OF_CHAIN && fr && n++ < 10000) {
     void* disp = 0;
     int r;
+    /* Como o RtlpExecuteHandlerForException: durante o handler, a cabeca do
+     * fs:[0] e um registro do despachante. O runtime de C++ do MSVC conta
+     * com isso: o _UnwindNestedFrames guarda o fs:[0], chama o RtlUnwind e
+     * religa o guardado na frente (guardado->Next = fs:[0]); o
+     * _JumpToContinuation tira a cabeca antes de pular. Sem este registro o
+     * guardado era o da propria funcao do catch, que passava a apontar para
+     * si mesmo: um throw dentro do catch girava nele e saia "nao tratado"
+     * (OfficeSetup.exe: OException relancada como shared::Exception). */
+    uint32_t disp_reg[2];
     if (!stack_ok(fr)) {
       rec->flags |= EXC_STACK_INVALID;
       if (wine_debug) wlogx("SEH: registro fora da pilha ", (uintptr_t)fr);
       return 0;
     }
+    disp_reg[0] = (uint32_t)(uintptr_t) * (uint32_t**)(wteb() + TEB_EXCLIST);
+    disp_reg[1] = (uint32_t)(uintptr_t)disp_frame_handler;
+    *(uint32_t**)(wteb() + TEB_EXCLIST) = disp_reg;
     r = wow_call_handler((void*)(uintptr_t)fr[1], rec, fr, ctx, &disp);
+    *(uint32_t**)(wteb() + TEB_EXCLIST) = (uint32_t*)(uintptr_t)disp_reg[0];
+    if (wine_debug >= 2 && rec->code == 0xE06D7363u) {
+      struct wmod* m = pe_from_addr(fr[1]);
+      wlogx("SEH: registro ", (uintptr_t)fr);
+      wlogx("  handler rva ", m && m->base ? fr[1] - (uint32_t)(uintptr_t)m->base : fr[1]);
+      wlogx("  resposta ", (uint64_t)r);
+    }
     if (r == 0) { /* ExceptionContinueExecution */
       if (rec->flags & EXC_NONCONTINUABLE) {
         wlogx("SEH: handler mandou continuar uma excecao nao continuavel ", rec->code);
         return 0;
       }
       return 1;
+    }
+    if ((uint32_t*)(uintptr_t)fr[0] == fr) {
+      wlogx("SEH: registro aponta para si mesmo (cadeia quebrada) ", (uintptr_t)fr);
+      return 0;
     }
     fr = (uint32_t*)(uintptr_t)fr[0];
   }
@@ -468,6 +498,35 @@ static void cxx_exc_log(const uint32_t* obj, const uint32_t* ti) {
     }
   }
   for (i = 0; obj && i < 6 && wptr_ok(obj + i); i++) wlogx("  objeto ", obj[i]);
+  /* campos que apontam para texto (o what() do std::exception, a mensagem
+   * da shared::Exception do Office): ASCII ou UTF-16 */
+  for (i = 1; obj && i < 6 && wptr_ok(obj + i); i++) {
+    const char* c = (const char*)(uintptr_t)obj[i];
+    char t[128];
+    int k = 0;
+    if (obj[i] < 0x10000 || !wptr_ok(c) || !wptr_ok(c + 64)) continue;
+    if (c[0] >= 32 && c[0] < 127 && c[1] >= 32 && c[1] < 127) {
+      for (k = 0; k < 127 && c[k] >= 32 && c[k] < 127; k++) t[k] = c[k];
+    } else if (c[0] >= 32 && c[0] < 127 && c[1] == 0) {
+      const uint16_t* w = (const uint16_t*)c;
+      for (k = 0; k < 127 && w[k] >= 32 && w[k] < 127; k++) t[k] = (char)w[k];
+    }
+    t[k] = 0;
+    if (k >= 6) {
+      wlogx("  campo com texto ", (uint64_t)i);
+      wlog("    ", t);
+    }
+  }
+  /* texto UTF-16 logo depois do primeiro campo (a OException do Office:
+   * codigo, depois a mensagem "ORegistryKey.Open failure: ...") */
+  if (obj && wptr_ok(obj + 16)) {
+    const uint16_t* w = (const uint16_t*)(obj + 1);
+    char t[128];
+    int k;
+    for (k = 0; k < 127 && w[k] >= 32 && w[k] < 127; k++) t[k] = (char)w[k];
+    t[k] = 0;
+    if (k >= 8) wlog("  texto ", t);
+  }
 }
 
 /* wow_RaiseException (wow32.S) chega aqui com o CONTEXT de quem chamou. */
@@ -491,8 +550,16 @@ void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* arg
       delphi_exc_log((const uint8_t*)(uintptr_t)rec.info[1]);
       exc_frames(ctx); /* quem levantou (EInvalidGraphic do IBOConsole) */
     }
-    if (code == 0xE06D7363u && rec.nparams >= 3) cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1],
-                                                             (const uint32_t*)(uintptr_t)rec.info[2]);
+    if (code == 0xE06D7363u && rec.nparams >= 3) {
+      cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1], (const uint32_t*)(uintptr_t)rec.info[2]);
+      exc_frames(ctx);
+    }
+  } else if (code == 0xE06D7363u && rec.nparams >= 3 && __sync_fetch_and_add(&wp()->cxx_reports, 1) < 6) {
+    /* as 6 primeiras de cada processo, como no x64: o OfficeSetup.exe saia
+     * com 3 (shared::Exception sem catch) sem dizer de onde */
+    wlogx("RaiseException do C++, eip ", C32(ctx, CTX_EIP));
+    cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1], (const uint32_t*)(uintptr_t)rec.info[2]);
+    exc_frames(ctx);
   }
   if (exc_dispatch(&rec, ctx)) ctx_resume(ctx);
   exc_fatal(&rec, ctx);

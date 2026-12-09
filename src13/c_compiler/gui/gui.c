@@ -109,7 +109,7 @@ __export int gui_text_fit(int x, int y, const char* s, int max_w, unsigned fg, u
 __export int gui_wait(gui_event_t* ev, int timeout_ms) {
   int raw[4];
   int t = k_gui_event(raw, timeout_ms);
-  ev->type = raw[0];
+  ev->type = t < 0 ? GUI_EV_CLOSE : raw[0]; /* sem janela: o programa sai */
   ev->x = raw[1];
   ev->y = raw[2];
   ev->key = raw[3];

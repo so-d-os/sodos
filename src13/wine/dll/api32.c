@@ -2604,86 +2604,8 @@ static WCDECL int ms_except_handler4_common(void* cookie, void* check, void* rec
 }
 static int ms_adjust_fdiv;
 
-/* ---------- WinRT basico (api-ms-win-core-winrt*) ----------
- * O winrt.c e so do x64. Sem estas, a carga atrasada dava o stub "devolve 0"
- * com ret 0: o OfficeSetup.exe recebia S_OK de RoActivateInstance com o
- * objeto nulo, chamava QueryInterface nele e caia. Aqui as HSTRING funcionam
- * (layout do HSTRING_HEADER de 32 bits: 20 bytes, texto em +16) e nenhuma
- * classe esta registrada. */
-struct hstr32 {
-  DWORD flags; /* 1 = referencia: nada a liberar */
-  DWORD len;
-  DWORD r1, r2;
-  wchar16* buf;
-  wchar16 data[1]; /* so nas alocadas */
-};
-static wchar16 hs32_empty[1];
-static WINAPI long WindowsCreateStringReference(const wchar16* src, DWORD len, void* hdr, void** out) {
-  struct hstr32* h = (struct hstr32*)hdr;
-  if (!out || !hdr) return (long)0x80070057; /* E_INVALIDARG */
-  *out = 0;
-  if (!len) return 0;
-  if (!src) return (long)0x80004003; /* E_POINTER */
-  if (src[len]) return (long)0x80070057;
-  memset(h, 0, 20);
-  h->flags = 1;
-  h->len = len;
-  h->buf = (wchar16*)src;
-  *out = h;
-  return 0;
-}
-static WINAPI long WindowsCreateString(const wchar16* src, DWORD len, void** out) {
-  struct hstr32* h;
-  if (!out) return (long)0x80070057;
-  *out = 0;
-  if (!len) return 0;
-  if (!src) return (long)0x80004003;
-  h = (struct hstr32*)k_malloc((unsigned)(sizeof(struct hstr32) + len * 2));
-  if (!h) return (long)0x8007000E; /* E_OUTOFMEMORY */
-  memset(h, 0, sizeof(*h));
-  h->len = len;
-  h->buf = h->data;
-  memcpy(h->data, src, len * 2);
-  h->data[len] = 0;
-  *out = h;
-  return 0;
-}
-static WINAPI long WindowsDeleteString(void* hv) {
-  struct hstr32* h = (struct hstr32*)hv;
-  if (h && !(h->flags & 1)) k_free(h);
-  return 0;
-}
-static WINAPI const wchar16* WindowsGetStringRawBuffer(void* hv, DWORD* len) {
-  struct hstr32* h = (struct hstr32*)hv;
-  if (len) *len = h ? h->len : 0;
-  return h ? h->buf : hs32_empty;
-}
-static WINAPI DWORD WindowsGetStringLen(void* hv) { return hv ? ((struct hstr32*)hv)->len : 0; }
-static WINAPI BOOL WindowsIsStringEmpty(void* hv) { return !hv || !((struct hstr32*)hv)->len; }
-static void hs32_log(const char* what, void* hv) {
-  struct hstr32* h = (struct hstr32*)hv;
-  char n[96];
-  DWORD i;
-  for (i = 0; h && i < h->len && i < sizeof(n) - 1; i++) n[i] = (char)(h->buf[i] < 128 ? h->buf[i] : '?');
-  n[i] = 0;
-  wlog(what, n);
-}
-static WINAPI long RoActivateInstance(void* cls, void** out) {
-  if (out) *out = 0;
-  hs32_log("RoActivateInstance: classe WinRT indisponivel no WINE32: ", cls);
-  return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
-}
-static WINAPI long RoGetActivationFactory(void* cls, const void* iid, void** out) {
-  (void)iid;
-  if (out) *out = 0;
-  hs32_log("RoGetActivationFactory: classe WinRT indisponivel no WINE32: ", cls);
-  return (long)0x80040154;
-}
-
 #define S(n) {#n, (void*)n}
 const struct wine_sym api32_syms[] = {
-    S(WindowsCreateStringReference), S(WindowsCreateString), S(WindowsDeleteString), S(WindowsGetStringRawBuffer),
-    S(WindowsGetStringLen), S(WindowsIsStringEmpty), S(RoActivateInstance), S(RoGetActivationFactory),
     S(InterlockedIncrement), S(InterlockedDecrement), S(InterlockedExchange), S(InterlockedCompareExchange),
     S(InterlockedExchangeAdd), S(lstrcpynA), S(lstrcpyA), S(lstrcatA), S(lstrcmpA), S(FreeResource),
     S(SetThreadLocale), S(GetLocaleInfoA), S(FatalAppExitA), S(FindFirstFileA), S(FindNextFileA),

@@ -876,6 +876,14 @@ void wine_pid_gone(uint32_t kpid) {
     void wpipe_pid_gone(uint32_t kpid); /* pipe.c: leituras pendentes com buffer na memoria dele */
     wpipe_pid_gone(kpid);
   }
+#ifndef __i386__
+  {
+    void wrpc_pid_gone(uint32_t kpid); /* wrpc.c: servidor RPC do processo */
+    void wsvc_pid_gone(uint32_t kpid); /* wsvc.c: servico que rodava nele */
+    wrpc_pid_gone(kpid);
+    wsvc_pid_gone(kpid);
+  }
+#endif
   {
     void wnet_pid_gone(uint32_t kpid); /* net.c: portas e conexoes do TCP local */
     wnet_pid_gone(kpid);

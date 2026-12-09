@@ -94,7 +94,7 @@ void dlg_note(const char* title, const char* msg);
 /* nomes longos (FAT LFN, k_dir_long): ate 255 + caminho de 260 */
 #define PATH_MAX_MC 260
 #define NAME_MAX_MC 256
-#define ENT_MAX 512
+#define ENT_INI 512     /* a lista do painel comeca com isto e cresce (dir_all) */
 
 struct ent {
   char name[NAME_MAX_MC];
@@ -115,6 +115,7 @@ struct ent {
 struct panel {
   char path[PATH_MAX_MC];   /* "U:\\" ou "U:\\SRC\\MC" */
   struct ent* e;
+  int cap;                  /* quantos cabem em e */
   int n;
   int cur;
   int top;

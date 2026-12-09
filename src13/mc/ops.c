@@ -2,6 +2,7 @@
  * Valem para os arquivos marcados (Insert) ou, sem marca, para o do cursor.
  * Pastas sao copiadas e apagadas com tudo o que tem dentro. */
 #include "mc.h"
+#include <dirall.h>
 
 #define DEPTH_MAX 8
 
@@ -30,13 +31,7 @@ static int ask_error(const char* what, const char* name) {
 
 /* Lista uma pasta em memoria nova (a recursao nao pode usar buffer fixo). */
 static struct k_direntl* list_dir(const char* path, int* n) {
-  struct k_direntl* d = (struct k_direntl*)malloc(sizeof(struct k_direntl) * ENT_MAX);
-  if (!d) {
-    *n = -1;
-    return 0;
-  }
-  *n = k_dir_long(path, d, ENT_MAX);
-  return d;
+  return dir_all(path, n);
 }
 
 static int copy_file(const char* src, const char* dst) {

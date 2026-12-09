@@ -499,6 +499,21 @@ static const char* folder_for(DWORD d1) {
     case 0x62AB5D82u: return "PROGRAMDATA";                     /* ProgramData */
     case 0x905E63B6u: return "PROGRAM FILES";                   /* ProgramFiles */
     case 0x6D809377u: return "PROGRAM FILES";                   /* ProgramFilesX64 */
+    /* as que todo Windows tem; o OfficeSetup.exe pede UserProfiles e usava
+     * o ponteiro nulo do "nao achei" */
+    case 0x7C5A40EFu: return "PROGRAM FILES";                   /* ProgramFilesX86 */
+    case 0xF7F1ED05u: return "PROGRAM FILES\\COMMON FILES";     /* ProgramFilesCommon */
+    case 0xDE974D24u: return "PROGRAM FILES\\COMMON FILES";     /* ProgramFilesCommonX86 */
+    case 0x6365D5A7u: return "PROGRAM FILES\\COMMON FILES";     /* ProgramFilesCommonX64 */
+    case 0x0762D272u: return "USERS";                           /* UserProfiles */
+    case 0xDFDF76A2u: return "USERS\\PUBLIC";                   /* Public */
+    case 0xC4AA340Du: return "USERS\\PUBLIC\\DESKTOP";          /* PublicDesktop */
+    case 0xED4824AFu: return "USERS\\PUBLIC\\DOCUMENTS";        /* PublicDocuments */
+    case 0xD65231B0u: return "SYSWOW64";                        /* SystemX86 */
+    case 0xFD228CB7u: return "FONTS";                           /* Fonts */
+    case 0xA520A1A4u: return "USERS\\SODOS\\APPDATA\\LOCALLOW"; /* LocalAppDataLow */
+    case 0xA4115719u: return "PROGRAMDATA\\MICROSOFT\\WINDOWS\\START MENU"; /* CommonStartMenu */
+    case 0x0139D44Eu: return "PROGRAMDATA\\MICROSOFT\\WINDOWS\\START MENU\\PROGRAMS"; /* CommonPrograms */
     case 0x625B53C3u: return "USERS\\SODOS\\START MENU";        /* StartMenu */
     case 0xA77F5D77u: return "USERS\\SODOS\\START MENU\\PROGRAMS"; /* Programs */
     case 0xF38BF404u: return "";                                /* Windows */
@@ -987,6 +1002,8 @@ static int wshelllink_create(const void* clsid, const void* iid, void** out) {
   return 1;
 }
 int wmf_cocreate(const void* clsid, void** out); /* mf.c */
+int wacc_cocreate(const void* clsid, const void* iid, void** out); /* fill.c */
+int wxml_cocreate(const void* clsid, const void* iid, void** out, int* res); /* wxml.c */
 static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, const void* iid, void** out) {
   (void)outer;
   (void)ctx;
@@ -998,6 +1015,11 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   if (wmf_cocreate(clsid, out)) return 0; /* webcam (mf.c) */
   if (waudio_cocreate(clsid, out)) return 0; /* som (wasapi.c) */
   if (wtsf_cocreate(clsid, out)) return 0;   /* TSF: perfis de teclado (winrt.c) */
+  if (wacc_cocreate(clsid, iid, out)) return 0; /* oleacc: IAccPropServices (fill.c) */
+  {
+    int r = 0;
+    if (wxml_cocreate(clsid, iid, out, &r)) return r; /* MSXML: DOMDocument (wxml.c) */
+  }
   if (wie_cocreate(clsid, iid, out)) return 0;  /* IE embutido (mshtml.c) */
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }

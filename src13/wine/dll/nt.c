@@ -226,16 +226,29 @@ struct find_w {
   wchar16 alt[14];
 } __attribute__((packed));
 struct dirscan {
-  HANDLE find;
+  struct wobj* find; /* a busca (OBJ_FIND) com uma referencia, sem handle na tabela */
   int have, done;
   struct find_w fd;
 };
 
+int wfind_next(struct wobj* f, void* d); /* file.c */
+
+/* A pasta fechou ou a varredura recomeca: solta a busca. O wfile_close so
+ * soltava a struct, e cada pasta lida com NtQueryDirectoryFile (o readdir do
+ * Bun, no Claude Code) perdia a listagem, 137 KB na arena baixa, e um handle:
+ * uma busca de arquivos no repositorio levava ~150 MB por claude.exe, e com
+ * 5 sessoes abertas a memoria do sistema acabava (09/12/2026). */
+void wdirscan_close(struct wobj* d) {
+  struct dirscan* ds = (struct dirscan*)d->p2;
+  d->p2 = 0;
+  if (!ds) return;
+  if (ds->find) wobj_unref(ds->find);
+  k_free(ds);
+}
+
 long WINAPI wNtQueryDirectoryFile(HANDLE h, HANDLE ev, void* apc, void* ctx, struct iosb* io, void* buf, DWORD len,
                                   int cls, BOOL single, void* mask, BOOL restart) {
   typedef HANDLE(WINAPI * ff_fn)(const wchar16*, struct find_w*);
-  typedef BOOL(WINAPI * fn_fn)(HANDLE, struct find_w*);
-  typedef BOOL(WINAPI * fc_fn)(HANDLE);
   struct wobj* d = wh_get(h, OBJ_FILE);
   struct dirscan* ds;
   uint8_t* o = (uint8_t*)buf;
@@ -260,11 +273,8 @@ long WINAPI wNtQueryDirectoryFile(HANDLE h, HANDLE ev, void* apc, void* ctx, str
   }
   ds = (struct dirscan*)d->p2;
   if (ds && restart) {
-    fc_fn fc = (fc_fn)builtin_lookup("FindClose");
-    if (ds->find && fc) fc(ds->find);
-    k_free(ds);
+    wdirscan_close(d);
     ds = 0;
-    d->p2 = 0;
   }
   if (!ds) {
     ff_fn ff = (ff_fn)builtin_lookup("FindFirstFileW");
@@ -277,22 +287,27 @@ long WINAPI wNtQueryDirectoryFile(HANDLE h, HANDLE ev, void* apc, void* ctx, str
     if (pat[0] && pat[strlen(pat) - 1] != '\\') strcat(pat, "\\");
     strcat(pat, "*");
     w = wdup8to16(pat);
-    ds->find = (w && ff) ? ff(w, &ds->fd) : 0;
-    k_free(w);
-    if (!ds->find || ds->find == (HANDLE)(intptr_t)-1) {
-      ds->find = 0;
-      ds->done = 1;
-    } else {
-      ds->have = 1;
+    {
+      HANDLE fh = (w && ff) ? ff(w, &ds->fd) : 0;
+      ds->find = fh && fh != (HANDLE)(intptr_t)-1 ? wh_get(fh, OBJ_FIND) : 0;
+      if (ds->find) {
+        wlock();
+        ds->find->refs++;
+        wunlock();
+        wh_close(fh);
+        ds->have = 1;
+      } else {
+        ds->done = 1;
+      }
     }
+    k_free(w);
     d->p2 = ds;
   }
   for (;;) {
     DWORD nlen, hdr, rec;
     uint64_t size;
     if (!ds->have) {
-      fn_fn fnx = (fn_fn)builtin_lookup("FindNextFileW");
-      if (ds->done || !ds->find || !fnx || !fnx(ds->find, &ds->fd)) {
+      if (ds->done || !ds->find || !wfind_next(ds->find, &ds->fd)) {
         ds->done = 1;
         break;
       }

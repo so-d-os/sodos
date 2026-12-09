@@ -7,6 +7,9 @@
 #include <string.h>
 #include "wine_int.h"
 
+#define H_STDOUT ((HANDLE)(uintptr_t)0x14) /* como no file.c e no k32.c */
+#define H_STDERR ((HANDLE)(uintptr_t)0x18)
+
 uint64_t wfiletime_now(void);
 const char* wine_dir(const char* rel);
 
@@ -175,11 +178,16 @@ static WINAPI DWORD GetShortPathNameW(const wchar16* s, wchar16* buf, DWORD n) {
   memcpy(buf, s, (len + 1) * 2);
   return len;
 }
+/* 80x25, sem rolagem e sem cursor: a saida do WINE e um fluxo de texto. A
+ * libuv so trata a saida como console se isto responder. */
 static WINAPI BOOL GetConsoleScreenBufferInfo(HANDLE h, void* info) {
-  (void)h;
-  (void)info;
-  wset_lasterr(ERROR_INVALID_HANDLE);
-  return 0;
+  static const int16_t v[11] = {80, 25, 0, 0, 7, 0, 0, 79, 24, 80, 25};
+  if (!info || (h != H_STDOUT && h != H_STDERR)) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  memcpy(info, v, sizeof(v));
+  return 1;
 }
 static WINAPI BOOL SetConsoleCP(DWORD cp) {
   (void)cp;
@@ -384,32 +392,12 @@ static WINAPI long NtQuerySystemInformation(int cls, void* buf, DWORD len, DWORD
 }
 static WINAPI DWORD RtlNtStatusToDosErrorNoTeb(long st) { return st ? 317 : 0; }
 
-/* ---------- winhttp: sem proxy ---------- */
-static WINAPI HANDLE WinHttpOpen(const wchar16* agent, DWORD type, const wchar16* proxy, const wchar16* bypass,
-                                 DWORD fl) {
+/* winhttp: winhttp.c (HTTP e HTTPS de verdade) */
+
+/* sessao do WinINet: um handle generico (as conexoes falham abaixo) */
+static HANDLE inet_session(void) {
   struct wobj* o = wobj_new(OBJ_MISC);
-  (void)agent; (void)type; (void)proxy; (void)bypass; (void)fl;
   return o ? wh_new(o) : 0;
-}
-static WINAPI BOOL WinHttpCloseHandle(HANDLE h) {
-  wh_close(h);
-  return 1;
-}
-static WINAPI BOOL WinHttpGetIEProxyConfigForCurrentUser(void* cfg) {
-  memset(cfg, 0, 4 * sizeof(void*));
-  return 1;
-}
-static WINAPI BOOL WinHttpGetProxyForUrl(HANDLE h, const wchar16* url, void* opt, void* info) {
-  (void)h; (void)url; (void)opt;
-  if (info) memset(info, 0, 3 * sizeof(void*));
-  wset_lasterr(12180); /* ERROR_WINHTTP_AUTODETECTION_FAILED */
-  return 0;
-}
-static WINAPI BOOL WinHttpDetectAutoProxyConfigUrl(DWORD fl, wchar16** url) {
-  (void)fl;
-  if (url) *url = 0;
-  wset_lasterr(12180);
-  return 0;
 }
 
 /* ---------- wininet: sem HTTP, mas falhando como o Windows sem rede ----------
@@ -423,11 +411,12 @@ static WINAPI BOOL WinHttpDetectAutoProxyConfigUrl(DWORD fl, wchar16** url) {
 #define INET_ERR 12029u /* ERROR_INTERNET_CANNOT_CONNECT */
 static WINAPI HANDLE InternetOpenW(const wchar16* agent, DWORD type, const wchar16* proxy, const wchar16* bypass,
                                    DWORD fl) {
-  return WinHttpOpen(agent, type, proxy, bypass, fl);
+  (void)agent; (void)type; (void)proxy; (void)bypass; (void)fl;
+  return inet_session();
 }
 static WINAPI HANDLE InternetOpenA(const char* agent, DWORD type, const char* proxy, const char* bypass, DWORD fl) {
-  (void)agent; (void)proxy; (void)bypass;
-  return WinHttpOpen(0, type, 0, 0, fl);
+  (void)agent; (void)type; (void)proxy; (void)bypass; (void)fl;
+  return inet_session();
 }
 static WINAPI HANDLE InternetOpenUrlW(HANDLE s, const wchar16* url, const wchar16* hdr, DWORD hl, DWORD fl,
                                       uintptr_t ctx) {
@@ -1152,9 +1141,8 @@ const struct wine_sym misc_syms[] = {
     S(PdhOpenQueryW), S(PdhAddEnglishCounterW), S(PdhCollectQueryData), S(PdhGetFormattedCounterValue),
     S(PdhCloseQuery), S(PdhRemoveCounter), S(Tbsi_GetDeviceInfo), S(Tbsip_Submit_Command),
     S(DhcpCApiInitialize), S(DhcpRequestParams), S(CoInternetCreateSecurityManager),
-    S(NtQuerySystemInformation), S(RtlNtStatusToDosErrorNoTeb), S(WinHttpOpen),
-    S(WinHttpCloseHandle), S(WinHttpGetIEProxyConfigForCurrentUser), S(WinHttpGetProxyForUrl),
-    S(WinHttpDetectAutoProxyConfigUrl), S(InternetOpenW), S(InternetOpenA), S(InternetOpenUrlW),
+    S(NtQuerySystemInformation), S(RtlNtStatusToDosErrorNoTeb),
+    S(InternetOpenW), S(InternetOpenA), S(InternetOpenUrlW),
     S(InternetOpenUrlA), S(InternetConnectW), S(InternetConnectA), S(InternetReadFile),
     S(InternetQueryDataAvailable), S(InternetCloseHandle), S(InternetGetConnectedState),
     S(InternetCheckConnectionW), S(InternetCheckConnectionA), S(InternetAttemptConnect),

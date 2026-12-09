@@ -881,6 +881,17 @@ static int mod_exec_run(const char* path, int argc, char** argv);
 
 /* Toda execucao vai para o log do sistema (Ctrl+F12): linha de comando e
  * codigo de saida. */
+/* O aviso de pouca memoria precisa abrir quando ela ja acabou (um_cabe, mm.c). */
+static int exe_memaviso(const char* path) {
+  static const char nome[] = "SODOS\\MEMAVISO.EXE";
+  int n = 0, k = (int)sizeof(nome) - 1, i;
+  while (path && path[n]) n++;
+  if (n < k) return 0;
+  for (i = 0; i < k; i++)
+    if (up(path[n - k + i]) != nome[i]) return 0;
+  return 1;
+}
+
 int mod_exec(const char* path, int argc, char** argv) {
   const char* base = path ? path : "?";
   const char* p;
@@ -943,6 +954,7 @@ static int mod_exec_run(const char* path, int argc, char** argv) {
   cur_pid = pid;
   kt_vm_set(pid);      /* EXE de base fixa: o espaco nasce no k_win_lowmem */
   um_set_owner(pid);
+  if (exe_memaviso(path)) um_isenta(pid);
   exe_drive = has_drive(path) ? up(path[0]) : drives_current();
   /* EXE do Windows (MZ/PE): roda pelo WINE.DLL, so com SET WINE=1. */
   pe = wine_is_pe(path);

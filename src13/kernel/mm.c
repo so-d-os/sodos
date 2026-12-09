@@ -60,6 +60,7 @@ struct arena {
   uint32_t end;
   int ready;
   uint32_t bin[MM_NBIN];
+  uint32_t livre; /* bytes nas listas de livres: fl_insert soma, fl_remove tira */
 };
 
 static struct arena low;
@@ -91,6 +92,7 @@ static void arena_init(struct arena* a, uint32_t start, uint32_t end) {
   a->start = start;
   a->end = end;
   for (i = 0; i < MM_NBIN; i++) a->bin[i] = 0;
+  a->livre = 0;
   h->size = end - start;
   h->free = 1;
   h->owner = 0;
@@ -1080,6 +1082,7 @@ static void fl_insert(struct arena* a, struct mm_hdr* h) {
   f->next = a->bin[b];
   if (f->next) fb(f->next)->prv = (uint32_t)h;
   a->bin[b] = (uint32_t)h;
+  a->livre += h->size;
 }
 
 static int link_ok(const struct arena* a, uint32_t x);
@@ -1128,6 +1131,7 @@ static void fl_conserta(struct arena* a) {
 static void fl_remove(struct arena* a, struct mm_hdr* h) {
   struct mm_free* f = (struct mm_free*)h;
   int b = bin_of(h->size);
+  a->livre -= h->size;
   if (f->prv) {
     if (link_ok(a, f->prv) && fb(f->prv)->next == (uint32_t)h) fb(f->prv)->next = f->next;
     else fl_ruim_log(h, "prv", f->prv);
@@ -1203,6 +1207,7 @@ static void arena_rebuild(struct arena* a) {
   uint32_t prev = 0;
   int i;
   for (i = 0; i < MM_NBIN; i++) a->bin[i] = 0;
+  a->livre = 0;
   h = blk_at(a->start);
   while ((uint32_t)h < a->end) {
     if (!range_ok(a, h) || h->free > 1u) {
@@ -1439,12 +1444,56 @@ static struct mm_hdr* low_pick(struct arena* a, struct mm_hdr* h, uint32_t need,
   return h;
 }
 
+/* ---------- o fim da arena e do kernel ----------
+ * Os ultimos 24 MB da arena baixa so atendem o kernel (dono 0 e kmalloc):
+ * disco, rede, janelas e o proprio WIN. Antes um programa levava tudo: em
+ * 09/12/2026 o Firefox abriu com 40 MB livres, a arena zerou em um segundo e
+ * o mouse e o teclado pararam com ela. Agora o programa recebe "sem memoria"
+ * e o sistema segue de pe. Arena pequena (QEMU): 1/32 dela. */
+#define UM_RESERVA (24u << 20)
+static uint32_t um_nrec, um_nrec_log;
+static uint32_t um_isento; /* pid que tambem usa a reserva: o aviso de pouca memoria */
+
+void um_isenta(uint32_t owner) { um_isento = owner; }
+
+static uint32_t um_reserva(void) {
+  uint32_t r = (high.end - high.start) / 32u;
+  return r > UM_RESERVA ? UM_RESERVA : r;
+}
+
+/* 1 = o pedido pode sair; 0 = invadiria a reserva do kernel */
+static int um_cabe(const struct arena* a, uint32_t need, uint32_t owner) {
+  uint32_t r;
+  if (a != &high || !owner || KM_IS(owner) || owner == um_isento) return 1;
+  r = um_reserva();
+  if (a->livre >= r && a->livre - r >= need) return 1;
+  um_nrec++;
+  if (um_nrec == 1 || um_nrec >= um_nrec_log) {
+    um_nrec_log = um_nrec * 4u;
+    serial_puts("[mm] arena baixa no fim: pedido de ");
+    serial_hex32(need);
+    serial_puts(" bytes do pid ");
+    serial_hex32(owner);
+    serial_puts(" recusado (livre ");
+    serial_hex32(a->livre);
+    serial_puts(", reserva do kernel ");
+    serial_hex32(r);
+    serial_puts(")\n");
+  }
+  return 0;
+}
+
+/* Bytes livres / total / reserva da arena baixa, sem andar os blocos. */
+uint32_t um_livre(void) { return high.ready ? high.livre : 0; }
+uint32_t um_total(void) { return high.ready ? high.end - high.start : 0; }
+uint32_t um_reservado(void) { return high.ready ? um_reserva() : 0; }
+
 static void* arena_alloc(struct arena* a, uint32_t nbytes, uint32_t owner) {
   struct mm_hdr* h;
   uint32_t need;
   if (!a->ready || nbytes == 0) return 0;
   need = blk_need(nbytes);
-  if (!need) return 0;
+  if (!need || !um_cabe(a, need, owner)) return 0;
   h = find_fit(a, need);
   if (!h) return 0;
   if (a == &high) h = low_pick(a, h, need, owner);
@@ -1673,7 +1722,7 @@ void* umalloc_above_owned(uint32_t nbytes, uint32_t min, uint32_t owner) {
   int b;
   if (!a->ready || nbytes == 0) return 0;
   need = blk_need(nbytes);
-  if (!need) return 0;
+  if (!need || !um_cabe(a, need, owner)) return 0;
   if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
   for (b = bin_of(need); b < MM_NBIN; b++) {
     uint32_t x;
@@ -1751,7 +1800,7 @@ int um_check_lists(void) {
 }
 
 void* umalloc_top_owned(uint32_t nbytes, uint32_t owner) {
-  void* p = umalloc_top(nbytes);
+  void* p = um_cabe(&high, blk_need(nbytes), owner) ? umalloc_top(nbytes) : 0;
   struct mm_hdr* h = arena_hdr(&high, p);
   if (h) h->owner = owner;
   return p;
@@ -1805,7 +1854,7 @@ void* umalloc_aligned_owned(uint32_t nbytes, uint32_t align, uint32_t owner) {
   if (align <= MM_ALIGN) return umalloc_owned(nbytes, owner);
   if (!a->ready || nbytes == 0 || (align & (align - 1u))) return 0;
   need = blk_need(nbytes);
-  if (!need) return 0;
+  if (!need || !um_cabe(a, need, owner)) return 0;
   if (!find_fit(a, need) || !fl_check_from(a, need)) return 0;  /* valida as listas inteiras */
   /* dono com memoria baixa (k_mem_low): abaixo de 1 GB, de 2 GB, qualquer */
   for (t = lowpref_of(owner) >= 0 ? 0 : 2; t < 3; t++) {
@@ -1918,7 +1967,8 @@ void* urealloc(void* ptr, uint32_t nbytes) {
   if (!need) return 0;
   /* cresce no lugar se o vizinho livre cobre */
   nx = next_blk(&high, h);
-  if (nx && range_ok(&high, nx) && nx->free && h->size + nx->size >= need) {
+  if (nx && range_ok(&high, nx) && nx->free && h->size + nx->size >= need &&
+      um_cabe(&high, need - h->size, h->owner)) {
     fl_remove(&high, nx);
     h->size += nx->size;
     split(&high, h, need);
@@ -1937,6 +1987,7 @@ void ufree_owner(uint32_t owner) {
   int any = 0;
   if (!high.ready || owner == 0) return;
   um_low_pref(owner, 0); /* o pid pode voltar em outro programa */
+  if (um_isento == owner) um_isento = 0;
   low_epoch++;
   h = blk_at(high.start);
   while (range_ok(&high, h)) {

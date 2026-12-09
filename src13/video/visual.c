@@ -19,6 +19,7 @@
 #include "kexports.h"
 #include "net.h"
 #include "sched.h"
+int fs_held_by_me(void); /* kexports.c */
 #include "irq.h"
 #include "visual.h"
 #include "prtscr.h"
@@ -1456,10 +1457,17 @@ static uint32_t pg_mix(uint32_t c, uint32_t w, uint32_t a) {   /* a: 0..256 */
   return ((r >> 8) << 16) | ((g >> 8) << 8) | (b >> 8);
 }
 
+/* Cache do prato pronto (definido no fim do arquivo, por causa da TROCA). */
+static int pgc_hit(int x, int y, int s, int bx0, int by0, int bw, int bh, uint64_t hsh);
+static void pgc_put(int x, int y, int s, int bx0, int by0, int bw, int bh, uint64_t hsh);
+static void pgc_limpa(void);
+static void th_glass_draw(int bx0, int by0, int bw, int bh, int br, int r, int r4, int cx,
+                          int cy, int cx4, int cy4, uint32_t tint, uint32_t ta);
+
 /* 1 = desenhou o prato de vidro do icone (x,y,s) */
 static int th_glass_plate(int x, int y, int s) {
   int cx4 = x * 4 + s * 29 / 16, cy4 = y * 4 + s * 29 / 16, r4 = s * 25 / 16;
-  int r = r4 / 4, cx = cx4 / 4, cy = cy4 / 4, br, bx0, by0, bx1, by1, bw, bh, px, py, k;
+  int r = r4 / 4, cx = cx4 / 4, cy = cy4 / 4, br, bx0, by0, bx1, by1, bw, bh, px, py;
   uint32_t tint = ui_th.plate_tint, ta = (uint32_t)ui_th.plate_tint_a;
   if (!gfx_bochs || r < 4) return 0;
   br = r / 3;
@@ -1476,10 +1484,29 @@ static int th_glass_plate(int x, int y, int s) {
   bw = bx1 - bx0;
   bh = by1 - by0;
   if (bw <= 0 || bh <= 0 || bw > PG_MAX || bh > PG_MAX) return 0;
-  for (py = 0; py < bh; py++) {
-    volatile uint32_t* row = pg_row(by0 + py) + bx0;
-    for (px = 0; px < bw; px++) pg_a[py * bw + px] = row[px] & 0xFFFFFFu;
+  {
+    /* O prato so depende do fundo sob ele, da posicao e do veu do tema: com
+     * o mesmo fundo, o pgc devolve o retangulo pronto e pula o desfoque. */
+    uint64_t hsh = 1469598103934665603ull ^ ((uint64_t)tint << 9) ^ ta;
+    for (py = 0; py < bh; py++) {
+      volatile uint32_t* row = pg_row(by0 + py) + bx0;
+      for (px = 0; px < bw; px++) {
+        uint32_t v = row[px] & 0xFFFFFFu;
+        pg_a[py * bw + px] = v;
+        hsh = (hsh ^ v) * 1099511628211ull;
+      }
+    }
+    if (pgc_hit(x, y, s, bx0, by0, bw, bh, hsh)) return 1;
+    th_glass_draw(bx0, by0, bw, bh, br, r, r4, cx, cy, cx4, cy4, tint, ta);
+    pgc_put(x, y, s, bx0, by0, bw, bh, hsh);
   }
+  return 1;
+}
+
+/* O prato em si: desfoque do fundo (ja em pg_a), veu, brilho e sombra. */
+static void th_glass_draw(int bx0, int by0, int bw, int bh, int br, int r, int r4, int cx,
+                          int cy, int cx4, int cy4, uint32_t tint, uint32_t ta) {
+  int bx1 = bx0 + bw, by1 = by0 + bh, px, py, k;
   for (k = 0; k < 2; k++) {
     pg_box(pg_a, pg_b, bw, 1, bh, bw, br);   /* na linha */
     pg_box(pg_b, pg_a, bh, bw, bw, 1, br);   /* na coluna */
@@ -1543,7 +1570,6 @@ static int th_glass_plate(int x, int y, int s) {
       row[px] = pg_mix(o & 0xFFFFFFu, c, (uint32_t)cov);
     }
   }
-  return 1;
 }
 
 /* Icone do desktop no tema: prato (FUNDO) e o glifo no centro dele.
@@ -8610,10 +8636,10 @@ static void lat_note(uint32_t now) {
 #endif
 }
 
+static void gui_preempt_now(struct gui_task* t, int irq);
+
 static void gui_preempt_tick(uint64_t rip) {
   struct gui_task* t;
-  uint8_t* xs;
-  int i;
   if (host_on) {
     if (!in_pend_t && input_peek()) {
       uint32_t now = (uint32_t)irq_ticks();
@@ -8627,7 +8653,10 @@ static void gui_preempt_tick(uint64_t rip) {
   }
   if (task_cur < 0 || !host_on || !gtasks || sched_frozen()) return;
   t = &gtasks[task_cur];
-  if (!t->used || t->wake == WAKE_DEAD || t->wake == WAKE_NONE) return;
+  /* WAKE_NONE e a primeira fatia (ainda nao cedeu nenhuma vez): tambem vale.
+   * Antes ficava de fora, e um programa que nao cedesse nela nunca mais
+   * perdia a vez. */
+  if (!t->used || t->wake == WAKE_DEAD) return;
   /* Entrada esperando (tecla, mouse): o WIN precisa da CPU ja, sem esperar a
    * fatia acabar. Outra tarefa acordada por futex tambem, depois de
    * WOKE_PREEMPT_MS (e so enquanto as acordadas tem a vez, ver woke_ms). */
@@ -8641,6 +8670,14 @@ static void gui_preempt_tick(uint64_t rip) {
     if (!mod_rip_preemptible(rip)) return;
     if (early) gui_woke_preempts++;
   }
+  gui_preempt_now(t, 1);
+}
+
+/* Tira a tarefa t (a da vez) da CPU, com o SSE/AVX dela guardado. irq: veio
+ * do IRQ0 (IF=0). */
+static void gui_preempt_now(struct gui_task* t, int irq) {
+  uint8_t* xs;
+  int i;
   if (xs_mode < 0) xs_probe();
   /* Fora da pilha do programa: a de uma thread do Firefox pode ser pequena.
    * Uma area por tarefa basta: ela so e preemptada uma vez de cada vez. */
@@ -8656,14 +8693,61 @@ static void gui_preempt_tick(uint64_t rip) {
   gui_preempts++;
   /* O EOI ja foi: com IF=1 o desktop roda normal. Um IRQ aqui dentro cai no
    * kernel (RIP fora do programa) e so conta o tick. */
-  __asm__ volatile ("sti");
+  if (irq) __asm__ volatile ("sti");
   gui_yield(WAKE_BUSY);
-  __asm__ volatile ("cli");
+  if (irq) __asm__ volatile ("cli");
   if (xs_mode) {
     __asm__ volatile ("xrstor %0" : : "m"(*(uint8_t(*)[XS_MAX])xs), "a"(xs_lo), "d"(xs_hi) : "memory");
   } else {
     __asm__ volatile ("fxrstor %0" : : "m"(*(uint8_t(*)[512])xs) : "memory");
   }
+}
+
+/* Fim de um k_* de um programa no mundo (kt_thunk_leave), com o BKL. O IRQ0
+ * so tira a vez de quem esta no codigo do proprio programa: um programa que
+ * vive dentro dos k_* (chamada atras de chamada, ou esperando o BKL que as
+ * threads do WINE disputam) quase nunca e pego ali, e o WIN inteiro parava
+ * com ele (AIPANEL, 09/12/2026). Aqui vale a mesma regra do IRQ0, com o
+ * endereco de volta no lugar do RIP. */
+#define API_EXEC_MS 30000u
+volatile uint32_t api_exec_t0;   /* httpd.c: tick em que a API abriu a linha; 0 = nenhuma */
+
+static uint32_t api_exec_max(void) {
+  const char* v = env_get("APITEMPO");   /* segundos; 0 = sem limite */
+  uint32_t n = 0;
+  if (!v || v[0] < '0' || v[0] > '9') return API_EXEC_MS;
+  while (*v >= '0' && *v <= '9' && n < 86400u) n = n * 10u + (uint32_t)(*v++ - '0');
+  return n * 1000u;
+}
+
+void gui_world_leave(uint64_t ret) {
+  struct gui_task* t;
+  uint32_t now;
+  uint64_t fl;
+  if (!host_on) return;
+  now = (uint32_t)irq_ticks();
+  if (task_cur < 0) {
+    /* programa que a API do SODOS abriu direto no laco do WIN: o desktop
+     * espera por ele. Passou do prazo, sai como num Ctrl+C (o DISKSYNC, que
+     * nunca termina, prendeu o WIN em 09/12/2026). */
+    uint32_t max;
+    if (!api_exec_t0 || now - api_exec_t0 < 1000u) return;
+    max = api_exec_max();
+    if (!max || now - api_exec_t0 < max || !mod_rip_preemptible(ret)) return;
+    serial_puts("[api] programa preso no laco do WIN: encerrado\n");
+    puts_k("\n*** Encerrado: segurou o WIN tempo demais. Use COMMAND (ou SET APITEMPO).\n");
+    mod_exit(MOD_EXIT_BREAK);
+    return;
+  }
+  if (!in_pend_t && now - task_slice_t0 < GUI_SLICE_MS) return;
+  /* O sched_in_yield nao conta: a primeira fatia de um programa aberto pela
+   * API roda com ele ligado (httpd_poll dentro do sched_yield). */
+  if (!gtasks || sched_frozen() || fs_held_by_me()) return;
+  t = &gtasks[task_cur];
+  if (!t->used || t->wake == WAKE_DEAD) return;
+  __asm__ volatile ("pushfq; popq %0" : "=r"(fl));
+  if (!(fl & 0x200u) || !mod_rip_preemptible(ret)) return;
+  gui_preempt_now(t, 0);
 }
 
 /* Olhada na fila sem esperar (k_gui_event com prazo 0) que achou a fila
@@ -8683,7 +8767,12 @@ static int gui_event_coop(int* ev, int timeout_ms) {
   uint32_t t0 = net_ms();
   int i;
   for (i = 0; i < 4; i++) ev[i] = 0;
-  if (!gui_ok()) return -1;
+  if (!gui_ok()) {
+    /* sem janela: quem insiste num laco nao pode prender o WIN. A volta
+     * tambem repoe a janela corrente (gui_ix) da tarefa. */
+    gui_yield(WAKE_POLL);
+    if (!gui_ok()) return -1;
+  }
   for (;;) {
     if (gui.ask_close) {
       gui.ask_close = 0;
@@ -9638,12 +9727,105 @@ static void task_set_args(struct gui_task* t, int argc, char** argv) {
   }
 }
 
+/* ---------- aviso de pouca memoria (MEMAVISO.EXE) ----------
+ * A arena baixa (~1,5 GB, abaixo de 4 GB) e de todos: quando acaba, nenhum
+ * programa cria thread nem abre arquivo. O laco do WIN olha quanto sobra uma
+ * vez por segundo (um_livre nao anda os blocos) e, abaixo do limite, abre o
+ * MEMAVISO.EXE: a lista de quem ocupa, com Encerrar. Fechado o aviso, so
+ * volta a avisar quando cair mais 1/4, ou depois de a memoria ter voltado.
+ * SET MEMAVISO=n muda o limite (MB; 0 = nunca). */
+#define MA_AVISO_MB 200u
+#define MA_PESADO (32 << 20)     /* EXE do SODOS deste tamanho ou mais (Firefox) */
+static uint32_t ma_t0, ma_nivel;
+
+uint32_t win_mem_aviso_mb(void) {
+  const char* v = env_get("MEMAVISO");
+  uint32_t n = 0, tot = um_total() >> 20;
+  if (v && v[0] >= '0' && v[0] <= '9') {
+    while (*v >= '0' && *v <= '9' && n < 100000u) n = n * 10u + (uint32_t)(*v++ - '0');
+    return n;
+  }
+  n = tot / 6u;
+  return n > MA_AVISO_MB ? MA_AVISO_MB : n;
+}
+
+static const char* ma_folha(const char* p) {
+  const char* b = p;
+  for (; *p; p++)
+    if (*p == '\\' || *p == '/' || *p == ':') b = p + 1;
+  return b;
+}
+
+static int ma_rodando(void) {
+  static const char nome[] = "MEMAVISO.EXE";
+  int i, k;
+  for (i = 0; gtasks && i < task_n; i++) {
+    const char* b;
+    if (!gtasks[i].used || gtasks[i].wake == WAKE_DEAD) continue;
+    b = ma_folha(gtasks[i].path);
+    for (k = 0; nome[k]; k++) {
+      char c = b[k];
+      if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+      if (c != nome[k]) break;
+    }
+    if (!nome[k] && !b[k]) return 1;
+  }
+  return 0;
+}
+
+static int desk_find(const char* path, char* out, int max);
+
+/* motivo: o programa que nao abriu por falta de memoria, ou "" */
+static void ma_abre(const char* motivo) {
+  char exe[48];
+  if (ma_rodando() || launch_pending) return;
+  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe))) {
+    app_status_set("pouca memoria: encerre algum programa");
+    return;
+  }
+  if (motivo[0]) (void)win_launch_arg(exe, motivo);
+  else (void)win_launch(exe);
+}
+
+static void mem_aviso_service(void) {
+  uint32_t now = (uint32_t)irq_ticks(), lim, mb;
+  if (now - ma_t0 < 1000u || !um_ready()) return;
+  ma_t0 = now;
+  lim = win_mem_aviso_mb();
+  if (!lim) return;
+  mb = um_livre() >> 20;
+  if (!ma_nivel || mb > lim + lim / 2u) ma_nivel = lim;
+  if (mb >= ma_nivel || launch_pending) return;
+  ma_nivel = mb * 3u / 4u;
+  if (!ma_nivel) ma_nivel = 1;
+  serial_puts("[mem] aviso de pouca memoria: arena baixa com (MB) ");
+  serial_hex32(mb);
+  serial_puts("\n");
+  ma_abre("");
+}
+
+/* 1 = nao abrir: programa pesado do SODOS com a arena abaixo do limite. Os
+ * EXEs do Windows ficam de fora (o Claude abre os filhos por aqui). */
+static int ma_barra(const char* path) {
+  uint32_t lim = win_mem_aviso_mb(), magic = 0;
+  if (!path || !lim || (um_livre() >> 20) >= lim) return 0;
+  if (file_size(path) < MA_PESADO) return 0;
+  if (file_load(path, (char*)&magic, 5) < 4 && magic == 0) return 0;
+  if ((magic & 0xFFFFu) == 0x5A4Du) return 0;
+  serial_puts("[mem] pouca memoria, nao abri ");
+  serial_puts(path);
+  serial_puts("\n");
+  ma_abre(ma_folha(path));
+  return 1;
+}
+
 /* con: o Command que abriu o programa recebe a saida. Sem ele, janela propria. */
 static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path,
                       struct wm_win* owner, int argc, char** argv, struct cmd_con* con) {
   int ti, i = -1;
   struct gui_task* t;
   if (!gui_ensure()) return -1;
+  if (!task_pending_cmd && ma_barra(path)) return -2;
   for (ti = 0; ti < task_n; ti++)
     if (!gtasks[ti].used) break;
   if (ti >= TASK_MAX) {
@@ -13387,11 +13569,14 @@ static int cmd_right_click(struct wm_win* wins, int* focus, int x, int y, int ti
  * prompt ate ele acabar. O desktop e os outros programas seguem rodando. */
 static int cmd_spawn(const char* path, int argc, char** argv) {
   struct cmd_con* c = cons_cap;
+  int i;
   if (!host_on || task_cur >= 0 || !c_wins || !c) return 0;
   c->busy = 1;
-  if (task_spawn(c_wins, c_focus, c_big, path, 0, argc, argv, c) != 0) {
+  i = task_spawn(c_wins, c_focus, c_big, path, 0, argc, argv, c);
+  if (i != 0) {
     c->busy = 0;
-    puts_k("Sem vaga para outro programa.\n");
+    puts_k(i == -2 ? "Pouca memoria: encerre algum programa antes.\n"
+                   : "Sem vaga para outro programa.\n");
   }
   return 1;
 }
@@ -15709,6 +15894,7 @@ static int win_wm_run_u(void) {
     mx = sys_mx;
     my = sys_my;
     winrun_service();
+    mem_aviso_service();
     if (launch_pending) {
       launch_pending = 0;
       if (launch_arg[0]) wm_open_with(wins, &focus, big, launch_path, launch_arg);
@@ -16343,7 +16529,10 @@ static int win_wm_run_u(void) {
           }
         } else if (left && prev_left && desk_press >= 0 && desk_press < desk_n) {
           int dx = (int)mx - desk_press_mx, dy = (int)my - desk_press_my;
-          if (!desk_arr && (dx > 6 || dx < -6 || dy > 6 || dy < -6)) desk_arr = 1;
+          if (!desk_arr && (dx > 6 || dx < -6 || dy > 6 || dy < -6)) {
+            desk_arr = 1;
+            pgc_limpa(); /* os pratos guardados valem ate um icone sair do lugar */
+          }
           if (desk_arr) {
             int nx = (int)mx - desk_press_ox, ny = (int)my - desk_press_oy;
             if (nx < 0) nx = 0;
@@ -18256,4 +18445,108 @@ static void gui_modelo_acima(void) {
     if (gui_focus == g0) gui_focus = best;
     win_api_dirty = 1;
   }
+}
+
+/* ---------------------------------------------------------------------------
+ * Cache do prato de vidro dos icones (th_glass_plate), 2026-12-09.
+ * O prato e um desfoque de 4 passes do fundo com uma raiz por pixel: no perfil
+ * do Speedometer no Firefox, redesenhar os pratos a cada quadro levava ~25% da
+ * CPU0. O resultado so muda se o fundo sob o icone, a posicao ou o veu do tema
+ * mudarem, entao cada entrada guarda o retangulo pronto com o hash do fundo e,
+ * no proximo redesenho igual, so copia de volta. O arraste de um icone limpa
+ * tudo (pgc_limpa); o icone arrastado ocupa uma vaga so (a menos usada).
+ * Fica no fim do arquivo: variaveis novas no fim nao baguncam a TROCA.
+ * ------------------------------------------------------------------------- */
+#define PGC_N 96
+struct pgc_ent {
+  int x, y, s, bw, bh;
+  uint32_t uso; /* relogio do ultimo uso (vaga menos usada sai primeiro) */
+  uint32_t cap; /* pixels que cabem em px */
+  uint64_t hsh;
+  uint32_t* px; /* bw * bh pixels prontos (kmalloc; >= 16 KB vai para a alta) */
+};
+static struct pgc_ent* pgc_tab;
+static uint32_t pgc_relogio;
+
+static void pgc_limpa(void) {
+  int i;
+  if (!pgc_tab) return;
+  for (i = 0; i < PGC_N; i++) pgc_tab[i].bw = 0; /* buffers ficam para reuso */
+}
+
+static int pgc_hit(int x, int y, int s, int bx0, int by0, int bw, int bh, uint64_t hsh) {
+  int i, px, py;
+  if (!pgc_tab) return 0;
+  for (i = 0; i < PGC_N; i++) {
+    struct pgc_ent* e = &pgc_tab[i];
+    if (e->bw != bw || e->hsh != hsh || e->x != x || e->y != y || e->s != s || e->bh != bh)
+      continue;
+    for (py = 0; py < bh; py++) {
+      volatile uint32_t* row = pg_row(by0 + py) + bx0;
+      const uint32_t* src = e->px + py * bw;
+      for (px = 0; px < bw; px++) row[px] = src[px];
+    }
+    e->uso = ++pgc_relogio;
+    return 1;
+  }
+  return 0;
+}
+
+static void pgc_put(int x, int y, int s, int bx0, int by0, int bw, int bh, uint64_t hsh) {
+  struct pgc_ent* e;
+  uint32_t need = (uint32_t)(bw * bh);
+  int i, px, py;
+  if (!pgc_tab) {
+    pgc_tab = (struct pgc_ent*)kmalloc((uint32_t)sizeof(struct pgc_ent) * PGC_N);
+    if (!pgc_tab) return;
+    for (i = 0; i < PGC_N; i++) {
+      pgc_tab[i].bw = 0;
+      pgc_tab[i].uso = 0;
+      pgc_tab[i].cap = 0;
+      pgc_tab[i].px = 0;
+    }
+  }
+  e = &pgc_tab[0];
+  for (i = 0; i < PGC_N; i++) {
+    if (!pgc_tab[i].bw) {
+      e = &pgc_tab[i];
+      break;
+    }
+    if (pgc_tab[i].uso < e->uso) e = &pgc_tab[i];
+  }
+  if (e->cap < need) {
+    if (e->px) kfree(e->px);
+    e->px = (uint32_t*)kmalloc(need * 4u);
+    e->cap = e->px ? need : 0;
+    if (!e->px) {
+      e->bw = 0;
+      return;
+    }
+  }
+  for (py = 0; py < bh; py++) {
+    volatile uint32_t* row = pg_row(by0 + py) + bx0;
+    uint32_t* dst = e->px + py * bw;
+    for (px = 0; px < bw; px++) dst[px] = row[px];
+  }
+  e->x = x;
+  e->y = y;
+  e->s = s;
+  e->bw = bw;
+  e->bh = bh;
+  e->hsh = hsh;
+  e->uso = ++pgc_relogio;
+}
+
+/* HANG.LOG (hang.c): a tarefa com a vez no WIN. vez_ms = ha quanto tempo ela
+ * roda sem ceder (o desktop fica parado esse tempo todo); ix = a janela
+ * corrente, gid = a da tarefa, ok = o gui_ok dela (0 = as chamadas de janela
+ * dela voltam com erro). Devolve 0 se o laco do WIN e que esta com a vez. */
+int gui_hang_task(uint32_t* vez_ms, int* ix, int* gid, int* ok) {
+  if (!host_on || !gtasks || task_cur < 0 || task_cur >= TASK_MAX) return 0;
+  *vez_ms = (uint32_t)irq_ticks() - task_slice_t0;
+  *ix = gui_ix;
+  *gid = gtasks[task_cur].gid;
+  *ok = gwins && gui_ix >= 0 && gui_ix < GUI_MAX && gui.open &&
+        (gtasks[task_cur].gid == gui_ix || GOWN(gui_ix) == task_cur + 1);
+  return 1;
 }

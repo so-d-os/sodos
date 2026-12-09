@@ -396,6 +396,7 @@ void wobj_unref(struct wobj* o) {
     if (o->type == OBJ_SECTION) wsection_close(o);
     if (o->type == OBJ_PIPE) wpipe_close(o);
     if (o->type == OBJ_JOB) wjob_close(o);
+    if (o->type == OBJ_HTTP) whttp_close(o);
     /* threads ficam: a propria thread ainda usa o objeto */
     if (o->type != OBJ_THREAD) {
       if (o->q) k_free(o->q);

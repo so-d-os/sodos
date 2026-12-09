@@ -686,8 +686,8 @@ HANDLE WINAPI wSelectObject(HANDLE dc, HANDLE obj) {
     case G_BITMAP:
       if (d->win) return 0;
       if (d->bitmap != o) dib_sync_down(d->bitmap); /* sai do DC: o programa pode ler os bits */
-      old = d->bitmap ? d->bitmap : &g->stock[19];
-      d->bitmap = o == &g->stock[19] ? 0 : o;
+      old = d->bitmap ? d->bitmap : &g->stock[20];
+      d->bitmap = o == &g->stock[20] ? 0 : o;
       break;
     case G_FONT:
       old = d->font ? d->font : &g->stock[17];
@@ -695,6 +695,32 @@ HANDLE WINAPI wSelectObject(HANDLE dc, HANDLE obj) {
       break;
   }
   return old;
+}
+/* DC_BRUSH / DC_PEN: a cor e do objeto de estoque (uma por processo, nao
+ * por DC); devolvem a anterior ou CLR_INVALID */
+static WINAPI DWORD SetDCBrushColor(HANDLE dc, DWORD c) {
+  struct wgui* g = gui_get();
+  DWORD old;
+  if (!dc_of(dc) || !g) return 0xFFFFFFFFu;
+  old = g->stock[18].color;
+  g->stock[18].color = c & 0xFFFFFF;
+  return old;
+}
+static WINAPI DWORD SetDCPenColor(HANDLE dc, DWORD c) {
+  struct wgui* g = gui_get();
+  DWORD old;
+  if (!dc_of(dc) || !g) return 0xFFFFFFFFu;
+  old = g->stock[19].color;
+  g->stock[19].color = c & 0xFFFFFF;
+  return old;
+}
+static WINAPI DWORD GetDCBrushColor(HANDLE dc) {
+  struct wgui* g = gui_get();
+  return dc_of(dc) && g ? g->stock[18].color : 0xFFFFFFFFu;
+}
+static WINAPI DWORD GetDCPenColor(HANDLE dc) {
+  struct wgui* g = gui_get();
+  return dc_of(dc) && g ? g->stock[19].color : 0xFFFFFFFFu;
 }
 static WINAPI BOOL DeleteObject(HANDLE obj) {
   struct wgdi* o = gdi_of(obj);
@@ -1063,7 +1089,7 @@ static int gdib_near(const uint32_t* pal, int n, uint32_t c) {
 static WINAPI int GetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, void* bits, uint8_t* bmi, DWORD use) {
   struct wgdi* b = gdi_of(bmp);
   uint32_t pal[256], mk[3] = {0x7C00, 0x03E0, 0x001F};
-  int bpp, nbpp, ncol = 0, h, H, stride, x, i, raw;
+  int bpp, nbpp, ncol = 0, h, H, stride, x, i, raw, ow, cw;
   DWORD hs, comp, y;
   (void)dc;
   if (!b || b->kind != G_BITMAP || !bmi) return 0;
@@ -1088,14 +1114,22 @@ static WINAPI int GetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, voi
   if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
   comp = *(const DWORD*)(bmi + 16);
   if (bpp == 16 && comp == 3) memcpy(mk, bmi + hs, 12);
-  stride = ((b->s.w * bpp + 31) / 32) * 4;
+  /* Com bits, a largura de saida e a do BITMAPINFO (o Windows converte para
+   * a DIB pedida). O LCL do Lazarus pede 1 pixel (biWidth := 1) num Cardinal
+   * da pilha para descobrir se a DIB section e de cima para baixo; gravar a
+   * linha inteira (450 pixels) pisava o endereco de retorno e a IDE voltava
+   * para 0xFFF4EED7FFF4EED7, a cor do fundo (09/12/2026). */
+  ow = bits ? *(const int32_t*)(bmi + 4) : 0;
+  if (ow <= 0) ow = b->s.w;
+  cw = ow < b->s.w ? ow : b->s.w;
+  stride = ((ow * bpp + 31) / 32) * 4;
   if (bpp <= 8) {
     ncol = gdib_pal(b, bpp, pal);
     for (i = ncol; i < (1 << bpp); i++) pal[i] = 0;
     if (use == 0) memcpy(bmi + hs, pal, (size_t)(1 << bpp) * 4u); /* DIB_RGB_COLORS */
     *(DWORD*)(bmi + 32) = 0;
   }
-  *(int32_t*)(bmi + 4) = b->s.w;
+  if (!bits) *(int32_t*)(bmi + 4) = b->s.w;
   if (!*(const int32_t*)(bmi + 8)) *(int32_t*)(bmi + 8) = H;
   *(uint16_t*)(bmi + 12) = 1;
   *(DWORD*)(bmi + 20) = (DWORD)(stride * H);
@@ -1115,8 +1149,8 @@ static WINAPI int GetDIBits(HANDLE dc, HANDLE bmp, DWORD start, DWORD lines, voi
       continue;
     }
     sp = surf_row(&b->s, t);
-    if (bpp <= 8) memset(dp, 0, (size_t)stride);
-    for (x = 0; x < b->s.w; x++, sp += 4) {
+    if (bpp <= 8 || cw < ow) memset(dp, 0, (size_t)stride);
+    for (x = 0; x < cw; x++, sp += 4) {
       uint8_t B = b->s.rgba ? sp[2] : sp[0], G = sp[1], R = b->s.rgba ? sp[0] : sp[2];
       switch (bpp) {
         case 32: dp[4 * x] = B; dp[4 * x + 1] = G; dp[4 * x + 2] = R; dp[4 * x + 3] = sp[3]; break;
@@ -2077,7 +2111,7 @@ const struct wine_sym gdi_syms[] = {
     S(ModifyWorldTransform), S(GetWorldTransform), S(GetDIBits), S(SetDIBits), {"GdiAlphaBlend", (void*)AlphaBlend},
     S(GetDC), S(GetWindowDC), S(CreateDCW), S(CreateDCA), S(ReleaseDC), S(CreateCompatibleDC), S(DeleteDC), S(SaveDC), S(RestoreDC),
     S(CreateSolidBrush), S(CreateBrushIndirect), S(GetSysColorBrush), S(GetSysColor), S(CreatePen),
-    S(CreateFontIndirectW), S(CreateFontW), {"GetStockObject", (void*)wGetStockObject},
+    S(CreateFontIndirectW), S(CreateFontW), {"GetStockObject", (void*)wGetStockObject}, S(SetDCBrushColor), S(SetDCPenColor), S(GetDCBrushColor), S(GetDCPenColor),
     S(GdiFlush), {"SelectObject", (void*)wSelectObject}, S(DeleteObject), S(GetObjectW), S(GetObjectType), S(GetCurrentObject),
     S(SetBkMode), S(SetBkColor), S(SetTextColor), S(GetTextColor), S(SetTextAlign), S(SetStretchBltMode),
     S(SetMapMode), S(SetBrushOrgEx), S(GetDeviceCaps), S(IntersectClipRect), S(SelectClipRgn), S(Rectangle),

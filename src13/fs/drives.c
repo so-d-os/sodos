@@ -227,12 +227,13 @@ static int tree_long_name(int idx, const char* name, char* out, int max) {
   return fat_long_name(name, out, max);
 }
 
+static struct dir_item* dir_all(int idx, char L, const char* name, int* n);
+
 /* Pasta como "NOME\n" e "PASTA\\\n" (o formato de fat_list_dir). */
 static int ext_list(int idx, const char* name, char* out, int max) {
-  struct dir_item* it = (struct dir_item*)kmalloc(256u * (uint32_t)sizeof(struct dir_item));
   int n, i, pos = 0;
+  struct dir_item* it = dir_all(idx, (char)('A' + idx), name, &n);
   if (!it) return -1;
-  n = drv_ops[idx]->items(drv_vol[idx], name, (struct fsdrv_item*)it, 256);
   for (i = 0; i < n; i++) {
     int k = 0;
     while (it[i].name[k] && pos < max - 3) out[pos++] = it[i].name[k++];
@@ -242,7 +243,7 @@ static int ext_list(int idx, const char* name, char* out, int max) {
   if (max > 0) out[pos < max ? pos : max - 1] = 0;
   kfree(it);
   /* bytes escritos, como fat_list_dir: quem chama le out ate esse tamanho */
-  return n < 0 ? -1 : pos;
+  return pos;
 }
 
 /* Pendrive em U:: a primeira particao FAT do MBR ou, sem particao nenhuma,
@@ -1269,7 +1270,8 @@ static void print_where(char L, const char* name) {
   puts_k("\n");
 }
 
-#define DIR_ITEMS_MAX 1024
+#define DIR_ITEMS_INI 1024    /* dir_all: a primeira tentativa... */
+#define DIR_ITEMS_TOP 65536   /* ...e o teto (a pasta FAT nao passa disso) */
 #define DIR_DEPTH_MAX 8
 #define DIR_WIDE_COL  15
 #define DIR_WIDE_N    5
@@ -1381,6 +1383,29 @@ static int dir_collect(int idx, char L, const char* name, struct dir_item* it, i
     it[i].dir = 0;
   }
   return n;
+}
+
+/* A pasta inteira, num kmalloc que quem chama solta com kfree. A lista cresce
+ * ate caber: antes o DIR parava em 1024 itens (o resto em 256), calado, e os
+ * arquivos novos de uma pasta cheia sumiam (/d//TEMP com 1520, 09/12/2026).
+ * 0 = erro, com *n = -1 (nao e pasta) ou -2 (sem memoria). */
+static struct dir_item* dir_all(int idx, char L, const char* name, int* n) {
+  int max = DIR_ITEMS_INI;
+  for (;;) {
+    struct dir_item* it = (struct dir_item*)kmalloc((uint32_t)max * (uint32_t)sizeof(struct dir_item));
+    if (!it) {
+      *n = -2;
+      return 0;
+    }
+    *n = dir_collect(idx, L, name, it, max);
+    if (*n >= 0 && (*n < max || max >= DIR_ITEMS_TOP)) return it;
+    kfree(it);
+    if (*n < 0) {
+      *n = -1;
+      return 0;
+    }
+    max *= 4;
+  }
 }
 
 /* Nome para mostrar: na FAT o apelido 8.3 (NOME~1.EXT) vira o nome longo
@@ -1547,21 +1572,15 @@ static int dir_walk(int idx, char L, const char* name, const char* pat, int flag
   int n, i, k, cnt = 0;
   uint32_t files = 0, dirs = 0, bytes = 0;
   if (shell_break()) return 0;
-  it = (struct dir_item*)kmalloc(DIR_ITEMS_MAX * (uint32_t)sizeof(struct dir_item));
-  ord = (int*)kmalloc(2u * DIR_ITEMS_MAX * (uint32_t)sizeof(int));
-  if (!it || !ord) {
+  it = dir_all(idx, L, name, &n);
+  if (!it && n == -1) return -1;
+  ord = it ? (int*)kmalloc(2u * ((uint32_t)n + 1u) * (uint32_t)sizeof(int)) : 0;
+  if (!ord) {
     if (it) kfree(it);
-    if (ord) kfree(ord);
     puts_k("sem memoria\n");
     return -1;
   }
-  sel = ord + DIR_ITEMS_MAX;
-  n = dir_collect(idx, L, name, it, DIR_ITEMS_MAX);
-  if (n < 0) {
-    kfree(it);
-    kfree(ord);
-    return -1;
-  }
+  sel = ord + n;
   for (i = 0; i < n; i++) ord[i] = i;
   if (order && order[0]) dir_sort(it, ord, sel, n, order);
   for (k = 0; k < n; k++) {
@@ -1751,15 +1770,10 @@ static int drives_del_u(const char* spec) {
     if (drv_kind[idx] == DRV_FAT) return fat_delete(name);
     return d_delete(name);
   }
-  it = (struct dir_item*)kmalloc(DIR_ITEMS_MAX * (uint32_t)sizeof(struct dir_item));
-  if (!it) return -2;
   fs_lock(); /* so a listagem: fn pega a trava em cada file_* */
-  n = dir_collect(idx, L, name, it, DIR_ITEMS_MAX);
+  it = dir_all(idx, L, name, &n);
   fs_unlock();
-  if (n < 0) {
-    kfree(it);
-    return -2;
-  }
+  if (!it) return -2;
   for (i = 0; i < n; i++) {
     if (it[i].dir || !dir_match(pat, it[i].name)) continue;
     k = 0;
@@ -1808,15 +1822,10 @@ int drives_glob(const char* spec, drives_glob_fn fn, void* ctx) {
   path_parse(shown, &L, name, (int)sizeof(name));
   idx = letter_idx(L);
   if (idx < 0 || !drv_ready(idx)) return -2;
-  it = (struct dir_item*)kmalloc(DIR_ITEMS_MAX * (uint32_t)sizeof(struct dir_item));
-  if (!it) return -2;
   fs_lock(); /* so a listagem: fn pega a trava em cada file_* */
-  n = dir_collect(idx, L, name, it, DIR_ITEMS_MAX);
+  it = dir_all(idx, L, name, &n);
   fs_unlock();
-  if (n < 0) {
-    kfree(it);
-    return -2;
-  }
+  if (!it) return -2;
   for (i = 0; i < n; i++) {
     if (it[i].dir || !dir_match(pat, it[i].name)) continue;
     full[0] = L;
@@ -1847,6 +1856,18 @@ static int drives_items_u(const char* path, struct dir_item* out, int max) {
   idx = letter_idx(L);
   if (idx < 0 || !drv_ready(idx)) return -1;
   return dir_collect(idx, L, name, out, max);
+}
+
+/* Como drives_items_u, com a pasta inteira (dir_all): quem chama da kfree. */
+static struct dir_item* items_all_u(const char* path, int* n) {
+  char L;
+  char name[DRV_PATH];
+  int idx;
+  *n = -1;
+  path_parse(path, &L, name, (int)sizeof(name));
+  idx = letter_idx(L);
+  if (idx < 0 || !drv_ready(idx)) return 0;
+  return dir_all(idx, L, name, n);
 }
 
 static int drives_long_name_u(const char* path, char* out, int max) {
@@ -2208,7 +2229,6 @@ int drives_items(const char* path, struct dir_item* out, int max) {
 /* Como file_list, com o nome longo inteiro de cada item ("nome\n", pasta
  * com "\\" no fim): o file_list da o apelido 8.3 (NOME~1) para nome maior
  * que 31. Usado pelo desktop do WIN. Bytes escritos; -1 se nao e pasta. */
-#define FLL_MAX 256
 int file_list_long(const char* path, char* out, int max) {
   struct dir_item* it;
   char full[DRV_PATH + 40];
@@ -2216,11 +2236,13 @@ int file_list_long(const char* path, char* out, int max) {
   int n, i, pos = 0, pl = 0, k;
   if (!path || !out || max < 2) return -1;
   out[0] = 0;
-  it = (struct dir_item*)kmalloc(FLL_MAX * (uint32_t)sizeof(struct dir_item));
-  if (!it) return -1;
   fs_lock();
   dstat_path(path);
-  n = drives_items_u(path, it, FLL_MAX);
+  it = items_all_u(path, &n);
+  if (!it) {
+    fs_unlock();
+    return -1;
+  }
   while (path[pl] && pl < DRV_PATH - 1) {
     full[pl] = path[pl];
     pl++;
@@ -2242,7 +2264,7 @@ int file_list_long(const char* path, char* out, int max) {
   out[pos < max ? pos : max - 1] = 0;
   fs_unlock();
   kfree(it);
-  return n < 0 ? -1 : pos;
+  return pos;
 }
 static int ent_ieq(const char* a, const char* b) {
   for (;; a++, b++) {
@@ -2278,9 +2300,8 @@ static int entry_by_list(const char* path, struct dir_item_long* out) {
   if (s < 0 || !path[s + 1]) return -1;
   leaf = path + s + 1;
   par[s + 1] = 0;
-  it = (struct dir_item*)kmalloc(FLL_MAX * (uint32_t)sizeof(struct dir_item));
+  it = items_all_u(par, &n);
   if (!it) return -1;
-  n = drives_items_u(par, it, FLL_MAX);
   for (i = 0; i < n && rc != 0; i++) {
     const char* nm = it[i].name;
     if (!ent_ieq(nm, leaf)) {

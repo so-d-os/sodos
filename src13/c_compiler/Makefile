@@ -40,11 +40,11 @@ CC_SRC = cc/main.c cc/util.c cc/lex.c cc/pp.c cc/type.c cc/parse.c cc/gen.c cc/g
 all: $(LINK) $(SOXRUN) $(HCC) $(O)/KERNEL.IMP $(O)/LIBC.DLL $(O)/CRT0.OBJ $(O)/HELLO.EXE $(O)/CRASHT.EXE $(O)/SOCKT.EXE $(O)/SIGT64.EXE $(O)/FAT32T.EXE \
 	$(O)/CC.EXE $(O)/LINK.EXE $(O)/TLS.DLL $(O)/HTTPS.EXE $(O)/GUI.DLL $(O)/IMG.DLL \
 	$(O)/BROWSER.EXE $(O)/IMAGEVW.EXE $(O)/VIDPLAY.EXE $(O)/WEBCAMV.EXE $(O)/FONTADV.EXE $(O)/COMMAND.EXE $(O)/HTTPD.EXE \
-	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/GPUTESTE.EXE $(O)/GPUJAN.EXE $(O)/SOMDIAG.EXE \
+	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/MEMAVISO.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/GPUTESTE.EXE $(O)/GPUJAN.EXE $(O)/SOMDIAG.EXE \
 	$(O)/WGET.EXE $(O)/BAT.EXE $(O)/POSIX.DLL $(O)/LIBCX.DLL $(O)/XHELLO.EXE \
 	$(O)/TERM.DLL $(O)/TTERM.EXE $(O)/GLIB.DLL $(O)/TGLIB.EXE \
 	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE $(O)/CHKDISK.EXE $(O)/RECVID.EXE \
-	$(O)/AGENT.EXE $(O)/LLAMA.EXE $(O)/FFLAUNCH.EXE $(O)/SMPT.EXE $(O)/TROCA.EXE $(O)/TESTKERNEL.EXE $(O)/INSTCHRM.EXE \
+	$(O)/AGENT.EXE $(O)/LLAMA.EXE $(O)/FFLAUNCH.EXE $(O)/FFCPU.EXE $(O)/SMPT.EXE $(O)/TROCA.EXE $(O)/TESTKERNEL.EXE $(O)/INSTCHRM.EXE \
 	drivers
 
 # GUI.DLL (janela canvas do WIN) e o navegador, em varios arquivos
@@ -111,6 +111,10 @@ $(O)/EXPLORER.EXE: ../utils/explorer.c ../utils/winui.c ../video/wfont.c ../vide
 $(O)/TASKMGR.EXE: ../utils/taskmgr.c ../utils/winui.c ../video/wfont.c ../video/wfont.h $(O)/GUI.DLL $(HCC) $(HEADERS)
 	$(HCC) -o $@ ../utils/taskmgr.c $(O)/GUI.DLL
 
+# Aviso de pouca memoria: o WIN abre (video/visual.c, mem_aviso_service)
+$(O)/MEMAVISO.EXE: ../utils/memaviso.c ../utils/winui.c ../video/wfont.c ../video/wfont.h $(O)/GUI.DLL $(HCC) $(HEADERS)
+	$(HCC) -o $@ ../utils/memaviso.c $(O)/GUI.DLL
+
 # Bloco de notas (NOTEPAD.EXE): programa proprio, no estilo do Notepad do
 # Windows 10. Inclui o rasterizador TrueType do WIN (video/wfont.c).
 $(O)/NOTEPAD.EXE: ../utils/notepad.c ../utils/winui.c ../video/wfont.c ../video/wfont.h $(O)/GUI.DLL $(HCC) $(HEADERS)
@@ -132,13 +136,16 @@ $(O)/COMMAND.EXE: examples/command.c $(HCC) $(HEADERS)
 $(O)/FFLAUNCH.EXE: ../utils/fflaunch.c $(HCC) $(HEADERS)
 	$(HCC) -o $@ ../utils/fflaunch.c
 
+$(O)/FFCPU.EXE: ../utils/ffcpu.c $(HCC) $(HEADERS)
+	$(HCC) -o $@ ../utils/ffcpu.c
+
 $(O)/HTTPD.EXE: examples/httpd.c $(HCC) $(HEADERS)
 	$(HCC) -o $@ examples/httpd.c
 
 # TLS.DLL: cliente TLS 1.3, compilado pelo nosso cc
 TLS_OBJ = $(B)/tls_tls.obj $(B)/tls_crypto.obj $(B)/tls_p256-m.obj \
 	$(B)/tls_p384.obj $(B)/tls_x509.obj $(B)/tls_roots.obj
-$(B)/tls_%.obj: tls/%.c tls/crypto.h $(HCC) $(HEADERS) | $(B)
+$(B)/tls_%.obj: tls/%.c tls/crypto.h tls/x509.h tls/tlsport.h include/tls.h $(HCC) $(HEADERS) | $(B)
 	$(HCC) -c $< -o $@
 
 $(O)/TLS.DLL: $(TLS_OBJ) $(O)/LIBC.DLL $(LINK)
@@ -146,6 +153,10 @@ $(O)/TLS.DLL: $(TLS_OBJ) $(O)/LIBC.DLL $(LINK)
 
 $(O)/HTTPS.EXE: examples/https.c $(O)/TLS.DLL $(HCC) $(HEADERS)
 	$(HCC) -o $@ examples/https.c $(O)/TLS.DLL
+
+# teste da interface reentrante: varias conexoes TLS ao mesmo tempo
+$(O)/TLSMULTI.EXE: examples/tlsmulti.c $(O)/TLS.DLL $(HCC) $(HEADERS)
+	$(HCC) -o $@ examples/tlsmulti.c $(O)/TLS.DLL
 
 $(O)/WGET.EXE: examples/wget.c $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP
 	$(HCC) -o $@ examples/wget.c $(O)/TLS.DLL
@@ -254,6 +265,16 @@ $(O)/MAKE.EXE: $(MAKE_SRC) $(MAKE_DIR)/make.h $(MAKE_DIR)/sodos.h $(O)/POSIX.DLL
 CURL_DIR = ../../develop/CURL
 $(O)/CURL.EXE: $(CURL_DIR)/CURL.C $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(CURL_DIR)/CURL.C $(O)/TLS.DLL
+
+# PANEL.EXE (../../develop/PANEL): painel de IA docado a direita, no estilo do
+# AIPANEL, com rolagem, sessoes salvas e anexos. Inclui o agent/ai_client.c
+# (fonte unica, como o AIPANEL); o -I agent/ acha o arquivo no build do host e
+# no SODOS o install/componentes/src.lst copia o AI_CLIENT.C para a pasta.
+# TLS carregado com k_dll_load em tempo de execucao (o linker do SODOS nao
+# consegue GUI.DLL + TLS.DLL no mesmo EXE).
+PANEL_DIR = ../../develop/PANEL
+$(O)/PANEL.EXE: $(PANEL_DIR)/PANEL.C agent/ai_client.c $(O)/GUI.DLL $(O)/IMG.DLL $(O)/TLS.DLL include/widgets.h include/img.h include/ai_client.h $(HCC) $(HEADERS) $(O)/KERNEL.IMP
+	$(HCC) -o $@ $(PANEL_DIR)/PANEL.C -I agent/ $(O)/GUI.DLL $(O)/IMG.DLL
 
 # PCILS.EXE e GPTLS.EXE (../../develop/DISCO): controladores de disco no PCI e
 # particoes do NVMe, so leitura. O BUILD.BAT e o MAKEFILE da pasta fazem o mesmo.

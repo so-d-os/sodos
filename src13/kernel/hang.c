@@ -21,6 +21,9 @@
  *   outras CPUs no NMI, grava sem travas (fs_panic) e reinicia. As CPUs
  *   congeladas reiniciam sozinhas se a gravacao nao acabar em 15 s.
  * - Na tela 1: reinicia (com HANG.LOG antes se estava parada).
+ * O HANG.LOG e sempre o ultimo; cada um fica tambem na pasta LOG/HANG, como
+ * AAAAMMDD-HHMMSS-N.LOG: a data e a hora do boot (as mesmas do log deste boot
+ * na pasta LOG/SERIAL) e N = 1, 2... para cada travada desse boot.
  * Nada aqui pega trava que outra CPU possa estar segurando antes de decidir:
  * quem travou pode ser justamente o dono dela. */
 #include <stdint.h>
@@ -42,7 +45,7 @@
 #define HANG_FORCE_MS 700u    /* sem a troca pelo teclado ate aqui: forca pelo IRQ0 */
 #define HANG_ALIVE_MS 500u    /* tela 1 lendo o teclado por este tempo: foi */
 #define HANG_HOLD_MS  15000u  /* CPUs congeladas reiniciam se a gravacao nao acabar */
-#define HS_STK   48           /* palavras da pilha de cada CPU */
+#define HS_STK   128          /* palavras da pilha de cada CPU */
 #define HS_CHAIN 12           /* retornos pela cadeia de RBP */
 #define HS_SAMP  8            /* fotos por CPU */
 #define HT_MAX   (448u * 1024u)
@@ -54,6 +57,11 @@ void kt_bkl_steal(void);
 uint32_t kt_online_mask(void);
 int kt_hang_text(char* out, int max);
 uint64_t kt_world_saved_rsp(void);
+int kt_bkl_owner_tid(void);
+uint64_t kt_bkl_owner_rsp(void);
+int dstat_hang_text(char* buf, int max);
+int gui_hang_task(uint32_t* vez_ms, int* ix, int* gid, int* ok);
+const char* version_boot_stamp(void);
 uint32_t ps2in_world_idle_ms(void);
 int vt_fg_index(void);
 int vt_cur_index(void);
@@ -121,6 +129,15 @@ static volatile int nmi_mode;          /* 0 nada, 1 foto, 2 foto e fica parada *
 static volatile int nmi_full;          /* esta rodada copia a pilha */
 static volatile uint64_t hold_until;   /* TSC: congelada reinicia depois disto */
 static int shots;                      /* rodadas tiradas */
+static int bkl_samp[HS_SAMP];          /* dono do BKL em cada rodada */
+static int fs_samp[HS_SAMP];           /* dono da trava do disco (0 = livre) */
+/* 8 bytes da pilha em a: um programa de 32 bits deixa o RSP em multiplo de 4
+ * (antes isso aparecia como "RSP fora da memoria", HANG.LOG de 09/12/2026). */
+static int stk_read(uint64_t a, uint64_t* v) {
+  if (!isr_va_mapped(a) || !isr_va_mapped(a + 7u)) return 0;
+  *v = *(volatile uint64_t*)(uintptr_t)a;
+  return 1;
+}
 static int shots_me = -1;              /* CPU da thread que tirou (nao responde) */
 /* Ja houve fotos: um NMI atrasado (CPU que estava com NMI bloqueado) chega
  * depois do nmi_mode voltar a 0 e nao pode virar tela de EXCEPTION. */
@@ -148,20 +165,18 @@ static void shot_frame(struct hcpu* h, const isr_frame_t* f) {
     int k;
     h->full = 1;
     h->nstk = 0;
-    if ((sp & 7u) || !isr_va_mapped(sp)) {
+    if ((sp & 3u) || !isr_va_mapped(sp)) {
       h->nstk = -1;
     } else {
       for (k = 0; k < HS_STK; k++) {
-        uint64_t a = sp + (uint64_t)k * 8u;
-        if ((a & 0xFFFu) == 0 && !isr_va_mapped(a)) break;
-        h->stk[k] = *(volatile uint64_t*)(uintptr_t)a;
+        if (!stk_read(sp + (uint64_t)k * 8u, &h->stk[k])) break;
         h->nstk++;
       }
     }
     h->nchain = 0;
     for (k = 0; k < HS_CHAIN; k++) {
       volatile uint64_t* fr;
-      if ((bp & 7u) || !isr_va_mapped(bp) || !isr_va_mapped(bp + 15u)) break;
+      if ((bp & 3u) || !isr_va_mapped(bp) || !isr_va_mapped(bp + 15u)) break;
       fr = (volatile uint64_t*)(uintptr_t)bp;
       h->chain[h->nchain++] = fr[1];
       if (fr[0] <= bp) break;
@@ -236,6 +251,12 @@ static void take_shots(void) {
     nmi_full = (r == 0);
     (void)nmi_round(1, me);
     nmi_mode = 0;
+    {
+      int own, dep;
+      bkl_samp[r] = kt_bkl_owner_tid();
+      fs_lock_info(&own, &dep);
+      fs_samp[r] = dep ? own : 0;
+    }
     if (r + 1 < HS_SAMP) tsc_wait(20);
   }
   shots = HS_SAMP;
@@ -392,21 +413,22 @@ static void t_cpu(int i) {
   }
 }
 
-/* Pilha salva do mundo (ele fora da CPU): so as palavras que apontam para
- * codigo, de baixo para cima - mostra em que k_* / funcao ele dorme. */
-static void t_world_stack(void) {
-  uint64_t rsp = kt_world_saved_rsp(), a;
+/* Pilha salva do mundo ou do dono do BKL (fora da CPU): so as palavras que
+ * apontam para codigo, de baixo para cima - mostra em que k_* / funcao dorme. */
+static void t_saved_stack(const char* who, uint64_t rsp) {
+  uint64_t a;
   int k, n = 0;
-  if (!rsp) return;
-  ts("pilha salva do mundo (RSP ");
+  if (!rsp || (rsp & 3u)) return;
+  ts("pilha salva ");
+  ts(who);
+  ts(" (RSP ");
   tx(rsp, 16);
   ts("), so os enderecos de codigo:\r\n");
   for (k = 0; k < 512 && n < 40; k++) {
     uint64_t v;
     int mark;
     a = rsp + (uint64_t)k * 8u;
-    if ((k == 0 || (a & 0xFFFu) == 0) && !isr_va_mapped(a)) break;
-    v = *(volatile uint64_t*)(uintptr_t)a;
+    if (!stk_read(a, &v)) break;
     mark = hn;
     ts("    +");
     tx((uint64_t)k * 8u, 3);
@@ -495,11 +517,41 @@ static void build_text(const char* why, int shots_ok) {
     ts(", profundidade ");
     tu((uint32_t)depth);
   }
-  ts("\r\n\r\n");
+  tnl();
+  {
+    uint32_t vez;
+    int ix, gid, ok;
+    if (gui_hang_task(&vez, &ix, &gid, &ok)) {
+      ts("tarefa do WIN com a vez: sem ceder ha ");
+      tu(vez);
+      ts(" ms; janela corrente ");
+      tu((uint32_t)ix);
+      ts(", a dela ");
+      if (gid < 0) ts("nenhuma");
+      else tu((uint32_t)gid);
+      ts(ok ? " (ok)\r\n" : " (NAO BATEM: as chamadas de janela dela falham)\r\n");
+    }
+  }
+  hn += dstat_hang_text(ht + hn, 8192);
+  tnl();
   hn += kt_hang_text(ht + hn, (int)HT_MAX - hn - 1);
   tnl();
-  t_world_stack();
+  t_saved_stack("do mundo", kt_world_saved_rsp());
+  t_saved_stack("do dono do BKL", kt_bkl_owner_rsp());
   if (shots_ok) {
+    ts("travas em cada foto (BKL: thread, 0 = o mundo, - = livre; disco: 0x100000 + thread,\r\n"
+       "0x1000 + tarefa do WIN + 1, 0 = livre):\r\n  BKL  ");
+    for (i = 0; i < HS_SAMP; i++) {
+      tc(' ');
+      if (bkl_samp[i] < 0) tc('-');
+      else tu((uint32_t)bkl_samp[i]);
+    }
+    ts("\r\n  disco");
+    for (i = 0; i < HS_SAMP; i++) {
+      ts(" 0x");
+      tx((uint32_t)fs_samp[i], 6);
+    }
+    tnl();
     ts("CPUs (NMI, fotos com ~20 ms entre elas):\r\n");
     for (i = 0; i < KT_CPU_MAX; i++) {
       if (!(mask & (1u << i))) continue;
@@ -549,8 +601,40 @@ static void build_text(const char* why, int shots_ok) {
   ht[hn] = 0;
 }
 
-/* Grava ht em X:\LOG\HANG.LOG (D:, senao U:). panic: sem travas. */
-static char saved_at[24];
+/* Uma copia de ht na pasta LOG/HANG da mesma unidade, <boot>-N.LOG, para a
+ * proxima travada nao apagar esta. Sem data no relogio nao ha copia (o
+ * HANG.LOG ja foi gravado). */
+static char saved_at[40];
+static void write_copy(char letter) {
+  static char dir[] = "?:\\LOG\\HANG";
+  static int num;
+  const char* st = version_boot_stamp();
+  const char* ext = ".LOG";
+  char path[40];
+  int n = 0, i;
+  if (!st[0]) return;
+  if (num < 99) num++;
+  dir[0] = letter;
+  (void)drives_mkdir(dir);
+  for (i = 0; dir[i]; i++) path[n++] = dir[i];
+  path[n++] = '\\';
+  for (i = 0; st[i]; i++) path[n++] = st[i];
+  path[n++] = '-';
+  if (num >= 10) path[n++] = (char)('0' + num / 10);
+  path[n++] = (char)('0' + num % 10);
+  for (i = 0; ext[i]; i++) path[n++] = ext[i];
+  path[n] = 0;
+  if (file_save(path, ht, hn) < 0) {
+    serial_puts("[hang] copia nao gravada: ");
+    serial_puts(path);
+    serial_puts("\n");
+    return;
+  }
+  for (i = 0; i <= n; i++) saved_at[i] = path[i];
+}
+
+/* Grava ht em X:\LOG\HANG.LOG (D:, senao U:) e a copia com a data do boot.
+ * panic: sem travas. */
 static int write_log(int panic) {
   static const char order[] = { 'D', 'U' };
   static char path[] = "?:\\LOG\\HANG.LOG";
@@ -567,6 +651,7 @@ static int write_log(int panic) {
     }
     for (i = 0; path[i] && i < sizeof(saved_at) - 1; i++) saved_at[i] = path[i];
     saved_at[i] = 0;
+    write_copy(path[0]);
     return 1;
   }
   (void)panic;
