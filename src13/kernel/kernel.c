@@ -56,6 +56,7 @@ int format_fat16(uint32_t drive, uint32_t lba_start, uint32_t total_sectors, con
 /* version.c */
 const char* sodos_version(void);
 void version_boot_log(void);
+void boot_mark(int n, uint32_t color); /* kernel_entry.asm: quadrado de progresso no topo da tela */
 void version_print(int full);
 int cmd_ver(int argc, char** argv);
 int cmd_relogio(int argc, char** argv);
@@ -2473,10 +2474,14 @@ void kmain(const struct BootInfo* bi) {
 
   /* So depois de zerar a BSS: g_bootinfo vive nela. */
   bootinfo_set(bi);
+  boot_mark(11, 0x0000FF);       /* 11 azul: kmain, BSS zerada */
   /* Antes de qualquer alocacao: o SODOS.PAK do GRUB vai para depois do kernel. */
   bootpak_early(bi);
+  boot_mark(12, 0xFFFF00);
   serial_init();
+  boot_mark(13, 0xFF00FF);
   fbcon_init(bi);
+  boot_mark(14, 0x00FF00);       /* 14 verde: console grafico pronto */
   serial_puts("\n[kernel] BootInfo v1, firmware=");
   serial_puts(bi->firmware == BOOTINFO_FIRMWARE_BIOS ? "BIOS" :
               (bi->firmware == BOOTINFO_FIRMWARE_UEFI ? "UEFI" : "unknown"));
@@ -2488,16 +2493,30 @@ void kmain(const struct BootInfo* bi) {
   serial_hex32((uint32_t)bi->kernel_entry);
   serial_puts(" e820=0x");
   serial_hex32(bi->mem_count);
+  serial_puts("\n[kernel] framebuffer=0x");
+  serial_hex32((uint32_t)(bi->fb_addr >> 32));
+  serial_hex32((uint32_t)bi->fb_addr);
+  serial_puts(" ");
+  serial_hex32(bi->fb_width);
+  serial_puts("x");
+  serial_hex32(bi->fb_height);
+  serial_puts(" pitch=");
+  serial_hex32(bi->fb_pitch);
+  serial_puts(" bpp=");
+  serial_hex32(bi->fb_bpp);
   serial_puts("\n");
 
   mm_init();
+  boot_mark(15, 0x00FFFF);
   serial_puts("\n[kernel] boot 64-bit, serial log at COM1 (use qemu -serial file:...)\n");
 
   pic_mask_all();
   pic_remap(0x20, 0x28);         /* IRQ0..7 -> 0x20; deixa o PIC mascarado */
   idt_init();
+  boot_mark(16, 0xFF8000);
   /* Escalonador (CPU0 = o "mundo"), GS por CPU e BKL; os APs entram no smp_init. */
   kt_early_init();
+  boot_mark(17, 0xFFFFFF);
   /* B1: liga so o IRQ0 (timer). O IRQ1 continua mascarado: o teclado e lido
    * por polling. Neste ponto o PIT ainda esta no modo do BIOS (~18 Hz);
    * net_init reprograma para ~1000 Hz. O handler do IRQ0 so conta ticks,
@@ -2510,6 +2529,7 @@ void kmain(const struct BootInfo* bi) {
    * AUTOEXEC.BAT um Ctrl+C fica guardado (kbd_boot_break). */
   kbd_boot_phase(1);
   ps2in_init();
+  boot_mark(18, 0x0000FF);
 
   vga_capture_bios_font();
   vga_force_text_mode();         /* a leitura da fonte mexe nos registros VGA */
@@ -2553,6 +2573,10 @@ void kmain(const struct BootInfo* bi) {
   bootpak_install();   /* pacote de boot (SODOS.PAK) -> Z:\SODOS\DRV */
   drives_automount();  /* disco 1 em FAT32 (make run2): so agora ha o FAT32.DLL */
   drives_mount_nvme(); /* PC real: particao SODOSHD do SSD vira D: (precisa do FAT32.DLL) */
+  /* Primeiro ponto com D: gravavel: ja salva o SERIAL.LOG ate aqui, para o
+   * caso de o resto do boot (rede, AUTOEXEC) travar num PC novo. */
+  serial_puts("[kernel] D: montado; checkpoint do SERIAL.LOG\n");
+  serial_log_save();
   keyb_load_cfg();
   net_demo();
   kernel_boot_programs(0);

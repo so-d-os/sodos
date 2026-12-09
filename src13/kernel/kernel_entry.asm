@@ -33,6 +33,10 @@ kernel_entry:
     mov al, 'P'
     out dx, al
 
+    mov ecx, 8                    ; marca 8 azul: kernel_entry (32 bits)
+    mov edx, 0x0000FF
+    call boot_mark32
+
     mov eax, 0x80000000
     cpuid
     cmp eax, 0x80000001
@@ -263,6 +267,10 @@ kernel_entry:
     mov cr4, eax
 .no_fsgsbase:
 
+    mov ecx, 9                    ; marca 9 amarela: tabelas prontas, vai ligar a paginacao
+    mov edx, 0xFFFF00
+    call boot_mark32
+
     mov eax, 0x1000
     mov cr3, eax
 
@@ -314,6 +322,10 @@ lm_entry:
     mov al, 'L'
     out dx, al
 
+    mov edi, 10                   ; marca 10 verde: long mode do kernel
+    mov esi, 0x00FF00
+    call boot_mark
+
     mov edi, ebp          ; RDI = BootInfo* (zero-extend de EBP)
     call kmain
 
@@ -322,9 +334,83 @@ lm_entry:
     hlt
     jmp .hang
 
+; ---------------------------------------------------------------------------
+; Marcas de progresso do boot: um quadrado 32x32 na linha do topo da tela, na
+; posicao n (x = 8 + 40*n). Sem serial no PC real, uma foto da tela mostra a
+; ultima etapa que rodou. boot_mark_fb/pitch vem do efistub (GOP) ou do
+; multiboot_entry (tag de framebuffer); 0 = sem marcas (BIOS, QEMU sem GOP).
+;   boot_mark32: ECX = n, EDX = cor. 32 bits sem paginacao: so se o
+;                framebuffer estiver abaixo de 4 GB. Preserva tudo.
+;   boot_mark:   void boot_mark(int n, uint32_t cor), 64 bits (SysV).
+; ---------------------------------------------------------------------------
+bits 32
+global boot_mark32
+boot_mark32:
+    pushad
+    cmp dword [boot_mark_fb + 4], 0
+    jne .out
+    mov edi, [boot_mark_fb]
+    test edi, edi
+    jz .out
+    mov ebx, [boot_mark_pitch]
+    test ebx, ebx
+    jz .out
+    imul ecx, ecx, 160
+    add ecx, 32
+    add edi, ecx
+    lea eax, [ebx * 8]
+    add edi, eax
+    mov esi, 32
+.row:
+    push edi
+    mov ecx, 32
+    mov eax, edx
+    rep stosd
+    pop edi
+    add edi, ebx
+    dec esi
+    jnz .row
+.out:
+    popad
+    ret
+
+bits 64
+global boot_mark
+boot_mark:
+    mov rax, [rel boot_mark_fb]
+    test rax, rax
+    jz .out
+    mov r8d, [rel boot_mark_pitch]
+    test r8d, r8d
+    jz .out
+    imul edi, edi, 160
+    add edi, 32
+    add rax, rdi
+    lea r9, [r8 * 8]
+    add rax, r9
+    mov r10d, 32
+.row:
+    mov r11, rax
+    mov ecx, 32
+.px:
+    mov [r11], esi
+    add r11, 4
+    dec ecx
+    jnz .px
+    add rax, r8
+    dec r10d
+    jnz .row
+.out:
+    ret
+
 ; Diretorios de pagina de GB 1 e GB 2. No .data (nao no .bss): o kmain zera o
 ; BSS depois que a paginacao ja usa estas tabelas.
 section .data
+align 8
+global boot_mark_fb
+global boot_mark_pitch
+boot_mark_fb:    dq 0
+boot_mark_pitch: dd 0
 align 4096
 pd_gb12:
     times 1024 dq 0

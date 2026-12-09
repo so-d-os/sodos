@@ -590,8 +590,14 @@ typedef struct EFI_FILE {
   EFI_STATUS (EFIAPI* open)(struct EFI_FILE* f, struct EFI_FILE** out, const uint16_t* name,
                             uint64_t mode, uint64_t attr);
   EFI_STATUS (EFIAPI* close)(struct EFI_FILE* f);
-  void* del;
+  EFI_STATUS (EFIAPI* del)(struct EFI_FILE* f);
   EFI_STATUS (EFIAPI* read)(struct EFI_FILE* f, UINTN* size, void* buf);
+  EFI_STATUS (EFIAPI* write)(struct EFI_FILE* f, UINTN* size, const void* buf);
+  void* get_position;
+  void* set_position;
+  void* get_info;
+  void* set_info;
+  EFI_STATUS (EFIAPI* flush)(struct EFI_FILE* f);
 } EFI_FILE;
 
 typedef struct {
@@ -660,6 +666,45 @@ static int tela_cfg(uint32_t* w, uint32_t* h) {
   }
   bs->free_pool(hs);
   return found == 2;
+}
+
+/* Grava o efi_log em \BOOT\EFI.LOG de cada volume FAT que tem
+ * \BOOT\KERNEL.ELF (a SODOSHD), ainda com os boot services: se o kernel
+ * travar depois do ExitBootServices, o Windows le ate onde o stub foi.
+ * Apaga o velho antes (o Create nao trunca). */
+static void log_save(void) {
+  static const uint16_t kpath[] = { '\\', 'B', 'O', 'O', 'T', '\\', 'K', 'E', 'R', 'N', 'E', 'L',
+                                    '.', 'E', 'L', 'F', 0 };
+  static const uint16_t lpath[] = { '\\', 'B', 'O', 'O', 'T', '\\', 'E', 'F', 'I', '.', 'L', 'O',
+                                    'G', 0 };
+  EFI_HANDLE* hs = 0;
+  UINTN n = 0, i;
+  if (EFI_ERR(bs->locate_handle_buffer(BY_PROTOCOL, &guid_sfs, 0, &n, &hs)) || !hs) return;
+  for (i = 0; i < n; i++) {
+    EFI_SFS* sfs;
+    EFI_FILE *root = 0, *f = 0;
+    UINTN sz;
+    if (EFI_ERR(bs->handle_protocol(hs[i], &guid_sfs, (void**)&sfs)) || !sfs) continue;
+    if (EFI_ERR(sfs->open_volume(sfs, &root)) || !root) continue;
+    if (EFI_ERR(root->open(root, &f, kpath, 1, 0)) || !f) { root->close(root); continue; }
+    f->close(f);
+    f = 0;
+    if (!EFI_ERR(root->open(root, &f, lpath, 3, 0)) && f) {
+      f->del(f);   /* fecha o handle */
+      f = 0;
+    }
+    if (!EFI_ERR(root->open(root, &f, lpath, 0x8000000000000003ull, 0)) && f) {
+      ls("[efi] log gravado em \\BOOT\\EFI.LOG (volume ");
+      ldec(i);
+      ls(")\n");
+      sz = efi_log_n;
+      f->write(f, &sz, efi_log);
+      if (f->flush) f->flush(f);
+      f->close(f);
+    }
+    root->close(root);
+  }
+  bs->free_pool(hs);
 }
 
 /* ---------- modos para o kernel (WIN: lista de resolucoes) ---------- */
@@ -837,6 +882,18 @@ static void video_setup(uint8_t* t_fb) {
 
 /* ---------- entrada ---------- */
 
+/* Quadrados de progresso no topo da tela (boot_mark, kernel_entry.asm):
+ * a posicao n e a etapa. Uma foto da tela diz onde o boot parou. */
+extern uint64_t boot_mark_fb;
+extern uint32_t boot_mark_pitch;
+extern void boot_mark(int n, uint32_t color);
+
+static void mark_from_tag(const uint8_t* t_fb) {
+  if (!t_fb || *(const uint32_t*)(t_fb + 4) < 30 || t_fb[28] != 32 || t_fb[29] != 1) return;
+  boot_mark_fb = *(const uint64_t*)(t_fb + 8);
+  boot_mark_pitch = *(const uint32_t*)(t_fb + 16);
+}
+
 int efistub_main(const uint8_t* mbi) {
   const uint8_t* t_st = mbi_tag(mbi, 12);   /* EFI64 system table */
   const uint8_t* t_ih = mbi_tag(mbi, 20);   /* EFI64 image handle */
@@ -858,6 +915,8 @@ int efistub_main(const uint8_t* mbi) {
   st = (EFI_SYSTEM_TABLE*)(uintptr_t)*(const uint64_t*)(t_st + 8);
   image = (EFI_HANDLE)(uintptr_t)*(const uint64_t*)(t_ih + 8);
   bs = st->boot;
+  mark_from_tag(t_fb);
+  boot_mark(0, 0xFFFFFF);          /* 0 branco: efistub comecou */
   if (t_fb) {
     grub_fb = *(const uint64_t*)(t_fb + 8);
     ls("[efi] tag de framebuffer do GRUB: ");
@@ -879,8 +938,12 @@ int efistub_main(const uint8_t* mbi) {
     ls("[efi] o GRUB nao mandou tag de framebuffer\n");
   }
 
+  log_save();                      /* primeira copia: se travar abaixo, ja ha EFI.LOG */
   before = gop_count();
-  if (pci_displays(1) == 0) ls("[efi] nenhuma placa de video PCI\n");
+  /* Connect recursivo so sem nenhuma GOP: com a GOP do console ja ligada
+   * (iGPU Intel de notebook) reconectar a placa pode travar o firmware. */
+  ls(before ? "[efi] ja ha GOP: sem ConnectController\n" : "[efi] sem GOP: ConnectController nas placas\n");
+  if (pci_displays(before == 0) == 0) ls("[efi] nenhuma placa de video PCI\n");
   after = gop_count();
   ls("[efi] saidas GOP: ");
   ldec(before);
@@ -888,7 +951,19 @@ int efistub_main(const uint8_t* mbi) {
   ldec(after);
   ls(" depois\n");
   gop_list(st->con_out_handle, grub_fb);
+  boot_mark(1, 0x0000FF);          /* 1 azul: placas e GOP listadas */
   video_setup((uint8_t*)t_fb);
+  mark_from_tag(t_fb);             /* o SetMode pode ter mudado a tela */
+  boot_mark(0, 0xFFFFFF);
+  boot_mark(1, 0x0000FF);
+  boot_mark(2, 0xFFFF00);          /* 2 amarelo: modo de video escolhido */
+  ls("[efi] marcas na tela: fb ");
+  lhex(boot_mark_fb, 10);
+  ls(" linha ");
+  ldec(boot_mark_pitch);
+  lc('\n');
+  log_save();
+  boot_mark(3, 0xFF00FF);          /* 3 magenta: EFI.LOG gravado */
 
   /* A chave muda se o mapa mudar entre as duas chamadas: tenta de novo. */
   for (tries = 0; tries < 8; tries++) {
@@ -911,8 +986,10 @@ int efistub_main(const uint8_t* mbi) {
     lc(')');
   }
   lc('\n');
+  boot_mark(4, EFI_ERR(s) ? 0xFF0000 : 0x00FF00);  /* 4 verde: Exit ok; vermelho: falhou */
   /* O mapa que valeu para o Exit e o definitivo: vai ao kernel na tag 6. */
   if (!EFI_ERR(s)) efi_mbi = (uint64_t)(uintptr_t)mbi_with_mmap(mbi, map_size, map_dsz);
+  boot_mark(5, 0x00FFFF);          /* 5 ciano: mapa de memoria convertido */
   return EFI_ERR(s) ? -2 : 0;
 }
 

@@ -211,6 +211,146 @@ static uint32_t dev_mem(const char seg[4], const char* hid, int* has_hid) {
   return 0;
 }
 
+/* ---------- Intel: controlador I2C do LPSS (Serial IO) no PCI ----------
+ * No Intel o Device I2Cn do ACPI nao tem Memory32Fixed: tem _ADR (dispositivo
+ * e funcao no barramento 0) e a base vem do BAR0. Lenovo 83NS (i7-13620H):
+ * ELAN06FA em 0x2C no I2C1 = 0:15.1 (8086:51E9). */
+
+static uint32_t pci_rd(uint32_t dev, uint32_t fun, uint32_t off) {
+  uint32_t v, a = 0x80000000u | (dev << 11) | (fun << 8) | (off & 0xFCu);
+  __asm__ volatile ("outl %0, %1" : : "a"(a), "Nd"((uint16_t)0xCF8));
+  __asm__ volatile ("inl %1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC));
+  return v;
+}
+
+static void pci_wr(uint32_t dev, uint32_t fun, uint32_t off, uint32_t v) {
+  uint32_t a = 0x80000000u | (dev << 11) | (fun << 8) | (off & 0xFCu);
+  __asm__ volatile ("outl %0, %1" : : "a"(a), "Nd"((uint16_t)0xCF8));
+  __asm__ volatile ("outl %0, %1" : : "a"(v), "Nd"((uint16_t)0xCFC));
+}
+
+/* Name (_ADR, n) dentro do Device com o ultimo NameSeg seg; 1 se achou. */
+static int dev_adr(const char seg[4], uint32_t* adr) {
+  int ti;
+  for (ti = 0; ti < ntab; ti++) {
+    const volatile uint8_t* a = aml_p[ti];
+    uint32_t n = aml_n[ti], i, j, k;
+    for (i = 0; i + 8 < n; i++) {
+      uint32_t pl, nb, end, segs = 1;
+      const volatile uint8_t* nm;
+      if (a[i] != 0x5B || a[i + 1] != 0x82) continue;
+      nb = a[i + 2] >> 6;
+      pl = (nb == 0) ? (a[i + 2] & 0x3Fu) : (a[i + 2] & 0x0Fu);
+      for (k = 0; k < nb; k++) pl |= (uint32_t)a[i + 3 + k] << (4 + 8 * k);
+      end = i + 2 + pl;
+      if (end > n || pl < 5) continue;
+      nm = a + i + 3 + nb;
+      while (*nm == '\\' || *nm == '^') nm++;
+      if (*nm == 0x2E) { segs = 2; nm++; }
+      else if (*nm == 0x2F) { segs = nm[1]; nm += 2; }
+      if (segs == 0 || segs > 8) continue;
+      nm += 4 * (segs - 1);
+      if (!mem_eq(nm, seg, 4)) continue;
+      /* So o comeco do pacote: o _ADR vem antes dos Devices filhos. */
+      for (j = (uint32_t)(nm + 4 - a); j + 6 <= end && j < (uint32_t)(nm + 4 - a) + 64; j++) {
+        if (a[j] != 0x08 || !mem_eq(a + j + 1, "_ADR", 4)) continue;
+        switch (a[j + 5]) {
+          case 0x00: *adr = 0; return 1;
+          case 0x01: *adr = 1; return 1;
+          case 0x0A: *adr = a[j + 6]; return 1;
+          case 0x0B: *adr = rd16(a + j + 6); return 1;
+          case 0x0C: *adr = rd32(a + j + 6); return 1;
+          default: break;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int lpss_std_timing;      /* 1: tempos de SCL nossos (100 kHz) */
+
+/* Base do controlador I2C do LPSS da Intel com NameSeg seg; 0 se nao for. */
+static uint64_t lpss_base(const char seg[4]) {
+  uint32_t adr, dev, fun, id, cls, lo, hi = 0, cmd, cap, rs;
+  uint64_t base;
+  volatile uint8_t* p;
+  if (!dev_adr(seg, &adr)) {
+    /* No Lenovo 83NS o I2C1 nao tem Name(_ADR) legivel (vem de metodo ou de
+     * SSDT). Posicao fixa do LPSS da Intel (ADL/RPL): I2C0..3 = 0:15.0..3,
+     * I2C4..5 = 0:19.0..1, I2C6..7 = 0:10.0..1. */
+    static const uint32_t fixo[8] = { 0x00150000u, 0x00150001u, 0x00150002u, 0x00150003u,
+                                      0x00190000u, 0x00190001u, 0x00100000u, 0x00100001u };
+    if (seg[0] == 'I' && seg[1] == '2' && seg[2] == 'C' && seg[3] >= '0' && seg[3] <= '7') {
+      adr = fixo[seg[3] - '0'];
+      ilog("[i2chid]   sem _ADR no ACPI: posicao fixa do LPSS\n");
+    } else {
+      ilog("[i2chid]   sem _ADR no ACPI\n");
+      return 0;
+    }
+  }
+  dev = (adr >> 16) & 0x1Fu;
+  fun = adr & 7u;
+  id = pci_rd(dev, fun, 0);
+  ilog_hex("[i2chid]   _ADR ", adr);
+  ilog_hex("[i2chid]   PCI ", id);
+  if ((id & 0xFFFFu) != 0x8086u) return 0;
+  cls = pci_rd(dev, fun, 8) >> 8;
+  if ((cls >> 8) != 0x0C80u) { ilog_hex("[i2chid]   classe inesperada ", cls); return 0; }
+  lo = pci_rd(dev, fun, 0x10);
+  if ((lo & 6u) == 4u) hi = pci_rd(dev, fun, 0x14);
+  base = ((uint64_t)hi << 32) | (lo & ~0xFu);
+  ilog_hex("[i2chid]   BAR0 alto ", hi);
+  ilog_hex("[i2chid]   BAR0 ", lo & ~0xFu);
+  if (!base) {
+    /* O UEFI do Lenovo 83NS nao da endereco ao I2C0/I2C1 (o Windows da).
+     * Usa o mesmo do Windows, que cabe na janela de MMIO de 64 bits da
+     * ponte raiz: I2C0 0x7FFFEFA000, I2C1 0x7FFFEF9000. */
+    uint64_t want = 0;
+    if (adr == 0x00150000u) want = 0x7FFFEFA000ull;
+    else if (adr == 0x00150001u) want = 0x7FFFEF9000ull;
+    if (!want || (lo & 6u) != 4u) { ilog("[i2chid]   BAR0 sem endereco e sem um conhecido\n"); return 0; }
+    pci_wr(dev, fun, 4, pci_rd(dev, fun, 4) & 0xFFFFu & ~6u);
+    pci_wr(dev, fun, 0x10, (uint32_t)want | (lo & 0xFu));
+    pci_wr(dev, fun, 0x14, (uint32_t)(want >> 32));
+    lo = pci_rd(dev, fun, 0x10);
+    hi = pci_rd(dev, fun, 0x14);
+    base = ((uint64_t)hi << 32) | (lo & ~0xFu);
+    ilog_hex("[i2chid]   BAR0 gravado, alto ", hi);
+    ilog_hex("[i2chid]   BAR0 gravado ", lo & ~0xFu);
+    if (base != want) return 0;
+  }
+  /* D0: o firmware pode ter deixado o controlador em D3hot. */
+  cap = pci_rd(dev, fun, 0x34) & 0xFCu;
+  while (cap) {
+    uint32_t c = pci_rd(dev, fun, cap);
+    if ((c & 0xFFu) == 0x01u) {
+      uint32_t pm = pci_rd(dev, fun, cap + 4);
+      if (pm & 3u) {
+        ilog_hex("[i2chid]   PMCSR era D", pm & 3u);
+        pci_wr(dev, fun, cap + 4, pm & ~3u);
+        isleep(10);
+      }
+      break;
+    }
+    cap = (c >> 8) & 0xFCu;
+  }
+  cmd = pci_rd(dev, fun, 4);
+  if ((cmd & 6u) != 6u) pci_wr(dev, fun, 4, (cmd & 0xFFFFu) | 6u);
+  if (pci_mmio_map(base, 0x1000) != 0) return 0;
+  p = (volatile uint8_t*)(uintptr_t)base;
+  /* Registradores privados do LPSS em +0x200; RESETS (+0x204): bits 0-1
+   * funcao, bit 2 DMA; 1 = fora do reset. */
+  rs = *(volatile uint32_t*)(p + 0x204);
+  ilog_hex("[i2chid]   LPSS RESETS ", rs);
+  if ((rs & 3u) != 3u) {
+    *(volatile uint32_t*)(p + 0x204) = 7u;
+    isleep(2);
+  }
+  lpss_std_timing = 1;
+  return base;
+}
+
 /* ---------- candidatos ---------- */
 
 struct cand {
@@ -334,7 +474,18 @@ static int dw_setup(volatile uint8_t* b, uint32_t addr, uint32_t speed) {
     if (late(t0, &sp, 50)) return -1;
   /* Os tempos de SCL ficam os do firmware; fast mode se ele os deixou. */
   con = 0x61u;                                   /* master, restart, slave off, standard */
-  if (speed >= 400000u && r32(DW_FS_HCNT)) con = 0x63u;
+  if (lpss_std_timing) {
+    /* Intel LPSS (clock de 100 a 133 MHz): o UEFI nao deixa tempos, e os
+     * de reset do DesignWare nao servem. Standard mode com folga para os
+     * dois clocks: alto >= 4,0 us, baixo >= 4,7 us. */
+    w32(0x14, 560);                              /* SS_SCL_HCNT */
+    w32(0x18, 656);                              /* SS_SCL_LCNT */
+    w32(0x7C, 40);                               /* SDA_HOLD ~300 ns */
+    /* IC_CON.SPEED (bits 1-2) = 1, standard. Com 0 (o 0x61 de cima) o
+     * DesignWare do LPSS assume o maior modo que tem (le 0x67 = high
+     * speed, com HS_HCNT/LCNT nunca escritos) e trava depois do START. */
+    con = 0x63u;
+  } else if (speed >= 400000u && r32(DW_FS_HCNT)) con = 0x63u;
   else if (!r32(DW_SS_HCNT) && r32(DW_FS_HCNT)) con = 0x63u;
   w32(DW_CON, con);
   w32(DW_TAR, addr);
@@ -428,6 +579,32 @@ static int dw_xfer(const uint8_t* w, int nw, uint8_t* r, int nr, uint32_t ms) {
     return -1;
   }
   return got;
+}
+
+/* Estado do DesignWare quando a transferencia nao anda (para o log):
+ * RAW_INTR bit 14 = SCL preso em baixo; STATUS bit 5 = mestre ativo,
+ * bit 11 = SDA preso sem recuperacao. No LPSS da Intel, +0x200..0x24C sao
+ * os registradores privados (clock, resets, LTR, remap). */
+static void dw_dump(void) {
+  ilog_hex("[i2chid]     IC_CON ", r32(DW_CON));
+  ilog_hex("[i2chid]     IC_STATUS ", r32(DW_STATUS));
+  ilog_hex("[i2chid]     IC_RAW_INTR_STAT ", r32(0x34));
+  ilog_hex("[i2chid]     IC_TX_ABRT_SOURCE ", r32(DW_ABRT_SRC));
+  ilog_hex("[i2chid]     IC_ENABLE ", r32(DW_ENABLE));
+  ilog_hex("[i2chid]     IC_ENABLE_STATUS ", r32(DW_EN_STAT));
+  ilog_hex("[i2chid]     IC_TXFLR ", r32(0x74));
+  ilog_hex("[i2chid]     IC_RXFLR ", r32(DW_RXFLR));
+  ilog_hex("[i2chid]     SS_HCNT ", r32(0x14));
+  ilog_hex("[i2chid]     SS_LCNT ", r32(0x18));
+  ilog_hex("[i2chid]     SDA_HOLD ", r32(0x7C));
+  ilog_hex("[i2chid]     PARAM1 ", r32(DW_PARAM1));
+  if (lpss_std_timing) {
+    ilog_hex("[i2chid]     LPSS CLOCK 0x200 ", r32(0x200));
+    ilog_hex("[i2chid]     LPSS RESETS 0x204 ", r32(0x204));
+    ilog_hex("[i2chid]     LPSS ACTIVELTR 0x210 ", r32(0x210));
+    ilog_hex("[i2chid]     LPSS IDLELTR 0x214 ", r32(0x214));
+    ilog_hex("[i2chid]     LPSS CAPS 0x2FC ", r32(0x2FC));
+  }
 }
 
 /* ---------- HID ---------- */
@@ -614,14 +791,19 @@ static int hid_cmd(uint8_t op) {
 static int try_cand(const struct cand* c) {
   static const uint16_t regs[2] = { 0x0020, 0x0001 };
   uint8_t d[30], w[2];
-  uint32_t base, t0, sp = 0;
+  uint64_t base;
+  uint32_t t0, sp = 0;
   int hh, k, n;
+  lpss_std_timing = 0;
   base = dev_mem(c->ctl, "AMDI0010", &hh);
   ilog("[i2chid] candidato ");
   { char s[5] = { c->ctl[0], c->ctl[1], c->ctl[2], c->ctl[3], 0 }; ilog(s); }
   ilog_hex(" endereco ", c->addr);
-  if (!base) { ilog("[i2chid]   controlador sem Memory32Fixed no ACPI\n"); return -1; }
-  if (pci_mmio_map(base & ~0xFFFu, 0x1000) != 0) return -1;
+  if (!base) {
+    ilog("[i2chid]   controlador sem Memory32Fixed no ACPI: tenta o LPSS da Intel (PCI)\n");
+    base = lpss_base(c->ctl);
+    if (!base) return -1;
+  } else if (pci_mmio_map(base & ~0xFFFu, 0x1000) != 0) return -1;
   if (*(volatile uint32_t*)(uintptr_t)(base + DW_TYPE) != 0x44570140u) {
     ilog_hex("[i2chid]   nao e DesignWare: ", base);
     return -1;
@@ -645,6 +827,7 @@ static int try_cand(const struct cand* c) {
       if (ok) break;
       ilog_hex(to ? "[i2chid]   tempo esgotado (barramento preso?): " : "[i2chid]   descritor HID invalido, bytes ", (uint32_t)n);
       if (!to) return -1;
+      dw_dump();
       dw_pins_log(base);
       dw_recover();
       isleep(10);
@@ -735,7 +918,23 @@ int i2chid_init(void) {
   find_cands();
   if (!ncand) { ilog("[i2chid] nenhum PNP0C50 com I2cSerialBus no ACPI\n"); return -1; }
   for (i = 0; i < ncand; i++) {
-    if (try_cand(&cands[i]) == 0) {
+    int ok = try_cand(&cands[i]) == 0;
+    /* No Intel o endereco do I2cSerialBus estatico pode ser so um modelo: o
+     * _INI do TPD0 do Lenovo 83NS troca 0x2C por 0x15 quando o touchpad e
+     * ELAN (e 0x38 Focal, 0x5D Goodix). Sem interpretador de AML, tenta os
+     * enderecos que esses _INI usam. */
+    if (!ok && lpss_std_timing) {
+      static const uint32_t alt[] = { 0x15, 0x2C, 0x38, 0x5D, 0x10, 0x20 };
+      uint32_t orig = cands[i].addr;
+      int a;
+      for (a = 0; a < (int)(sizeof alt / sizeof alt[0]) && !ok; a++) {
+        if (alt[a] == orig) continue;
+        cands[i].addr = alt[a];
+        ok = try_cand(&cands[i]) == 0;
+      }
+      if (!ok) cands[i].addr = orig;
+    }
+    if (ok) {
       static const char hx[] = "0123456789ABCDEF";
       char s[] = "touchpad I2C: VVVV:PPPP em XXXX, GPIO ";
       int k;

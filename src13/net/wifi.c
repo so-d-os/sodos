@@ -2,6 +2,7 @@
 #include "wifi.h"
 #include "wpa.h"
 #include "rtw89.h"
+#include "iwl.h"
 #include "net.h"
 #include "shell.h"
 #include "serial.h"
@@ -1500,6 +1501,13 @@ int wifi_start(const char* path) {
   if (kernel_boot_again() && w_state != W_OFF) {
     puts_k("NET WIFI START: o Wi-Fi ja esta ligado (reinicio leve), fica como esta.\n");
     return 0;
+  }
+  /* Placa Intel (AX203, net/iwl.c): o driver ainda so liga o firmware; scan
+   * e conexao vem nas proximas etapas. Nao adianta procurar o RTW8852B.BIN. */
+  if (!rtw_present() && iwl_present()) {
+    puts_k("NET WIFI START: esta maquina tem Wi-Fi Intel (AX203). O driver Intel ainda\n");
+    puts_k("  nao conecta: por enquanto so liga o firmware e le o MAC (NET WIFI INTEL).\n");
+    return -1;
   }
   w_state = W_OFF;
   rtw_log_clear();

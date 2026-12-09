@@ -41,6 +41,12 @@ header_start:
     ; O efistub.c le as placas/saidas GOP e faz o ExitBootServices; efi_entry
     ; sai do long mode e cai em multiboot_entry como sempre. GRUB BIOS ignora
     ; as duas e entra direto em multiboot_entry.
+    ; Desligadas por padrao: no notebook Lenovo 83NS o salto do GRUB para
+    ; efi_entry morre na primeira instrucao (firmware com protecao NX na
+    ; memoria do kernel; o OVMF do QEMU nao faz isso). Sem elas o GRUB faz o
+    ; ExitBootServices e entra em multiboot_entry em 32 bits, sem paginacao.
+    ; Para o diagnostico de video do efistub: nasm -DEFISTUB.
+%ifdef EFISTUB
     align 8
     dw 7
     dw 1
@@ -51,6 +57,7 @@ header_start:
     dw 1
     dd 12
     dd efi_entry
+%endif
 
     align 8
     dw 0
@@ -69,6 +76,9 @@ align 4
 global multiboot_entry
 extern kernel_entry
 extern __bss_end
+extern boot_mark32
+extern boot_mark_fb
+extern boot_mark_pitch
 
 MB2_MAGIC equ 0x36d76289
 BOOTINFO  equ 0x00005000
@@ -265,6 +275,22 @@ multiboot_entry:
 .tags_done:
     mov eax, [mb_count]
     mov [BOOTINFO + 84], eax
+    ; Marcas de progresso (kernel_entry.asm): sem o efistub, a tag do GRUB.
+    mov eax, [boot_mark_fb]
+    or eax, [boot_mark_fb + 4]
+    jnz .mk7
+    cmp dword [BOOTINFO + 76], 32
+    jne .mk7
+    mov eax, [BOOTINFO + 56]
+    mov [boot_mark_fb], eax
+    mov eax, [BOOTINFO + 60]
+    mov [boot_mark_fb + 4], eax
+    mov eax, [BOOTINFO + 64]
+    mov [boot_mark_pitch], eax
+.mk7:
+    mov ecx, 7                    ; marca 7 branca: BootInfo montado
+    mov edx, 0xFFFFFF
+    call boot_mark32
     mov ebx, BOOTINFO
     call kernel_entry
 
@@ -353,6 +379,9 @@ bits 32
     wrmsr
     xor eax, eax
     mov cr4, eax
+    mov ecx, 6                    ; marca 6 laranja: saiu do long mode do firmware
+    mov edx, 0xFF8000
+    call boot_mark32
     mov eax, MB2_MAGIC
     mov ebx, [efi_mbi]
     jmp multiboot_entry

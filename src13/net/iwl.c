@@ -1,0 +1,1028 @@
+/* iwl.c - Intel Wi-Fi 6 AX203, etapa 1 (ver iwl.h). Porte parcial do iwlwifi
+ * do Linux (pcie/trans-gen2.c, pcie/ctxt-info-gen3.c, pcie/rx.c, pcie/tx.c,
+ * iwl-trans.c, mvm/fw.c, fw/api/*.h), Copyright(C) 2012-2024 Intel
+ * Corporation, usado sob a licenca BSD-3-Clause do iwlwifi
+ * ("GPL-2.0 OR BSD-3-Clause").
+ *
+ * Sem interrupcao: o firmware escreve as respostas por DMA e o host olha o
+ * indice de RX (rb_stts) na memoria. */
+#include <stdint.h>
+#include "iwl.h"
+#include "net.h"
+#include "serial.h"
+#include "xhci.h"
+#include "mm.h"
+#include "drives.h"
+#include "shell.h"
+
+/* ---------- registradores (iwl-csr.h, iwl-prph.h, iwl-fh.h) ---------- */
+
+#define CSR_HW_IF_CONFIG_REG     0x000
+#define CSR_INT_COALESCING       0x004
+#define CSR_INT                  0x008
+#define CSR_INT_MASK             0x00C
+#define CSR_FH_INT_STATUS        0x010
+#define CSR_RESET                0x020
+#define CSR_GP_CNTRL             0x024
+#define CSR_HW_REV               0x028
+#define CSR_UCODE_DRV_GP1        0x054
+#define CSR_UCODE_DRV_GP1_CLR    0x05C
+#define CSR_MBOX_SET_REG         0x088
+#define CSR_HW_RF_ID             0x09C
+#define CSR_MAC_SHADOW_REG_CTRL  0x0A8
+#define CSR_GIO_CHICKEN_BITS     0x100
+#define CSR_CTXT_INFO_BOOT_CTRL  0x000
+#define CSR_CTXT_INFO_ADDR       0x118
+#define CSR_IML_DATA_ADDR        0x120
+#define CSR_IML_SIZE_ADDR        0x128
+#define CSR_DBG_HPET_MEM_REG     0x240
+#define CSR_DBG_LINK_PWR_MGMT_REG 0x250
+
+#define HW_IF_NIC_READY          0x00400000u
+#define HW_IF_HAP_WAKE_L1A       0x00080000u
+#define HW_IF_PREPARE            0x08000000u
+#define CSR_AUTO_FUNC_BOOT_ENA   (1u << 1)
+#define RESET_SW_RESET           0x00000080u
+#define GP_MAC_CLOCK_READY       (1u << 0)
+#define GP_INIT_DONE             (1u << 2)
+#define GP_MAC_ACCESS_REQ        (1u << 3)
+#define GP_GOING_TO_SLEEP        (1u << 4)
+#define GP_HW_RF_KILL_SW         (1u << 27)
+#define GIO_L1A_NO_L0S_RX        0x00800000u
+#define GIO_DIS_L0S_EXIT_TIMER   0x20000000u
+#define HPET_MEM_REG_VAL         0xFFFF0000u
+#define MBOX_OS_ALIVE            (1u << 5)
+#define GP1_SW_BIT_RFKILL        (1u << 1)
+#define GP1_CMD_BLOCKED          (1u << 2)
+#define CSR_INT_BIT_ALIVE        (1u << 0)
+#define CSR_INT_BIT_SW_ERR       (1u << 25)
+#define CSR_INT_BIT_HW_ERR       (1u << 29)
+
+#define HBUS_TARG_PRPH_WADDR     0x444
+#define HBUS_TARG_PRPH_RADDR     0x448
+#define HBUS_TARG_PRPH_WDAT      0x44C
+#define HBUS_TARG_PRPH_RDAT      0x450
+#define HBUS_TARG_WRPTR          0x460
+#define RFH_Q0_FRBDCB_WIDX_TRG   0x1C80
+
+#define UMAC_PRPH_OFFSET         0x300000u
+#define UREG_CPU_INIT_RUN        0xA05C44u
+#define UREG_UMAC_CURRENT_PC     0xA05C18u
+#define UREG_LMAC1_CURRENT_PC    0xA05C1Cu
+#define UMAG_SB_CPU_1_STATUS     0xA038C0u
+#define UMAG_SB_CPU_2_STATUS     0xA038C4u
+#define CSR_IML_RESP_ADDR        0x12C
+
+/* contexto gen3 (iwl-context-info-gen3.h) */
+#define PRPH_SCRATCH_RB_SIZE_4K  (1u << 16)
+#define PRPH_SCRATCH_MTR_MODE    (1u << 17)
+#define PRPH_MTR_FORMAT_256B     0x000C0000u
+
+/* grupos e comandos (fw/api/commands.h) */
+#define LEGACY_GROUP             0x0
+#define SYSTEM_GROUP             0x2
+#define REGULATORY_NVM_GROUP     0xC
+#define UCODE_ALIVE_NTFY         0x01
+#define INIT_COMPLETE_NOTIF      0x04
+#define INIT_EXTENDED_CFG_CMD    0x03
+#define NVM_ACCESS_COMPLETE      0x00
+#define NVM_GET_INFO             0x02
+#define IWL_INIT_NVM             (1u << 1)
+#define IWL_ALIVE_STATUS_OK      0xCAFEu
+
+#define IWL_VID 0x8086u
+#define BAR_LEN 0x4000u
+
+/* aneis */
+#define CMDQ_N      128u          /* trans->cfg->min_txq_size do AX210 */
+#define CMD_BUF     4096u
+#define RXQ_N       256u
+#define RB_SIZE     4096u
+
+/* ---------- log ---------- */
+
+#define LOG_MAX 16384
+static char logb[LOG_MAX];
+static int logn;
+static const char* last_err = "";
+
+static void ilog(const char* s) {
+  serial_puts(s);
+  while (*s && logn < LOG_MAX - 1) logb[logn++] = *s++;
+  logb[logn] = 0;
+}
+
+static void ilog_hex(const char* s, uint32_t v) {
+  static const char hx[] = "0123456789ABCDEF";
+  char b[11];
+  int i;
+  ilog(s);
+  b[0] = '0'; b[1] = 'x';
+  for (i = 0; i < 8; i++) b[2 + i] = hx[(v >> (28 - 4 * i)) & 15u];
+  b[10] = 0;
+  ilog(b);
+  ilog("\n");
+}
+
+static void ilog_mac(const char* s, const uint8_t* m) {
+  static const char hx[] = "0123456789ABCDEF";
+  char b[18];
+  int i;
+  for (i = 0; i < 6; i++) {
+    b[i * 3] = hx[m[i] >> 4];
+    b[i * 3 + 1] = hx[m[i] & 15u];
+    b[i * 3 + 2] = i == 5 ? 0 : ':';
+  }
+  ilog(s);
+  ilog(b);
+  ilog("\n");
+}
+
+static int fail(const char* s) {
+  last_err = s;
+  ilog("[iwl] ERRO: ");
+  ilog(s);
+  ilog("\n");
+  return -1;
+}
+
+/* ---------- PCI, MMIO e tempo ---------- */
+
+static volatile uint8_t* mmio;
+static int p_bus, p_dev, p_fun;
+static uint8_t mac[6];
+
+static inline void outl(uint16_t port, uint32_t v) {
+  __asm__ volatile ("outl %0, %1" : : "a"(v), "Nd"(port));
+}
+static inline uint32_t inl(uint16_t port) {
+  uint32_t v;
+  __asm__ volatile ("inl %1, %0" : "=a"(v) : "Nd"(port));
+  return v;
+}
+static uint32_t pci_rd(int bus, int dev, int fun, int off) {
+  outl(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
+              ((uint32_t)fun << 8) | ((uint32_t)off & 0xFCu));
+  return inl(0xCFC);
+}
+static void pci_wr(int bus, int dev, int fun, int off, uint32_t v) {
+  outl(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
+              ((uint32_t)fun << 8) | ((uint32_t)off & 0xFCu));
+  outl(0xCFC, v);
+}
+
+static uint32_t r32(uint32_t a) { return *(volatile uint32_t*)(mmio + a); }
+static void w32(uint32_t a, uint32_t v) { *(volatile uint32_t*)(mmio + a) = v; }
+static void w64(uint32_t a, uint64_t v) { w32(a, (uint32_t)v); w32(a + 4, (uint32_t)(v >> 32)); }
+static void set32(uint32_t a, uint32_t b) { w32(a, r32(a) | b); }
+static void clr32(uint32_t a, uint32_t b) { w32(a, r32(a) & ~b); }
+
+static int late(uint32_t t0, uint32_t* spins, uint32_t ms) {
+  __asm__ volatile ("pause");
+  if (net_has_clock()) return (net_ms() - t0) >= ms;
+  return ++(*spins) >= ms * 100000u;
+}
+static void msleep(uint32_t ms) {
+  uint32_t t0 = net_ms(), spins = 0;
+  while (!late(t0, &spins, ms)) { }
+}
+/* 0 quando (r32(a) & mask) == want antes de ms. */
+static int poll32(uint32_t a, uint32_t mask, uint32_t want, uint32_t ms) {
+  uint32_t t0 = net_ms(), spins = 0;
+  for (;;) {
+    if ((r32(a) & mask) == want) return 0;
+    if (late(t0, &spins, ms)) return -1;
+  }
+}
+
+/* iwl_trans_pcie_grab_nic_access: acorda a MAC para ler/escrever PRPH. */
+static int grab_nic(void) {
+  set32(CSR_GP_CNTRL, GP_MAC_ACCESS_REQ);
+  if (poll32(CSR_GP_CNTRL, GP_MAC_CLOCK_READY | GP_GOING_TO_SLEEP, GP_MAC_CLOCK_READY, 15) != 0) {
+    clr32(CSR_GP_CNTRL, GP_MAC_ACCESS_REQ);
+    return -1;
+  }
+  return 0;
+}
+static void release_nic(void) { clr32(CSR_GP_CNTRL, GP_MAC_ACCESS_REQ); }
+
+/* SRAM do firmware (iwl_trans_pcie_read_mem): o RDAT avanca sozinho. */
+static void mem_rd(uint32_t a, uint32_t* out, int n) {
+  int i;
+  if (grab_nic() != 0) {
+    for (i = 0; i < n; i++) out[i] = 0xA5A5A5A5u;
+    return;
+  }
+  *(volatile uint32_t*)(mmio + 0x40C) = a;          /* HBUS_TARG_MEM_RADDR */
+  for (i = 0; i < n; i++) out[i] = *(volatile uint32_t*)(mmio + 0x41C);  /* RDAT */
+  release_nic();
+}
+
+static uint32_t prph_rd(uint32_t a) {
+  uint32_t v;
+  if (grab_nic() != 0) return 0xA5A5A5A5u;
+  w32(HBUS_TARG_PRPH_RADDR, (a & 0x00FFFFFFu) | (3u << 24));
+  v = r32(HBUS_TARG_PRPH_RDAT);
+  release_nic();
+  return v;
+}
+static int prph_wr(uint32_t a, uint32_t v) {
+  if (grab_nic() != 0) return -1;
+  w32(HBUS_TARG_PRPH_WADDR, (a & 0x00FFFFFFu) | (3u << 24));
+  w32(HBUS_TARG_PRPH_WDAT, v);
+  release_nic();
+  return 0;
+}
+
+/* ---------- memoria de DMA (identidade, como no rtw89) ---------- */
+
+static void bzero(void* p, uint32_t n) {
+  uint8_t* d = (uint8_t*)p;
+  while (n--) *d++ = 0;
+}
+static void bcopy(void* d, const void* s, uint32_t n) {
+  uint8_t* a = (uint8_t*)d;
+  const uint8_t* b = (const uint8_t*)s;
+  while (n--) *a++ = *b++;
+}
+static uint8_t* dma_alloc(uint32_t n, uint32_t align) {
+  uint8_t* raw = (uint8_t*)umalloc_owned(n + align, 0);
+  uintptr_t a;
+  if (!raw) return 0;
+  a = ((uintptr_t)raw + align - 1u) & ~(uintptr_t)(align - 1u);
+  bzero((void*)a, n);
+  return (uint8_t*)a;
+}
+static uint64_t pa(const void* p) { return (uint64_t)(uintptr_t)p; }
+
+static void put16(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t* p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
+static void put64(uint8_t* p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
+static uint32_t get16(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t get32(const uint8_t* p) { return get16(p) | (get16(p + 2) << 16); }
+
+/* ---------- PCI ---------- */
+
+static int find_card(void) {
+  int bus, dev, fun;
+  for (bus = 0; bus < 256; bus++)
+    for (dev = 0; dev < 32; dev++)
+      for (fun = 0; fun < 8; fun++) {
+        uint32_t id = pci_rd(bus, dev, fun, 0), cls;
+        if ((id & 0xFFFFu) == 0xFFFFu) { if (fun == 0) break; continue; }
+        cls = pci_rd(bus, dev, fun, 8) >> 8;
+        if ((id & 0xFFFFu) == IWL_VID && (cls >> 8) == 0x0280u) {
+          p_bus = bus; p_dev = dev; p_fun = fun;
+          return (int)(id >> 16);
+        }
+        if (fun == 0 && !(pci_rd(bus, dev, 0, 0x0C) & 0x00800000u)) break;
+      }
+  return -1;
+}
+
+int iwl_present(void) { return find_card() >= 0; }
+
+static int pci_up(void) {
+  uint32_t lo, hi = 0, cmd, cap;
+  uint64_t bar;
+  int did = find_card();
+  if (did < 0) return fail("nenhuma placa Wi-Fi Intel no PCI");
+  ilog_hex("[iwl] placa 8086:", (uint32_t)did);
+  ilog_hex("[iwl] PCI bus/dev/fun ", ((uint32_t)p_bus << 16) | ((uint32_t)p_dev << 8) | (uint32_t)p_fun);
+  ilog_hex("[iwl] subsistema ", pci_rd(p_bus, p_dev, p_fun, 0x2C));
+  /* D0 */
+  cap = pci_rd(p_bus, p_dev, p_fun, 0x34) & 0xFCu;
+  while (cap) {
+    uint32_t c = pci_rd(p_bus, p_dev, p_fun, (int)cap);
+    if ((c & 0xFFu) == 0x01u) {
+      uint32_t pm = pci_rd(p_bus, p_dev, p_fun, (int)cap + 4);
+      if (pm & 3u) {
+        ilog_hex("[iwl] PMCSR era D", pm & 3u);
+        pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, pm & ~3u);
+        msleep(10);
+      }
+    }
+    cap = (c >> 8) & 0xFCu;
+  }
+  lo = pci_rd(p_bus, p_dev, p_fun, 0x10);
+  if ((lo & 6u) == 4u) hi = pci_rd(p_bus, p_dev, p_fun, 0x14);
+  bar = ((uint64_t)hi << 32) | (lo & ~0xFu);
+  ilog_hex("[iwl] BAR0 alto ", hi);
+  ilog_hex("[iwl] BAR0 ", lo & ~0xFu);
+  if (!bar) return fail("BAR0 sem endereco");
+  /* memoria + bus master; INTx desligado (tudo por polling) */
+  cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
+  pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
+  if (pci_mmio_map(bar, BAR_LEN) != 0) return fail("BAR fora do alcance");
+  mmio = (volatile uint8_t*)(uintptr_t)bar;
+  ilog_hex("[iwl] HW_REV ", r32(CSR_HW_REV));
+  ilog_hex("[iwl] HW_RF_ID ", r32(CSR_HW_RF_ID));
+  ilog_hex("[iwl] GP_CNTRL ", r32(CSR_GP_CNTRL));
+  return 0;
+}
+
+/* ---------- partida da placa (trans.c / trans-gen2.c) ---------- */
+
+static int set_hw_ready(void) {
+  set32(CSR_HW_IF_CONFIG_REG, HW_IF_NIC_READY);
+  if (poll32(CSR_HW_IF_CONFIG_REG, HW_IF_NIC_READY, HW_IF_NIC_READY, 2) != 0) return -1;
+  set32(CSR_MBOX_SET_REG, MBOX_OS_ALIVE);
+  return 0;
+}
+
+static int prepare_card_hw(void) {
+  int t;
+  if (set_hw_ready() == 0) return 0;
+  set32(CSR_DBG_LINK_PWR_MGMT_REG, 0x80000000u);
+  msleep(1);
+  for (t = 0; t < 10; t++) {
+    uint32_t t0 = net_ms(), spins = 0;
+    set32(CSR_HW_IF_CONFIG_REG, HW_IF_PREPARE);
+    do {
+      if (set_hw_ready() == 0) return 0;
+      msleep(1);
+    } while (!late(t0, &spins, 150));
+    msleep(25);
+  }
+  return -1;
+}
+
+static int apm_init(void) {
+  set32(CSR_GIO_CHICKEN_BITS, GIO_DIS_L0S_EXIT_TIMER);
+  set32(CSR_GIO_CHICKEN_BITS, GIO_L1A_NO_L0S_RX);
+  set32(CSR_DBG_HPET_MEM_REG, HPET_MEM_REG_VAL);
+  set32(CSR_HW_IF_CONFIG_REG, HW_IF_HAP_WAKE_L1A);
+  /* iwl_finish_nic_init */
+  set32(CSR_GP_CNTRL, GP_INIT_DONE);
+  if (poll32(CSR_GP_CNTRL, GP_MAC_CLOCK_READY, GP_MAC_CLOCK_READY, 25) != 0)
+    return -1;
+  return 0;
+}
+
+/* ---------- firmware (TLV) ---------- */
+
+#define MAX_SEC 64
+struct sec { const uint8_t* data; uint32_t len; uint32_t off; };
+static struct sec secs[MAX_SEC];
+static int nsec;
+static const uint8_t* iml;
+static uint32_t iml_len;
+static uint8_t* fw_buf;
+static uint32_t fw_len;
+static uint32_t fw_ver;
+static uint32_t fw_phy_cfg, fw_calib_flow, fw_calib_event;
+static uint32_t err_lmac, err_umac;    /* tabelas de erro na SRAM (do ALIVE) */
+
+static int fw_read(void) {
+  static const char* paths[] = { "D:\\NET\\IWLSOHR.BIN", "U:\\NET\\IWLSOHR.BIN", "U:\\SODOS\\NET\\IWLSOHR.BIN", 0 };
+  const char* p = 0;
+  int i, sz = 0;
+  uint32_t off = 0;
+  for (i = 0; paths[i]; i++) {
+    sz = file_size(paths[i]);
+    if (sz > 0) { p = paths[i]; break; }
+  }
+  if (!p) return fail("firmware IWLSOHR.BIN nao achado em D:\\NET nem U:\\NET");
+  ilog("[iwl] firmware ");
+  ilog(p);
+  ilog_hex(" bytes ", (uint32_t)sz);
+  if (!fw_buf) fw_buf = (uint8_t*)umalloc_owned((uint32_t)sz, 0);
+  if (!fw_buf) return fail("sem memoria para o firmware");
+  while (off < (uint32_t)sz) {
+    int want = (uint32_t)sz - off > 65536u ? 65536 : (int)((uint32_t)sz - off);
+    int got = file_read_at(p, off, (char*)fw_buf + off, want);
+    if (got <= 0) return fail("erro lendo o firmware");
+    off += (uint32_t)got;
+  }
+  fw_len = (uint32_t)sz;
+  return 0;
+}
+
+static int fw_parse(void) {
+  uint32_t o = 88;
+  if (fw_len < 88 || get32(fw_buf) != 0 || get32(fw_buf + 4) != 0x0A4C5749u)
+    return fail("firmware sem o cabecalho TLV (IWL)");
+  fw_ver = get32(fw_buf + 72);
+  ilog_hex("[iwl] versao do firmware ", fw_ver);
+  nsec = 0;
+  iml = 0;
+  while (o + 8 <= fw_len) {
+    uint32_t t = get32(fw_buf + o), l = get32(fw_buf + o + 4);
+    const uint8_t* v = fw_buf + o + 8;
+    if (o + 8 + l > fw_len) break;
+    if (t == 19 && l >= 4 && nsec < MAX_SEC) {        /* IWL_UCODE_TLV_SEC_RT */
+      secs[nsec].off = get32(v);
+      secs[nsec].data = v + 4;
+      secs[nsec].len = l - 4;
+      nsec++;
+    } else if (t == 52) {                             /* IWL_UCODE_TLV_IML */
+      iml = v;
+      iml_len = l;
+    } else if (t == 23 && l >= 4) {                   /* IWL_UCODE_TLV_PHY_SKU */
+      fw_phy_cfg = get32(v);
+    } else if (t == 22 && l >= 12 && get32(v) == 0) { /* DEF_CALIB do REGULAR */
+      fw_calib_flow = get32(v + 4);
+      fw_calib_event = get32(v + 8);
+    } else if (t == 54 && l >= 4) {                   /* UMAC_DEBUG_ADDRS */
+      err_umac = get32(v);
+    }
+    o += 8 + ((l + 3u) & ~3u);
+  }
+  ilog_hex("[iwl] secoes RT ", (uint32_t)nsec);
+  ilog_hex("[iwl] IML bytes ", iml_len);
+  if (!nsec || !iml) return fail("firmware sem secoes RT ou sem IML");
+  return 0;
+}
+
+/* ---------- aneis e context info gen3 ---------- */
+
+static uint8_t* ctxt;        /* iwl_context_info_gen3 */
+static uint8_t* scratch;     /* iwl_prph_scratch */
+static uint8_t* prph_info;   /* 4 KB: info + tail arrays */
+static uint8_t* iml_dma;
+static uint8_t* cmd_tfd;     /* CMDQ_N x 256 */
+static uint8_t* cmd_buf;     /* CMDQ_N x CMD_BUF */
+static uint32_t cmd_wp;      /* write_ptr (mod 65536) */
+static uint8_t* rx_free;     /* RXQ_N x iwl_rx_transfer_desc (16) */
+static uint8_t* rx_used;     /* RXQ_N x iwl_rx_completion_desc (32) */
+static uint8_t* rb_stts;     /* __le16 closed_rb_num */
+static uint8_t* rb[RXQ_N];
+static uint32_t rx_read, rx_write;
+
+static uint32_t log2u(uint32_t n) { uint32_t r = 0; while (n > 1) { n >>= 1; r++; } return r; }
+
+static int rings_alloc(void) {
+  uint32_t i;
+  if (!cmd_tfd) {
+    cmd_tfd = dma_alloc(CMDQ_N * 256u, 4096);
+    cmd_buf = dma_alloc(CMDQ_N * CMD_BUF, 4096);
+    rx_free = dma_alloc(RXQ_N * 16u, 4096);
+    rx_used = dma_alloc(RXQ_N * 32u, 4096);
+    rb_stts = dma_alloc(64, 64);
+    prph_info = dma_alloc(4096, 4096);
+    scratch = dma_alloc(4096, 4096);
+    ctxt = dma_alloc(4096, 4096);
+    if (!cmd_tfd || !cmd_buf || !rx_free || !rx_used || !rb_stts || !prph_info || !scratch || !ctxt)
+      return fail("sem memoria para os aneis");
+    for (i = 0; i < RXQ_N; i++)
+      if (!(rb[i] = dma_alloc(RB_SIZE, 4096))) return fail("sem memoria para os buffers de RX");
+  }
+  bzero(cmd_tfd, CMDQ_N * 256u);
+  bzero(rx_used, RXQ_N * 32u);
+  bzero(rb_stts, 64);
+  bzero(prph_info, 4096);
+  cmd_wp = 0;
+  /* RX livre: rbid = indice + 1 (0 e invalido); deixa 8 de folga para o
+   * ponteiro de escrita (multiplo de 8) nao dar a volta. */
+  for (i = 0; i < RXQ_N; i++) {
+    uint8_t* d = rx_free + i * 16u;
+    bzero(d, 16);
+    put16(d, i + 1u);
+    put64(d + 8, pa(rb[i]));
+  }
+  rx_read = 0;
+  rx_write = RXQ_N - 8u;
+  return 0;
+}
+
+/* Copia cada secao do firmware para DMA propria (iwl_pcie_init_fw_sec),
+ * uma vez so: sec_pa[0] = lmac, [1] = umac, [2] = paginacao. */
+static uint64_t sec_pa[3][64];
+static int sec_cnt[3] = { -1, -1, -1 };
+static int fw_sections(void) {
+  int i, lmac = 0, umac = 0, pg = 0, k;
+  if (sec_cnt[0] >= 0) return 0;
+  for (i = 0; i < nsec && secs[i].off != 0xFFFFCCCCu; i++) lmac++;
+  for (i = lmac + 1; i < nsec && secs[i].off != 0xAAAABBBBu; i++) umac++;
+  for (i = lmac + umac + 2; i < nsec; i++) pg++;
+  ilog_hex("[iwl] secoes lmac/umac/paginacao ", ((uint32_t)lmac << 16) | ((uint32_t)umac << 8) | (uint32_t)pg);
+  if (lmac > 64 || umac > 64 || pg > 64 || !lmac || !umac) return fail("secoes do firmware fora do esperado");
+  for (k = 0; k < 3; k++) {
+    int first = k == 0 ? 0 : (k == 1 ? lmac + 1 : lmac + umac + 2);
+    int cnt = k == 0 ? lmac : (k == 1 ? umac : pg);
+    for (i = 0; i < cnt; i++) {
+      const struct sec* s = &secs[first + i];
+      uint8_t* m = dma_alloc(s->len, 4096);
+      if (!m) return fail("sem memoria para as secoes do firmware");
+      bcopy(m, s->data, s->len);
+      sec_pa[k][i] = pa(m);
+    }
+    sec_cnt[k] = cnt;
+  }
+  return 0;
+}
+
+static int ctxt_init(uint32_t scr_dram) {
+  int i;
+  uint8_t* c;
+  uint32_t flags;
+  bzero(scratch, 4096);
+  bzero(ctxt, 4096);
+  /* iwl_prph_scratch: ctrl_cfg (84 bytes) + fseq/step/reserved (48) + dram */
+  c = scratch;
+  put16(c + 0, r32(CSR_HW_REV) & 0xFFFFu);   /* version.mac_id */
+  put16(c + 2, 0);                            /* version.version */
+  put16(c + 4, (scr_dram + 1536u) / 4u);     /* version.size (dwords) */
+  flags = PRPH_SCRATCH_MTR_MODE | PRPH_MTR_FORMAT_256B | PRPH_SCRATCH_RB_SIZE_4K;
+  put32(c + 8, flags);                        /* control.control_flags */
+  /* pnvm_cfg em 16, hwm_cfg em 32: zeros */
+  put64(c + 48, pa(rx_free));                 /* rbd_cfg.free_rbd_addr */
+  if (fw_sections() != 0) return -1;
+  /* dram: umac_img[64], lmac_img[64], virtual_img[64] */
+  for (i = 0; i < sec_cnt[1]; i++) put64(c + scr_dram + 8u * (uint32_t)i, sec_pa[1][i]);
+  for (i = 0; i < sec_cnt[0]; i++) put64(c + scr_dram + 512u + 8u * (uint32_t)i, sec_pa[0][i]);
+  for (i = 0; i < sec_cnt[2]; i++) put64(c + scr_dram + 1024u + 8u * (uint32_t)i, sec_pa[2][i]);
+  /* iwl_context_info_gen3 */
+  c = ctxt;
+  /* version e size ficam 0, como no Linux */
+  put64(c + 8, pa(prph_info));              /* prph_info_base_addr */
+  put64(c + 16, pa(rb_stts));                 /* cr_head_idx_arr_base_addr */
+  put64(c + 24, pa(prph_info) + 2048u);       /* tr_tail_idx_arr_base_addr */
+  put64(c + 32, pa(prph_info) + 3072u);       /* cr_tail_idx_arr_base_addr */
+  /* tr_head_idx_arr em 40, cr/tr_idx_arr_size em 48/50: zeros */
+  put64(c + 52, pa(cmd_tfd));                 /* mtr_base_addr */
+  put64(c + 60, pa(rx_used));                 /* mcr_base_addr */
+  put16(c + 68, log2u(CMDQ_N) - 3u);          /* mtr_size = TFD_QUEUE_CB_SIZE */
+  put16(c + 70, log2u(RXQ_N));                /* mcr_size = RX_QUEUE_CB_SIZE */
+  /* doorbell/msi (72..79), opt header/footer (80..83), msg_rings_ctrl_flags
+   * (84), prph_info_msi_vec (86): zeros */
+  put64(c + 88, pa(scratch));                 /* prph_scratch_base_addr */
+  put32(c + 96, scr_dram + 1536u);          /* prph_scratch_size */
+  if (!iml_dma) iml_dma = dma_alloc(iml_len, 4096);
+  if (!iml_dma) return fail("sem memoria para o IML");
+  bcopy(iml_dma, iml, iml_len);
+  return 0;
+}
+
+/* ---------- comandos e RX ---------- */
+
+struct pkt { uint32_t len; uint8_t cmd, group; uint16_t seq; const uint8_t* data; };
+
+static void rx_kick(void) {
+  w32(RFH_Q0_FRBDCB_WIDX_TRG, rx_write & ~7u & (RXQ_N - 1u));
+}
+
+static int alive_seen, init_done_seen;
+static uint32_t alive_status;
+
+/* ---------- scan: redes ouvidas ---------- */
+
+#define MAX_BSS 32
+struct bss { uint8_t bssid[6]; char ssid[33]; int ch; int rssi; uint16_t cap; int rsn; };
+static struct bss bss_list[MAX_BSS];
+static int n_bss;
+static int scan_done, scan_iter, n_mpdu, n_other;
+
+static void bss_add(const uint8_t* f, uint32_t n, int rssi) {
+  const uint8_t* ie;
+  uint32_t left;
+  struct bss b;
+  int i;
+  if (n < 36) return;
+  bzero(&b, sizeof b);
+  for (i = 0; i < 6; i++) b.bssid[i] = f[16 + i];
+  b.cap = (uint16_t)get16(f + 34);
+  b.rssi = rssi;
+  ie = f + 36;
+  left = n - 36;
+  while (left >= 2 && (uint32_t)ie[1] + 2u <= left) {
+    if (ie[0] == 0 && ie[1] <= 32) {
+      for (i = 0; i < ie[1]; i++) b.ssid[i] = (char)((ie[2 + i] >= 0x20 && ie[2 + i] < 0x7F) ? ie[2 + i] : '?');
+      b.ssid[ie[1]] = 0;
+    } else if (ie[0] == 3 && ie[1] >= 1) {
+      b.ch = ie[2];
+    } else if (ie[0] == 48) {
+      b.rsn = 1;
+    }
+    left -= (uint32_t)ie[1] + 2u;
+    ie += ie[1] + 2;
+  }
+  for (i = 0; i < n_bss; i++) {
+    int k, same = 1;
+    for (k = 0; k < 6; k++) if (bss_list[i].bssid[k] != b.bssid[k]) same = 0;
+    if (same) {
+      if (rssi > bss_list[i].rssi) bss_list[i].rssi = rssi;
+      return;
+    }
+  }
+  if (n_bss < MAX_BSS) bss_list[n_bss++] = b;
+}
+
+/* REPLY_RX_MPDU_CMD: iwl_rx_mpdu_desc (tamanho varia com a versao) e o
+ * quadro 802.11; o quadro e o fim do pacote (mpdu_len bytes). */
+static void on_mpdu(const struct pkt* p) {
+  uint32_t mlen, off;
+  const uint8_t* f;
+  int rssi = 0;
+  n_mpdu++;
+  if (p->len < 24) return;
+  mlen = get16(p->data);
+  if (!mlen || mlen > p->len - 20u) return;
+  off = p->len - mlen;
+  f = p->data + off;
+  /* com MFLG2_PAD (bit 5 do mac_flags2) ha 2 bytes de enchimento no cabecalho;
+   * beacon tem cabecalho de 24 bytes e nao usa */
+  if (off >= 44) {
+    /* energy_a/energy_b (dBm negativos) ficam no fim do descritor v1/v3 */
+    int ea = p->data[32], eb = p->data[33];
+    int e = ea && (!eb || ea < eb) ? ea : eb;
+    if (e) rssi = -e;
+  }
+  if ((f[0] & 0xFCu) == 0x80u || (f[0] & 0xFCu) == 0x50u) bss_add(f, mlen, rssi);
+}
+
+static void on_pkt(const struct pkt* p) {
+  if (p->group == LEGACY_GROUP && p->cmd == UCODE_ALIVE_NTFY) {
+    alive_seen = 1;
+    alive_status = p->len >= 2 ? get16(p->data) : 0;
+    ilog_hex("[iwl] ALIVE status ", alive_status);
+    if (p->len >= 8) ilog_hex("[iwl] ALIVE flags/ver ", get32(p->data + 4));
+    /* iwl_alive_ntf v5+: lmac_data[2] (48 bytes cada) e umac_data */
+    if (p->len >= 112) {
+      err_lmac = get32(p->data + 4 + 16);
+      err_umac = get32(p->data + 4 + 96 + 8);
+      ilog_hex("[iwl] tabela de erro LMAC ", err_lmac);
+      ilog_hex("[iwl] tabela de erro UMAC ", err_umac);
+    }
+  } else if (p->group == LEGACY_GROUP && p->cmd == INIT_COMPLETE_NOTIF) {
+    init_done_seen = 1;
+    ilog("[iwl] INIT_COMPLETE\n");
+  } else if (p->group == LEGACY_GROUP && p->cmd == 0xC1) {
+    on_mpdu(p);
+  } else if (p->group == LEGACY_GROUP && p->cmd == 0x0F) {          /* SCAN_COMPLETE_UMAC */
+    scan_done = 1;
+    ilog_hex("[iwl] SCAN_COMPLETE status/ebs ", p->len >= 8 ? get32(p->data + 4) : 0);
+  } else if (p->group == LEGACY_GROUP && p->cmd == 0xB5) {          /* SCAN_ITERATION_COMPLETE_UMAC */
+    scan_iter++;
+  } else if (n_other < 24 && (p->seq & 0x8000u)) {
+    n_other++;
+    ilog_hex("[iwl] notificacao (grupo<<8|cmd) ", ((uint32_t)p->group << 8) | p->cmd);
+  }
+}
+
+/* Le o que chegou no RX. want_seq >= 0: para e devolve 1 ao achar a resposta
+ * com esse numero de sequencia (copiada para resp). */
+static uint8_t resp[2048];
+static uint32_t resp_len;
+static int rx_poll(int want_seq) {
+  uint32_t closed = get16(rb_stts) & 0x0FFFu & (RXQ_N - 1u);
+  int found = 0;
+  while (rx_read != closed) {
+    const uint8_t* cd = rx_used + rx_read * 32u;
+    uint32_t rbid = get16(cd + 4), off = 0;
+    if (rbid >= 1 && rbid <= RXQ_N) {
+      const uint8_t* b = rb[rbid - 1u];
+      while (off + 8 <= RB_SIZE) {
+        uint32_t lf = get32(b + off), ln;
+        struct pkt p;
+        if (lf == 0 || lf == 0x55550000u) break;
+        ln = lf & 0x3FFFu;
+        if (ln < 4 || off + 4 + ln > RB_SIZE) break;
+        p.cmd = b[off + 4];
+        p.group = b[off + 5];
+        p.seq = (uint16_t)get16(b + off + 6);
+        p.len = ln - 4u;
+        p.data = b + off + 8;
+        on_pkt(&p);
+        if (want_seq >= 0 && !(p.seq & 0x8000u) && p.seq == (uint32_t)want_seq) {
+          resp_len = p.len > sizeof resp ? sizeof resp : p.len;
+          bcopy(resp, p.data, resp_len);
+          found = 1;
+        }
+        off += (ln + 4u + 63u) & ~63u;
+      }
+      /* devolve o buffer ao anel livre */
+      {
+        uint8_t* d = rx_free + (rx_write & (RXQ_N - 1u)) * 16u;
+        bzero(d, 16);
+        put16(d, rbid);
+        put64(d + 8, pa(rb[rbid - 1u]));
+        rx_write++;
+      }
+    } else {
+      ilog_hex("[iwl] rbid invalido ", rbid);
+    }
+    rx_read = (rx_read + 1u) & (RXQ_N - 1u);
+  }
+  rx_kick();
+  return found;
+}
+
+/* Comando com cabecalho largo pela fila 0; espera a resposta (ms). */
+static int send_cmd(uint8_t group, uint8_t cmd, uint8_t ver, const void* data, uint32_t len, uint32_t ms) {
+  uint32_t slot = cmd_wp & (CMDQ_N - 1u), seq, t0, spins = 0;
+  uint8_t* b = cmd_buf + slot * CMD_BUF;
+  uint8_t* tfd = cmd_tfd + slot * 256u;
+  if (len + 8u > CMD_BUF) return fail("comando grande demais");
+  seq = (0u << 8) | (cmd_wp & 0xFFu);
+  b[0] = cmd;
+  /* iwl_trans_send_cmd: com cabecalho largo, comando do grupo 0 (legado)
+   * vai como grupo 1 (DEF_ID = IWL_ALWAYS_LONG_GROUP); grupo 0 faz o
+   * firmware travar (erro 0x20000038 com o id do comando). */
+  b[1] = group ? group : 1;
+  put16(b + 2, seq);
+  put16(b + 4, len);
+  b[6] = 0;
+  b[7] = ver;
+  if (len) bcopy(b + 8, data, len);
+  /* iwl_tfh_tfd: num_tbs, tbs[25] {le16 len, le64 addr}, pad */
+  bzero(tfd, 256);
+  put16(tfd, 1);
+  put16(tfd + 2, len + 8u);
+  put64(tfd + 4, pa(b));
+  __asm__ volatile ("mfence" ::: "memory");
+  cmd_wp = (cmd_wp + 1u) & 0xFFFFu;
+  w32(HBUS_TARG_WRPTR, cmd_wp | (0u << 16));
+  t0 = net_ms();
+  for (;;) {
+    if (rx_poll((int)seq)) return 0;
+    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) break;
+    if (late(t0, &spins, ms)) break;
+  }
+  ilog_hex("[iwl] sem resposta ao comando (grupo<<8|cmd) ", ((uint32_t)group << 8) | cmd);
+  return -1;
+}
+
+static void dump_state(void) {
+  ilog_hex("[iwl]   CSR_INT ", r32(CSR_INT));
+  ilog_hex("[iwl]   FH_INT ", r32(CSR_FH_INT_STATUS));
+  ilog_hex("[iwl]   GP_CNTRL ", r32(CSR_GP_CNTRL));
+  ilog_hex("[iwl]   RESET ", r32(CSR_RESET));
+  ilog_hex("[iwl]   UCODE_DRV_GP1 ", r32(CSR_UCODE_DRV_GP1));
+  ilog_hex("[iwl]   IML_RESP (0xCC = IML falhou) ", r32(CSR_IML_RESP_ADDR));
+  ilog_hex("[iwl]   boot_stage_mirror ", get32(prph_info));
+  ilog_hex("[iwl]   ipc_status_mirror ", get32(prph_info + 4));
+  ilog_hex("[iwl]   rb_stts ", get16(rb_stts));
+  ilog_hex("[iwl]   UMAC PC ", prph_rd(UREG_UMAC_CURRENT_PC + UMAC_PRPH_OFFSET));
+  ilog_hex("[iwl]   LMAC PC ", prph_rd(UREG_LMAC1_CURRENT_PC + UMAC_PRPH_OFFSET));
+  ilog_hex("[iwl]   SB_CPU_1_STATUS ", prph_rd(UMAG_SB_CPU_1_STATUS + UMAC_PRPH_OFFSET));
+  ilog_hex("[iwl]   SB_CPU_2_STATUS ", prph_rd(UMAG_SB_CPU_2_STATUS + UMAC_PRPH_OFFSET));
+  /* tabelas de erro do firmware (iwl_umac_error_event_table e a da LMAC):
+   * valid, error_id, blink1/2, ilink1/2, data1..3, ... */
+  {
+    static const char* nm_u[] = { "valid", "error_id", "blink1", "blink2", "ilink1", "ilink2",
+                                  "data1", "data2", "data3", "umac_major", "umac_minor",
+                                  "frame_ptr", "stack_ptr", "cmd_header", "nic_isr_pref" };
+    static const char* nm_l[] = { "valid", "error_id", "trm_hw0", "trm_hw1", "blink2", "ilink1",
+                                  "ilink2", "data1", "data2", "data3", "bcon_time", "tsf_low",
+                                  "tsf_hi", "gp1", "gp2" };
+    uint32_t t[15];
+    int k, w;
+    for (k = 0; k < 2; k++) {
+      uint32_t a = k ? err_lmac : err_umac;
+      if (!a) continue;
+      ilog(k ? "[iwl]   erro LMAC:\n" : "[iwl]   erro UMAC:\n");
+      mem_rd(a, t, 15);
+      for (w = 0; w < 15; w++) {
+        char s[40] = "[iwl]     ";
+        int i = 10, j = 0;
+        const char* n = k ? nm_l[w] : nm_u[w];
+        while (n[j] && i < 30) s[i++] = n[j++];
+        s[i++] = ' ';
+        s[i] = 0;
+        ilog_hex(s, t[w]);
+      }
+    }
+  }
+}
+
+/* iwl_set_hw_address_from_csr (MAC no OTP/strap do AX210: base 0x380). */
+static void read_mac(void) {
+  static const uint32_t bases[2] = { 0x380, 0x30 };
+  int k;
+  for (k = 0; k < 2; k++) {
+    int s;
+    for (s = 0; s < 2; s++) {
+      uint32_t a0 = r32(bases[k] + (s ? 0u : 8u)), a1 = r32(bases[k] + (s ? 4u : 12u));
+      uint8_t m[6];
+      m[0] = (uint8_t)(a0 >> 24); m[1] = (uint8_t)(a0 >> 16); m[2] = (uint8_t)(a0 >> 8); m[3] = (uint8_t)a0;
+      m[4] = (uint8_t)(a1 >> 8); m[5] = (uint8_t)a1;
+      ilog(k == 0 ? (s ? "[iwl] MAC (0x380 OTP)   " : "[iwl] MAC (0x380 strap) ")
+                  : (s ? "[iwl] MAC (0x30 OTP)    " : "[iwl] MAC (0x30 strap)  "));
+      ilog_mac("", m);
+      if (!mac[0] && !mac[1] && !mac[2] && !(m[0] & 1u) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) &&
+          !(m[0] == 0xFF && m[1] == 0xFF)) {
+        int i;
+        for (i = 0; i < 6; i++) mac[i] = m[i];
+      }
+    }
+  }
+}
+
+const uint8_t* iwl_mac(void) { return mac; }
+
+/* ---------- etapa 1 ---------- */
+
+int iwl_up(void) {
+  uint32_t t0, spins = 0, z = 0;
+  logn = 0;
+  logb[0] = 0;
+  ilog("[iwl] Intel Wi-Fi: etapa 1 (firmware e NVM)\n");
+  if (pci_up() != 0) return -1;
+  if (!fw_buf && fw_read() != 0) return -1;
+  if (fw_parse() != 0) return -1;
+  /* bit 27 do GP_CNTRL ligado = radio liberado (iwl_is_rfkill_set) */
+  if (!(r32(CSR_GP_CNTRL) & GP_HW_RF_KILL_SW)) ilog("[iwl] aviso: radio desligado pela chave (RF kill)\n");
+  /* A posicao da tabela das secoes no prph_scratch mudou entre versoes do
+   * iwlwifi; tenta as tres conhecidas, com reset completo entre elas. */
+  {
+    static const uint32_t layouts[3] = { 124u, 108u, 132u };
+    int li;
+    alive_seen = init_done_seen = 0;
+    for (li = 0; li < 3 && !alive_seen; li++) {
+      ilog_hex("[iwl] tentativa: tabela das secoes em ", layouts[li]);
+      /* desliga interrupcoes, limpa pendencias, reset de software */
+      w32(CSR_INT_MASK, 0);
+      w32(CSR_INT, 0xFFFFFFFFu);
+      w32(CSR_FH_INT_STATUS, 0xFFFFFFFFu);
+      if (prepare_card_hw() != 0) return fail("a placa nao ficou pronta (NIC_READY)");
+      set32(CSR_RESET, RESET_SW_RESET);
+      msleep(6);
+      if (prepare_card_hw() != 0) return fail("a placa nao ficou pronta depois do reset");
+      w32(CSR_UCODE_DRV_GP1_CLR, GP1_SW_BIT_RFKILL);
+      w32(CSR_UCODE_DRV_GP1_CLR, GP1_CMD_BLOCKED);
+      w32(CSR_INT, 0xFFFFFFFFu);
+      if (apm_init() != 0) return fail("o relogio da MAC nao ficou pronto (APM)");
+      ilog_hex("[iwl] APM ok, GP_CNTRL ", r32(CSR_GP_CNTRL));
+      w32(CSR_INT_COALESCING, 0x40);
+      if (rings_alloc() != 0) return -1;
+      set32(CSR_MAC_SHADOW_REG_CTRL, 0x800FFFFFu);
+      if (ctxt_init(layouts[li]) != 0) return -1;
+      rx_kick();
+      alive_seen = init_done_seen = 0;
+      /* partida: o firmware se carrega sozinho pelo context info */
+      w64(CSR_CTXT_INFO_ADDR, pa(ctxt));
+      w64(CSR_IML_DATA_ADDR, pa(iml_dma));
+      w32(CSR_IML_SIZE_ADDR, iml_len);
+      set32(CSR_CTXT_INFO_BOOT_CTRL, CSR_AUTO_FUNC_BOOT_ENA);
+      if (prph_wr(UREG_CPU_INIT_RUN + UMAC_PRPH_OFFSET, 1) != 0) return fail("sem acesso a MAC para o CPU_INIT_RUN");
+      ilog("[iwl] firmware em partida, esperando o ALIVE\n");
+      t0 = net_ms();
+      spins = 0;
+      while (!alive_seen) {
+        rx_poll(-1);
+        if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
+          ilog_hex("[iwl] erro do firmware na partida, ms ", net_ms() - t0);
+          break;
+        }
+        if (late(t0, &spins, 2000)) break;
+      }
+      if (!alive_seen) dump_state();
+    }
+  }
+  if (!alive_seen) return fail("o firmware nao mandou o ALIVE");
+  ilog_hex("[iwl] ALIVE em ms ", net_ms() - t0);
+  if (alive_status != IWL_ALIVE_STATUS_OK) { dump_state(); return fail("ALIVE com status ruim"); }
+  /* iwl_run_unified_mvm_ucode */
+  {
+    uint32_t init_flags = IWL_INIT_NVM;
+    if (send_cmd(SYSTEM_GROUP, INIT_EXTENDED_CFG_CMD, 0, &init_flags, 4, 500) != 0) {
+      dump_state();
+      return fail("INIT_EXTENDED_CFG sem resposta");
+    }
+  }
+  if (send_cmd(REGULATORY_NVM_GROUP, NVM_ACCESS_COMPLETE, 0, &z, 4, 500) != 0) {
+    dump_state();
+    return fail("NVM_ACCESS_COMPLETE sem resposta");
+  }
+  t0 = net_ms();
+  spins = 0;
+  while (!init_done_seen) {
+    rx_poll(-1);
+    if (late(t0, &spins, 2000)) break;
+  }
+  if (!init_done_seen) { dump_state(); return fail("sem INIT_COMPLETE"); }
+  if (send_cmd(REGULATORY_NVM_GROUP, NVM_GET_INFO, 0, &z, 4, 500) != 0) {
+    dump_state();
+    return fail("NVM_GET_INFO sem resposta");
+  }
+  ilog_hex("[iwl] NVM resposta bytes ", resp_len);
+  if (resp_len >= 20) {
+    ilog_hex("[iwl] NVM flags/versao ", get32(resp));
+    ilog_hex("[iwl] NVM placa/n_mac ", get32(resp + 4));
+    ilog_hex("[iwl] NVM sku MAC ", get32(resp + 8));
+    ilog_hex("[iwl] NVM cadeias TX ", get32(resp + 12));
+    ilog_hex("[iwl] NVM cadeias RX ", get32(resp + 16));
+    if (resp_len >= 24) ilog_hex("[iwl] NVM LAR ", get32(resp + 20));
+  }
+  read_mac();
+  ilog_mac("[iwl] MAC escolhido ", mac);
+  ilog("[iwl] etapa 1 ok: firmware no ar\n");
+  return 0;
+}
+
+/* ---------- etapa 2: radio e scan passivo (mvm/fw.c iwl_mvm_up, scan.c) ---------- */
+
+static const uint8_t ch_2g[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+static const uint8_t ch_5g[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120,
+                                 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165 };
+static uint8_t scmd[2048];
+
+int iwl_scan(void) {
+  uint8_t b[32];
+  uint8_t* g;
+  uint8_t* c;
+  uint32_t t0, spins = 0, i, n = 0;
+  int k;
+  ilog("[iwl] etapa 2: radio e scan passivo\n");
+  /* TX_ANT_CONFIG_CMD (0x98): antenas de TX validas */
+  bzero(b, sizeof b);
+  put32(b, 0x3);
+  if (send_cmd(LEGACY_GROUP, 0x98, 0, b, 4, 500) != 0) { dump_state(); return fail("TX_ANT_CONFIG sem resposta"); }
+  /* PHY_CONFIGURATION_CMD nao: com firmware unificado o iwl_mvm_up do Linux
+   * nao manda (so no INIT dos firmwares antigos); aqui o firmware travou com
+   * erro 0x201010A3 (estado 4, esperado 2). */
+  ilog_hex("[iwl] phy_cfg do firmware ", fw_phy_cfg);
+  /* SCAN_CFG_CMD (grupo 1, 0x0c) v5: cam, promisc, bcast_sta_id, cadeias */
+  bzero(b, sizeof b);
+  b[2] = 0xFF;
+  put32(b + 4, 0x3);
+  put32(b + 8, 0x3);
+  if (send_cmd(1, 0x0C, 0, b, 12, 500) != 0) { dump_state(); return fail("SCAN_CFG sem resposta"); }
+  /* SCAN_REQ_UMAC (grupo 1, 0x0d) v17 = uid, ooc_priority, params v17:
+   * general v11 (36) | channel v7 (4 + 67*8) | periodic v1 (12) | probe v4 (1344) */
+  bzero(scmd, sizeof scmd);
+  put32(scmd + 0, 0);                    /* uid */
+  put32(scmd + 4, 6);                    /* ooc_priority = IWL_SCAN_PRIORITY_EXT_6 */
+  g = scmd + 8;
+  put16(g + 0, (1u << 1) | (1u << 2) | (1u << 11));  /* PASS_ALL | NTFY_ITER_COMPLETE | FORCE_PASSIVE */
+  g[3] = 0;                              /* scan_start_mac_or_link_id */
+  g[4] = g[5] = 10;                      /* active_dwell */
+  g[6] = 2; g[7] = 1; g[8] = 3;          /* adwell_default 2g/5g/social */
+  put16(g + 10, 300);                    /* adwell_max_budget */
+  put32(g + 28, 6);                      /* scan_priority */
+  g[32] = g[33] = 110;                   /* passive_dwell (ms) */
+  c = scmd + 8 + 36;
+  for (i = 0; i < sizeof ch_2g; i++, n++) {
+    uint8_t* e = c + 4 + 8u * n;
+    e[4] = ch_2g[i]; e[5] = 1; e[6] = 1; e[7] = 0;     /* canal, PHY_BAND_24, iter_count, iter_interval */
+  }
+  for (i = 0; i < sizeof ch_5g; i++, n++) {
+    uint8_t* e = c + 4 + 8u * n;
+    e[4] = ch_5g[i]; e[5] = 0; e[6] = 1; e[7] = 0;     /* PHY_BAND_5 */
+  }
+  c[1] = (uint8_t)n;
+  {
+    uint8_t* per = scmd + 8 + 36 + 540;
+    put16(per + 0, 0);                   /* schedule[0].interval */
+    per[2] = 1;                          /* schedule[0].iter_count */
+  }
+  n_bss = 0;
+  scan_done = scan_iter = n_mpdu = n_other = 0;
+  ilog_hex("[iwl] scan: canais ", n);
+  if (send_cmd(1, 0x0D, 0, scmd, 8 + 36 + 540 + 12 + 1344, 1000) != 0) { dump_state(); return fail("SCAN_REQ_UMAC sem resposta"); }
+  if (resp_len >= 4) ilog_hex("[iwl] SCAN_REQ resposta ", get32(resp));
+  t0 = net_ms();
+  while (!scan_done) {
+    rx_poll(-1);
+    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) { ilog("[iwl] erro do firmware no scan\n"); dump_state(); break; }
+    if (late(t0, &spins, 15000)) { ilog("[iwl] scan sem SCAN_COMPLETE em 15 s\n"); break; }
+  }
+  ilog_hex("[iwl] scan: ms ", net_ms() - t0);
+  ilog_hex("[iwl] scan: quadros recebidos ", (uint32_t)n_mpdu);
+  ilog_hex("[iwl] scan: redes ", (uint32_t)n_bss);
+  for (k = 0; k < n_bss; k++) {
+    static const char hx[] = "0123456789ABCDEF";
+    char s[96];
+    int p = 0, j;
+    const struct bss* x = &bss_list[k];
+    const char* pre = "  ";
+    while (*pre) s[p++] = *pre++;
+    for (j = 0; j < 6; j++) { s[p++] = hx[x->bssid[j] >> 4]; s[p++] = hx[x->bssid[j] & 15u]; s[p++] = j == 5 ? ' ' : ':'; }
+    s[p++] = 'c'; s[p++] = 'h';
+    if (x->ch >= 100) s[p++] = (char)('0' + x->ch / 100);
+    if (x->ch >= 10) s[p++] = (char)('0' + (x->ch / 10) % 10);
+    s[p++] = (char)('0' + x->ch % 10);
+    s[p++] = ' ';
+    if (x->rssi < 0) {
+      int r = -x->rssi;
+      s[p++] = '-';
+      if (r >= 100) s[p++] = (char)('0' + r / 100);
+      if (r >= 10) s[p++] = (char)('0' + (r / 10) % 10);
+      s[p++] = (char)('0' + r % 10);
+      s[p++] = 'd'; s[p++] = 'B'; s[p++] = 'm'; s[p++] = ' ';
+    }
+    s[p++] = x->rsn ? 'W' : (x->cap & 0x10u ? 'w' : '-');
+    s[p++] = ' ';
+    for (j = 0; x->ssid[j] && p < 92; j++) s[p++] = x->ssid[j];
+    s[p++] = '\n';
+    s[p] = 0;
+    ilog(s);
+  }
+  if (!scan_done) return fail("o scan nao terminou");
+  ilog("[iwl] etapa 2 ok: scan feito\n");
+  return 0;
+}
+
+int iwl_cmd(void) {
+  int rc = iwl_up();
+  if (rc == 0) rc = iwl_scan();
+  puts_k(logb);
+  if (file_save("D:\\NET\\IWL.LOG", logb, logn) == 0) puts_k("log gravado em D:\\NET\\IWL.LOG\n");
+  if (rc != 0) {
+    puts_k("Intel Wi-Fi: falhou: ");
+    puts_k(last_err);
+    puts_k("\n");
+  }
+  return rc;
+}

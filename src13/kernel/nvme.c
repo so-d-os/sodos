@@ -373,6 +373,14 @@ static int find_part(void) {
       if (!same || last < first || last >= N.ns_secs) continue;
       if (last - first + 1u > 0xFFFFFFFFull) continue;
       if (raw_io(0, first, 1) != 0) return -1;
+      /* BitLocker: o setor 0 vira "-FVE-FS-" e o FAT so existe decifrado
+       * pelo Windows. O GRUB e o SODOS nao leem: tem de descriptografar. */
+      if (N.buf[3] == '-' && N.buf[4] == 'F' && N.buf[5] == 'V' && N.buf[6] == 'E' &&
+          N.buf[7] == '-' && N.buf[8] == 'F' && N.buf[9] == 'S' && N.buf[10] == '-') {
+        log_hex("[nvme] particao com BitLocker (-FVE-FS-) no setor ", (uint32_t)first);
+        nlog("[nvme] se for a SODOSHD: no Windows, manage-bde -off <letra>:\n");
+        continue;
+      }
       if (!is_label(N.buf) && !root_label(first)) continue;
       N.part_lba = first;
       N.part_secs = (uint32_t)(last - first + 1u);
