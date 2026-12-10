@@ -94,6 +94,7 @@
 /* grupos e comandos (fw/api/commands.h) */
 #define LEGACY_GROUP             0x0
 #define SYSTEM_GROUP             0x2
+#define MAC_CONF_GROUP           0x3
 #define REGULATORY_NVM_GROUP     0xC
 #define UCODE_ALIVE_NTFY         0x01
 #define INIT_COMPLETE_NOTIF      0x04
@@ -102,6 +103,8 @@
 #define NVM_GET_INFO             0x02
 #define MCC_UPDATE_CMD           0xC8
 #define MCC_SOURCE_DEFAULT       7u
+#define MAC_CONFIG_CMD           0x08
+#define LINK_CONFIG_CMD          0x09
 #define IWL_INIT_NVM             (1u << 1)
 #define IWL_ALIVE_STATUS_OK      0xCAFEu
 
@@ -1021,23 +1024,32 @@ int iwl_up(void) {
  *
  * IWLSOHR.BIN (so-a0-hr-b0-89) CMD_VERSIONS: PHY_CONTEXT 0x08/grp1 = ver 4;
  * SCAN_CFG 0x0C/grp1 = ver 5; SCAN_REQ 0x0D/grp1 = ver 17 (Linux ainda usa
- * adaptive-dwell v2 quando o layout v17 nao e o caminho do driver).
- * Build 431 assertou 0x201002FD em PHY_CONTEXT: porte mandava layout v1
- * (40 B, apply_time/txchain) com cmd_ver=1; o FW espera v3/v4 (32 B + lmac_id).
- * Antes do scan: TX_ANT, POWER_TABLE, PHY_CONTEXT, MAC_CONTEXT, BINDING, SCAN_CFG. */
+ * adaptive-dwell v2 quando o layout v17 nao e o caminho do driver);
+ * MAC_CONFIG 0x08/grp3 = ver 2; LINK_CONFIG 0x09/grp3 = ver 2.
+ * CAPA MLD_API_SUPPORT (bit 110) ligada: MAC_CONTEXT legado 0x28 NAO esta
+ * no CMD_VERSIONS do grupo longo; build 436 assertou 0x201002FF nele apos
+ * PHY ok. Antes do scan: TX_ANT, POWER_TABLE, MCC, PHY, MAC_CONFIG, LINK. */
 
 #define PHY_BAND_5               0
 #define PHY_BAND_24              1
 #define IWL_LMAC_24G_INDEX       0
 #define IWL_LMAC_5G_INDEX        1
 #define FW_CTXT_ACTION_ADD       1
+#define FW_CTXT_ACTION_MODIFY    2
 #define FW_CTXT_INVALID          0xFFFFFFFFu
 #define FW_MAC_TYPE_BSS_STA      5
-#define MAC_FILTER_IN_CONTROL_AND_MGMT  (1u << 1)
-#define MAC_FILTER_ACCEPT_GRP           (1u << 2)
-#define MAC_FILTER_IN_BEACON            (1u << 6)
+#define MAC_CFG_FILTER_ACCEPT_CONTROL_AND_MGMT  (1u << 1)
+#define MAC_CFG_FILTER_ACCEPT_GRP               (1u << 2)
+#define MAC_CFG_FILTER_ACCEPT_BEACON            (1u << 3)
+#define LINK_CONTEXT_MODIFY_ACTIVE              (1u << 0)
+#define LINK_CONTEXT_MODIFY_RATES_INFO          (1u << 1)
+#define LINK_CONTEXT_MODIFY_QOS_PARAMS          (1u << 3)
 #define IWL_PHY_CONTEXT_CMD_VER  4u      /* CMD_VERSIONS deste IWLSOHR.BIN */
+#define IWL_MAC_CONFIG_CMD_VER   2u
+#define IWL_LINK_CONFIG_CMD_VER  2u
 #define IWL_SCAN_CFG_CMD_VER     5u
+#define IWL_MAC_CONFIG_SIZE      52u     /* iwl_mac_config_cmd_v3 */
+#define IWL_LINK_CONFIG_SIZE     208u    /* sizeof(iwl_link_config_cmd) Linux */
 #define IWL_SCAN_N_CHANNELS      67u
 #define IWL_SCAN_UMAC_V8_SIZE    52u
 #define IWL_SCAN_TAIL_V2_SIZE    1224u
@@ -1212,52 +1224,76 @@ static int add_phy_ctxt(void) {
   return 0;
 }
 
-/* MAC_CONTEXT_CMD: BSS_STA id 0 com o MAC da placa (scan_start_mac_id). */
+/* MAC_CONFIG_CMD (MLD API, MAC_CONF_GROUP): BSS_STA id 0, nao associado.
+ * Build 436: MAC_CONTEXT legado 0x28 → UMAC 0x201002FF (FW tem MLD capa). */
 static int add_mac_ctxt(void) {
-  uint8_t b[148];
+  uint8_t b[IWL_MAC_CONFIG_SIZE];
   int i;
-  static const uint8_t qos[5][8] = {
-    { 15, 0, 0xFF, 0x03, 7, 0, 0, 0 },       /* BK */
-    { 15, 0, 0xFF, 0x03, 3, 0, 0, 0 },       /* BE */
-    { 7, 0, 15, 0, 2, 0, 0xC0, 0x0B },       /* VI txop 3008 */
-    { 3, 0, 7, 0, 2, 0, 0xE0, 0x05 },        /* VO txop 1504 */
-    { 15, 0, 0xFF, 0x03, 2, 0, 0, 0 },       /* MGMT */
-  };
   bzero(b, sizeof b);
-  put32(b + 0, id_color(0, 0));
+  put32(b + 0, 0);                       /* id (sem color no MLD) */
   put32(b + 4, FW_CTXT_ACTION_ADD);
   put32(b + 8, FW_MAC_TYPE_BSS_STA);
-  put32(b + 12, 0);                      /* TSF_ID_A */
-  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
-  for (i = 0; i < 6; i++) b[24 + i] = 0xFF;  /* BSSID broadcast */
-  put32(b + 32, 0x0Fu);                  /* cck_rates 1/2/5.5/11 */
-  put32(b + 36, 0xFFu);                  /* ofdm_rates */
-  put32(b + 44, 0x20u);                  /* cck_short_preamble */
-  put32(b + 48, 0x10u);                  /* short_slot */
-  put32(b + 52, MAC_FILTER_IN_BEACON | MAC_FILTER_ACCEPT_GRP |
-                MAC_FILTER_IN_CONTROL_AND_MGMT);
-  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
-  /* sta.is_assoc = 0 (resto ja zero) */
-  if (send_cmd(LEGACY_GROUP, 0x28, 0, b, sizeof b, 500) != 0) {
+  for (i = 0; i < 6; i++) b[12 + i] = mac[i];  /* local_mld_addr */
+  put32(b + 20, MAC_CFG_FILTER_ACCEPT_GRP | MAC_CFG_FILTER_ACCEPT_BEACON |
+                MAC_CFG_FILTER_ACCEPT_CONTROL_AND_MGMT);
+  /* wifi_gen_v2 he/eht = 0; nic_not_ack = 0; client.is_assoc = 0 */
+  ilog_hex("[iwl] MAC_CONFIG ver ", IWL_MAC_CONFIG_CMD_VER);
+  ilog_hex("[iwl] MAC_CONFIG bytes ", (uint32_t)sizeof b);
+  if (send_cmd(MAC_CONF_GROUP, MAC_CONFIG_CMD, (uint8_t)IWL_MAC_CONFIG_CMD_VER,
+               b, sizeof b, 500) != 0) {
     dump_state();
-    return fail("MAC_CONTEXT sem resposta");
+    return fail("MAC_CONFIG sem resposta");
   }
   return 0;
 }
 
-/* BINDING_CONTEXT_CMD: sem capa CDB parseada, manda v1 (24 B, sem lmac). */
-static int add_binding(void) {
-  uint8_t b[24];
+/* LINK_CONFIG_CMD (MLD): ADD inativo + MODIFY ativo no PHY 0.
+ * Substitui BINDING_CONTEXT legado (0x2B tambem fora do CMD_VERSIONS longo). */
+static int add_link_ctxt(void) {
+  uint8_t b[IWL_LINK_CONFIG_SIZE];
+  int i;
+  static const uint8_t qos[5][8] = {
+    { 15, 0, 0xFF, 0x03, 7, 0x01, 0, 0 },    /* BK fifo0 */
+    { 15, 0, 0xFF, 0x03, 3, 0x02, 0, 0 },    /* BE fifo1 */
+    { 7, 0, 15, 0, 2, 0x04, 0xC0, 0x0B },    /* VI fifo2 */
+    { 3, 0, 7, 0, 2, 0x08, 0xE0, 0x05 },     /* VO fifo3 */
+    { 15, 0, 0xFF, 0x03, 2, 0x10, 0, 0 },    /* MGMT fifo4 */
+  };
+
   bzero(b, sizeof b);
-  put32(b + 0, id_color(0, 0));
-  put32(b + 4, FW_CTXT_ACTION_ADD);
-  put32(b + 8, id_color(0, 0));          /* macs[0] */
-  put32(b + 12, FW_CTXT_INVALID);
-  put32(b + 16, FW_CTXT_INVALID);
-  put32(b + 20, id_color(0, 0));         /* phy */
-  if (send_cmd(LEGACY_GROUP, 0x2B, 0, b, sizeof b, 500) != 0) {
+  put32(b + 0, FW_CTXT_ACTION_ADD);
+  put32(b + 4, 0);                       /* link_id = mac id */
+  put32(b + 8, 0);                       /* mac_id */
+  put32(b + 12, FW_CTXT_INVALID);        /* phy ainda invalido no ADD */
+  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
+  ilog("[iwl] LINK_CONFIG ADD (phy invalido)\n");
+  if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
+               b, sizeof b, 500) != 0) {
     dump_state();
-    return fail("BINDING_CONTEXT sem resposta");
+    return fail("LINK_CONFIG ADD sem resposta");
+  }
+
+  bzero(b, sizeof b);
+  put32(b + 0, FW_CTXT_ACTION_MODIFY);
+  put32(b + 4, 0);                       /* link_id */
+  put32(b + 8, 0);                       /* mac_id */
+  put32(b + 12, 0);                      /* phy_id = PHY_CONTEXT 0 */
+  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
+  put32(b + 24, LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO |
+                LINK_CONTEXT_MODIFY_QOS_PARAMS);
+  put32(b + 28, 1);                      /* active */
+  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);  /* cck */
+  put32(b + 40, 0xFFu);                  /* ofdm */
+  put32(b + 44, 1);                      /* short preamble (bool MLD) */
+  put32(b + 48, 1);                      /* short slot (bool MLD) */
+  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
+  b[166] = 0;                            /* spec_link_id */
+  ilog_hex("[iwl] LINK_CONFIG MODIFY phy ", 0);
+  ilog_hex("[iwl] LINK_CONFIG ver ", IWL_LINK_CONFIG_CMD_VER);
+  if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
+               b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("LINK_CONFIG MODIFY sem resposta");
   }
   return 0;
 }
@@ -1301,7 +1337,7 @@ int iwl_scan(void) {
 
   if (add_phy_ctxt() != 0) return -1;
   if (add_mac_ctxt() != 0) return -1;
-  if (add_binding() != 0) return -1;
+  if (add_link_ctxt() != 0) return -1;
 
   /* SCAN_CFG_CMD reduced; CMD_VERSIONS deste FW = ver 5 (nao 6). */
   bzero(b, sizeof b);
