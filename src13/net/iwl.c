@@ -1664,19 +1664,22 @@ int iwl_scan(void) {
   return 0;
 }
 
-/* LINK ACTIVE apos achar a rede (data-path / assoc). */
+/* LINK ACTIVE apos achar a rede (data-path / assoc).
+ * Build 450: layout legado (id_color/modify_mask nos offsets errados) →
+ * UMAC 0x20103309 data2=2 no MODIFY ACTIVE. Usar o mesmo layout MLD do bind. */
 static int link_activate(void) {
   uint8_t b[IWL_LINK_CONFIG_SIZE];
+  int i;
   bzero(b, sizeof b);
-  put32(b + 0, id_color(0, 0));
-  put32(b + 4, FW_CTXT_ACTION_MODIFY);
-  put32(b + 8, LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO);
-  put32(b + 12, 0); /* phy_id */
-  put32(b + 32, 1); /* active */
-  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);
-  put32(b + 40, 0x2011u);
-  put32(b + 44, 0x20002000u);
-  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE\n");
+  put32(b + 0, FW_CTXT_ACTION_MODIFY);
+  put32(b + 4, 0);                       /* link_id */
+  put32(b + 8, 0);                       /* mac_id */
+  put32(b + 12, 0);                      /* phy_id */
+  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
+  put32(b + 24, LINK_CONTEXT_MODIFY_ACTIVE);
+  put32(b + 28, 1);                      /* active = 1 */
+  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE (MLD layout)\n");
+  ilog_hex("[iwl] LINK_CONFIG active ", 1);
   if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
                b, sizeof b, 500) != 0) {
     dump_state();
