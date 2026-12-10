@@ -1247,13 +1247,14 @@ static int add_mac_ctxt(void) {
   return 0;
 }
 
-/* LINK_CONFIG_CMD (MLD): ADD → bind PHY inativo → ACTIVATE.
- * Linux (mld/mac80211.c assign_vif_chanctx + mld/link.c):
- *   1) ADD com phy=INVALID
- *   2) MODIFY com phy_id + RATES enquanto active=0  (phy so muda se fica inativo)
- *   3) MODIFY so ACTIVE=1
- * Build 437: um unico MODIFY com active=1+phy_id → UMAC 0x2010330F /
- * cmd_header 0x90309. mac-cfg.h: phy_id e ignorado se o link "becomes active". */
+/* LINK_CONFIG_CMD (MLD): ADD → bind PHY inativo.
+ * Linux assign_vif_chanctx: ADD (phy INVALID) depois MODIFY rates com
+ * active=0 para ligar o phy. ACTIVE so entra no data-path (assoc/chanctx
+ * “ligado”); scan UMAC usa fw_link_id e nao exige link active
+ * (mld/scan.c: sem active_links → link_id 0).
+ * Build 437: MODIFY active+phy no mesmo passo → 0x2010330F.
+ * Build 438: bind OK; ACTIVE → UMAC 0x2010303E / cmd_header 0xA0309 /
+ * data2=1. Scan minimo: para no bind (sem ACTIVE). */
 static int add_link_ctxt(void) {
   uint8_t b[IWL_LINK_CONFIG_SIZE];
   int i;
@@ -1278,7 +1279,7 @@ static int add_link_ctxt(void) {
     return fail("LINK_CONFIG ADD sem resposta");
   }
 
-  /* Passo 2: ligar PHY 0 com o link ainda inativo (rates/qos). */
+  /* Bind PHY 0 com o link ainda inativo (rates/qos). Sem ACTIVE. */
   bzero(b, sizeof b);
   put32(b + 0, FW_CTXT_ACTION_MODIFY);
   put32(b + 4, 0);                       /* link_id */
@@ -1286,14 +1287,14 @@ static int add_link_ctxt(void) {
   put32(b + 12, 0);                      /* phy_id = PHY_CONTEXT 0 */
   for (i = 0; i < 6; i++) b[16 + i] = mac[i];
   put32(b + 24, LINK_CONTEXT_MODIFY_RATES_INFO | LINK_CONTEXT_MODIFY_QOS_PARAMS);
-  put32(b + 28, 0);                      /* active = 0 (fica inativo) */
+  put32(b + 28, 0);                      /* active = 0 */
   put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);  /* cck */
   put32(b + 40, 0xFFu);                  /* ofdm */
   put32(b + 44, 1);                      /* short preamble (bool MLD) */
   put32(b + 48, 1);                      /* short slot (bool MLD) */
   for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
   b[166] = 0;                            /* spec_link_id */
-  ilog("[iwl] LINK_CONFIG MODIFY bind phy (inativo)\n");
+  ilog("[iwl] LINK_CONFIG MODIFY bind phy (inativo, sem ACTIVE)\n");
   ilog_hex("[iwl] LINK_CONFIG phy ", 0);
   ilog_hex("[iwl] LINK_CONFIG ver ", IWL_LINK_CONFIG_CMD_VER);
   ilog_hex("[iwl] LINK_CONFIG bytes ", (uint32_t)sizeof b);
@@ -1301,23 +1302,6 @@ static int add_link_ctxt(void) {
                b, sizeof b, 500) != 0) {
     dump_state();
     return fail("LINK_CONFIG MODIFY bind sem resposta");
-  }
-
-  /* Passo 3: ativar (phy_id ja ligado; Linux so manda MODIFY_ACTIVE). */
-  bzero(b, sizeof b);
-  put32(b + 0, FW_CTXT_ACTION_MODIFY);
-  put32(b + 4, 0);
-  put32(b + 8, 0);
-  put32(b + 12, 0);                      /* phy_id (ignorado ao ativar) */
-  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
-  put32(b + 24, LINK_CONTEXT_MODIFY_ACTIVE);
-  put32(b + 28, 1);                      /* active */
-  b[166] = 0;
-  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE\n");
-  if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
-               b, sizeof b, 500) != 0) {
-    dump_state();
-    return fail("LINK_CONFIG MODIFY ACTIVE sem resposta");
   }
   return 0;
 }
@@ -1363,12 +1347,14 @@ int iwl_scan(void) {
   if (add_mac_ctxt() != 0) return -1;
   if (add_link_ctxt() != 0) return -1;
 
-  /* SCAN_CFG_CMD reduced; CMD_VERSIONS deste FW = ver 5 (nao 6). */
+  /* SCAN_CFG ver 5 = iwl_scan_config (12 B). Linux MLD (mld/fw.c):
+   * so tx/rx chains; cam/promisc/bcast=0 (bcast deprecated desde ver 5). */
   bzero(b, sizeof b);
-  b[0] = 1;                              /* enable_cam_mode */
-  b[2] = 0xFF;                           /* bcast_sta_id (deprecated / interno) */
+  /* b[0] enable_cam_mode = 0; b[1] promisc = 0; b[2] bcast_sta_id = 0 */
   put32(b + 4, txa);
   put32(b + 8, rxa);
+  ilog_hex("[iwl] SCAN_CFG ver ", IWL_SCAN_CFG_CMD_VER);
+  ilog_hex("[iwl] SCAN_CFG bytes ", 12);
   if (send_cmd(1, 0x0C, (uint8_t)IWL_SCAN_CFG_CMD_VER, b, 12, 500) != 0) {
     dump_state();
     return fail("SCAN_CFG sem resposta");
@@ -1388,7 +1374,7 @@ int iwl_scan(void) {
                          IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE |
                          IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL);
   put16(scmd + 12, gen_flags);
-  scmd[15] = 0;                          /* scan_start_mac_id = MAC 0 */
+  scmd[15] = 0;                          /* scan_start_mac_or_link_id = fw_link 0 */
   /* v9 dwell (ADWELL_HB neste firmware): active, hb/lb/social, flags2, budget */
   scmd[16] = scmd[17] = 10;              /* active_dwell LB/HB */
   scmd[18] = 8;                          /* adwell_default_hb_n_aps */
