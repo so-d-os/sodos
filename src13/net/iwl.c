@@ -1718,8 +1718,9 @@ static int add_aux_sta(void) {
 }
 
 static int add_ap_sta(void) {
-  /* iwl_sta_cfg_cmd_v1 sem pkt_ext (zeros) — ~88 B ate uapsd; manda 128 B pad */
-  uint8_t b[128];
+  /* Build 453: 128 B → UMAC 0x201002FD data2=0x60 data3=0x80 (size check).
+   * FW espera exatamente 96 B neste STA_CONFIG ver 1 (MAC_CONF). */
+  uint8_t b[0x60];
   bzero(b, sizeof b);
   put32(b + 0, IWL_AP_STA_ID);
   put32(b + 4, 0); /* link_id */
@@ -1727,6 +1728,7 @@ static int add_ap_sta(void) {
   bcopy(b + 16, ap_bssid, 6);
   put32(b + 24, STATION_TYPE_PEER);
   ilog("[iwl] STA_CONFIG AP peer\n");
+  ilog_hex("[iwl] STA_CONFIG bytes ", (uint32_t)sizeof b);
   if (send_cmd(MAC_CONF_GROUP, STA_CONFIG_CMD, 1, b, sizeof b, 500) != 0) {
     dump_state();
     return fail("STA_CONFIG sem resposta");
