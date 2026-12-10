@@ -1817,42 +1817,42 @@ static int alloc_mgmt_txq(uint8_t sta_id) {
 }
 
 /* Enfileira TX_CMD gen3 na TXQ de mgmt (nao HCMD). Sem wait de resposta —
- * auth/assoc olham o RX do AP. */
+ * auth/assoc olham o RX do AP.
+ * Linux iwl_device_tx_cmd: cabecalho CURTO 4 B (nao wide 8 B do HCMD) +
+ * gen3; IWL_FIRST_TB_SIZE 20 = 4 + dram_info. Build 458: wide deslocava
+ * len/flags/rate → enqueue ok, nada no ar. */
+#define IWL_TXQ_CMD_HDR          4u
 static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
-  uint32_t slot, n, filled, chunks, bc;
+  uint32_t slot, n, filled, chunks, bc, rate;
+  uint16_t flg, seq;
   uint8_t* b;
   uint8_t* tfd;
   if (alloc_mgmt_txq(sta_id) != 0) return -1;
-  if (flen + 8u + IWL_TX_CMD_GEN3_SIZE > MGMT_TXQ_BUF_SZ)
+  if (flen + IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE > MGMT_TXQ_BUF_SZ)
     return fail("TX_CMD frame grande");
   slot = mgmt_wp & (MGMT_TXQ_N - 1u);
   b = mgmt_buf + slot * MGMT_TXQ_BUF_SZ;
   tfd = mgmt_tfd + slot * MGMT_TXQ_TFD_SZ;
   bzero(b, MGMT_TXQ_BUF_SZ);
-  /* wide hdr (8) + gen3 (28) + 802.11 */
+  /* short hdr: cmd | group_id=0 | sequence (qid<<8 | idx) */
   b[0] = TX_CMD;
-  b[1] = 1; /* ALWAYS_LONG_GROUP — igual send_cmd legado */
-  put16(b + 2, (uint16_t)(mgmt_wp & 0xFFu));
-  put16(b + 4, (uint16_t)(IWL_TX_CMD_GEN3_SIZE + flen));
-  b[6] = 0;
-  b[7] = (uint8_t)IWL_TX_CMD_VER;
+  b[1] = 0;
+  seq = (uint16_t)(((mgmt_qid & 0x1Fu) << 8) | (slot & 0xFFu));
+  put16(b + 2, seq);
   {
-    /* Build 457: flags 0x2008 (ACK|SEQ legados) + rate 0x4101 (=CCK V2)
-     * → enqueue OK sem assert, mas nada no ar em ch52. AX210 quer
-     * CMD_RATE|ENCRYPT_DIS|HIGH_PRI e rate V2 OFDM 6M + ant. */
     uint32_t ants = valid_tx_ant();
     uint32_t ant = (ants & 1u) ? 1u : 2u;
-    uint32_t rate = (ant << RATE_MCS_ANT_POS) | RATE_MCS_MOD_TYPE_OFDM | 0u;
-    uint16_t flg = (uint16_t)(IWL_TX_FLAGS_CMD_RATE | IWL_TX_FLAGS_ENCRYPT_DIS |
-                              IWL_TX_FLAGS_HIGH_PRI);
-    put16(b + 8, (uint16_t)flen);
-    put16(b + 10, flg);
-    put32(b + 24, rate);
+    rate = (ant << RATE_MCS_ANT_POS) | RATE_MCS_MOD_TYPE_OFDM | 0u;
+    flg = (uint16_t)(IWL_TX_FLAGS_CMD_RATE | IWL_TX_FLAGS_ENCRYPT_DIS |
+                     IWL_TX_FLAGS_HIGH_PRI);
+    put16(b + IWL_TXQ_CMD_HDR + 0, (uint16_t)flen);
+    put16(b + IWL_TXQ_CMD_HDR + 2, flg);
+    put32(b + IWL_TXQ_CMD_HDR + 16, rate);
     ilog_hex("[iwl] TX_CMD flags ", (uint32_t)flg);
     ilog_hex("[iwl] TX_CMD rate ", rate);
   }
-  bcopy(b + 8 + IWL_TX_CMD_GEN3_SIZE, frame, flen);
-  n = 8u + IWL_TX_CMD_GEN3_SIZE + flen;
+  bcopy(b + IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE, frame, flen);
+  n = IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE + flen;
   bzero(tfd, MGMT_TXQ_TFD_SZ);
   put16(tfd, 1);                 /* num_tbs */
   put16(tfd + 2, (uint16_t)n);   /* tb_len */
@@ -1865,13 +1865,12 @@ static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   __asm__ volatile ("mfence" ::: "memory");
   mgmt_wp = (mgmt_wp + 1u) & 0xFFFFu;
   w32(HBUS_TARG_WRPTR, mgmt_wp | (mgmt_qid << 16));
-  ilog_hex("[iwl] TX_CMD ver ", IWL_TX_CMD_VER);
+  ilog_hex("[iwl] TX_CMD hdr ", IWL_TXQ_CMD_HDR);
   ilog_hex("[iwl] TX_CMD gen3 hdr ", IWL_TX_CMD_GEN3_SIZE);
   ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
   ilog_hex("[iwl] TXQ enqueue id ", mgmt_qid);
   ilog_hex("[iwl] TXQ enqueue wr ", mgmt_wp);
   ilog_hex("[iwl] TXQ bc ", bc);
-  /* Se o FW ja morreu no doorbell, CSR_INT mostra. */
   if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
     dump_state();
     return fail("TXQ TX_CMD matou o FW");
