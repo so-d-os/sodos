@@ -1736,28 +1736,33 @@ static int add_ap_sta(void) {
   return 0;
 }
 
-/* TX_CMD no anel de comando (mgmt). IWLSOHR CMD_VERSIONS: 0x1C/grp1 = ver 10.
- * Build 454: ver 0 → UMAC 0x201002FF (cmd nao aceito / versao errada). */
-#define IWL_TX_CMD_VER 10u
+/* TX_CMD AX210+ / VER_10 (iwl_tx_cmd / iwl_tx_cmd_gen3):
+ *   le16 len | le16 flags | le32 offload_assist | dram_sec_info(8) |
+ *   le32 rate_n_flags | u8 reserved[8] | ieee80211_hdr[]
+ * Fixo = 28 B (nao o layout gen2 de 64 B). Build 455: ver 10 ok no log, mas
+ * ainda 0x201002FF — payload ainda era gen2. sta_id vai no TXQ no Linux;
+ * no cmd queue so o rate explicito (sem STA_RATE). */
+#define IWL_TX_CMD_VER           10u
+#define IWL_TX_CMD_GEN3_SIZE     28u
 
 static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   uint8_t cmd[256];
   uint32_t n;
-  if (flen + 64u > sizeof cmd) return fail("TX_CMD frame grande");
+  (void)sta_id; /* gen3: sta via TXQ; AUX/peer ja ADD'ados */
+  if (flen + IWL_TX_CMD_GEN3_SIZE > sizeof cmd) return fail("TX_CMD frame grande");
   bzero(cmd, sizeof cmd);
-  put16(cmd + 0, (uint16_t)flen);
-  put32(cmd + 4, IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL);
-  put32(cmd + 16, 0x4101u); /* rate_n_flags: OFDM 6 Mbps approx */
-  cmd[20] = sta_id;
-  put32(cmd + 36, IWL_TX_CMD_LIFE_INFINITE);
-  cmd[50] = 3;  /* rts_retry */
-  cmd[51] = 15; /* data_retry */
-  put16(cmd + 54, 2); /* pm_frame_timeout */
-  n = 64;
+  put16(cmd + 0, (uint16_t)flen);                              /* len = 802.11 */
+  put16(cmd + 2, (uint16_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
+  /* +4 offload_assist = 0; +8 dram_info = 0 */
+  put32(cmd + 16, 0x4101u);                                    /* rate_n_flags ~OFDM 6M */
+  /* +20 reserved[8] = 0 */
+  n = IWL_TX_CMD_GEN3_SIZE;
   bcopy(cmd + n, frame, flen);
   n += flen;
   ilog_hex("[iwl] TX_CMD ver ", IWL_TX_CMD_VER);
+  ilog_hex("[iwl] TX_CMD gen3 hdr ", IWL_TX_CMD_GEN3_SIZE);
   ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
+  ilog_hex("[iwl] TX_CMD flags ", (uint32_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
   if (send_cmd(LEGACY_GROUP, TX_CMD, (uint8_t)IWL_TX_CMD_VER, cmd, n, 1000) != 0) {
     dump_state();
     return fail("TX_CMD sem resposta");
