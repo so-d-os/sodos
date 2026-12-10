@@ -96,6 +96,7 @@
 #define LEGACY_GROUP             0x0
 #define SYSTEM_GROUP             0x2
 #define MAC_CONF_GROUP           0x3
+#define DATA_PATH_GROUP          0x5
 #define REGULATORY_NVM_GROUP     0xC
 #define UCODE_ALIVE_NTFY         0x01
 #define INIT_COMPLETE_NOTIF      0x04
@@ -110,6 +111,10 @@
 #define STA_CONFIG_CMD           0x0A
 #define AUX_STA_CMD              0x0B
 #define TX_CMD                   0x1C
+#define SCD_QUEUE_CONFIG_CMD     0x17
+#define IWL_SCD_QUEUE_ADD        0u
+#define IWL_SCD_QUEUE_CFG_VER    3u
+#define IWL_MGMT_TID             15u
 #define IWL_INIT_NVM             (1u << 1)
 #define IWL_ALIVE_STATUS_OK      0xCAFEu
 #define STATION_TYPE_PEER        0
@@ -118,6 +123,10 @@
 #define IWL_TX_CMD_FLG_ACK       (1u << 3)
 #define IWL_TX_CMD_FLG_SEQ_CTL   (1u << 13)
 #define IWL_TX_CMD_LIFE_INFINITE 0xFFFFFFFFu
+/* AX210 min_txq_size: mesma fila 128 do CMDQ; TID mgmt vira IWL_MGMT_TID. */
+#define MGMT_TXQ_N               128u
+#define MGMT_TXQ_TFD_SZ          256u
+#define MGMT_TXQ_BUF_SZ          512u
 
 #define IWL_VID 0x8086u
 #define BAR_LEN 0x4000u
@@ -618,6 +627,13 @@ static uint8_t* iml_dma;
 static uint8_t* cmd_tfd;     /* CMDQ_N x 256 */
 static uint8_t* cmd_buf;     /* CMDQ_N x CMD_BUF */
 static uint32_t cmd_wp;      /* write_ptr (mod 65536) */
+/* Fila de mgmt (SCD_QUEUE_CONFIG): TFD + byte-count gen3 + buffers TX_CMD. */
+static uint8_t* mgmt_tfd;
+static uint8_t* mgmt_bc;     /* MGMT_TXQ_N x le16 */
+static uint8_t* mgmt_buf;    /* MGMT_TXQ_N x MGMT_TXQ_BUF_SZ */
+static uint32_t mgmt_qid;    /* 0 = ainda nao alocada */
+static uint32_t mgmt_wp;
+static uint32_t mgmt_sta_id;
 static uint8_t* rx_free;     /* RXQ_N x iwl_rx_transfer_desc (16) */
 static uint8_t* rx_used;     /* RXQ_N x iwl_rx_completion_desc (32) */
 static uint8_t* rb_stts;     /* __le16 closed_rb_num */
@@ -647,6 +663,9 @@ static int rings_alloc(void) {
   bzero(rb_stts, 64);
   bzero(prph_info, 4096);
   cmd_wp = 0;
+  mgmt_qid = 0;
+  mgmt_wp = 0;
+  mgmt_sta_id = 0;
   /* RX livre: rbid = indice + 1 (0 e invalido); deixa 8 de folga para o
    * ponteiro de escrita (multiplo de 8) nao dar a volta. */
   for (i = 0; i < RXQ_N; i++) {
@@ -1739,33 +1758,106 @@ static int add_ap_sta(void) {
 /* TX_CMD AX210+ / VER_10 (iwl_tx_cmd / iwl_tx_cmd_gen3):
  *   le16 len | le16 flags | le32 offload_assist | dram_sec_info(8) |
  *   le32 rate_n_flags | u8 reserved[8] | ieee80211_hdr[]
- * Fixo = 28 B (nao o layout gen2 de 64 B). Build 455: ver 10 ok no log, mas
- * ainda 0x201002FF — payload ainda era gen2. sta_id vai no TXQ no Linux;
- * no cmd queue so o rate explicito (sem STA_RATE). */
+ * Fixo = 28 B. Build 456: gen3 no HCMD (fila 0) ainda 0x201002FF —
+ * Linux so manda TX_CMD numa TXQ (SCD_QUEUE_CONFIG); sta_id fica no
+ * sta_mask da fila. */
 #define IWL_TX_CMD_VER           10u
 #define IWL_TX_CMD_GEN3_SIZE     28u
 
-static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
-  uint8_t cmd[256];
-  uint32_t n;
-  (void)sta_id; /* gen3: sta via TXQ; AUX/peer ja ADD'ados */
-  if (flen + IWL_TX_CMD_GEN3_SIZE > sizeof cmd) return fail("TX_CMD frame grande");
+/* SCD_QUEUE_CONFIG ADD (DATA_PATH ver 3) → iwl_tx_queue_cfg_rsp. */
+static int alloc_mgmt_txq(uint8_t sta_id) {
+  uint8_t cmd[36];
+  uint32_t cb, n;
+  if (mgmt_qid) return 0;
+  if (!mgmt_tfd) {
+    mgmt_tfd = dma_alloc(MGMT_TXQ_N * MGMT_TXQ_TFD_SZ, 4096);
+    mgmt_bc = dma_alloc(MGMT_TXQ_N * 2u, 256);
+    mgmt_buf = dma_alloc(MGMT_TXQ_N * MGMT_TXQ_BUF_SZ, 4096);
+    if (!mgmt_tfd || !mgmt_bc || !mgmt_buf) return fail("TXQ sem memoria");
+  }
+  bzero(mgmt_tfd, MGMT_TXQ_N * MGMT_TXQ_TFD_SZ);
+  bzero(mgmt_bc, MGMT_TXQ_N * 2u);
   bzero(cmd, sizeof cmd);
-  put16(cmd + 0, (uint16_t)flen);                              /* len = 802.11 */
-  put16(cmd + 2, (uint16_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
-  /* +4 offload_assist = 0; +8 dram_info = 0 */
-  put32(cmd + 16, 0x4101u);                                    /* rate_n_flags ~OFDM 6M */
-  /* +20 reserved[8] = 0 */
-  n = IWL_TX_CMD_GEN3_SIZE;
-  bcopy(cmd + n, frame, flen);
-  n += flen;
+  put32(cmd + 0, IWL_SCD_QUEUE_ADD);
+  put32(cmd + 4, 1u << sta_id);          /* sta_mask */
+  cmd[8] = (uint8_t)IWL_MGMT_TID;        /* tid 15; reserved[3]=0 */
+  put32(cmd + 12, 0);                    /* flags: ENABLE nao vale no ver3 */
+  cb = log2u(MGMT_TXQ_N);
+  if (cb < 3u) return fail("TXQ cb_size");
+  put32(cmd + 16, cb - 3u);              /* TFD_QUEUE_CB_SIZE */
+  put64(cmd + 20, pa(mgmt_bc));
+  put64(cmd + 28, pa(mgmt_tfd));
+  ilog("[iwl] SCD_QUEUE_CONFIG ADD mgmt\n");
+  ilog_hex("[iwl] TXQ sta_mask ", 1u << sta_id);
+  ilog_hex("[iwl] TXQ tid ", IWL_MGMT_TID);
+  ilog_hex("[iwl] TXQ n_tfd ", MGMT_TXQ_N);
+  ilog_hex("[iwl] TXQ cb_size ", cb - 3u);
+  if (send_cmd(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD, (uint8_t)IWL_SCD_QUEUE_CFG_VER,
+               cmd, (uint32_t)sizeof cmd, 1000) != 0) {
+    dump_state();
+    return fail("SCD_QUEUE_CONFIG sem resposta");
+  }
+  if (resp_len < 6u) return fail("SCD_QUEUE_CONFIG rsp curta");
+  mgmt_qid = get16(resp + 0);
+  mgmt_wp = get16(resp + 4);
+  mgmt_sta_id = sta_id;
+  if (!mgmt_qid) return fail("SCD_QUEUE_CONFIG qid 0");
+  ilog_hex("[iwl] TXQ id ", mgmt_qid);
+  ilog_hex("[iwl] TXQ wr_ptr ", mgmt_wp);
+  ilog_hex("[iwl] TXQ rsp flags ", get16(resp + 2));
+  n = resp_len;
+  ilog_hex("[iwl] TXQ rsp bytes ", n);
+  return 0;
+}
+
+/* Enfileira TX_CMD gen3 na TXQ de mgmt (nao HCMD). Sem wait de resposta —
+ * auth/assoc olham o RX do AP. */
+static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
+  uint32_t slot, n, filled, chunks, bc;
+  uint8_t* b;
+  uint8_t* tfd;
+  if (alloc_mgmt_txq(sta_id) != 0) return -1;
+  if (flen + 8u + IWL_TX_CMD_GEN3_SIZE > MGMT_TXQ_BUF_SZ)
+    return fail("TX_CMD frame grande");
+  slot = mgmt_wp & (MGMT_TXQ_N - 1u);
+  b = mgmt_buf + slot * MGMT_TXQ_BUF_SZ;
+  tfd = mgmt_tfd + slot * MGMT_TXQ_TFD_SZ;
+  bzero(b, MGMT_TXQ_BUF_SZ);
+  /* wide hdr (8) + gen3 (28) + 802.11 */
+  b[0] = TX_CMD;
+  b[1] = 1; /* ALWAYS_LONG_GROUP — igual send_cmd legado */
+  put16(b + 2, (uint16_t)(mgmt_wp & 0xFFu));
+  put16(b + 4, (uint16_t)(IWL_TX_CMD_GEN3_SIZE + flen));
+  b[6] = 0;
+  b[7] = (uint8_t)IWL_TX_CMD_VER;
+  put16(b + 8, (uint16_t)flen);
+  put16(b + 10, (uint16_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
+  put32(b + 24, 0x4101u); /* rate_n_flags ~OFDM 6M */
+  bcopy(b + 8 + IWL_TX_CMD_GEN3_SIZE, frame, flen);
+  n = 8u + IWL_TX_CMD_GEN3_SIZE + flen;
+  bzero(tfd, MGMT_TXQ_TFD_SZ);
+  put16(tfd, 1);                 /* num_tbs */
+  put16(tfd + 2, (uint16_t)n);   /* tb_len */
+  put64(tfd + 4, pa(b));
+  /* gen3 bc_tbl: len | (num_fetch_chunks << 14); len = bytes do 802.11 */
+  filled = 2u + 1u * 10u;        /* num_tbs + 1x iwl_tfh_tb */
+  chunks = ((filled + 63u) / 64u) - 1u;
+  bc = (flen & 0x3FFFu) | (chunks << 14);
+  put16(mgmt_bc + slot * 2u, (uint16_t)bc);
+  __asm__ volatile ("mfence" ::: "memory");
+  mgmt_wp = (mgmt_wp + 1u) & 0xFFFFu;
+  w32(HBUS_TARG_WRPTR, mgmt_wp | (mgmt_qid << 16));
   ilog_hex("[iwl] TX_CMD ver ", IWL_TX_CMD_VER);
   ilog_hex("[iwl] TX_CMD gen3 hdr ", IWL_TX_CMD_GEN3_SIZE);
   ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
   ilog_hex("[iwl] TX_CMD flags ", (uint32_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
-  if (send_cmd(LEGACY_GROUP, TX_CMD, (uint8_t)IWL_TX_CMD_VER, cmd, n, 1000) != 0) {
+  ilog_hex("[iwl] TXQ enqueue id ", mgmt_qid);
+  ilog_hex("[iwl] TXQ enqueue wr ", mgmt_wp);
+  ilog_hex("[iwl] TXQ bc ", bc);
+  /* Se o FW ja morreu no doorbell, CSR_INT mostra. */
+  if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
     dump_state();
-    return fail("TX_CMD sem resposta");
+    return fail("TXQ TX_CMD matou o FW");
   }
   return 0;
 }
