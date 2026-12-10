@@ -1736,7 +1736,10 @@ static int add_ap_sta(void) {
   return 0;
 }
 
-/* TX_CMD legado no anel de comando (mgmt). sta_id = AUX antes do peer OK. */
+/* TX_CMD no anel de comando (mgmt). IWLSOHR CMD_VERSIONS: 0x1C/grp1 = ver 10.
+ * Build 454: ver 0 → UMAC 0x201002FF (cmd nao aceito / versao errada). */
+#define IWL_TX_CMD_VER 10u
+
 static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   uint8_t cmd[256];
   uint32_t n;
@@ -1753,8 +1756,9 @@ static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   n = 64;
   bcopy(cmd + n, frame, flen);
   n += flen;
+  ilog_hex("[iwl] TX_CMD ver ", IWL_TX_CMD_VER);
   ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
-  if (send_cmd(LEGACY_GROUP, TX_CMD, 0, cmd, n, 1000) != 0) {
+  if (send_cmd(LEGACY_GROUP, TX_CMD, (uint8_t)IWL_TX_CMD_VER, cmd, n, 1000) != 0) {
     dump_state();
     return fail("TX_CMD sem resposta");
   }
