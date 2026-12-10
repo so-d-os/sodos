@@ -120,8 +120,14 @@
 #define STATION_TYPE_PEER        0
 #define STATION_TYPE_AUX         3
 #define SESSION_PROTECT_CONF_ASSOC 1
-#define IWL_TX_CMD_FLG_ACK       (1u << 3)
-#define IWL_TX_CMD_FLG_SEQ_CTL   (1u << 13)
+/* AX210+ TX_CMD flags (iwl_tx_cmd_flags) — NAO os TX_CMD_FLG_* legados. */
+#define IWL_TX_FLAGS_CMD_RATE    (1u << 0)
+#define IWL_TX_FLAGS_ENCRYPT_DIS (1u << 1)
+#define IWL_TX_FLAGS_HIGH_PRI    (1u << 2)
+/* rate_n_flags V2 (rs.h): OFDM 6M + antena A/B. */
+#define RATE_MCS_ANT_POS         14u
+#define RATE_MCS_MOD_TYPE_POS    8u
+#define RATE_MCS_MOD_TYPE_OFDM   (1u << RATE_MCS_MOD_TYPE_POS)
 #define IWL_TX_CMD_LIFE_INFINITE 0xFFFFFFFFu
 /* AX210 min_txq_size: mesma fila 128 do CMDQ; TID mgmt vira IWL_MGMT_TID. */
 #define MGMT_TXQ_N               128u
@@ -1830,9 +1836,21 @@ static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   put16(b + 4, (uint16_t)(IWL_TX_CMD_GEN3_SIZE + flen));
   b[6] = 0;
   b[7] = (uint8_t)IWL_TX_CMD_VER;
-  put16(b + 8, (uint16_t)flen);
-  put16(b + 10, (uint16_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
-  put32(b + 24, 0x4101u); /* rate_n_flags ~OFDM 6M */
+  {
+    /* Build 457: flags 0x2008 (ACK|SEQ legados) + rate 0x4101 (=CCK V2)
+     * → enqueue OK sem assert, mas nada no ar em ch52. AX210 quer
+     * CMD_RATE|ENCRYPT_DIS|HIGH_PRI e rate V2 OFDM 6M + ant. */
+    uint32_t ants = valid_tx_ant();
+    uint32_t ant = (ants & 1u) ? 1u : 2u;
+    uint32_t rate = (ant << RATE_MCS_ANT_POS) | RATE_MCS_MOD_TYPE_OFDM | 0u;
+    uint16_t flg = (uint16_t)(IWL_TX_FLAGS_CMD_RATE | IWL_TX_FLAGS_ENCRYPT_DIS |
+                              IWL_TX_FLAGS_HIGH_PRI);
+    put16(b + 8, (uint16_t)flen);
+    put16(b + 10, flg);
+    put32(b + 24, rate);
+    ilog_hex("[iwl] TX_CMD flags ", (uint32_t)flg);
+    ilog_hex("[iwl] TX_CMD rate ", rate);
+  }
   bcopy(b + 8 + IWL_TX_CMD_GEN3_SIZE, frame, flen);
   n = 8u + IWL_TX_CMD_GEN3_SIZE + flen;
   bzero(tfd, MGMT_TXQ_TFD_SZ);
@@ -1850,7 +1868,6 @@ static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
   ilog_hex("[iwl] TX_CMD ver ", IWL_TX_CMD_VER);
   ilog_hex("[iwl] TX_CMD gen3 hdr ", IWL_TX_CMD_GEN3_SIZE);
   ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
-  ilog_hex("[iwl] TX_CMD flags ", (uint32_t)(IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL));
   ilog_hex("[iwl] TXQ enqueue id ", mgmt_qid);
   ilog_hex("[iwl] TXQ enqueue wr ", mgmt_wp);
   ilog_hex("[iwl] TXQ bc ", bc);
