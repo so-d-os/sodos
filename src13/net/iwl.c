@@ -1131,15 +1131,25 @@ static void load_scan_channel(void) {
   }
 
   if (ch <= 0) ch = WIFI_DEF_CHANNEL;
+
+  /* Build 433: PHY v4 ok no tamanho, mas canal 52 (DFS) assertou UMAC
+   * 0x20103403 (cmd_header 0x50108). Sem LAR/MCC ainda, o FW rejeita
+   * UNII-2 no PHY_CONTEXT. Remapeia DFS->36 salvo IWLCH forcar o canal
+   * (IWLCH=52 retesta DFS; IWLCH=1 isola 2.4). */
+  if (channel_is_dfs(ch) && scan_ch_src != 2) {
+    ilog_hex("[iwl] canal DFS do CFG (PHY assert 0x20103403 no 433) ",
+             (uint32_t)ch);
+    ilog("[iwl] remap DFS->36 (grave 52 em IWLCH.TXT para forcar DFS)\n");
+    ch = 36;
+  } else if (channel_is_dfs(ch)) {
+    ilog("[iwl] IWLCH forcou canal DFS — PHY pode assertar 0x20103403\n");
+  }
+
   scan_ch = (uint8_t)ch;
   scan_band = band_of_channel(ch);
   ilog_hex("[iwl] canal do scan ", (uint32_t)scan_ch);
   ilog_hex("[iwl] banda PHY (0=5G 1=2.4) ", (uint32_t)scan_band);
   ilog_hex("[iwl] origem canal (0=def 1=CFG 2=IWLCH) ", (uint32_t)scan_ch_src);
-  if (channel_is_dfs(ch)) {
-    ilog("[iwl] canal DFS: se PHY_CONTEXT assertar, use IWLCH.TXT=36 ou 1 "
-         "(veja D:\\NET\\IWLTEST.TXT)\n");
-  }
 }
 
 /* PHY_CONTEXT_CMD ver 4 + channel_info UHB (CHANNEL_CONFIG_API_S_VER_2).
@@ -1164,8 +1174,8 @@ static int add_phy_ctxt(void) {
   ilog_hex("[iwl] PHY_CONTEXT lmac ", lmac);
   if (send_cmd(LEGACY_GROUP, 0x08, (uint8_t)IWL_PHY_CONTEXT_CMD_VER, b, sizeof b, 500) != 0) {
     dump_state();
-    if (channel_is_dfs((int)scan_ch))
-      ilog("[iwl] dica: grave 36 ou 1 em D:\\NET\\IWLCH.TXT, reboot, net wifi intel\n");
+    ilog("[iwl] dica PHY: IWLCH.TXT=36 (5G nao-DFS) ou 1 (2.4); "
+         "IWLCH=52 so para retestar DFS\n");
     return fail("PHY_CONTEXT sem resposta");
   }
   return 0;

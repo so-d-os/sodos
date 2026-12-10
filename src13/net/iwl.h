@@ -18,6 +18,7 @@ int iwl_present(void);
 int iwl_up(void);
 /* Etapa 2: MAC/PHY/binding/power + SCAN_REQ UMAC.
  * Canal: D:\NET\IWLCH.TXT (override) > WIFI.CFG channel= > default.
+ * DFS do CFG remapeia para 36 (AX203 sem LAR; 433 assertou 0x20103403).
  * PHY_CONTEXT = CMD_VERSIONS ver 4 (layout 32 B + lmac_id, nao v1). */
 int iwl_scan(void);
 /* Comando "net wifi intel": etapas 1 e 2, mostra as redes e grava o log. */
