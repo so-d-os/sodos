@@ -464,13 +464,45 @@ static int force_power_gating(void) {
   return sw_reset(1);
 }
 
+/* Sticky INIT_DONE na entrada do reclaim (sobrevive warm reboot no CNVi). */
+static int reclaim_was_sticky;
+
+static void pci_reenable_master(void) {
+  uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
+  pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
+}
+
+/* Entre layouts apos ALIVE fail: NMI + bounce; se sticky, tambem force_pg. */
+static void alive_fail_bounce(void) {
+  ilog(reclaim_was_sticky
+           ? "[iwl] ALIVE fail — bounce PCI+pg sticky antes da proxima tentativa\n"
+           : "[iwl] ALIVE fail — bounce PCI antes da proxima tentativa\n");
+  w32(CSR_RESET, RESET_FORCE_NMI);
+  msleep(reclaim_was_sticky ? 5u : 2u);
+  stop_master();
+  if (reclaim_was_sticky) {
+    sw_reset(0);
+    pci_pm_bounce(100);
+    pci_reenable_master();
+    (void)force_power_gating();
+    clear_init_done();
+    pci_pm_bounce(50);
+  } else {
+    pci_pm_bounce(80);
+  }
+  pci_reenable_master();
+  clear_init_done();
+}
+
 /* Reclaim completo antes de carregar o firmware (start_hw do Linux).
  * Boot 444: GP ja 0x08040005, HPM persistence limpo, force_pg rodou, mas
  * ALIVE ainda 0x20100240 — mesmo padrao do 432. Reforço: FORCE_NMI +
- * segundo D3hot->D0 longo quando INIT_DONE sticky na entrada. */
+ * segundo D3hot->D0 longo quando INIT_DONE sticky na entrada.
+ * Build 446: entre layouts sticky tambem refaz force_pg + bounce longo. */
 static int nic_reclaim(void) {
   uint32_t gp0 = r32(CSR_GP_CNTRL);
   int sticky = (gp0 & GP_INIT_DONE) != 0;
+  reclaim_was_sticky = sticky;
   ilog_hex("[iwl] reclaim: GP_CNTRL antes ", gp0);
   if (sticky) ilog("[iwl] reclaim: INIT_DONE sticky — NMI + 2o D3hot->D0\n");
   if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta");
@@ -481,10 +513,7 @@ static int nic_reclaim(void) {
     sw_reset(0);
     pci_pm_bounce(100);
     /* reabilita MMIO/bus master apos bounce (PM pode dropar cmd) */
-    {
-      uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
-      pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
-    }
+    pci_reenable_master();
     if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta pos-sticky");
   }
   clear_persistence();
@@ -494,10 +523,7 @@ static int nic_reclaim(void) {
   if (sticky) {
     /* Terceiro bounce curto apos gating — CNVi as vezes revive so assim. */
     pci_pm_bounce(50);
-    {
-      uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
-      pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
-    }
+    pci_reenable_master();
     if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta pos-pg");
     clear_init_done();
   }
@@ -1073,19 +1099,9 @@ int iwl_up(void) {
       }
       if (!alive_seen) {
         dump_state();
-        /* Entre layouts: bounce PCI de novo (444 ficou morto apos 1a). */
-        if (li + 1 < 3) {
-          ilog("[iwl] ALIVE fail — bounce PCI antes da proxima tentativa\n");
-          w32(CSR_RESET, RESET_FORCE_NMI);
-          msleep(2);
-          stop_master();
-          pci_pm_bounce(80);
-          {
-            uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
-            pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
-          }
-          clear_init_done();
-        }
+        /* Entre layouts: bounce PCI de novo (444 ficou morto apos 1a).
+         * Sticky: force_pg + bounce longo (446). */
+        if (li + 1 < 3) alive_fail_bounce();
       }
     }
   }
@@ -1215,11 +1231,6 @@ static uint8_t band_of_channel(int ch) {
   return (ch >= 1 && ch <= 14) ? PHY_BAND_24 : PHY_BAND_5;
 }
 
-/* DFS UNII-2/2e: A/B em IWLTEST.TXT (36 ou 1) se o PHY/assert continuar. */
-static int channel_is_dfs(int ch) {
-  return (ch >= 52 && ch <= 64) || (ch >= 100 && ch <= 144);
-}
-
 /* Uma linha com o numero do canal (ex. "36\n"); ignora comentario #. */
 static int read_iwlch_file(const char* path) {
   char buf[64];
@@ -1237,15 +1248,16 @@ static int read_iwlch_file(const char* path) {
   return ch;
 }
 
+/* Build 447: DFS permitido no scan apos MCC/LAR (Wasem em ch52).
+ * Removido remap DFS->36 (guard 0x20103403 do 433) — bloqueava UNII-2A. */
 static void scan_add_ch(int ch) {
   int i;
   if (ch < 1 || ch > 196 || scan_nch >= (int)sizeof scan_chs) return;
-  if (channel_is_dfs(ch)) ch = 36; /* PHY DFS assert 0x20103403 no 433 */
   for (i = 0; i < scan_nch; i++) if (scan_chs[i] == (uint8_t)ch) return;
   scan_chs[scan_nch++] = (uint8_t)ch;
 }
 
-/* Multi-canal: WIFI.CFG + IWLCH + UNII-1 (Wasem). IWLCH nao limita sozinho. */
+/* Multi-canal: WIFI.CFG + IWLCH + UNII-1 + UNII-2A DFS 52-64 (Wasem). */
 static void load_scan_channels(void) {
   static const char* cfg_paths[] = {
     "D:\\NET\\WIFI.CFG", "U:\\NET\\WIFI.CFG", "U:\\SODOS\\NET\\WIFI.CFG", 0
@@ -1254,6 +1266,7 @@ static void load_scan_channels(void) {
     "D:\\NET\\IWLCH.TXT", "U:\\NET\\IWLCH.TXT", 0
   };
   static const uint8_t unii1[] = { 36, 40, 44, 48 };
+  static const uint8_t unii2a[] = { 52, 56, 60, 64 };
   int i;
   scan_nch = 0;
   scan_ch_src = 0;
@@ -1293,9 +1306,11 @@ static void load_scan_channels(void) {
     break;
   }
   for (i = 0; i < (int)sizeof unii1; i++) scan_add_ch(unii1[i]);
+  for (i = 0; i < (int)sizeof unii2a; i++) scan_add_ch(unii2a[i]);
   if (!scan_nch) scan_add_ch(36);
   scan_ch = scan_chs[0];
   scan_band = band_of_channel(scan_ch);
+  ilog("[iwl] scan inclui UNII-1 + DFS 52-64 (pos-MCC/LAR)\n");
   ilog_hex("[iwl] scan N canais ", (uint32_t)scan_nch);
   for (i = 0; i < scan_nch; i++) ilog_hex("[iwl]   canal ", (uint32_t)scan_chs[i]);
 }
