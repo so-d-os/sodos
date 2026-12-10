@@ -12,7 +12,9 @@
 
 /* 1 se a placa Intel de Wi-Fi esta no barramento (sem ligar nada). */
 int iwl_present(void);
-/* Etapa 1 inteira. 0 = firmware no ar e NVM lido. */
+/* Etapa 1 inteira. 0 = firmware no ar e NVM lido.
+ * Antes do ALIVE: PCI D3hot->D0, limpa persistence, force_power_gating
+ * (AX203/22000 integrado) — recupera NIC sticky apos UMAC fatal. */
 int iwl_up(void);
 /* Etapa 2: MAC/PHY/binding/power + SCAN_REQ UMAC.
  * Canal: D:\NET\IWLCH.TXT (override) > WIFI.CFG channel= > default.

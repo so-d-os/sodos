@@ -43,7 +43,10 @@
 #define HW_IF_HAP_WAKE_L1A       0x00080000u
 #define HW_IF_PREPARE            0x08000000u
 #define CSR_AUTO_FUNC_BOOT_ENA   (1u << 1)
+#define RESET_FORCE_NMI          0x00000002u
 #define RESET_SW_RESET           0x00000080u
+#define RESET_MASTER_DISABLED    0x00000100u
+#define RESET_STOP_MASTER        0x00000200u
 #define GP_MAC_CLOCK_READY       (1u << 0)
 #define GP_INIT_DONE             (1u << 2)
 #define GP_MAC_ACCESS_REQ        (1u << 3)
@@ -73,6 +76,15 @@
 #define UMAG_SB_CPU_1_STATUS     0xA038C0u
 #define UMAG_SB_CPU_2_STATUS     0xA038C4u
 #define CSR_IML_RESP_ADDR        0x12C
+/* Familia 22000 / AX203 integrado (iwl-prph.h): limpa estado sticky pos-UMAC fatal. */
+#define HPM_DEBUG                0xA03440u
+#define PERSISTENCE_BIT          (1u << 12)
+#define PREG_PRPH_WPROT_22000    0xA04D00u
+#define PREG_WFPM_ACCESS         (1u << 12)
+#define HPM_HIPM_GEN_CFG         0xA03458u
+#define HPM_CR_PG_EN             (1u << 0)
+#define HPM_CR_SLP_EN            (1u << 1)
+#define HPM_CR_FORCE_ACTIVE      (1u << 10)
 
 /* contexto gen3 (iwl-context-info-gen3.h) */
 #define PRPH_SCRATCH_RB_SIZE_4K  (1u << 16)
@@ -291,17 +303,21 @@ static int pci_up(void) {
   ilog_hex("[iwl] placa 8086:", (uint32_t)did);
   ilog_hex("[iwl] PCI bus/dev/fun ", ((uint32_t)p_bus << 16) | ((uint32_t)p_dev << 8) | (uint32_t)p_fun);
   ilog_hex("[iwl] subsistema ", pci_rd(p_bus, p_dev, p_fun, 0x2C));
-  /* D0 */
+  /* D3hot -> D0: CNVi AX203 fica sticky apos UMAC fatal (GP_INIT_DONE
+   * sobrevive a warm reboot). Bounce PCI PM limpa o estado melhor que so
+   * SW_RESET. */
   cap = pci_rd(p_bus, p_dev, p_fun, 0x34) & 0xFCu;
   while (cap) {
     uint32_t c = pci_rd(p_bus, p_dev, p_fun, (int)cap);
     if ((c & 0xFFu) == 0x01u) {
       uint32_t pm = pci_rd(p_bus, p_dev, p_fun, (int)cap + 4);
-      if (pm & 3u) {
-        ilog_hex("[iwl] PMCSR era D", pm & 3u);
-        pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, pm & ~3u);
-        msleep(10);
-      }
+      ilog_hex("[iwl] PMCSR ", pm & 0xFFFFu);
+      pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, (pm & ~3u) | 3u); /* D3hot */
+      msleep(20);
+      pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, pm & ~3u);         /* D0 */
+      msleep(20);
+      ilog("[iwl] PCI PM D3hot->D0\n");
+      break;
     }
     cap = (c >> 8) & 0xFCu;
   }
@@ -357,6 +373,82 @@ static int apm_init(void) {
   set32(CSR_GP_CNTRL, GP_INIT_DONE);
   if (poll32(CSR_GP_CNTRL, GP_MAC_CLOCK_READY, GP_MAC_CLOCK_READY, 25) != 0)
     return -1;
+  return 0;
+}
+
+/* iwl_trans_pcie_sw_reset: CSR_RESET precisa de write DWORD completo
+ * (nao OR via set32) — ce836c7 no Linux. */
+static int sw_reset(int retake) {
+  w32(CSR_RESET, RESET_SW_RESET);
+  msleep(6);
+  if (retake) return prepare_card_hw();
+  return 0;
+}
+
+static void stop_master(void) {
+  set32(CSR_RESET, RESET_STOP_MASTER);
+  if (poll32(CSR_RESET, RESET_MASTER_DISABLED, RESET_MASTER_DISABLED, 1) != 0)
+    ilog("[iwl] aviso: STOP_MASTER timeout\n");
+}
+
+static void clear_init_done(void) {
+  clr32(CSR_GP_CNTRL, GP_INIT_DONE);
+}
+
+/* iwl_trans_pcie_clear_persistence_bit (familia 22000). */
+static void clear_persistence(void) {
+  uint32_t hpm, wprot;
+  hpm = prph_rd(HPM_DEBUG + UMAC_PRPH_OFFSET);
+  ilog_hex("[iwl] HPM_DEBUG ", hpm);
+  if (hpm == 0xA5A5A5A5u || hpm == 0xA5A5A5A0u) {
+    ilog("[iwl] persistence: HPM inacessivel, seguindo\n");
+    return;
+  }
+  if (!(hpm & PERSISTENCE_BIT)) {
+    ilog("[iwl] persistence bit ja limpo\n");
+    return;
+  }
+  wprot = prph_rd(PREG_PRPH_WPROT_22000 + UMAC_PRPH_OFFSET);
+  if (wprot & PREG_WFPM_ACCESS) {
+    ilog_hex("[iwl] aviso: WPROT bloqueia limpar persistence ", wprot);
+    return;
+  }
+  if (prph_wr(HPM_DEBUG + UMAC_PRPH_OFFSET, hpm & ~PERSISTENCE_BIT) != 0)
+    ilog("[iwl] aviso: falha ao gravar HPM_DEBUG\n");
+  else
+    ilog("[iwl] persistence bit limpo\n");
+}
+
+/* iwl_pcie_gen2_force_power_gating: obrigatorio em 22000 integrado (AX203). */
+static int force_power_gating(void) {
+  uint32_t a = HPM_HIPM_GEN_CFG + UMAC_PRPH_OFFSET;
+  uint32_t v;
+  if (apm_init() != 0) return -1;
+  v = prph_rd(a);
+  ilog_hex("[iwl] HPM_HIPM_GEN_CFG ", v);
+  if (v == 0xA5A5A5A5u) {
+    ilog("[iwl] aviso: HIPM inacessivel; so SW_RESET\n");
+    return sw_reset(1);
+  }
+  if (prph_wr(a, v | HPM_CR_FORCE_ACTIVE) != 0) return -1;
+  msleep(1);
+  v = prph_rd(a);
+  if (prph_wr(a, v | HPM_CR_PG_EN | HPM_CR_SLP_EN) != 0) return -1;
+  msleep(1);
+  v = prph_rd(a);
+  if (prph_wr(a, v & ~HPM_CR_FORCE_ACTIVE) != 0) return -1;
+  return sw_reset(1);
+}
+
+/* Reclaim completo antes de carregar o firmware (start_hw do Linux). */
+static int nic_reclaim(void) {
+  ilog_hex("[iwl] reclaim: GP_CNTRL antes ", r32(CSR_GP_CNTRL));
+  if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta");
+  clear_persistence();
+  if (sw_reset(1) != 0) return fail("reclaim: SW_RESET falhou");
+  if (force_power_gating() != 0) return fail("reclaim: force_power_gating falhou");
+  clear_init_done();
+  ilog_hex("[iwl] reclaim: GP_CNTRL depois ", r32(CSR_GP_CNTRL));
   return 0;
 }
 
@@ -824,6 +916,10 @@ int iwl_up(void) {
   if (fw_parse() != 0) return -1;
   /* bit 27 do GP_CNTRL ligado = radio liberado (iwl_is_rfkill_set) */
   if (!(r32(CSR_GP_CNTRL) & GP_HW_RF_KILL_SW)) ilog("[iwl] aviso: radio desligado pela chave (RF kill)\n");
+  /* Build 432: apos UMAC fatal do 431, GP ja vinha 0x08040005 e o ALIVE
+   * falhou (0x20100240). Reclaim = D3->D0 (pci_up) + persistence +
+   * force_power_gating (22000 integrado) antes das tentativas de layout. */
+  if (nic_reclaim() != 0) return -1;
   /* A posicao da tabela das secoes no prph_scratch mudou entre versoes do
    * iwlwifi; tenta as tres conhecidas, com reset completo entre elas. */
   {
@@ -832,14 +928,17 @@ int iwl_up(void) {
     alive_seen = init_done_seen = 0;
     for (li = 0; li < 3 && !alive_seen; li++) {
       ilog_hex("[iwl] tentativa: tabela das secoes em ", layouts[li]);
-      /* desliga interrupcoes, limpa pendencias, reset de software */
+      /* desliga interrupcoes, limpa pendencias, stop_master + SW_RESET */
       w32(CSR_INT_MASK, 0);
       w32(CSR_INT, 0xFFFFFFFFu);
       w32(CSR_FH_INT_STATUS, 0xFFFFFFFFu);
-      if (prepare_card_hw() != 0) return fail("a placa nao ficou pronta (NIC_READY)");
-      set32(CSR_RESET, RESET_SW_RESET);
-      msleep(6);
-      if (prepare_card_hw() != 0) return fail("a placa nao ficou pronta depois do reset");
+      stop_master();
+      if (li > 0) {
+        w32(CSR_RESET, RESET_FORCE_NMI);
+        msleep(1);
+      }
+      if (sw_reset(1) != 0) return fail("a placa nao ficou pronta depois do reset");
+      clear_init_done();
       w32(CSR_UCODE_DRV_GP1_CLR, GP1_SW_BIT_RFKILL);
       w32(CSR_UCODE_DRV_GP1_CLR, GP1_CMD_BLOCKED);
       w32(CSR_INT, 0xFFFFFFFFu);
