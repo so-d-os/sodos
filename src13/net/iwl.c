@@ -914,11 +914,12 @@ int iwl_up(void) {
 
 /* ---------- etapa 2: radio e scan passivo (mvm/fw.c iwl_mvm_up, scan.c) ----------
  *
- * IWLSOHR.BIN (so-a0-hr-b0-89) nao anuncia SCAN_REQ_UMAC nas CMD_VERSIONS: o
- * Linux cai no caminho adaptive-dwell v2 (layout v8/v9 + n_scan_channels=67
- * slots + tail v2), nao no SCAN_REQ v17. O assert 0x20103606 no SCAN_REQ era
- * layout errado (v17) + scan_start_mac_id sem MAC_CONTEXT. Antes do scan:
- * TX_ANT, POWER_TABLE, PHY_CONTEXT, MAC_CONTEXT, BINDING, SCAN_CFG. */
+ * IWLSOHR.BIN (so-a0-hr-b0-89) CMD_VERSIONS: PHY_CONTEXT 0x08/grp1 = ver 4;
+ * SCAN_CFG 0x0C/grp1 = ver 5; SCAN_REQ 0x0D/grp1 = ver 17 (Linux ainda usa
+ * adaptive-dwell v2 quando o layout v17 nao e o caminho do driver).
+ * Build 431 assertou 0x201002FD em PHY_CONTEXT: porte mandava layout v1
+ * (40 B, apply_time/txchain) com cmd_ver=1; o FW espera v3/v4 (32 B + lmac_id).
+ * Antes do scan: TX_ANT, POWER_TABLE, PHY_CONTEXT, MAC_CONTEXT, BINDING, SCAN_CFG. */
 
 #define PHY_BAND_5               0
 #define PHY_BAND_24              1
@@ -930,9 +931,8 @@ int iwl_up(void) {
 #define MAC_FILTER_IN_CONTROL_AND_MGMT  (1u << 1)
 #define MAC_FILTER_ACCEPT_GRP           (1u << 2)
 #define MAC_FILTER_IN_BEACON            (1u << 6)
-#define PHY_RX_CHAIN_VALID_POS   1
-#define PHY_RX_CHAIN_CNT_POS     10
-#define PHY_RX_CHAIN_MIMO_CNT_POS 12
+#define IWL_PHY_CONTEXT_CMD_VER  4u      /* CMD_VERSIONS deste IWLSOHR.BIN */
+#define IWL_SCAN_CFG_CMD_VER     5u
 #define IWL_SCAN_N_CHANNELS      67u
 #define IWL_SCAN_UMAC_V8_SIZE    52u
 #define IWL_SCAN_TAIL_V2_SIZE    1224u
@@ -946,6 +946,7 @@ int iwl_up(void) {
 static uint8_t scmd[2048];
 static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
 static uint8_t scan_band = PHY_BAND_5;
+static uint8_t scan_ch_src;              /* 0=def 1=WIFI.CFG 2=IWLCH.TXT */
 
 static uint32_t valid_tx_ant(void) {
   uint32_t a = (fw_phy_cfg >> 16) & 0xFu;
@@ -963,55 +964,109 @@ static uint8_t band_of_channel(int ch) {
   return (ch >= 1 && ch <= 14) ? PHY_BAND_24 : PHY_BAND_5;
 }
 
-/* Canal do WIFI.CFG (primeira rede com channel=); senao WIFI_DEF_CHANNEL. */
+/* DFS UNII-2/2e: A/B em IWLTEST.TXT (36 ou 1) se o PHY/assert continuar. */
+static int channel_is_dfs(int ch) {
+  return (ch >= 52 && ch <= 64) || (ch >= 100 && ch <= 144);
+}
+
+/* Uma linha com o numero do canal (ex. "36\n"); ignora comentario #. */
+static int read_iwlch_file(const char* path) {
+  char buf[64];
+  int n, i = 0, ch = 0;
+  n = file_load(path, buf, (int)sizeof buf - 1);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  while (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n') i++;
+  if (buf[i] == '#' || buf[i] == 0) return 0;
+  while (buf[i] >= '0' && buf[i] <= '9') {
+    ch = ch * 10 + (buf[i] - '0');
+    i++;
+    if (ch > 255) return 0;
+  }
+  return ch;
+}
+
+/* Canal: IWLCH.TXT (override A/B) > WIFI.CFG channel= > WIFI_DEF_CHANNEL. */
 static void load_scan_channel(void) {
-  static const char* paths[] = {
+  static const char* cfg_paths[] = {
     "D:\\NET\\WIFI.CFG", "U:\\NET\\WIFI.CFG", "U:\\SODOS\\NET\\WIFI.CFG", 0
+  };
+  static const char* ch_paths[] = {
+    "D:\\NET\\IWLCH.TXT", "U:\\NET\\IWLCH.TXT", 0
   };
   struct wifi_cfg nets[WIFI_CFG_MAX];
   int i, n, ch = 0;
-  for (i = 0; paths[i]; i++) {
-    if (file_size(paths[i]) < 0) continue;
-    n = wifi_cfg_load(paths[i], nets, WIFI_CFG_MAX);
+
+  scan_ch_src = 0;
+  for (i = 0; ch_paths[i]; i++) {
+    if (file_size(ch_paths[i]) < 0) continue;
+    ch = read_iwlch_file(ch_paths[i]);
+    if (ch <= 0) continue;
+    scan_ch_src = 2;
+    ilog("[iwl] IWLCH.TXT ");
+    ilog(ch_paths[i]);
+    ilog("\n");
+    break;
+  }
+
+  for (i = 0; cfg_paths[i]; i++) {
+    if (file_size(cfg_paths[i]) < 0) continue;
+    n = wifi_cfg_load(cfg_paths[i], nets, WIFI_CFG_MAX);
     if (n <= 0) continue;
     ilog("[iwl] WIFI.CFG ");
-    ilog(paths[i]);
+    ilog(cfg_paths[i]);
     ilog("\n");
     if (nets[0].ssid_len) {
       ilog("[iwl] WIFI.CFG ssid ");
       ilog(nets[0].ssid);
       ilog("\n");
     }
-    ch = nets[0].channel;
+    if (scan_ch_src == 0 && nets[0].channel > 0) {
+      ch = nets[0].channel;
+      scan_ch_src = 1;
+    } else if (nets[0].channel > 0) {
+      ilog_hex("[iwl] WIFI.CFG channel (ignorado; IWLCH manda) ",
+               (uint32_t)nets[0].channel);
+    }
     break;
   }
+
   if (ch <= 0) ch = WIFI_DEF_CHANNEL;
   scan_ch = (uint8_t)ch;
   scan_band = band_of_channel(ch);
-  ilog_hex("[iwl] canal do WIFI.CFG ", (uint32_t)scan_ch);
+  ilog_hex("[iwl] canal do scan ", (uint32_t)scan_ch);
   ilog_hex("[iwl] banda PHY (0=5G 1=2.4) ", (uint32_t)scan_band);
+  ilog_hex("[iwl] origem canal (0=def 1=CFG 2=IWLCH) ", (uint32_t)scan_ch_src);
+  if (channel_is_dfs(ch)) {
+    ilog("[iwl] canal DFS: se PHY_CONTEXT assertar, use IWLCH.TXT=36 ou 1 "
+         "(veja D:\\NET\\IWLTEST.TXT)\n");
+  }
 }
 
-/* PHY_CONTEXT_CMD v1 + channel_info UHB (capa ULTRA_HB neste firmware). */
+/* PHY_CONTEXT_CMD ver 4 + channel_info UHB (CHANNEL_CONFIG_API_S_VER_2).
+ * Nao usar v1 (apply_time/txchain): FW anuncia ver 4; assert 0x201002FD no
+ * build 431 vinha do layout/tamanho errados (mandava 40 B / ver 1). */
 static int add_phy_ctxt(void) {
-  uint8_t b[40];
-  uint32_t rx = valid_rx_ant();
-  uint32_t rxchain;
+  uint8_t b[32];
+  uint32_t lmac = (scan_band == PHY_BAND_24) ? IWL_LMAC_24G_INDEX : IWL_LMAC_5G_INDEX;
   bzero(b, sizeof b);
   put32(b + 0, id_color(0, 0));          /* id_and_color */
   put32(b + 4, FW_CTXT_ACTION_ADD);
-  /* apply_time=0, tx_param_color=0 */
-  put32(b + 16, scan_ch);                /* ci.channel = WIFI.CFG */
-  b[20] = scan_band;
-  b[21] = 0;                             /* 20 MHz */
-  b[22] = 0;                             /* ctrl_pos */
-  put32(b + 24, valid_tx_ant());         /* txchain_info */
-  rxchain = (rx << PHY_RX_CHAIN_VALID_POS) |
-            (2u << PHY_RX_CHAIN_CNT_POS) |
-            (2u << PHY_RX_CHAIN_MIMO_CNT_POS);
-  put32(b + 28, rxchain);
-  if (send_cmd(LEGACY_GROUP, 0x08, 1, b, sizeof b, 500) != 0) {
+  put32(b + 8, scan_ch);                 /* ci.channel */
+  b[12] = scan_band;                     /* ci.band */
+  b[13] = 0;                             /* ci.width = 20 MHz */
+  b[14] = 0;                             /* ci.ctrl_pos */
+  /* b[15] reserved */
+  put32(b + 16, lmac);                   /* lmac_id */
+  /* offset 20: rxchain_info reservado na ver 4 (RLC_CONFIG cuida) */
+  /* offset 24: dsp_cfg_flags = 0; 28: secondary_ctrl + pad = 0 */
+  ilog_hex("[iwl] PHY_CONTEXT ver ", IWL_PHY_CONTEXT_CMD_VER);
+  ilog_hex("[iwl] PHY_CONTEXT bytes ", (uint32_t)sizeof b);
+  ilog_hex("[iwl] PHY_CONTEXT lmac ", lmac);
+  if (send_cmd(LEGACY_GROUP, 0x08, (uint8_t)IWL_PHY_CONTEXT_CMD_VER, b, sizeof b, 500) != 0) {
     dump_state();
+    if (channel_is_dfs((int)scan_ch))
+      ilog("[iwl] dica: grave 36 ou 1 em D:\\NET\\IWLCH.TXT, reboot, net wifi intel\n");
     return fail("PHY_CONTEXT sem resposta");
   }
   return 0;
@@ -1104,13 +1159,13 @@ int iwl_scan(void) {
   if (add_mac_ctxt() != 0) return -1;
   if (add_binding() != 0) return -1;
 
-  /* SCAN_CFG_CMD reduced (API REDUCED_SCAN_CONFIG); CMD_VERSIONS = ver 6 */
+  /* SCAN_CFG_CMD reduced; CMD_VERSIONS deste FW = ver 5 (nao 6). */
   bzero(b, sizeof b);
   b[0] = 1;                              /* enable_cam_mode */
   b[2] = 0xFF;                           /* bcast_sta_id (deprecated / interno) */
   put32(b + 4, txa);
   put32(b + 8, rxa);
-  if (send_cmd(1, 0x0C, 6, b, 12, 500) != 0) {
+  if (send_cmd(1, 0x0C, (uint8_t)IWL_SCAN_CFG_CMD_VER, b, 12, 500) != 0) {
     dump_state();
     return fail("SCAN_CFG sem resposta");
   }
