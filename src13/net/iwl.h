@@ -14,7 +14,7 @@
 int iwl_present(void);
 /* Etapa 1 inteira. 0 = firmware no ar e NVM lido. */
 int iwl_up(void);
-/* Etapa 2: MAC/PHY/binding/power + SCAN_REQ UMAC (1 canal no primeiro teste). */
+/* Etapa 2: MAC/PHY/binding/power + SCAN_REQ UMAC (1 canal = WIFI.CFG). */
 int iwl_scan(void);
 /* Comando "net wifi intel": etapas 1 e 2, mostra as redes e grava o log. */
 int iwl_cmd(void);

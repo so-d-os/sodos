@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "iwl.h"
 #include "net.h"
+#include "wifi.h"
 #include "serial.h"
 #include "xhci.h"
 #include "mm.h"
@@ -921,6 +922,8 @@ int iwl_up(void) {
 
 #define PHY_BAND_5               0
 #define PHY_BAND_24              1
+#define IWL_LMAC_24G_INDEX       0
+#define IWL_LMAC_5G_INDEX        1
 #define FW_CTXT_ACTION_ADD       1
 #define FW_CTXT_INVALID          0xFFFFFFFFu
 #define FW_MAC_TYPE_BSS_STA      5
@@ -941,6 +944,8 @@ int iwl_up(void) {
 #define IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER (1u << 1)
 
 static uint8_t scmd[2048];
+static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
+static uint8_t scan_band = PHY_BAND_5;
 
 static uint32_t valid_tx_ant(void) {
   uint32_t a = (fw_phy_cfg >> 16) & 0xFu;
@@ -954,6 +959,39 @@ static uint32_t id_color(uint32_t id, uint32_t color) {
   return (id & 0xFFu) | ((color & 0xFFu) << 8);
 }
 
+static uint8_t band_of_channel(int ch) {
+  return (ch >= 1 && ch <= 14) ? PHY_BAND_24 : PHY_BAND_5;
+}
+
+/* Canal do WIFI.CFG (primeira rede com channel=); senao WIFI_DEF_CHANNEL. */
+static void load_scan_channel(void) {
+  static const char* paths[] = {
+    "D:\\NET\\WIFI.CFG", "U:\\NET\\WIFI.CFG", "U:\\SODOS\\NET\\WIFI.CFG", 0
+  };
+  struct wifi_cfg nets[WIFI_CFG_MAX];
+  int i, n, ch = 0;
+  for (i = 0; paths[i]; i++) {
+    if (file_size(paths[i]) < 0) continue;
+    n = wifi_cfg_load(paths[i], nets, WIFI_CFG_MAX);
+    if (n <= 0) continue;
+    ilog("[iwl] WIFI.CFG ");
+    ilog(paths[i]);
+    ilog("\n");
+    if (nets[0].ssid_len) {
+      ilog("[iwl] WIFI.CFG ssid ");
+      ilog(nets[0].ssid);
+      ilog("\n");
+    }
+    ch = nets[0].channel;
+    break;
+  }
+  if (ch <= 0) ch = WIFI_DEF_CHANNEL;
+  scan_ch = (uint8_t)ch;
+  scan_band = band_of_channel(ch);
+  ilog_hex("[iwl] canal do WIFI.CFG ", (uint32_t)scan_ch);
+  ilog_hex("[iwl] banda PHY (0=5G 1=2.4) ", (uint32_t)scan_band);
+}
+
 /* PHY_CONTEXT_CMD v1 + channel_info UHB (capa ULTRA_HB neste firmware). */
 static int add_phy_ctxt(void) {
   uint8_t b[40];
@@ -963,8 +1001,8 @@ static int add_phy_ctxt(void) {
   put32(b + 0, id_color(0, 0));          /* id_and_color */
   put32(b + 4, FW_CTXT_ACTION_ADD);
   /* apply_time=0, tx_param_color=0 */
-  put32(b + 16, 1);                      /* ci.channel = 1 */
-  b[20] = PHY_BAND_24;
+  put32(b + 16, scan_ch);                /* ci.channel = WIFI.CFG */
+  b[20] = scan_band;
   b[21] = 0;                             /* 20 MHz */
   b[22] = 0;                             /* ctrl_pos */
   put32(b + 24, valid_tx_ant());         /* txchain_info */
@@ -1012,9 +1050,10 @@ static int add_mac_ctxt(void) {
   return 0;
 }
 
-/* BINDING_CONTEXT_CMD v2 (capa BINDING_CDB): MAC 0 + PHY 0 no LMAC 2.4. */
+/* BINDING_CONTEXT_CMD v2 (capa BINDING_CDB): MAC 0 + PHY 0 no LMAC da banda. */
 static int add_binding(void) {
   uint8_t b[28];
+  uint32_t lmac = (scan_band == PHY_BAND_24) ? IWL_LMAC_24G_INDEX : IWL_LMAC_5G_INDEX;
   bzero(b, sizeof b);
   put32(b + 0, id_color(0, 0));
   put32(b + 4, FW_CTXT_ACTION_ADD);
@@ -1022,7 +1061,7 @@ static int add_binding(void) {
   put32(b + 12, FW_CTXT_INVALID);
   put32(b + 16, FW_CTXT_INVALID);
   put32(b + 20, id_color(0, 0));         /* phy */
-  put32(b + 24, 0);                      /* lmac_id = 2.4 GHz */
+  put32(b + 24, lmac);
   if (send_cmd(LEGACY_GROUP, 0x2B, 0, b, sizeof b, 500) != 0) {
     dump_state();
     return fail("BINDING_CONTEXT sem resposta");
@@ -1039,6 +1078,7 @@ int iwl_scan(void) {
   uint16_t gen_flags;
   int k;
   ilog("[iwl] etapa 2: radio e scan passivo\n");
+  load_scan_channel();
   txa = valid_tx_ant();
   rxa = valid_rx_ant();
   ilog_hex("[iwl] phy_cfg do firmware ", fw_phy_cfg);
@@ -1076,7 +1116,7 @@ int iwl_scan(void) {
   }
 
   /* SCAN_REQ_UMAC adaptive-dwell v2: fixed 52 + 67*8 canais + tail v2.
-   * Primeiro teste: 1 canal (1 / 2.4 GHz) para isolar layout vs. RF. */
+   * 1 canal = o do WIFI.CFG (ex. 52 / 5 GHz). */
   scan_len = IWL_SCAN_UMAC_V8_SIZE + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE +
              IWL_SCAN_TAIL_V2_SIZE;
   if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
@@ -1103,10 +1143,10 @@ int iwl_scan(void) {
   scmd[48] = 0;                          /* channel.flags */
   scmd[49] = 1;                          /* channel.count = 1 */
   chans = scmd + IWL_SCAN_UMAC_V8_SIZE;
-  /* canal 1, banda 2.4, 1 iteracao — layout ext-chan (band no byte, nao flags) */
+  /* 1 canal do WIFI.CFG — layout ext-chan (band no byte, nao flags) */
   put32(chans + 0, 0);                   /* flags */
-  chans[4] = 1;                          /* channel_num */
-  chans[5] = PHY_BAND_24;                /* v2.band */
+  chans[4] = scan_ch;                    /* channel_num */
+  chans[5] = scan_band;                  /* v2.band */
   chans[6] = 1;                          /* iter_count */
   chans[7] = 0;                          /* iter_interval */
   tail = chans + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE;
@@ -1115,7 +1155,8 @@ int iwl_scan(void) {
 
   n_bss = 0;
   scan_done = scan_iter = n_mpdu = n_other = 0;
-  ilog("[iwl] scan: 1 canal (1 / 2.4 GHz), layout UMAC adwell-v2\n");
+  ilog("[iwl] scan: 1 canal do WIFI.CFG, layout UMAC adwell-v2\n");
+  ilog_hex("[iwl] scan canal ", (uint32_t)scan_ch);
   ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
   if (send_cmd(1, 0x0D, 0, scmd, scan_len, 1000) != 0) {
     dump_state();
