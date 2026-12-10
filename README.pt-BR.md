@@ -2,9 +2,9 @@
 
 **Português** | [English](README.md)
 
-Sistema operacional educacional de 64 bits (*long mode*), freestanding, escrito em C e assembly. Sobe pela BIOS (`os.img`) ou pelo GRUB por Multiboot2, em BIOS ou UEFI (é o caminho usado no PC real). Não depende de libc do Linux. Tem shell estilo DOS, desktop gráfico com janelas, FAT16/FAT32 com nomes longos, NVMe, rede (virtio-net, NE2000, RTL8125 e WiFi) com TCP/IP, servidor HTTP com API de controle remoto, navegador com TLS, compilador C/C++ próprio que roda dentro do sistema, som, webcam, visualizador de imagens, player de vídeo e rasterizador de fontes TrueType. Roda programas do Windows x64 pelo `WINE.DLL` e o Firefox portado.
+Sistema operacional experimental de 64 bits (*long mode*), de pesquisa, freestanding, escrito em C e assembly — com raiz educacional; o lado didático é benefício, não o rótulo principal. Sobe pela BIOS (`os.img`) ou pelo GRUB por Multiboot2, em BIOS ou UEFI (é o caminho usado no PC real). Não depende de libc do Linux. Tem shell estilo DOS, desktop gráfico com janelas, FAT16/FAT32 com nomes longos, NVMe, rede (virtio-net, NE2000, RTL8125 e WiFi) com TCP/IP, servidor HTTP com API de controle remoto, navegador com TLS, compilador C/C++ próprio que roda dentro do sistema, som, webcam, visualizador de imagens, player de vídeo e rasterizador de fontes TrueType. Roda programas do Windows x64 pelo `WINE.DLL` e o Firefox portado.
 
-O SODOS é projetado para ser o primeiro sistema operacional que pode ser comandado por uma API de inteligência artificial.
+O SODOS é projetado para ser um SO leve que pode ser comandado por uma API de inteligência artificial.
 
 ![Desktop do SODOS em 1920×1080, com o Navegador aberto na página inicial](docs/desktop.png)
 

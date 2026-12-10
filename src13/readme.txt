@@ -1,7 +1,8 @@
-Bem-vindo ao Sistema Operacional Minimalista!
+Bem-vindo ao SODOS!
 
-Este Ç um sistema operacional educacional desenvolvido para demonstrar
-conceitos b†sicos de sistemas operacionais.
+Este e um sistema operacional experimental leve, de pesquisa,
+com raiz educacional. O lado didatico e um beneficio, nao o
+rotulo principal.
 
 COMANDOS DISPON√çVEIS:
 - help     : Lista todos os comandos dispon√≠veis
@@ -15,6 +16,6 @@ COMANDOS DISPON√çVEIS:
 EXEMPLOS:
   type exemplo.md
   type readme.txt
-  echo Ol†, mundo!
+  echo Ola, mundo!
 
-Desenvolvido para fins educacionais.
+Origem educacional; hoje um SO de pesquisa, leve e comandavel por IA.

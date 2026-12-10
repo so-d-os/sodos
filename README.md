@@ -2,9 +2,9 @@
 
 [Português](README.pt-BR.md) | **English**
 
-A 64-bit educational operating system (*long mode*), freestanding, written in C and assembly. It boots straight from the BIOS (`os.img`); there is also a legacy Multiboot path for GRUB. It does not depend on the Linux libc. It has a DOS-style shell, a graphical desktop with windows, FAT16 with subdirectories, NE2000 networking with TCP/IP, an HTTP server with a remote-control API, a browser with TLS 1.3, its own C/C++ compiler that runs inside the system, an image viewer, an MJPEG video player and a TrueType font rasterizer.
+A lightweight 64-bit experimental operating system (*long mode*) for research, freestanding, written in C and assembly — educational in origin; the didactic side is a benefit, not the main label. It boots straight from the BIOS (`os.img`); there is also a legacy Multiboot path for GRUB. It does not depend on the Linux libc. It has a DOS-style shell, a graphical desktop with windows, FAT16 with subdirectories, NE2000 networking with TCP/IP, an HTTP server with a remote-control API, a browser with TLS 1.3, its own C/C++ compiler that runs inside the system, an image viewer, an MJPEG video player and a TrueType font rasterizer.
 
-SODOS is designed to be the first operating system that can be commanded by an artificial intelligence API.
+SODOS is designed to be a light OS that can be commanded by an artificial intelligence API.
 
 ![SODOS desktop at 1920×1080, with the Browser open on the home page](docs/desktop.png)
 
