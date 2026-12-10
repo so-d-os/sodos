@@ -100,6 +100,8 @@
 #define INIT_EXTENDED_CFG_CMD    0x03
 #define NVM_ACCESS_COMPLETE      0x00
 #define NVM_GET_INFO             0x02
+#define MCC_UPDATE_CMD           0xC8
+#define MCC_SOURCE_DEFAULT       7u
 #define IWL_INIT_NVM             (1u << 1)
 #define IWL_ALIVE_STATUS_OK      0xCAFEu
 
@@ -464,6 +466,7 @@ static uint8_t* fw_buf;
 static uint32_t fw_len;
 static uint32_t fw_ver;
 static uint32_t fw_phy_cfg, fw_calib_flow, fw_calib_event;
+static uint32_t nvm_lar;                 /* NVM_GET_INFO: LAR ligado neste AX203 */
 static uint32_t err_lmac, err_umac;    /* tabelas de erro na SRAM (do ALIVE) */
 
 static int fw_read(void) {
@@ -1003,7 +1006,10 @@ int iwl_up(void) {
     ilog_hex("[iwl] NVM sku MAC ", get32(resp + 8));
     ilog_hex("[iwl] NVM cadeias TX ", get32(resp + 12));
     ilog_hex("[iwl] NVM cadeias RX ", get32(resp + 16));
-    if (resp_len >= 24) ilog_hex("[iwl] NVM LAR ", get32(resp + 20));
+    if (resp_len >= 24) {
+      nvm_lar = get32(resp + 20);
+      ilog_hex("[iwl] NVM LAR ", nvm_lar);
+    }
   }
   read_mac();
   ilog_mac("[iwl] MAC escolhido ", mac);
@@ -1152,12 +1158,38 @@ static void load_scan_channel(void) {
   ilog_hex("[iwl] origem canal (0=def 1=CFG 2=IWLCH) ", (uint32_t)scan_ch_src);
 }
 
+/* Sem parse de IWL_UCODE_TLV_CAPA_CDB_SUPPORT: lmac=1 no 5 GHz (builds
+ * 433/435) bateu com UMAC data2=1 + 0x20103403 ate no canal 36. Linux so
+ * usa LMAC_5G se a capa CDB existir; default seguro = LMAC 0. */
+static uint32_t phy_lmac_id(void) {
+  (void)scan_band;
+  return IWL_LMAC_24G_INDEX;
+}
+
+/* LAR ligado no NVM: iwl_mvm_init_mcc manda MCC_UPDATE antes do PHY.
+ * Build 435: PHY falhou igual em ch 52 e 36 sem MCC. Dominio "00" (world). */
+static int update_mcc(void) {
+  uint8_t b[28];
+  bzero(b, sizeof b);
+  put16(b + 0, 0x3030u);                 /* mcc = '0''0' */
+  b[2] = (uint8_t)MCC_SOURCE_DEFAULT;
+  ilog("[iwl] MCC_UPDATE world (LAR)\n");
+  if (send_cmd(LEGACY_GROUP, MCC_UPDATE_CMD, 0, b, sizeof b, 1000) != 0) {
+    dump_state();
+    return fail("MCC_UPDATE sem resposta");
+  }
+  if (resp_len >= 4) ilog_hex("[iwl] MCC status ", get32(resp));
+  if (resp_len >= 6) ilog_hex("[iwl] MCC aplicado ", (uint32_t)get16(resp + 4));
+  if (resp_len >= 16) ilog_hex("[iwl] MCC n_channels ", get32(resp + 12));
+  return 0;
+}
+
 /* PHY_CONTEXT_CMD ver 4 + channel_info UHB (CHANNEL_CONFIG_API_S_VER_2).
  * Nao usar v1 (apply_time/txchain): FW anuncia ver 4; assert 0x201002FD no
  * build 431 vinha do layout/tamanho errados (mandava 40 B / ver 1). */
 static int add_phy_ctxt(void) {
   uint8_t b[32];
-  uint32_t lmac = (scan_band == PHY_BAND_24) ? IWL_LMAC_24G_INDEX : IWL_LMAC_5G_INDEX;
+  uint32_t lmac = phy_lmac_id();
   bzero(b, sizeof b);
   put32(b + 0, id_color(0, 0));          /* id_and_color */
   put32(b + 4, FW_CTXT_ACTION_ADD);
@@ -1174,8 +1206,7 @@ static int add_phy_ctxt(void) {
   ilog_hex("[iwl] PHY_CONTEXT lmac ", lmac);
   if (send_cmd(LEGACY_GROUP, 0x08, (uint8_t)IWL_PHY_CONTEXT_CMD_VER, b, sizeof b, 500) != 0) {
     dump_state();
-    ilog("[iwl] dica PHY: IWLCH.TXT=36 (5G nao-DFS) ou 1 (2.4); "
-         "IWLCH=52 so para retestar DFS\n");
+    ilog("[iwl] dica PHY: IWLCH.TXT=1 (2.4) se 5G ainda assertar apos MCC/lmac0\n");
     return fail("PHY_CONTEXT sem resposta");
   }
   return 0;
@@ -1214,10 +1245,9 @@ static int add_mac_ctxt(void) {
   return 0;
 }
 
-/* BINDING_CONTEXT_CMD v2 (capa BINDING_CDB): MAC 0 + PHY 0 no LMAC da banda. */
+/* BINDING_CONTEXT_CMD: sem capa CDB parseada, manda v1 (24 B, sem lmac). */
 static int add_binding(void) {
-  uint8_t b[28];
-  uint32_t lmac = (scan_band == PHY_BAND_24) ? IWL_LMAC_24G_INDEX : IWL_LMAC_5G_INDEX;
+  uint8_t b[24];
   bzero(b, sizeof b);
   put32(b + 0, id_color(0, 0));
   put32(b + 4, FW_CTXT_ACTION_ADD);
@@ -1225,7 +1255,6 @@ static int add_binding(void) {
   put32(b + 12, FW_CTXT_INVALID);
   put32(b + 16, FW_CTXT_INVALID);
   put32(b + 20, id_color(0, 0));         /* phy */
-  put32(b + 24, lmac);
   if (send_cmd(LEGACY_GROUP, 0x2B, 0, b, sizeof b, 500) != 0) {
     dump_state();
     return fail("BINDING_CONTEXT sem resposta");
@@ -1262,6 +1291,12 @@ int iwl_scan(void) {
   if (send_cmd(LEGACY_GROUP, 0x77, 0, b, 4, 500) != 0) {
     dump_state();
     return fail("POWER_TABLE sem resposta");
+  }
+
+  if (nvm_lar) {
+    if (update_mcc() != 0) return -1;
+  } else {
+    ilog("[iwl] LAR off — MCC_UPDATE pulado\n");
   }
 
   if (add_phy_ctxt() != 0) return -1;
