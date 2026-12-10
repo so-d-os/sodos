@@ -911,72 +911,229 @@ int iwl_up(void) {
   return 0;
 }
 
-/* ---------- etapa 2: radio e scan passivo (mvm/fw.c iwl_mvm_up, scan.c) ---------- */
+/* ---------- etapa 2: radio e scan passivo (mvm/fw.c iwl_mvm_up, scan.c) ----------
+ *
+ * IWLSOHR.BIN (so-a0-hr-b0-89) nao anuncia SCAN_REQ_UMAC nas CMD_VERSIONS: o
+ * Linux cai no caminho adaptive-dwell v2 (layout v8/v9 + n_scan_channels=67
+ * slots + tail v2), nao no SCAN_REQ v17. O assert 0x20103606 no SCAN_REQ era
+ * layout errado (v17) + scan_start_mac_id sem MAC_CONTEXT. Antes do scan:
+ * TX_ANT, POWER_TABLE, PHY_CONTEXT, MAC_CONTEXT, BINDING, SCAN_CFG. */
 
-static const uint8_t ch_2g[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
-static const uint8_t ch_5g[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120,
-                                 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165 };
+#define PHY_BAND_5               0
+#define PHY_BAND_24              1
+#define FW_CTXT_ACTION_ADD       1
+#define FW_CTXT_INVALID          0xFFFFFFFFu
+#define FW_MAC_TYPE_BSS_STA      5
+#define MAC_FILTER_IN_CONTROL_AND_MGMT  (1u << 1)
+#define MAC_FILTER_ACCEPT_GRP           (1u << 2)
+#define MAC_FILTER_IN_BEACON            (1u << 6)
+#define PHY_RX_CHAIN_VALID_POS   1
+#define PHY_RX_CHAIN_CNT_POS     10
+#define PHY_RX_CHAIN_MIMO_CNT_POS 12
+#define IWL_SCAN_N_CHANNELS      67u
+#define IWL_SCAN_UMAC_V8_SIZE    52u
+#define IWL_SCAN_TAIL_V2_SIZE    1224u
+#define IWL_SCAN_CHAN_CFG_SIZE   8u
+#define IWL_UMAC_SCAN_GEN_FLAGS_PASS_ALL        (1u << 2)
+#define IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE         (1u << 3)
+#define IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE   (1u << 5)
+#define IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL  (1u << 13)
+#define IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER (1u << 1)
+
 static uint8_t scmd[2048];
+
+static uint32_t valid_tx_ant(void) {
+  uint32_t a = (fw_phy_cfg >> 16) & 0xFu;
+  return a ? a : 0x3u;
+}
+static uint32_t valid_rx_ant(void) {
+  uint32_t a = (fw_phy_cfg >> 20) & 0xFu;
+  return a ? a : 0x3u;
+}
+static uint32_t id_color(uint32_t id, uint32_t color) {
+  return (id & 0xFFu) | ((color & 0xFFu) << 8);
+}
+
+/* PHY_CONTEXT_CMD v1 + channel_info UHB (capa ULTRA_HB neste firmware). */
+static int add_phy_ctxt(void) {
+  uint8_t b[40];
+  uint32_t rx = valid_rx_ant();
+  uint32_t rxchain;
+  bzero(b, sizeof b);
+  put32(b + 0, id_color(0, 0));          /* id_and_color */
+  put32(b + 4, FW_CTXT_ACTION_ADD);
+  /* apply_time=0, tx_param_color=0 */
+  put32(b + 16, 1);                      /* ci.channel = 1 */
+  b[20] = PHY_BAND_24;
+  b[21] = 0;                             /* 20 MHz */
+  b[22] = 0;                             /* ctrl_pos */
+  put32(b + 24, valid_tx_ant());         /* txchain_info */
+  rxchain = (rx << PHY_RX_CHAIN_VALID_POS) |
+            (2u << PHY_RX_CHAIN_CNT_POS) |
+            (2u << PHY_RX_CHAIN_MIMO_CNT_POS);
+  put32(b + 28, rxchain);
+  if (send_cmd(LEGACY_GROUP, 0x08, 1, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("PHY_CONTEXT sem resposta");
+  }
+  return 0;
+}
+
+/* MAC_CONTEXT_CMD: BSS_STA id 0 com o MAC da placa (scan_start_mac_id). */
+static int add_mac_ctxt(void) {
+  uint8_t b[148];
+  int i;
+  static const uint8_t qos[5][8] = {
+    { 15, 0, 0xFF, 0x03, 7, 0, 0, 0 },       /* BK */
+    { 15, 0, 0xFF, 0x03, 3, 0, 0, 0 },       /* BE */
+    { 7, 0, 15, 0, 2, 0, 0xC0, 0x0B },       /* VI txop 3008 */
+    { 3, 0, 7, 0, 2, 0, 0xE0, 0x05 },        /* VO txop 1504 */
+    { 15, 0, 0xFF, 0x03, 2, 0, 0, 0 },       /* MGMT */
+  };
+  bzero(b, sizeof b);
+  put32(b + 0, id_color(0, 0));
+  put32(b + 4, FW_CTXT_ACTION_ADD);
+  put32(b + 8, FW_MAC_TYPE_BSS_STA);
+  put32(b + 12, 0);                      /* TSF_ID_A */
+  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
+  for (i = 0; i < 6; i++) b[24 + i] = 0xFF;  /* BSSID broadcast */
+  put32(b + 32, 0x0Fu);                  /* cck_rates 1/2/5.5/11 */
+  put32(b + 36, 0xFFu);                  /* ofdm_rates */
+  put32(b + 44, 0x20u);                  /* cck_short_preamble */
+  put32(b + 48, 0x10u);                  /* short_slot */
+  put32(b + 52, MAC_FILTER_IN_BEACON | MAC_FILTER_ACCEPT_GRP |
+                MAC_FILTER_IN_CONTROL_AND_MGMT);
+  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
+  /* sta.is_assoc = 0 (resto ja zero) */
+  if (send_cmd(LEGACY_GROUP, 0x28, 0, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("MAC_CONTEXT sem resposta");
+  }
+  return 0;
+}
+
+/* BINDING_CONTEXT_CMD v2 (capa BINDING_CDB): MAC 0 + PHY 0 no LMAC 2.4. */
+static int add_binding(void) {
+  uint8_t b[28];
+  bzero(b, sizeof b);
+  put32(b + 0, id_color(0, 0));
+  put32(b + 4, FW_CTXT_ACTION_ADD);
+  put32(b + 8, id_color(0, 0));          /* macs[0] */
+  put32(b + 12, FW_CTXT_INVALID);
+  put32(b + 16, FW_CTXT_INVALID);
+  put32(b + 20, id_color(0, 0));         /* phy */
+  put32(b + 24, 0);                      /* lmac_id = 2.4 GHz */
+  if (send_cmd(LEGACY_GROUP, 0x2B, 0, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("BINDING_CONTEXT sem resposta");
+  }
+  return 0;
+}
 
 int iwl_scan(void) {
   uint8_t b[32];
-  uint8_t* g;
-  uint8_t* c;
-  uint32_t t0, spins = 0, i, n = 0;
+  uint8_t* chans;
+  uint8_t* tail;
+  uint32_t t0, spins = 0, scan_len;
+  uint32_t txa, rxa;
+  uint16_t gen_flags;
   int k;
   ilog("[iwl] etapa 2: radio e scan passivo\n");
-  /* TX_ANT_CONFIG_CMD (0x98): antenas de TX validas */
-  bzero(b, sizeof b);
-  put32(b, 0x3);
-  if (send_cmd(LEGACY_GROUP, 0x98, 0, b, 4, 500) != 0) { dump_state(); return fail("TX_ANT_CONFIG sem resposta"); }
-  /* PHY_CONFIGURATION_CMD nao: com firmware unificado o iwl_mvm_up do Linux
-   * nao manda (so no INIT dos firmwares antigos); aqui o firmware travou com
-   * erro 0x201010A3 (estado 4, esperado 2). */
+  txa = valid_tx_ant();
+  rxa = valid_rx_ant();
   ilog_hex("[iwl] phy_cfg do firmware ", fw_phy_cfg);
-  /* SCAN_CFG_CMD (grupo 1, 0x0c) v5: cam, promisc, bcast_sta_id, cadeias */
+  ilog_hex("[iwl] antenas TX/RX ", (txa << 8) | rxa);
+
+  /* TX_ANT_CONFIGURATION_CMD (0x98) — iwl_mvm_up */
   bzero(b, sizeof b);
-  b[2] = 0xFF;
-  put32(b + 4, 0x3);
-  put32(b + 8, 0x3);
-  if (send_cmd(1, 0x0C, 0, b, 12, 500) != 0) { dump_state(); return fail("SCAN_CFG sem resposta"); }
-  /* SCAN_REQ_UMAC (grupo 1, 0x0d) v17 = uid, ooc_priority, params v17:
-   * general v11 (36) | channel v7 (4 + 67*8) | periodic v1 (12) | probe v4 (1344) */
-  bzero(scmd, sizeof scmd);
-  put32(scmd + 0, 0);                    /* uid */
-  put32(scmd + 4, 6);                    /* ooc_priority = IWL_SCAN_PRIORITY_EXT_6 */
-  g = scmd + 8;
-  put16(g + 0, (1u << 1) | (1u << 2) | (1u << 11));  /* PASS_ALL | NTFY_ITER_COMPLETE | FORCE_PASSIVE */
-  g[3] = 0;                              /* scan_start_mac_or_link_id */
-  g[4] = g[5] = 10;                      /* active_dwell */
-  g[6] = 2; g[7] = 1; g[8] = 3;          /* adwell_default 2g/5g/social */
-  put16(g + 10, 300);                    /* adwell_max_budget */
-  put32(g + 28, 6);                      /* scan_priority */
-  g[32] = g[33] = 110;                   /* passive_dwell (ms) */
-  c = scmd + 8 + 36;
-  for (i = 0; i < sizeof ch_2g; i++, n++) {
-    uint8_t* e = c + 4 + 8u * n;
-    e[4] = ch_2g[i]; e[5] = 1; e[6] = 1; e[7] = 0;     /* canal, PHY_BAND_24, iter_count, iter_interval */
+  put32(b, txa);
+  if (send_cmd(LEGACY_GROUP, 0x98, 0, b, 4, 500) != 0) {
+    dump_state();
+    return fail("TX_ANT_CONFIG sem resposta");
   }
-  for (i = 0; i < sizeof ch_5g; i++, n++) {
-    uint8_t* e = c + 4 + 8u * n;
-    e[4] = ch_5g[i]; e[5] = 0; e[6] = 1; e[7] = 0;     /* PHY_BAND_5 */
+  /* PHY_CONFIGURATION_CMD nao: firmware unificado; assert 0x201010A3 antes. */
+
+  /* POWER_TABLE_CMD (0x77): sem power-save (iwl_mvm_power_update_device) */
+  bzero(b, sizeof b);
+  if (send_cmd(LEGACY_GROUP, 0x77, 0, b, 4, 500) != 0) {
+    dump_state();
+    return fail("POWER_TABLE sem resposta");
   }
-  c[1] = (uint8_t)n;
-  {
-    uint8_t* per = scmd + 8 + 36 + 540;
-    put16(per + 0, 0);                   /* schedule[0].interval */
-    per[2] = 1;                          /* schedule[0].iter_count */
+
+  if (add_phy_ctxt() != 0) return -1;
+  if (add_mac_ctxt() != 0) return -1;
+  if (add_binding() != 0) return -1;
+
+  /* SCAN_CFG_CMD reduced (API REDUCED_SCAN_CONFIG); CMD_VERSIONS = ver 6 */
+  bzero(b, sizeof b);
+  b[0] = 1;                              /* enable_cam_mode */
+  b[2] = 0xFF;                           /* bcast_sta_id (deprecated / interno) */
+  put32(b + 4, txa);
+  put32(b + 8, rxa);
+  if (send_cmd(1, 0x0C, 6, b, 12, 500) != 0) {
+    dump_state();
+    return fail("SCAN_CFG sem resposta");
   }
+
+  /* SCAN_REQ_UMAC adaptive-dwell v2: fixed 52 + 67*8 canais + tail v2.
+   * Primeiro teste: 1 canal (1 / 2.4 GHz) para isolar layout vs. RF. */
+  scan_len = IWL_SCAN_UMAC_V8_SIZE + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE +
+             IWL_SCAN_TAIL_V2_SIZE;
+  if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
+  bzero(scmd, scan_len);
+  /* flags (umac) = 0: scan regular */
+  put32(scmd + 4, 0);                    /* uid */
+  put32(scmd + 8, 6);                    /* ooc_priority EXT_6 */
+  gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE |
+                         IWL_UMAC_SCAN_GEN_FLAGS_PASS_ALL |
+                         IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE |
+                         IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL);
+  put16(scmd + 12, gen_flags);
+  scmd[15] = 0;                          /* scan_start_mac_id = MAC 0 */
+  /* v9 dwell (ADWELL_HB neste firmware): active, hb/lb/social, flags2, budget */
+  scmd[16] = scmd[17] = 10;              /* active_dwell LB/HB */
+  scmd[18] = 8;                          /* adwell_default_hb_n_aps */
+  scmd[19] = 2;                          /* adwell_default_lb_n_aps */
+  scmd[20] = 10;                         /* adwell_default_n_aps_social */
+  scmd[21] = (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
+  put16(scmd + 22, 300);                 /* adwell_max_budget */
+  /* max_out_time / suspend_time = 0 (UNASSOC) */
+  put32(scmd + 40, 6);                   /* scan_priority EXT_6 */
+  scmd[44] = scmd[45] = 110;             /* passive_dwell LB/HB */
+  scmd[48] = 0;                          /* channel.flags */
+  scmd[49] = 1;                          /* channel.count = 1 */
+  chans = scmd + IWL_SCAN_UMAC_V8_SIZE;
+  /* canal 1, banda 2.4, 1 iteracao — layout ext-chan (band no byte, nao flags) */
+  put32(chans + 0, 0);                   /* flags */
+  chans[4] = 1;                          /* channel_num */
+  chans[5] = PHY_BAND_24;                /* v2.band */
+  chans[6] = 1;                          /* iter_count */
+  chans[7] = 0;                          /* iter_interval */
+  tail = chans + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE;
+  tail[2] = 1;                           /* schedule[0].iter_count = 1 */
+  /* preq / direct_scan ficam zero: scan passivo puro */
+
   n_bss = 0;
   scan_done = scan_iter = n_mpdu = n_other = 0;
-  ilog_hex("[iwl] scan: canais ", n);
-  if (send_cmd(1, 0x0D, 0, scmd, 8 + 36 + 540 + 12 + 1344, 1000) != 0) { dump_state(); return fail("SCAN_REQ_UMAC sem resposta"); }
+  ilog("[iwl] scan: 1 canal (1 / 2.4 GHz), layout UMAC adwell-v2\n");
+  ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
+  if (send_cmd(1, 0x0D, 0, scmd, scan_len, 1000) != 0) {
+    dump_state();
+    return fail("SCAN_REQ_UMAC sem resposta");
+  }
   if (resp_len >= 4) ilog_hex("[iwl] SCAN_REQ resposta ", get32(resp));
   t0 = net_ms();
   while (!scan_done) {
     rx_poll(-1);
-    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) { ilog("[iwl] erro do firmware no scan\n"); dump_state(); break; }
-    if (late(t0, &spins, 15000)) { ilog("[iwl] scan sem SCAN_COMPLETE em 15 s\n"); break; }
+    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
+      ilog("[iwl] erro do firmware no scan\n");
+      dump_state();
+      break;
+    }
+    if (late(t0, &spins, 15000)) {
+      ilog("[iwl] scan sem SCAN_COMPLETE em 15 s\n");
+      break;
+    }
   }
   ilog_hex("[iwl] scan: ms ", net_ms() - t0);
   ilog_hex("[iwl] scan: quadros recebidos ", (uint32_t)n_mpdu);
@@ -988,7 +1145,11 @@ int iwl_scan(void) {
     const struct bss* x = &bss_list[k];
     const char* pre = "  ";
     while (*pre) s[p++] = *pre++;
-    for (j = 0; j < 6; j++) { s[p++] = hx[x->bssid[j] >> 4]; s[p++] = hx[x->bssid[j] & 15u]; s[p++] = j == 5 ? ' ' : ':'; }
+    for (j = 0; j < 6; j++) {
+      s[p++] = hx[x->bssid[j] >> 4];
+      s[p++] = hx[x->bssid[j] & 15u];
+      s[p++] = j == 5 ? ' ' : ':';
+    }
     s[p++] = 'c'; s[p++] = 'h';
     if (x->ch >= 100) s[p++] = (char)('0' + x->ch / 100);
     if (x->ch >= 10) s[p++] = (char)('0' + (x->ch / 10) % 10);
