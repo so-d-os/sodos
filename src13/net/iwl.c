@@ -311,6 +311,21 @@ static int find_card(void) {
 
 int iwl_present(void) { return find_card() >= 0; }
 
+static int p_pm_cap; /* offset da capability PM (0 = ausente) */
+
+/* D3hot -> D0. delay_ms em cada lado. CNVi sticky precisa de ciclos longos. */
+static void pci_pm_bounce(uint32_t delay_ms) {
+  uint32_t pm;
+  if (!p_pm_cap) return;
+  pm = pci_rd(p_bus, p_dev, p_fun, p_pm_cap + 4);
+  ilog_hex("[iwl] PMCSR ", pm & 0xFFFFu);
+  pci_wr(p_bus, p_dev, p_fun, p_pm_cap + 4, (pm & ~3u) | 3u); /* D3hot */
+  msleep(delay_ms);
+  pci_wr(p_bus, p_dev, p_fun, p_pm_cap + 4, pm & ~3u);         /* D0 */
+  msleep(delay_ms);
+  ilog_hex("[iwl] PCI PM D3hot->D0 ms ", delay_ms);
+}
+
 static int pci_up(void) {
   uint32_t lo, hi = 0, cmd, cap;
   uint64_t bar;
@@ -320,23 +335,16 @@ static int pci_up(void) {
   ilog_hex("[iwl] PCI bus/dev/fun ", ((uint32_t)p_bus << 16) | ((uint32_t)p_dev << 8) | (uint32_t)p_fun);
   ilog_hex("[iwl] subsistema ", pci_rd(p_bus, p_dev, p_fun, 0x2C));
   /* D3hot -> D0: CNVi AX203 fica sticky apos UMAC fatal (GP_INIT_DONE
-   * sobrevive a warm reboot). Bounce PCI PM limpa o estado melhor que so
-   * SW_RESET. */
+   * sobrevive a warm reboot). Boot 444: 0x20100240 mesmo apos reclaim. */
+  p_pm_cap = 0;
   cap = pci_rd(p_bus, p_dev, p_fun, 0x34) & 0xFCu;
   while (cap) {
     uint32_t c = pci_rd(p_bus, p_dev, p_fun, (int)cap);
-    if ((c & 0xFFu) == 0x01u) {
-      uint32_t pm = pci_rd(p_bus, p_dev, p_fun, (int)cap + 4);
-      ilog_hex("[iwl] PMCSR ", pm & 0xFFFFu);
-      pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, (pm & ~3u) | 3u); /* D3hot */
-      msleep(20);
-      pci_wr(p_bus, p_dev, p_fun, (int)cap + 4, pm & ~3u);         /* D0 */
-      msleep(20);
-      ilog("[iwl] PCI PM D3hot->D0\n");
-      break;
-    }
+    if ((c & 0xFFu) == 0x01u) { p_pm_cap = (int)cap; break; }
     cap = (c >> 8) & 0xFCu;
   }
+  if (p_pm_cap) pci_pm_bounce(20);
+  else ilog("[iwl] aviso: sem capability PM\n");
   lo = pci_rd(p_bus, p_dev, p_fun, 0x10);
   if ((lo & 6u) == 4u) hi = pci_rd(p_bus, p_dev, p_fun, 0x14);
   bar = ((uint64_t)hi << 32) | (lo & ~0xFu);
@@ -456,14 +464,43 @@ static int force_power_gating(void) {
   return sw_reset(1);
 }
 
-/* Reclaim completo antes de carregar o firmware (start_hw do Linux). */
+/* Reclaim completo antes de carregar o firmware (start_hw do Linux).
+ * Boot 444: GP ja 0x08040005, HPM persistence limpo, force_pg rodou, mas
+ * ALIVE ainda 0x20100240 — mesmo padrao do 432. Reforço: FORCE_NMI +
+ * segundo D3hot->D0 longo quando INIT_DONE sticky na entrada. */
 static int nic_reclaim(void) {
-  ilog_hex("[iwl] reclaim: GP_CNTRL antes ", r32(CSR_GP_CNTRL));
+  uint32_t gp0 = r32(CSR_GP_CNTRL);
+  int sticky = (gp0 & GP_INIT_DONE) != 0;
+  ilog_hex("[iwl] reclaim: GP_CNTRL antes ", gp0);
+  if (sticky) ilog("[iwl] reclaim: INIT_DONE sticky — NMI + 2o D3hot->D0\n");
   if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta");
+  if (sticky) {
+    w32(CSR_RESET, RESET_FORCE_NMI);
+    msleep(5);
+    stop_master();
+    sw_reset(0);
+    pci_pm_bounce(100);
+    /* reabilita MMIO/bus master apos bounce (PM pode dropar cmd) */
+    {
+      uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
+      pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
+    }
+    if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta pos-sticky");
+  }
   clear_persistence();
   if (sw_reset(1) != 0) return fail("reclaim: SW_RESET falhou");
   if (force_power_gating() != 0) return fail("reclaim: force_power_gating falhou");
   clear_init_done();
+  if (sticky) {
+    /* Terceiro bounce curto apos gating — CNVi as vezes revive so assim. */
+    pci_pm_bounce(50);
+    {
+      uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
+      pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
+    }
+    if (prepare_card_hw() != 0) return fail("reclaim: placa nao pronta pos-pg");
+    clear_init_done();
+  }
   ilog_hex("[iwl] reclaim: GP_CNTRL depois ", r32(CSR_GP_CNTRL));
   return 0;
 }
@@ -1034,10 +1071,28 @@ int iwl_up(void) {
         }
         if (late(t0, &spins, 2000)) break;
       }
-      if (!alive_seen) dump_state();
+      if (!alive_seen) {
+        dump_state();
+        /* Entre layouts: bounce PCI de novo (444 ficou morto apos 1a). */
+        if (li + 1 < 3) {
+          ilog("[iwl] ALIVE fail — bounce PCI antes da proxima tentativa\n");
+          w32(CSR_RESET, RESET_FORCE_NMI);
+          msleep(2);
+          stop_master();
+          pci_pm_bounce(80);
+          {
+            uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
+            pci_wr(p_bus, p_dev, p_fun, 4, cmd | 0x0006u | 0x0400u);
+          }
+          clear_init_done();
+        }
+      }
     }
   }
-  if (!alive_seen) return fail("o firmware nao mandou o ALIVE");
+  if (!alive_seen) {
+    ilog("[iwl] dica: se ALIVE sticky persistir, cold power-off (desliga da tomada)\n");
+    return fail("o firmware nao mandou o ALIVE");
+  }
   ilog_hex("[iwl] ALIVE em ms ", net_ms() - t0);
   if (alive_status != IWL_ALIVE_STATUS_OK) { dump_state(); return fail("ALIVE com status ruim"); }
   /* iwl_run_unified_mvm_ucode */
