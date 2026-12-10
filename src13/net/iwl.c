@@ -1895,7 +1895,9 @@ static int iwl_authenticate(void) {
   for (tries = 0; tries < 6; tries++) {
     ilog_hex("[iwl] auth tentativa ", (uint32_t)tries + 1u);
     f[22] = (uint8_t)(tries << 4);
-    if (tx_mgmt(f, sizeof f, (uint8_t)IWL_AUX_STA_ID) != 0) return -1;
+    /* Build 459: AUX TXQ enqueue ok sem auth RX. Auth dirigido ao AP
+     * usa a TXQ do peer (Linux), nao AUX. */
+    if (tx_mgmt(f, sizeof f, (uint8_t)IWL_AP_STA_ID) != 0) return -1;
     t0 = net_ms();
     spins = 0;
     while (!auth_seen && !late(t0, &spins, 500)) rx_poll(-1);
@@ -1934,7 +1936,7 @@ static int iwl_associate(uint32_t* aid_out) {
   for (tries = 0; tries < 6; tries++) {
     ilog_hex("[iwl] assoc tentativa ", (uint32_t)tries + 1u);
     f[22] = (uint8_t)(tries << 4);
-    if (tx_mgmt(f, (uint32_t)n, (uint8_t)IWL_AUX_STA_ID) != 0) return -1;
+    if (tx_mgmt(f, (uint32_t)n, (uint8_t)IWL_AP_STA_ID) != 0) return -1;
     t0 = net_ms();
     spins = 0;
     while (!assoc_seen && !late(t0, &spins, 800)) rx_poll(-1);
