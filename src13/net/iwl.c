@@ -672,18 +672,21 @@ static struct bss bss_list[MAX_BSS];
 static int n_bss;
 static int scan_done, scan_iter, n_mpdu, n_other;
 
-static void bss_add(const uint8_t* f, uint32_t n, int rssi) {
+/* pad: MFLG2_PAD = 2 B apos o MAC hdr (24) antes do body do beacon/probe. */
+static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
   const uint8_t* ie;
-  uint32_t left;
+  uint32_t left, body, fixed;
   struct bss b;
   int i;
-  if (n < 36) return;
+  body = 24u + (pad ? 2u : 0u);
+  fixed = body + 12u; /* timestamp8 + interval2 + cap2 */
+  if (n < fixed) return;
   bzero(&b, sizeof b);
   for (i = 0; i < 6; i++) b.bssid[i] = f[16 + i];
-  b.cap = (uint16_t)get16(f + 34);
+  b.cap = (uint16_t)get16(f + body + 10);
   b.rssi = rssi;
-  ie = f + 36;
-  left = n - 36;
+  ie = f + fixed;
+  left = n - fixed;
   while (left >= 2 && (uint32_t)ie[1] + 2u <= left) {
     if (ie[0] == 0 && ie[1] <= 32) {
       for (i = 0; i < ie[1]; i++) b.ssid[i] = (char)((ie[2 + i] >= 0x20 && ie[2 + i] < 0x7F) ? ie[2 + i] : '?');
@@ -707,27 +710,53 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi) {
   if (n_bss < MAX_BSS) bss_list[n_bss++] = b;
 }
 
-/* REPLY_RX_MPDU_CMD: iwl_rx_mpdu_desc (tamanho varia com a versao) e o
- * quadro 802.11; o quadro e o fim do pacote (mpdu_len bytes). */
+/* AX203 (= familia AX210): iwl_rx_mpdu_desc com uniao v3 = 64 B.
+ * Linux: frame comeca apos o descritor; nao usar (len - mlen) — padding
+ * no fim deslocava o FC e o porte via 2 MPDU sem achar beacon. */
+#define IWL_RX_MPDU_DESC_SIZE_V3  64u
+#define IWL_RX_MPDU_MFLG2_PAD     0x20u
+#define IWL_RX_MPDU_STATUS_CRC_OK 0x1u
+static int n_mpdu_drop;
+
 static void on_mpdu(const struct pkt* p) {
-  uint32_t mlen, off;
+  uint32_t mlen, status;
   const uint8_t* f;
-  int rssi = 0;
+  int rssi = 0, pad = 0;
   n_mpdu++;
-  if (p->len < 24) return;
+  if (p->len < IWL_RX_MPDU_DESC_SIZE_V3 + 24u) {
+    n_mpdu_drop++;
+    return;
+  }
   mlen = get16(p->data);
-  if (!mlen || mlen > p->len - 20u) return;
-  off = p->len - mlen;
-  f = p->data + off;
-  /* com MFLG2_PAD (bit 5 do mac_flags2) ha 2 bytes de enchimento no cabecalho;
-   * beacon tem cabecalho de 24 bytes e nao usa */
-  if (off >= 44) {
-    /* energy_a/energy_b (dBm negativos) ficam no fim do descritor v1/v3 */
-    int ea = p->data[32], eb = p->data[33];
+  if (!mlen || mlen + IWL_RX_MPDU_DESC_SIZE_V3 > p->len) {
+    n_mpdu_drop++;
+    if (n_mpdu <= 4) {
+      ilog_hex("[iwl] MPDU drop mlen ", mlen);
+      ilog_hex("[iwl] MPDU drop plen ", p->len);
+    }
+    return;
+  }
+  status = get32(p->data + 12);
+  if (!(status & IWL_RX_MPDU_STATUS_CRC_OK)) {
+    n_mpdu_drop++;
+    return;
+  }
+  pad = (p->data[3] & IWL_RX_MPDU_MFLG2_PAD) ? 1 : 0;
+  f = p->data + IWL_RX_MPDU_DESC_SIZE_V3;
+  /* v3: energy_a/b em +40/+41 — magnitude em dB (Linux: sem sinal) */
+  {
+    int ea = p->data[40], eb = p->data[41];
     int e = ea && (!eb || ea < eb) ? ea : eb;
     if (e) rssi = -e;
   }
-  if ((f[0] & 0xFCu) == 0x80u || (f[0] & 0xFCu) == 0x50u) bss_add(f, mlen, rssi);
+  if (n_mpdu <= 4) {
+    ilog_hex("[iwl] MPDU mlen ", mlen);
+    ilog_hex("[iwl] MPDU fc ", (uint32_t)f[0] | ((uint32_t)f[1] << 8));
+    ilog_hex("[iwl] MPDU status ", status);
+    ilog_hex("[iwl] MPDU pad ", (uint32_t)pad);
+  }
+  if ((f[0] & 0xFCu) == 0x80u || (f[0] & 0xFCu) == 0x50u)
+    bss_add(f, mlen, rssi, pad);
 }
 
 static void on_pkt(const struct pkt* p) {
@@ -1066,6 +1095,7 @@ int iwl_up(void) {
 #define IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL     (1u << 7)
 #define IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE      (1u << 11)
 #define IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER   (1u << 1)
+#define IWL_CHAN_CFG_FLAGS_BAND_POS                   30u
 
 static uint8_t scmd[2048];
 static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
@@ -1374,32 +1404,34 @@ int iwl_scan(void) {
   bzero(scmd, scan_len);
   put32(scmd + 0, 0);                    /* uid */
   put32(scmd + 4, 6);                    /* ooc_priority EXT_6 */
+  /* Sem ADAPTIVE_DWELL: dwell fixo (passive) — no 440 o scan fechou em
+   * ~117 ms com so 2 MPDU; queremos beacon interval cheio no canal. */
   gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE |
                          IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
-                         IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE |
-                         IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL);
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE);
   put16(scmd + IWL_SCAN_V17_GEN + 0, gen_flags);
   scmd[IWL_SCAN_V17_GEN + 3] = 0;        /* scan_start_mac_or_link_id = link 0 */
   scmd[IWL_SCAN_V17_GEN + 4] = 10;       /* active_dwell LB */
   scmd[IWL_SCAN_V17_GEN + 5] = 10;       /* active_dwell HB */
-  scmd[IWL_SCAN_V17_GEN + 6] = 2;        /* adwell_default_2g */
-  scmd[IWL_SCAN_V17_GEN + 7] = 8;        /* adwell_default_5g */
+  scmd[IWL_SCAN_V17_GEN + 6] = 2;        /* adwell_default_2g (unused) */
+  scmd[IWL_SCAN_V17_GEN + 7] = 8;        /* adwell_default_5g (unused) */
   scmd[IWL_SCAN_V17_GEN + 8] = 10;       /* adwell_default_social */
   scmd[IWL_SCAN_V17_GEN + 9] =
       (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
   put16(scmd + IWL_SCAN_V17_GEN + 10, 300); /* adwell_max_budget */
   /* max_out / suspend = 0 (unassoc) */
   put32(scmd + IWL_SCAN_V17_GEN + 28, 6);   /* scan_priority EXT_6 */
-  scmd[IWL_SCAN_V17_GEN + 32] = 110;        /* passive_dwell LB */
-  scmd[IWL_SCAN_V17_GEN + 33] = 110;        /* passive_dwell HB */
+  scmd[IWL_SCAN_V17_GEN + 32] = 150;        /* passive_dwell LB */
+  scmd[IWL_SCAN_V17_GEN + 33] = 150;        /* passive_dwell HB */
 
   scmd[IWL_SCAN_V17_CHAN + 0] = 0;          /* channel.flags */
   scmd[IWL_SCAN_V17_CHAN + 1] = 1;          /* channel.count = 1 */
   chans = scmd + IWL_SCAN_V17_CHAN_CFG;
-  /* channel_cfg v2: band 0=2.4 1=5 (Linux); SODOS scan_band e o inverso */
-  put32(chans + 0, 0);
+  /* SCAN_REQ v17+: banda em flags[31:30] = PHY_BAND_* (5=0, 24=1).
+   * Byte apos channel_num e psd_20 (v5), nao band — Linux mld/scan.c. */
+  put32(chans + 0, (uint32_t)scan_band << IWL_CHAN_CFG_FLAGS_BAND_POS);
   chans[4] = scan_ch;
-  chans[5] = (scan_band == PHY_BAND_24) ? 0 : 1;
+  chans[5] = 0;                             /* psd_20 */
   chans[6] = 1;                             /* iter_count */
   chans[7] = 0;                             /* iter_interval */
 
@@ -1408,9 +1440,10 @@ int iwl_scan(void) {
   /* probe_params (preq/ssid/bssid) ficam zero: passivo puro */
 
   n_bss = 0;
-  scan_done = scan_iter = n_mpdu = n_other = 0;
+  scan_done = scan_iter = n_mpdu = n_mpdu_drop = n_other = 0;
   ilog("[iwl] scan: 1 canal, layout UMAC v17\n");
   ilog_hex("[iwl] scan canal ", (uint32_t)scan_ch);
+  ilog_hex("[iwl] scan band flags ", (uint32_t)scan_band);
   ilog_hex("[iwl] SCAN_REQ ver ", IWL_SCAN_REQ_CMD_VER);
   ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
   if (send_cmd(1, 0x0D, (uint8_t)IWL_SCAN_REQ_CMD_VER, scmd, scan_len, 1000) != 0) {
@@ -1433,6 +1466,7 @@ int iwl_scan(void) {
   }
   ilog_hex("[iwl] scan: ms ", net_ms() - t0);
   ilog_hex("[iwl] scan: quadros recebidos ", (uint32_t)n_mpdu);
+  ilog_hex("[iwl] scan: MPDU drop ", (uint32_t)n_mpdu_drop);
   ilog_hex("[iwl] scan: redes ", (uint32_t)n_bss);
   for (k = 0; k < n_bss; k++) {
     static const char hx[] = "0123456789ABCDEF";
