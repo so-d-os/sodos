@@ -466,6 +466,8 @@ static int force_power_gating(void) {
 
 /* Sticky INIT_DONE na entrada do reclaim (sobrevive warm reboot no CNVi). */
 static int reclaim_was_sticky;
+/* PHY id 0 ja ADD'ado (scan); connect usa MODIFY. */
+static int phy_ctxt_alive;
 
 static void pci_reenable_master(void) {
   uint32_t cmd = pci_rd(p_bus, p_dev, p_fun, 4) & 0xFFFFu;
@@ -1040,6 +1042,7 @@ int iwl_up(void) {
   uint32_t t0, spins = 0, z = 0;
   logn = 0;
   logb[0] = 0;
+  phy_ctxt_alive = 0;
   ilog("[iwl] Intel Wi-Fi: etapa 1 (firmware e NVM)\n");
   if (pci_up() != 0) return -1;
   if (!fw_buf && fw_read() != 0) return -1;
@@ -1395,14 +1398,16 @@ static int update_mcc(void) {
 }
 
 /* PHY_CONTEXT_CMD ver 4 + channel_info UHB (CHANNEL_CONFIG_API_S_VER_2).
+ * PHY id 0: ADD no scan, MODIFY no connect (448: 2o ADD ch52 → 0x20000906).
  * Nao usar v1 (apply_time/txchain): FW anuncia ver 4; assert 0x201002FD no
  * build 431 vinha do layout/tamanho errados (mandava 40 B / ver 1). */
 static int add_phy_ctxt(void) {
   uint8_t b[32];
   uint32_t lmac = phy_lmac_id();
+  uint32_t action = phy_ctxt_alive ? FW_CTXT_ACTION_MODIFY : FW_CTXT_ACTION_ADD;
   bzero(b, sizeof b);
   put32(b + 0, id_color(0, 0));          /* id_and_color */
-  put32(b + 4, FW_CTXT_ACTION_ADD);
+  put32(b + 4, action);
   put32(b + 8, scan_ch);                 /* ci.channel */
   b[12] = scan_band;                     /* ci.band */
   b[13] = 0;                             /* ci.width = 20 MHz */
@@ -1411,6 +1416,8 @@ static int add_phy_ctxt(void) {
   put32(b + 16, lmac);                   /* lmac_id */
   /* offset 20: rxchain_info reservado na ver 4 (RLC_CONFIG cuida) */
   /* offset 24: dsp_cfg_flags = 0; 28: secondary_ctrl + pad = 0 */
+  ilog_hex("[iwl] PHY_CONTEXT action ", action);
+  ilog_hex("[iwl] PHY_CONTEXT channel ", (uint32_t)scan_ch);
   ilog_hex("[iwl] PHY_CONTEXT ver ", IWL_PHY_CONTEXT_CMD_VER);
   ilog_hex("[iwl] PHY_CONTEXT bytes ", (uint32_t)sizeof b);
   ilog_hex("[iwl] PHY_CONTEXT lmac ", lmac);
@@ -1419,6 +1426,7 @@ static int add_phy_ctxt(void) {
     ilog("[iwl] dica PHY: IWLCH.TXT=1 (2.4) se 5G ainda assertar apos MCC/lmac0\n");
     return fail("PHY_CONTEXT sem resposta");
   }
+  phy_ctxt_alive = 1;
   return 0;
 }
 
