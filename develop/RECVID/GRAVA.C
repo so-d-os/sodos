@@ -197,12 +197,12 @@ int grava_inicia(const grava_cfg* c) {
   }
   faixas_inicia(w, h, 0);   /* uma thread de JPEG por CPU (FAIXAS.C) */
 
-  /* som (sem microfone, grava so o video e avisa em grava_aviso) */
+  /* som (sem fonte, grava so o video e avisa em grava_aviso) */
   cfg.aviso[0] = 0;
-  if (cfg.som) {
-    if (cfg.mic > 0) audio_usa(cfg.mic);   /* o escolhido na janela de controle */
-    if (audio_abre(cfg.hz, cfg.canais) == 0) som = 1;
-    else sprintf(cfg.aviso, "sem som: %s", audio_erro());
+  if (cfg.som_mic || cfg.som_pc) {
+    if (cfg.som_mic && cfg.mic > 0) audio_usa(cfg.mic);   /* o escolhido na janela de controle */
+    if (audio_abre(&cfg.hz, &cfg.canais, cfg.som_mic, cfg.som_pc) == 0) som = 1;
+    if (audio_erro()[0]) sprintf(cfg.aviso, "%s%s", som ? "" : "sem som: ", audio_erro());
   }
   ba = cfg.canais * 2;
   pedaco_som = cfg.hz / 10 * ba;

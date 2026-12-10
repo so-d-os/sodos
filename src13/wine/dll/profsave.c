@@ -97,7 +97,10 @@ static void pb_put(struct pbuf* b, const void* d, size_t n) {
     size_t nc = b->cap ? b->cap * 2 : (1u << 20);
     uint8_t* q;
     while (nc < b->n + n) nc *= 2;
-    if (nc > PF_MAX_TOTAL + (1u << 20)) {
+    /* dobrar passava de 64 para 128 MB, acima do teto: o limite de verdade
+     * era 64 MB e o perfil do Claude parou de ser salvo (10/12/2026) */
+    if (nc > PF_MAX_TOTAL) nc = PF_MAX_TOTAL;
+    if (nc < b->n + n) {
       b->fail = 1;
       return;
     }
@@ -127,7 +130,9 @@ static int pf_skip(const char* name) {
                                      "GPUPersistentCache", "BrowserMetrics", "chrome_debug.log", "debug.log",
                                      "OptGuideOnDeviceModel", "OptGuidePredictionModels",
                                      "OnDeviceHeadSuggestModel", "optimization_guide_model_store", "SODA",
-                                     "SODALanguagePacks", "WidevineCdm", "screen_ai", "extensions_crx_cache", 0};
+                                     "SODALanguagePacks", "WidevineCdm", "screen_ai", "extensions_crx_cache",
+                                     /* Claude: ate 18 MB que mudam a cada minuto */
+                                     "logs", 0};
   int i;
   for (i = 0; skip[i]; i++)
     if (!strcmp(name, skip[i])) return 1;

@@ -75,6 +75,26 @@ sh /d/WSL/SODOS 'tecla oi{ENTER}'       # digitar no programa
 sh /d/WSL/SODOS 'tecla {F10}'           # sair
 ```
 
+## Quando você está numa BOX
+
+Uma BOX é um quadro do WIN que o usuário desenha (Win+Enter) para juntar janelas e arquivos. Se a janela do programa em que você roda está dentro de uma, um hook põe na conversa, junto com cada mensagem do usuário, um aviso que começa com `[SODOS] Voce esta trabalhando dentro de uma BOX`.
+
+Com esse aviso, a BOX é o seu espaço de trabalho: "aqui", "a tela", "os anexos" e "os arquivos" são os dela. Comece pelos arquivos do aviso antes de procurar no disco. Vale o aviso da última mensagem: o usuário pode ter posto outro arquivo ou mudado você de BOX. Sem o aviso, você não está em nenhuma e nada muda.
+
+| Linha | O que faz |
+|---|---|
+| `box` | O mesmo texto do aviso, com os arquivos e as janelas de agora. |
+| `box lista` | As BOX abertas (`*` = a sua). |
+| `box entra N` / `box sai` / `box auto` | Esta sessão passa a trabalhar na BOX N (o usuário pede, com a sua janela fora dela) / em nenhuma / de novo na da sua janela. |
+| `box prtsc [N]`, `box arquivos [N]`, `box janelas [N]` | O print, os arquivos e as janelas de uma BOX. |
+
+Dentro de uma BOX, `prtsc` sai só com ela, mesmo coberta ou minimizada, e `janelas` lista só as dela, com x e y contados do canto dela. `/tela` pede o monitor inteiro. `mouse` e `tecla` também são da BOX:
+
+- `mouse X Y click`: X e Y contam do canto da BOX, como no `prtsc` dela. A seta é outra (laranja); o mouse do usuário não anda.
+- `tecla texto`: digita na última janela da BOX que você clicou ou abriu, sem tirar o foco do usuário. A resposta diz em qual, e `box janelas` a marca com `(teclado da BOX)`. Teclas do sistema (`{WIN}`, `{PRTSC}`, `{ALT+TAB}`...) são recusadas.
+- `command PROG`: a janela nasce dentro da BOX.
+- `mouse /tela ...` e `tecla /tela ...` usam o mouse e o teclado de verdade: só se o usuário pedir algo fora da BOX.
+
 ## Trocar kernel ou WINE.DLL sem reiniciar
 
 Num kernel com a troca a quente (`TROCA` sem argumentos responde), um kernel ou WINE.DLL novo não precisa de reboot:
@@ -95,8 +115,8 @@ O número do build (`ver`, `TROCA`, `\LOG\BOOT.LOG`) é sequencial e fica em `sr
 
 ## Cuidados
 
-- `tecla` e `mouse` vão para a janela que tem o foco. Antes de digitar, confira com `janelas` ou clique na janela certa.
+- Fora de uma BOX, `tecla` e `mouse` vão para a janela que tem o foco. Antes de digitar, confira com `janelas` ou clique na janela certa.
 - No desktop, sem janela com foco, `{ESC}` fecha o WIN inteiro. `{CTRL+ALT+DEL}` leva o sistema para a tela 1 (Ctrl+F1); na tela 1 reinicia o computador. Não mande essas teclas sem necessidade.
 - A pasta atual do `sodos` é a do SODOS, não a do Linux: use caminhos completos ou mande antes `sh /d/WSL/SODOS cd /d/PASTA`. Ela é a do desktop do WIN: o `command` aberto depois começa nela. Cada Command e cada programa do WIN tem a sua pasta, e o `cd` de um não muda a dos outros.
 - O SODOS aceita nomes longos (VFAT LFN, em FAT16 e FAT32): os programas recebem até 31 caracteres, e um nome mais longo chega como o apelido 8.3 (`NOME~1.EXT`). Não é preciso encolher nomes para 8.3. O texto dos programas é em CP850. Para compilar: `sh /d/WSL/SODOS cc -I /d/ -L /d/ -o /d/PASTA/PROG.EXE /d/PASTA/PROG.C`.
-- Mais detalhes no repositório do SODOS: `src13/docs/CONTROLE.md`.
+- Mais detalhes no repositório do SODOS: `src13/docs/CONTROLE.md` e, sobre a BOX, `src13/docs/BOX.md`.

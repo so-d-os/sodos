@@ -30,7 +30,12 @@ if not raw:
     line = re.sub(r"(^|[\s=])(?:/mnt)?/([a-zA-Z])/(\S*)", volta, line)
 api = os.environ.get("SODOS_API", "10.0.3.2:8797")
 espera = float(os.environ.get("SODOS_T", "120"))
-dados = urllib.parse.urlencode({"cmd": line}).encode()
+# SODOS_PIDS: o programa do SODOS que abriu este bash (bashbox.c); diz ao SODOS
+# em que BOX do WIN ele esta (docs/BOX.md)
+campos = {"cmd": line}
+if os.environ.get("SODOS_PIDS"):
+    campos["pids"] = os.environ["SODOS_PIDS"]
+dados = urllib.parse.urlencode(campos).encode()
 try:
     with urllib.request.urlopen("http://" + api + "/exec", dados, timeout=espera) as r:
         sys.stdout.buffer.write(r.read())

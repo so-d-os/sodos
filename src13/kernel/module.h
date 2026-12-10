@@ -114,6 +114,7 @@ uint32_t mod_boot_mark(void);
 void mod_mark_boot_reset(void);   /* LIMPA: proxima marca e a do WIN novo */
 uint32_t mod_root_pid(uint32_t pid);
 int mod_chain_has(uint32_t pid, uint32_t want);
+int mod_pid_vivo(uint32_t pid);   /* 1 = o programa ainda roda */
 int mod_kill(uint32_t pid);
 /* KILL <nome>: pids vivos de EXE do SODOS com esse nome; e se o pid e PE. */
 int mod_pids_named(const char* name, uint32_t* out, int max);

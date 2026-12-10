@@ -11,7 +11,10 @@ Janela de controle (recvid sem argumentos)
     n  Ambiente completo      todas as telas juntas
     n  Ambiente texto F1..F6  uma tela de texto Ctrl+F1..F6, mesmo com o
                               WIN na frente (precisa do REC.DLL)
-    [x] Microfone  [x] Metade do tamanho
+    Microfone  < nome >       o do SET MIC ou outro de MIC /L
+    [ ] Som do PC             grava o que a placa toca (tecla P);
+                              com o microfone, os dois juntos
+    [x] Metade do tamanho
   O botao vira PARAR. Enquanto grava, o "mostrar desktop" (canto direito
   da barra de tarefas) tem um ponto vermelho piscando, como um REC.
   Esc fecha (parando antes). O arquivo vai para D:\TEMP\RChhmmss.AVI.
@@ -40,14 +43,26 @@ Uso (num Command do WIN)
 
   Outras opcoes: /E:pct escala da tela (10..100), /Q:n quadros por segundo
   (padrao 10; webcam 15), /C:n qualidade do JPEG (padrao 75), /S:n para
-  depois de n segundos, /T:n espera n segundos antes de comecar, /N sem som,
+  depois de n segundos, /T:n espera n segundos antes de comecar, /N sem microfone,
   /HZ:n taxa do som (padrao 48000), /ST som estereo.
+  /PC grava o som do PC (o que a placa esta tocando: Firefox, WINE, o MPLAY,
+  qualquer programa) junto com o microfone, somados numa trilha so;
+  /N /PC grava so o som do PC. Com o microfone ligado use fones: senao ele
+  grava tambem o som das caixas. O loopback do kernel entrega
+  sempre 48000 Hz estereo, e o AVI fica com essa taxa (com /PC, /HZ e /ST
+  nao mudam nada).
 
   Esc ou Q para a gravacao. Sem nome de arquivo: D:\TEMP\RChhmmss.AVI
   (hora UTC).
 
-  O som vem do microfone escolhido com SET MIC=n (MIC /L lista). Com
-  SET MIC=0 o RECVID avisa e grava so o video.
+  O microfone e o escolhido com SET MIC=n (MIC /L lista).
+  Com SET MIC=0 o RECVID avisa e grava so o video. Na janela de controle, a
+  caixa "Som do PC" (tecla P) faz o mesmo que /PC.
+  O som do PC precisa de um kernel com k_audio_capture_* (10/12/2026 em
+  diante): num kernel antigo o RECVID avisa e grava so o video. Com
+  SET AUDIODESK=0 (ou SET AUDIO=0, que nao tem som nenhum) o kernel desliga
+  o loopback e nem o anel de 256 KB e alocado; o RECVID avisa e grava so o
+  video.
 
 Exemplos
   recvid /S:30 /T:3 D:\TEMP\AULA.AVI     30 s da tela, comecando em 3 s
@@ -76,7 +91,8 @@ Como funciona (um fonte por parte)
   RECWEBCM.C  webcam (k_cam_*): MJPEG vai direto para o AVI (so ganha a
               tabela de Huffman quando a camera nao manda); YUY2 vira
               4:2:0 e passa pelo JPEG.C.
-  RECAUDIO.C  microfone (k_mic_*): PCM como chega.
+  RECAUDIO.C  o som: microfone (k_mic_*) e/ou o som do PC (k_audio_capture_*,
+              o loopback do kernel); PCM como chega.
   RECVIDEO.C  o arquivo AVI: cabecalho fixo de 512 bytes (regravado no fim
               com os totais), pedacos 00dc/01wb e o indice idx1. Grava em
               partes com k_fwrite_at (o fopen da libc guarda o arquivo
@@ -102,7 +118,10 @@ Velocidade (02/12/26, build 313)
 Limites
   - A janela do Claude e outros programas do WINE nao aparecem no JANELAS:
     grave-os com /R ou com a tela inteira.
-  - Sem pausa, sem tela + webcam juntas, sem som do sistema (so microfone).
+  - Sem pausa, sem tela + webcam juntas.
+  - O som do PC (/PC) grava o que a placa toca. Programa que toca com o
+    driver nulo (SET AUDIO=0) nao chega; e, enquanto nada toca, o arquivo
+    fica em silencio.
   - O tamanho do video e o do comeco: se a janela mudar de tamanho, o
     quadro continua o mesmo retangulo.
 
@@ -114,6 +133,5 @@ Proximos passos (rumo a um gravador estilo OBS)
   1. Pausa e uma janela de controle (GUI.DLL) com botao e contador.
   2. Webcam por cima da tela (picture-in-picture): os dois quadros ja sao
      YCbCr 4:2:0, e so copiar o menor para um canto.
-  3. Som do sistema: precisa de loopback no AUDIO do kernel.
-  4. Gravar direto em MP4/H.264: com as bibliotecas do develop\FFMPEG
+  3. Gravar direto em MP4/H.264: com as bibliotecas do develop\FFMPEG
      compiladas para o SODOS (ver o LEIA.TXT de la).

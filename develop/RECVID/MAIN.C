@@ -28,7 +28,8 @@ static void uso(void) {
   printf("  /C:n          qualidade do JPEG, 1..100 (padrao 75)\n");
   printf("  /S:n          para depois de n segundos (senao Esc ou Q)\n");
   printf("  /T:n          espera n segundos antes de comecar\n");
-  printf("  /N            sem som;  /HZ:n taxa do som (48000);  /ST estereo\n");
+  printf("  /N            sem microfone;  /HZ:n taxa do som (48000);  /ST estereo\n");
+  printf("  /PC           grava tambem o som do PC (o que esta tocando); /N /PC so ele\n");
   printf("  /L            lista janelas, modos da webcam e microfones\n");
   printf("  /B            mede: ms para tirar e codificar cada quadro (nada e gravado)\n\n");
   printf("  Sem ARQUIVO: D:\\TEMP\\RChhmmss.AVI. Enquanto grava, o \"mostrar desktop\"\n");
@@ -81,7 +82,7 @@ static int le_opcoes(int argc, char** argv, grava_cfg* c, int* espera) {
   const char* v;
   memset(c, 0, sizeof(*c));
   c->origem = ORIGEM_TELA;
-  c->som = 1;
+  c->som_mic = 1;
   *espera = 0;
   for (i = 1; i < argc; i++) {
     const char* a = argv[i];
@@ -135,7 +136,9 @@ static int le_opcoes(int argc, char** argv, grava_cfg* c, int* espera) {
     } else if (opcao(a, "T", &v)) {
       *espera = atoi(v);
     } else if (opcao(a, "N", &v)) {
-      c->som = 0;
+      c->som_mic = 0;
+    } else if (opcao(a, "PC", &v)) {
+      c->som_pc = 1;   /* o loopback do kernel, junto com o microfone */
     } else if (opcao(a, "HZ", &v)) {
       c->hz = atoi(v);
     } else if (opcao(a, "ST", &v)) {

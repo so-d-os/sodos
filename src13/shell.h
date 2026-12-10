@@ -243,6 +243,7 @@ int cmd_command(int argc, char** argv);
 int cmd_prtsc(int argc, char** argv);
 int cmd_tecla(int argc, char** argv);
 int cmd_janelas(int argc, char** argv);
+int cmd_box(int argc, char** argv);      /* a BOX do WIN como espaco de trabalho */
 int mouse_ctrl(int argc, char** argv);   /* MOUSE com argumentos */
 /* COMMAND e TECLA levam a linha crua, antes do shell separar | > <.
  * 1 = a linha era de um deles (codigo em *rc). */

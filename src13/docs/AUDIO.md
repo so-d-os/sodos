@@ -6,6 +6,10 @@ Som opcional, ligado e desligado como o WINE e o LINKEXT:
 SET AUDIO=1          liga: carrega o AUDIO.DLL (driver HD Audio) e acha a placa
 SET AUDIO=0          desliga: para o som e tira o DLL da memoria (driver nulo)
 SET AUDIO=X.DLL      outro driver da mesma pasta (testes, drivers futuros)
+SET AUDIODESK=0      desliga o loopback ("som do PC"): k_audio_capture_open
+                     responde -4 e o anel de 256 KB nem e alocado. Sem a
+                     variavel (ou com 1) fica ligado; quem estiver gravando
+                     para na hora, como no SET MIC=0.
 ```
 
 Sem a variável (ou `AUDIO=0`) o driver atual é o **nulo**, que fica no kernel: nenhum DLL carregado, nenhuma memória reservada, nenhum acesso à placa, e no IRQ0 só o teste de uma variável. Os programas funcionam do mesmo jeito; o som vai para lugar nenhum, como o `NUL` do DOS.
@@ -40,6 +44,39 @@ int k_audio_volume(int pct);                         /* 0..100; pct < 0 so le; -
 int k_audio_beep(int hz, int ms);                    /* tom sem esperar */
 int k_audio_info(char* out, int max);                /* texto do comando AUDIO */
 ```
+
+## Som do PC (loopback)
+
+O que a placa toca também pode ser lido por um programa — é o "som do PC" do
+`RECVID /PC` (gravar o que está tocando: Firefox, WINE, o MPLAY; qualquer
+programa). O desvio fica no `k_audio_write`, no que o driver aceitou, então é
+o som já convertido, como sai pelas caixas. **Sempre 16 bits estéreo a
+48000 Hz**: se a placa estiver em outra taxa, o `audio.c` converte por
+interpolação linear, como o `mic.c` faz do microfone.
+
+```c
+int k_audio_capture_open(void);                       /* 0 ok; -2 outro programa; -3 sem memoria */
+int k_audio_capture_read(void* buf, int bytes, int timeout_ms); /* como o k_mic_read */
+int k_audio_capture_rate(void);                       /* 48000 */
+int k_audio_capture_avail(void);
+int k_audio_capture_perdidos(int zerar);              /* bytes descartados pelo anel */
+int k_audio_capture_close(void);
+```
+
+Um programa por vez (quem abre é o dono; o fim do programa solta). O anel
+guarda ~1,3 s (256 KB): quem não ler a tempo perde o mais antigo, e o que foi
+perdido sai em `k_audio_capture_perdidos`. Enquanto nada toca não há escrita:
+o leitor recebe 0 depois do timeout. Programa que toca com `AUDIO=0` (driver
+nulo) não passa por aqui — não há som nenhum.
+
+**Desligar sem custo.** `SET AUDIODESK=0` (ou `SET AUDIO=0`, que não tem som
+nenhum) faz o `k_audio_capture_open` responder `-4` e o anel de 256 KB nem ser
+alocado; quem estiver gravando para na hora, como no `SET MIC=0`. Sem a
+variável o loopback fica ligado, e mesmo ligado ele só custa quando alguém
+abre: no `k_audio_write` o desvio é o teste de uma variável.
+
+Ainda não: gravar o som de um programa que usa um driver de som próprio, e
+escolher a fonte (loopback da saída × entrada de linha) — hoje é só a saída.
 
 Um programa por vez tem o som. Quando ele termina (ou é morto) sem `k_audio_close`, o kernel para a placa e libera o som. O `k_audio_write` dorme (futex) enquanto a fila está cheia: não gasta CPU.
 
@@ -176,7 +213,7 @@ Foto quente feita em 29/11 às 15:34 (`FOTO4Q.TXT`, boot vindo do Linux, PM `0xC
 
 ## Limites
 
-- Só saída; sem microfone (no Ryzen os microfones internos ficam no ACP, outro dispositivo).
+- Só saída: o codec não grava (sem microfone e sem entrada de linha; no Ryzen os microfones internos ficam no ACP, outro dispositivo). O som que sai pode ser lido pelo loopback ("som do PC", acima) — é gravação do que toca, não de uma entrada.
 - Sem HDMI/DisplayPort.
 - Codecs que precisam de ajustes específicos (coeficientes da Realtek, GPIO de amplificador, amplificadores inteligentes por I2C) podem ficar mudos: o `AUDIO` mostra o caminho escolhido para comparar com o `hda-analyzer`/`codec#` do Linux.
 - A conversão de taxa não tem filtro: boa para voz, avisos e jogos; música fica melhor em 48 kHz.

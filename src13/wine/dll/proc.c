@@ -495,6 +495,27 @@ static void sp_lock(void) {
 }
 static void sp_unlock(void) { wgunlock(&spawn_lock); }
 
+/* Pids do SODOS deste processo, do pai, do avo... (bashbox.c). */
+int wspawn_kpids(uint32_t* v, int max) {
+  struct wproc* p = wp();
+  int n = 0, i, achou;
+  if (max < 1) return 0;
+  v[n++] = p->kpid;
+  sp_lock();
+  do {
+    achou = 0;
+    for (i = 0; i < SPAWN_MAX && n < max; i++) {
+      struct spawnrec* r = &spawns[i];
+      if (!r->used || !r->claimed || r->ckpid != v[n - 1] || !r->parent || !r->pkpid) continue;
+      v[n++] = r->pkpid;
+      achou = 1;
+      break;
+    }
+  } while (achou && n < max);
+  sp_unlock();
+  return n;
+}
+
 DWORD wnew_pid(void) { return 0x100u + 4u * (DWORD)__sync_fetch_and_add(&pid_seq, 1); }
 
 static int split_args(char* s, char** argv, int max);

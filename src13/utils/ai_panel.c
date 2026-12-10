@@ -19,7 +19,7 @@
 
 #define LINES_MAX 64
 #define MSG_MAX 60
-#define MSG_LEN 2000
+#define MSG_LEN 6000
 #define ROLE_ME 1
 #define ROLE_AI 0
 #define ROLE_SYS 2
@@ -357,6 +357,8 @@ static void run_tool(struct tool* t, char* obs, int cap, char* label, int lcap) 
     }
     rc = k_shell_capture(t->arg, out, 16384, &len);
     if (len < 0) len = -len;
+    out[16383] = 0;
+    if ((int)strlen(out) > cap - 100) strcpy(out + cap - 100, "\n[saida cortada aqui]");
     snprintf(obs, (size_t)cap, "exit %d, saida:\n%s", rc, out);
     snprintf(label, (size_t)lcap, "rodou %s (exit %d)", t->arg, rc);
     free(out);
@@ -402,6 +404,22 @@ static void on_token(void* ud, const char* s, int n) {
   if (g_waiting) draw_all();   /* mostra o texto chegando */
 }
 
+/* As instrucoes ao modelo: as de sempre e, se o painel esta numa BOX do WIN, o
+ * que ha nela (comando BOX, docs/BOX.md). Refeito a cada pergunta: o usuario
+ * pode ter posto um arquivo novo na caixa ou arrastado o painel para outra. */
+static char g_sys[12000];
+static void prepara_sys(void) {
+  static char box[8192];
+  char cmd[16];
+  int len = 0;
+  strcpy(cmd, "box info /h");
+  box[0] = 0;
+  (void)k_shell_capture(cmd, box, (int)sizeof(box) - 1, &len);
+  box[sizeof(box) - 1] = 0;
+  if (strncmp(box, "[SODOS] ", 8) != 0) box[0] = 0;   /* fora de BOX, ou kernel sem o comando */
+  snprintf(g_sys, sizeof(g_sys), "%s%s%s", SYS_PROMPT, box[0] ? "\n\n" : "", box);
+}
+
 /* Chamada da API com o historico atual. 0 = ok, -1 = erro (texto em g_stream
  * ou em ai_last_error). */
 static int call_api(void) {
@@ -416,7 +434,7 @@ static int call_api(void) {
     return -1;
   }
   list[k].role = "system";
-  list[k].text = SYS_PROMPT;
+  list[k].text = g_sys[0] ? g_sys : SYS_PROMPT;
   k++;
   for (i = 0; i < g_n; i++) {
     if (g_msgs[i].role == ROLE_SYS) continue;
@@ -434,10 +452,10 @@ static int call_api(void) {
 #define STEPS_MAX 8
 
 static void send_now(void) {
-  char q[MSG_LEN];
-  char obs[1200];
+  static char q[MSG_LEN];
+  static char obs[MSG_LEN - 200];   /* com 1200 um TYPE chegava so com o comeco */
   char label[160];
-  char shown[MSG_LEN * 2];
+  static char shown[MSG_LEN * 2];
   struct tool tl;
   const char* cur;
   int step;
@@ -454,6 +472,7 @@ static void send_now(void) {
   add_msg(ROLE_ME, q);
   gui_edit_set(&g_edit, "");
   g_busy = 1;
+  prepara_sys();
 
   for (step = 0; step < STEPS_MAX; step++) {
     g_waiting = 1;

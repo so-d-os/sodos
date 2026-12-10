@@ -1,9 +1,9 @@
 /* RECVID.H - o que as partes do RECVID dividem entre si.
  *
  * O RECVID grava a tela, uma janela ou a webcam, com o som do microfone,
- * num arquivo AVI (video MJPEG + som PCM de 16 bits). O VIDPLAY toca o
- * video; qualquer player (VLC, ffmpeg) toca os dois. Para MP4/H.264 use o
- * develop\FFMPEG (LEIA.TXT de la).
+ * do PC (o que a placa esta tocando) ou dos dois, num arquivo AVI (video MJPEG
+ * + som PCM de 16 bits). O VIDPLAY toca o video; qualquer player (VLC,
+ * ffmpeg) toca os dois. Para MP4/H.264 use o develop\FFMPEG (LEIA.TXT de la).
  *
  * Cada fonte cuida de uma coisa:
  *   MAIN.C      linha de comando (sem argumentos abre a janela de controle)
@@ -12,7 +12,8 @@
  *   RECTELA.C   captura de uma tela, de um retangulo, de uma janela ou de
  *               uma tela de texto Ctrl+F1..F6 (pelo REC.DLL)
  *   RECWEBCM.C  captura da webcam USB (MJPEG direto ou YUY2 convertido)
- *   RECAUDIO.C  captura do microfone
+ *   RECAUDIO.C  captura do som: microfone (k_mic_*) ou o som do PC
+ *               (k_audio_capture_*, o loopback do kernel)
  *   RECVIDEO.C  o arquivo AVI: cabecalho, quadros, som e indice
  *   JPEG.C      codificador JPEG (o que vira cada quadro da tela)
  *   RELOGIO.C   relogio em ms pelo TSC, calibrado pelo CMOS
@@ -103,10 +104,14 @@ void cam_fecha(void);
 void cam_lista(void);           /* modos da webcam */
 const char* cam_erro(void);
 
-/* ---------- microfone (RECAUDIO.C) ---------- */
-/* Liga o microfone: rate Hz, canais 1 ou 2, sempre 16 bits. 0 ok. */
-int audio_abre(int rate, int canais);
-/* O que ja foi captado, sem esperar (ate max bytes). <0 = o microfone parou. */
+/* ---------- som (RECAUDIO.C) ---------- */
+/* Liga o microfone (mic), o som do PC (pc: o loopback, o que a placa esta
+ * tocando) ou os dois, somados na mesma trilha. rate e canais entram como
+ * pedido e saem com o que vem mesmo (com o som do PC, sempre 48000 Hz
+ * estereo); o AVI usa esses valores. 0 = ao menos uma ligou; a que falhou
+ * fica no audio_erro ("" = nenhuma). */
+int audio_abre(int* rate, int* canais, int mic, int pc);
+/* O que ja foi captado, sem esperar (ate max bytes). <0 = a fonte parou. */
 int audio_le(unsigned char* buf, int max);
 /* Bytes perdidos desde a ultima chamada (o anel de 8 s encheu): silencio. */
 int audio_perdidos(void);
@@ -144,12 +149,14 @@ typedef struct {
   int cam_w, cam_h;        /* ORIGEM_WEBCAM (0 = automatico) */
   int escala;              /* 10..100; 0 = 50 acima de 1280 px, senao 100 */
   int qps, qualidade, segundos;
-  int som, hz, canais;
+  int hz, canais;
+  int som_mic;             /* 1 = grava o microfone */
+  int som_pc;              /* 1 = grava o som do PC (loopback); com som_mic, os dois */
   int mic;                 /* 1..n: o microfone n de MIC /L (vira SET MIC); 0 = o do SET MIC */
   char arquivo[128];       /* "" = D:\TEMP\RChhmmss.AVI */
   /* preenchidos por grava_inicia */
   int vw, vh;              /* tamanho do video */
-  char aviso[96];          /* "sem som: ..." */
+  char aviso[192];         /* "sem som: ..." */
 } grava_cfg;
 
 int grava_inicia(const grava_cfg* c);   /* 0 ok, -1 erro (grava_erro) */

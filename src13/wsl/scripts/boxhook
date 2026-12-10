@@ -1,0 +1,18 @@
+#!/bin/sh
+# boxhook - diz ao Claude Code em que BOX do WIN ele esta (docs/BOX.md).
+#
+# E o hook UserPromptSubmit do settings.json: o Claude Code o roda a cada
+# mensagem do usuario e o que sai aqui entra na conversa junto com ela. Fora de
+# uma BOX, ou num kernel sem o comando BOX, nao imprime nada. Sai sempre com 0:
+# um erro aqui nao pode segurar a mensagem (o codigo 2 seguraria).
+# O stdin (o JSON do hook) nao chega ao Linux: nao ler.
+# No disco: /d/WSL/BOXHOOK.
+aqui=$(dirname "$0")
+[ -f "$aqui/SODOS" ] && s="$aqui/SODOS" || s="$aqui/sodos"
+t=$(SODOS_T=6 timeout 8 sh "$s" box info /h 2>/dev/null | head -c 6000)
+case "$t" in
+  "[SODOS] "*) printf '%s\n' "$t" ;;
+esac
+# teste do hook: cria /d/TEMP/HOOK.LOG para ver cada chamada
+[ -f /d/TEMP/HOOK.LOG ] && echo "$(date '+%F %T') $1 pids=${SODOS_PIDS:-?} $(printf %s "$t" | head -c 60)" >> /d/TEMP/HOOK.LOG
+exit 0

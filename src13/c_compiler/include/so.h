@@ -737,6 +737,21 @@ int k_audio_pending(void);
 int k_audio_volume(int pct);
 int k_audio_beep(int hz, int ms);
 int k_audio_info(char* out, int max);
+/* Som do PC (loopback, "Stereo Mix"): o que a placa esta tocando, de qualquer
+ * programa, para gravar. Sempre 16 bits estereo a 48000 Hz (a taxa da placa e
+ * convertida no kernel). Um programa por vez.
+ * k_audio_capture_open: 0 ok; -2 outro programa gravando; -3 sem memoria;
+ *   -4 desligado (SET AUDIODESK=0, ou SET AUDIO=0): sem anel, sem custo.
+ * k_audio_capture_read: como o k_mic_read - espera ate timeout_ms, devolve os
+ *   bytes (0 = nada no tempo, <0 = fechou). O anel guarda ~1,3 s: leia antes
+ *   disso, senao o mais velho e descartado (k_audio_capture_perdidos).
+ * Kernels anteriores a 10/12/2026 nao tem: procure com k_dl_sym. */
+int k_audio_capture_open(void);
+int k_audio_capture_read(void* buf, int bytes, int timeout_ms);
+int k_audio_capture_rate(void);
+int k_audio_capture_avail(void);
+int k_audio_capture_close(void);
+int k_audio_capture_perdidos(int zerar);
 /* Microfone (docs/MIC.md). SET MIC=n liga o n-esimo de MIC /L; SET MIC=0
  * desliga. Um programa por vez.
  * k_mic_open: rate 8000..192000, channels 1 ou 2, bits 8 (sem sinal) ou 16

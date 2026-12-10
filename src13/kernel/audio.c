@@ -79,6 +79,18 @@ static struct {
   uint32_t beep_left, beep_pos, beep_total, beep_ph, beep_inc;
   uint64_t tick_last;
   volatile int wait_word;       /* k_audio_write dorme nele */
+  /* loopback ("som do PC"): o que a placa toca, para o RECVID gravar */
+  int cap_on;                   /* alguem abriu (k_audio_capture_open) */
+  uint32_t cap_owner;           /* pid de quem abriu */
+  unsigned char* cap_ring;      /* kmalloc; CAP_BYTES e potencia de 2 */
+  uint32_t cap_w, cap_r;        /* posicoes no anel, em bytes */
+  uint32_t cap_pos, cap_step;   /* da taxa da placa para 48 kHz, 16.16 */
+  int cap_cl, cap_cr;           /* ultima amostra do bloco anterior */
+  int cap_carry_ok;
+  uint32_t cap_rate_in;         /* taxa da placa no ultimo bloco */
+  uint32_t cap_perdidos;        /* bytes que nao couberam (o leitor atrasou) */
+  volatile int cap_seq;         /* futex de quem le */
+  volatile int cap_lk;
   int16_t cv[CV_FRAMES * 2];
   int16_t bp[BP_FRAMES * 2];
   uint32_t guarda1;
@@ -316,9 +328,22 @@ static void retry_if_due(void) {
   if (!au.handle && au.retry && wanted()) load_now(0);
 }
 
+/* SET AUDIODESK=0 desliga o loopback ("som do PC", k_audio_capture_*):
+ * k_audio_capture_open responde -4 e o anel de 256 KB nem chega a existir,
+ * entao desligado nao pesa nada (no k_audio_write o desvio e so o teste de
+ * au.cap_on, que nunca fica 1). Sem a variavel (ou com 1) fica ligado.
+ * Quem estiver gravando para na hora, como no SET MIC=0. */
+static int desk_env(void) {
+  const char* v = env_get("AUDIODESK");
+  return !(v && v[0] == '0' && v[1] == 0);
+}
+
+static void cap_para(void);   /* definida mais abaixo (loopback) */
+
 void audio_env_changed(void) {
   char name[AUDIO_PATH_MAX];
   int n, k;
+  if (!desk_env() && au.cap_on) cap_para();
   if (!wanted()) {
     unload_now();
     au.retry = 0;
@@ -525,6 +550,195 @@ int k_audio_open(int rate, int channels, int bits) {
   return 0;
 }
 
+/* ---------- loopback: o som do PC ----------
+ *
+ * O RECVID grava o que a placa esta tocando ("Stereo Mix"): o desvio e aqui,
+ * no que o driver aceitou, depois da conversao de formato - ou seja, o som
+ * de qualquer programa (Firefox, WINE, MPLAY), ja como sai pelas caixas.
+ *
+ * O anel guarda sempre 16 bits estereo a 48 kHz. A placa pode estar em outra
+ * taxa (a Conexant do notebook so tem 48, 96 e 192 kHz): a conversao da taxa
+ * da placa para 48 kHz e feita aqui, por interpolacao linear (16.16), como o
+ * mic.c faz do aparelho para o que o programa pediu.
+ *
+ * Anel de 1,3 s (256 KB); o RECVID le a cada ~20 ms. Se ele parar de ler, o
+ * mais velho e descartado e contado em cap_perdidos (o GRAVA.C poe silencio).
+ * Quando ninguem toca nada nao ha escrita: o leitor recebe 0 apos o timeout.
+ *
+ * Dono: um programa por vez, como o microfone (k_audio_capture_open). O fim
+ * do programa dono solta (audio_pid_gone). */
+#define CAP_HZ    48000u
+#define CAP_BYTES (256u * 1024u)   /* potencia de 2: o resto do anel e mascara */
+
+static void cap_lk(void) {
+  while (__atomic_exchange_n(&au.cap_lk, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+}
+static void cap_unlk(void) { __atomic_store_n(&au.cap_lk, 0, __ATOMIC_RELEASE); }
+
+/* Dono do loopback: numa thread de programa, o pid dela; no mundo, o do
+ * programa que o mundo roda (o RECVID abre pelo mundo e le pela thread). */
+static uint32_t cap_pid(void) { return kt_in_thread() ? kt_cur_pid() : um_owner(); }
+
+/* Um quadro estereo no anel. Chamada com cap_lk presa. */
+static void cap_poe_quadro(int l, int r) {
+  uint32_t w = au.cap_w;
+  uint32_t used = (w - au.cap_r) & (CAP_BYTES - 1u);
+  if (used + 4u >= CAP_BYTES) {                   /* anel cheio: solta o mais velho */
+    au.cap_r = (au.cap_r + 4u) & (CAP_BYTES - 1u);
+    au.cap_perdidos += 4u;
+  }
+  au.cap_ring[w] = (uint8_t)(l & 0xFF);
+  au.cap_ring[(w + 1u) & (CAP_BYTES - 1u)] = (uint8_t)((l >> 8) & 0xFF);
+  au.cap_ring[(w + 2u) & (CAP_BYTES - 1u)] = (uint8_t)(r & 0xFF);
+  au.cap_ring[(w + 3u) & (CAP_BYTES - 1u)] = (uint8_t)((r >> 8) & 0xFF);
+  au.cap_w = (w + 4u) & (CAP_BYTES - 1u);
+}
+
+/* Recebe o bloco que o driver aceitou (16 bits estereo na taxa da placa) e
+ * guarda em 48 kHz estereo 16 bits. */
+static void cap_poe(const int16_t* in, int frames) {
+  uint32_t taxa = au.out_rate ? au.out_rate : CAP_HZ;
+  if (frames <= 0) return;
+  cap_lk();
+  if (!au.cap_on || !au.cap_ring) {
+    cap_unlk();
+    return;
+  }
+  if (taxa != au.cap_rate_in) {                   /* a placa mudou de taxa: recomeca */
+    au.cap_rate_in = taxa;
+    au.cap_step = (uint32_t)(((uint64_t)taxa << 16) / CAP_HZ);
+    if (!au.cap_step) au.cap_step = 1;
+    au.cap_pos = 0;
+    au.cap_carry_ok = 0;
+  }
+  if (!au.cap_carry_ok) {                         /* primeira amostra: referencia */
+    au.cap_cl = in[0];
+    au.cap_cr = in[1];
+    au.cap_carry_ok = 1;
+    au.cap_pos = 65536u;                          /* comeca na 1a amostra, sem repetir */
+  }
+  for (;;) {
+    uint32_t i = au.cap_pos >> 16;
+    int f, al, ar, bl, br;
+    if (i >= (uint32_t)frames) break;
+    f = (int)(au.cap_pos & 0xFFFFu);
+    al = i ? in[2 * (i - 1)] : au.cap_cl;         /* amostra anterior */
+    ar = i ? in[2 * (i - 1) + 1] : au.cap_cr;
+    bl = in[2 * i];
+    br = in[2 * i + 1];
+    cap_poe_quadro(al + (int)(((int64_t)(bl - al) * f) >> 16),
+                   ar + (int)(((int64_t)(br - ar) * f) >> 16));
+    au.cap_pos += au.cap_step;
+  }
+  au.cap_pos -= (uint32_t)frames << 16;           /* o que sobrou vale para o proximo */
+  au.cap_cl = in[2 * (frames - 1)];
+  au.cap_cr = in[2 * (frames - 1) + 1];
+  cap_unlk();
+  au.cap_seq++;
+  kt_futex_wake(&au.cap_seq, 1);
+}
+
+int k_audio_capture_open(void) {
+  uint32_t pid = cap_pid();
+  /* SET AUDIODESK=0 desliga de proposito; com SET AUDIO=0 nao ha som nenhum
+   * para copiar. Nos dois casos: -4 e nada alocado (nem o anel). */
+  if (!desk_env() || !wanted()) return -4;
+  if (au.cap_on && au.cap_owner != pid) return -2;   /* outro programa gravando */
+  if (!au.cap_ring) {
+    au.cap_ring = (unsigned char*)kmalloc(CAP_BYTES);
+    if (!au.cap_ring) return -3;
+  }
+  cap_lk();
+  au.cap_on = 1;
+  au.cap_owner = pid;
+  au.cap_w = au.cap_r = 0;
+  au.cap_pos = 0;
+  au.cap_carry_ok = 0;
+  au.cap_rate_in = 0;
+  au.cap_perdidos = 0;
+  cap_unlk();
+  au.cap_seq++;
+  kt_futex_wake(&au.cap_seq, 1);
+  serial_puts("[audio] som do PC (loopback) aberto pelo pid ");
+  serial_hex32(pid);
+  serial_puts("\n");
+  return 0;
+}
+
+/* Taxa do que o k_audio_capture_read devolve: sempre 48000. */
+int k_audio_capture_rate(void) { return (int)CAP_HZ; }
+
+int k_audio_capture_avail(void) {
+  int n;
+  if (!au.cap_on || !au.cap_ring) return 0;
+  cap_lk();
+  n = (int)((au.cap_w - au.cap_r) & (CAP_BYTES - 1u));
+  cap_unlk();
+  return n;
+}
+
+/* Bytes que o anel descartou desde a chamada anterior (leitor atrasado). */
+int k_audio_capture_perdidos(int zerar) {
+  int p;
+  cap_lk();
+  p = (int)au.cap_perdidos;
+  if (zerar) au.cap_perdidos = 0;
+  cap_unlk();
+  return p;
+}
+
+/* Le ate bytes (16 bits estereo 48 kHz), esperando ate timeout_ms. */
+int audio_capture_read(void* buf, int bytes, int timeout_ms) {
+  uint8_t* o = (uint8_t*)buf;
+  uint32_t t0 = net_ms_fast();
+  int n;
+  if (!buf || bytes < 0) return -1;
+  for (;;) {
+    int cur = au.cap_seq;
+    uint32_t el;
+    if (!au.cap_on || au.cap_owner != cap_pid()) return -1;
+    cap_lk();
+    if (!au.cap_on || !au.cap_ring) {   /* fechou entre o teste e o lock */
+      cap_unlk();
+      return -1;
+    }
+    n = 0;
+    while (n + 4 <= bytes && au.cap_r != au.cap_w) {
+      uint32_t r = au.cap_r;
+      o[n] = au.cap_ring[r];
+      o[n + 1] = au.cap_ring[(r + 1u) & (CAP_BYTES - 1u)];
+      o[n + 2] = au.cap_ring[(r + 2u) & (CAP_BYTES - 1u)];
+      o[n + 3] = au.cap_ring[(r + 3u) & (CAP_BYTES - 1u)];
+      au.cap_r = (r + 4u) & (CAP_BYTES - 1u);
+      n += 4;
+    }
+    cap_unlk();
+    if (n > 0) return n;
+    el = net_ms_fast() - t0;
+    if (timeout_ms <= 0 || el >= (uint32_t)timeout_ms) return 0;
+    (void)kt_futex_wait(&au.cap_seq, cur, (int)((uint32_t)timeout_ms - el));
+  }
+}
+
+/* Solta o loopback (close ou fim do programa dono). */
+static void cap_para(void) {
+  unsigned char* p;
+  cap_lk();
+  au.cap_on = 0;
+  au.cap_owner = 0;
+  p = au.cap_ring;
+  au.cap_ring = 0;
+  cap_unlk();
+  if (p) kfree(p);
+}
+
+int k_audio_capture_close(void) {
+  if (!au.cap_on) return 0;
+  if (au.cap_owner != cap_pid()) return -2;
+  cap_para();
+  return 0;
+}
+
 int k_audio_write(const void* buf, int bytes) {
   const uint8_t* in = (const uint8_t*)buf;
   int fi, left;
@@ -549,6 +763,9 @@ int k_audio_write(const void* buf, int bytes) {
       au.busy--;
       if (w < 0) return -2;
       if (w > 0) {
+        /* Desligado (ninguem gravando o som do PC) nem chama: o caminho do
+         * k_audio_write fica igual ao de antes do loopback existir. */
+        if (au.cap_on) cap_poe((const int16_t*)(au.cv + done * 2), w / 4);
         done += w / 4;
         t_prog = net_ms();
         audio_tick_on = 1;
@@ -641,6 +858,7 @@ int k_audio_beep(int hz, int ms) {
 }
 
 void audio_pid_gone(uint32_t pid) {
+  if (au.cap_on && au.cap_owner == pid) cap_para();   /* loopback do programa */
   if (!au.opened || au.owner != pid) return;
   if (au.handle) {
     au.busy++;
@@ -699,6 +917,16 @@ int k_audio_info(char* out, int max) {
   } else if (au.beep) {
     sb_s(&b, "Tocando o tom de teste.\n");
   }
+  sb_s(&b, desk_env() ? "Som do PC (loopback): ligado"
+                      : "Som do PC (loopback): desligado (SET AUDIODESK=0)");
+  if (au.cap_on) {
+    sb_s(&b, ", gravando para ");
+    sb_s(&b, mod_pid_name(au.cap_owner));
+    sb_s(&b, " (pid ");
+    sb_d(&b, au.cap_owner);
+    sb_s(&b, ")");
+  }
+  sb_s(&b, "\n");
   if (wanted() && au.log && au.log_n) {
     int i;
     sb_s(&b, "--- log do carregamento ---\n");

@@ -1780,7 +1780,17 @@ static WINAPI DWORD GetTempFileNameW(const wchar16* dir, const wchar16* pre, DWO
   put16(name, out, 260);
   return u ? u : 1;
 }
-static WINAPI DWORD GetSystemDirectoryW(wchar16* buf, DWORD n) { return put16(wine_dir("SYSTEM32"), buf, n); }
+/* O msvcr80/msvcr90 compara a propria pasta com a de sistema no DllMain e, se
+ * forem iguais, da R6034 sem olhar mais nada: no Windows ele so vale no
+ * WinSxS. Aqui nao ha WinSxS e os instaladores (Firebird 2.5) o poem no
+ * SYSTEM32, de onde o fbclient.dll o usa (IBOConsole e os Delphi com
+ * Firebird). So para ele, a pasta de sistema e outra. */
+static WINAPI DWORD GetSystemDirectoryW(wchar16* buf, DWORD n) {
+  struct wmod* who = pe_from_addr((uint64_t)(uintptr_t)__builtin_return_address(0));
+  if (who && !who->builtin && (strncmp(who->name, "msvcr8", 6) == 0 || strncmp(who->name, "msvcr9", 6) == 0))
+    return put16(WINE_ROOT "\\SYSTEM", buf, n);
+  return put16(wine_dir("SYSTEM32"), buf, n);
+}
 static WINAPI DWORD GetSystemDirectoryA(char* buf, DWORD n) { return put8(wine_dir("SYSTEM32"), buf, n); }
 /* SysWOW64: com o IsWow64Process verdadeiro nos EXEs de 32 bits, o Inno
  * Setup quer a pasta ({syswow64}: "Cannot expand syswow64 constant" no

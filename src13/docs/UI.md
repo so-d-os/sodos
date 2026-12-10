@@ -186,6 +186,69 @@ mais opaca a cada tecla. Em 8bpp tudo fica opaco.
   `winmenu_api`; o campo `transp` fica no fim de `gui_win` (o `sizeof` muda:
   vai por boot).
 
+## BOX: ambientes de janelas no desktop (Win+Enter)
+
+`Win+Enter`, ou **Novo ambiente** no botao direito do desktop, arma o desenho: o
+primeiro clique fixa um canto, arrastar mostra o retangulo (com o tamanho em
+pixels) e soltar cria a BOX, com no minimo 160x80. `Esc` cancela o desenho;
+arrastando ou mudando o tamanho, devolve a caixa e as janelas ao que eram.
+
+A BOX e uma placa de vidro escuro com um fio de borda de 1 px e um titulo mais
+escuro, e tem lugar na ordem das janelas (`z`). Ao abrir o WIN fica atras de
+todas. Um clique nela a traz para a frente como uma janela: as janelas dela sobem
+junto, por cima e na ordem em que estavam (a mais da frente ganha o foco), e o
+que ficou atras aparece escurecido pelo vidro. Sem janela atras, ela e pintada
+com o papel de parede e os icones do desktop ficam por cima.
+
+Titulo: arrasta a caixa; o duplo clique amplia. A direita dele:
+
+- **minimizar**: a caixa e as janelas dela somem, e o numero da BOX fica na
+  barra, ao lado da data. O clique no numero traz tudo de volta;
+- **ampliar**: ocupa o monitor onde ela esta (acima da barra); de novo, volta;
+- **X**: desfaz a caixa e todas as ligacoes. As janelas ficam onde estao.
+  `Win+Shift+Enter` faz o mesmo com a BOX sob o rato.
+
+O canto de baixo a direita muda o tamanho. As janelas da caixa acompanham na
+largura (`bx_marca`, `bx_aplica`), e o mesmo vale ao ampliar e ao voltar:
+
+- a da esquerda mantem a margem esquerda e a largura;
+- a da direita mantem a margem direita e a largura;
+- a do meio (com outra de cada lado na mesma altura, ou sozinha no centro) mantem
+  as duas margens, e a largura cresce ou encolhe com a caixa.
+
+A altura das janelas nao muda. A janela de programa do meio so muda de largura ao
+soltar o botao.
+
+Atalhos: um arquivo do Explorer ou um icone do desktop solto numa parte livre da
+caixa vira um atalho nela. O original fica onde estava, e o atalho e o arquivo
+`D:\SODOS\BOX\boxN_NOME.lnk`, com o caminho do original na primeira linha (de um
+`.LNK`, o alvo dele). O clique abre o original; arrastar muda de lugar, passa
+para outra BOX ou, solto no desktop, tira da caixa. O botao direito tem Abrir e
+Remover da BOX. Fechar a BOX apaga os `.lnk` dela.
+
+Janelas da BOX (`bx_elo`): a janela arrastada e solta com o centro dentro da
+caixa passa a ser dela (e e puxada para dentro, quando cabe); solta fora, deixa
+de ser. O clique na caixa tambem adota as janelas soltas que estao por cima dela,
+dentro (menos com a caixa ampliada). Nao entram os paineis (`k_gui_panel`), as
+maximizadas na tela e as maiores que a caixa nos dois lados.
+
+Maximizar uma janela da BOX a faz ocupar a caixa; maximizar de novo, a tela; e de
+novo, ela volta para dentro da caixa (80% dela). A que ocupa a caixa acompanha o
+tamanho dela.
+
+Nada passa de uma abertura do WIN para a outra: ao abrir, `bx_inicio` comeca sem
+nenhuma BOX e apaga os `boxN_*.lnk` de `D:\SODOS\BOX` e o `BOXES.CFG` dos kernels
+ate o 440. O limite e de 8 BOX e de 64 atalhos. Como o recurso mexe no laco do
+WIN (`video/visual.c`), ele so vale depois de um boot: nao ha `TROCA` para ele.
+
+Para testar sem o teclado fisico, o `TECLA` ja aceita o Win como modificador:
+`TECLA {WIN+ENTER}` arma o desenho, `MOUSE x y DESCE`, `MOUSE x y` e
+`MOUSE x y SOBE` desenham o retangulo e `TECLA {WIN+SHIFT+ENTER}` apaga a BOX
+que estiver sob o rato.
+
+A BOX tambem e o espaco de trabalho do Claude e dos outros programas que estao
+nela (comando `BOX`): ver `docs/BOX.md`.
+
 ## Ctrl+Enter (build 76)
 
 Antes o Ctrl+Enter era um Enter comum em todo lugar: o WIN mandava 13 aos

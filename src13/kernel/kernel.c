@@ -2426,6 +2426,7 @@ void shell_register_all(void) {
   register_builtin("prtsc", cmd_prtsc);
   register_builtin("tecla", cmd_tecla);
   register_builtin("janelas", cmd_janelas);
+  register_builtin("box", cmd_box);
 }
 
 extern char __bss_start[];

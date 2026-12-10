@@ -847,6 +847,8 @@ uint32_t mod_root_pid(uint32_t pid) {
   return pid;
 }
 
+int mod_pid_vivo(uint32_t pid) { return live_find(pid) >= 0; }
+
 /* 1 se want esta na cadeia de pid (ele mesmo ou quem o chamou). */
 int mod_chain_has(uint32_t pid, uint32_t want) {
   int i, guard = 0;

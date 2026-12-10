@@ -101,3 +101,19 @@ int k_audio_volume(int pct);
 int k_audio_beep(int hz, int ms);
 /* Texto do comando AUDIO. Bytes escritos. */
 int k_audio_info(char* out, int max);
+
+/* Loopback ("som do PC"): o que a placa esta tocando, de qualquer programa,
+ * para o RECVID gravar. Sempre 16 bits estereo a 48000 Hz (a taxa da placa e
+ * convertida aqui, como no mic.c). Um programa por vez.
+ * k_audio_capture_open: 0 ok; -2 outro programa; -3 sem memoria;
+ *   -4 desligado (SET AUDIODESK=0, ou SET AUDIO=0): nada alocado, nada no
+ *   caminho do k_audio_write.
+ * k_audio_capture_read: como o k_mic_read (espera amostras); <0 = fechou.
+ * O anel guarda ~1,3 s: quem nao ler a tempo perde o mais velho
+ * (k_audio_capture_perdidos). */
+int k_audio_capture_open(void);
+int k_audio_capture_rate(void);            /* sempre 48000 */
+int k_audio_capture_avail(void);           /* bytes prontos */
+int k_audio_capture_perdidos(int zerar);   /* bytes descartados desde a anterior */
+int k_audio_capture_close(void);
+int audio_capture_read(void* buf, int bytes, int timeout_ms);
