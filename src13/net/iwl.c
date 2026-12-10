@@ -1844,7 +1844,10 @@ static int iwl_connect(void) {
 
   /* Reaponta PHY ao canal do AP (scan pode ter ficado noutro). */
   if (add_phy_ctxt() != 0) return -1;
-  if (link_activate() != 0) return -1;
+  /* Build 451: LINK ACTIVE (MLD) ainda UMAC 0x2010303E data2=1 — mesmo do
+   * 438. Assert mata o FW; auth/assoc usam AUX_STA + TX_CMD, sem ACTIVE.
+   * ACTIVE/data-path fica para o porte TXQ. */
+  ilog("[iwl] LINK ACTIVE adiado (451: 0x2010303E); auth via AUX_STA\n");
   session_protect();
   if (add_aux_sta() != 0) return -1;
   if (add_ap_sta() != 0) return -1;
