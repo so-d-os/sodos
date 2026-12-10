@@ -1023,8 +1023,8 @@ int iwl_up(void) {
 /* ---------- etapa 2: radio e scan passivo (mvm/fw.c iwl_mvm_up, scan.c) ----------
  *
  * IWLSOHR.BIN (so-a0-hr-b0-89) CMD_VERSIONS: PHY_CONTEXT 0x08/grp1 = ver 4;
- * SCAN_CFG 0x0C/grp1 = ver 5; SCAN_REQ 0x0D/grp1 = ver 17 (Linux ainda usa
- * adaptive-dwell v2 quando o layout v17 nao e o caminho do driver);
+ * SCAN_CFG 0x0C/grp1 = ver 5; SCAN_REQ 0x0D/grp1 = ver 17
+ * (build 439: adwell-v2 0x714 → UMAC 0x201002FD data2=0x794=sizeof v17);
  * MAC_CONFIG 0x08/grp3 = ver 2; LINK_CONFIG 0x09/grp3 = ver 2.
  * CAPA MLD_API_SUPPORT (bit 110) ligada: MAC_CONTEXT legado 0x28 NAO esta
  * no CMD_VERSIONS do grupo longo; build 436 assertou 0x201002FF nele apos
@@ -1048,17 +1048,24 @@ int iwl_up(void) {
 #define IWL_MAC_CONFIG_CMD_VER   2u
 #define IWL_LINK_CONFIG_CMD_VER  2u
 #define IWL_SCAN_CFG_CMD_VER     5u
+#define IWL_SCAN_REQ_CMD_VER     17u     /* CMD_VERSIONS; sizeof v17 = 0x794 */
 #define IWL_MAC_CONFIG_SIZE      52u     /* iwl_mac_config_cmd_v3 */
 #define IWL_LINK_CONFIG_SIZE     208u    /* sizeof(iwl_link_config_cmd) Linux */
-#define IWL_SCAN_N_CHANNELS      67u
-#define IWL_SCAN_UMAC_V8_SIZE    52u
-#define IWL_SCAN_TAIL_V2_SIZE    1224u
+#define IWL_SCAN_N_CHANNELS      67u     /* SCAN_MAX_NUM_CHANS_V3 */
 #define IWL_SCAN_CHAN_CFG_SIZE   8u
-#define IWL_UMAC_SCAN_GEN_FLAGS_PASS_ALL        (1u << 2)
-#define IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE         (1u << 3)
-#define IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE   (1u << 5)
-#define IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL  (1u << 13)
-#define IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER (1u << 1)
+#define IWL_SCAN_REQ_V17_SIZE    1940u   /* sizeof(iwl_scan_req_umac_v17) */
+/* Offsets em iwl_scan_req_umac_v17 (uid+ooc + params_v17). */
+#define IWL_SCAN_V17_GEN         8u
+#define IWL_SCAN_V17_CHAN        44u     /* apos general_params_v11 (36 B) */
+#define IWL_SCAN_V17_CHAN_CFG    48u     /* apos flags/count/n_aps[2] */
+#define IWL_SCAN_V17_PERIODIC    584u    /* apos 67 canais */
+#define IWL_SCAN_V17_PROBE       596u    /* apos periodic_params_v1 (12 B) */
+/* general_params flags = IWL_UMAC_SCAN_GEN_FLAGS_V2_* (v12+) */
+#define IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL           (1u << 1)
+#define IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE (1u << 2)
+#define IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL     (1u << 7)
+#define IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE      (1u << 11)
+#define IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER   (1u << 1)
 
 static uint8_t scmd[2048];
 static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
@@ -1360,50 +1367,53 @@ int iwl_scan(void) {
     return fail("SCAN_CFG sem resposta");
   }
 
-  /* SCAN_REQ_UMAC adaptive-dwell v2: fixed 52 + 67*8 canais + tail v2.
-   * 1 canal = o do WIFI.CFG (ex. 52 / 5 GHz). */
-  scan_len = IWL_SCAN_UMAC_V8_SIZE + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE +
-             IWL_SCAN_TAIL_V2_SIZE;
+  /* SCAN_REQ_UMAC v17: FW assert 0x201002FD no 439 com data2=0x794 /
+   * data3=0x714 (esperado sizeof v17 vs adwell-v2 enviado). */
+  scan_len = IWL_SCAN_REQ_V17_SIZE;
   if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
   bzero(scmd, scan_len);
-  /* flags (umac) = 0: scan regular */
-  put32(scmd + 4, 0);                    /* uid */
-  put32(scmd + 8, 6);                    /* ooc_priority EXT_6 */
-  gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE |
-                         IWL_UMAC_SCAN_GEN_FLAGS_PASS_ALL |
-                         IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE |
-                         IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL);
-  put16(scmd + 12, gen_flags);
-  scmd[15] = 0;                          /* scan_start_mac_or_link_id = fw_link 0 */
-  /* v9 dwell (ADWELL_HB neste firmware): active, hb/lb/social, flags2, budget */
-  scmd[16] = scmd[17] = 10;              /* active_dwell LB/HB */
-  scmd[18] = 8;                          /* adwell_default_hb_n_aps */
-  scmd[19] = 2;                          /* adwell_default_lb_n_aps */
-  scmd[20] = 10;                         /* adwell_default_n_aps_social */
-  scmd[21] = (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
-  put16(scmd + 22, 300);                 /* adwell_max_budget */
-  /* max_out_time / suspend_time = 0 (UNASSOC) */
-  put32(scmd + 40, 6);                   /* scan_priority EXT_6 */
-  scmd[44] = scmd[45] = 110;             /* passive_dwell LB/HB */
-  scmd[48] = 0;                          /* channel.flags */
-  scmd[49] = 1;                          /* channel.count = 1 */
-  chans = scmd + IWL_SCAN_UMAC_V8_SIZE;
-  /* 1 canal do WIFI.CFG — layout ext-chan (band no byte, nao flags) */
-  put32(chans + 0, 0);                   /* flags */
-  chans[4] = scan_ch;                    /* channel_num */
-  chans[5] = scan_band;                  /* v2.band */
-  chans[6] = 1;                          /* iter_count */
-  chans[7] = 0;                          /* iter_interval */
-  tail = chans + IWL_SCAN_N_CHANNELS * IWL_SCAN_CHAN_CFG_SIZE;
-  tail[2] = 1;                           /* schedule[0].iter_count = 1 */
-  /* preq / direct_scan ficam zero: scan passivo puro */
+  put32(scmd + 0, 0);                    /* uid */
+  put32(scmd + 4, 6);                    /* ooc_priority EXT_6 */
+  gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE |
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE |
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL);
+  put16(scmd + IWL_SCAN_V17_GEN + 0, gen_flags);
+  scmd[IWL_SCAN_V17_GEN + 3] = 0;        /* scan_start_mac_or_link_id = link 0 */
+  scmd[IWL_SCAN_V17_GEN + 4] = 10;       /* active_dwell LB */
+  scmd[IWL_SCAN_V17_GEN + 5] = 10;       /* active_dwell HB */
+  scmd[IWL_SCAN_V17_GEN + 6] = 2;        /* adwell_default_2g */
+  scmd[IWL_SCAN_V17_GEN + 7] = 8;        /* adwell_default_5g */
+  scmd[IWL_SCAN_V17_GEN + 8] = 10;       /* adwell_default_social */
+  scmd[IWL_SCAN_V17_GEN + 9] =
+      (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
+  put16(scmd + IWL_SCAN_V17_GEN + 10, 300); /* adwell_max_budget */
+  /* max_out / suspend = 0 (unassoc) */
+  put32(scmd + IWL_SCAN_V17_GEN + 28, 6);   /* scan_priority EXT_6 */
+  scmd[IWL_SCAN_V17_GEN + 32] = 110;        /* passive_dwell LB */
+  scmd[IWL_SCAN_V17_GEN + 33] = 110;        /* passive_dwell HB */
+
+  scmd[IWL_SCAN_V17_CHAN + 0] = 0;          /* channel.flags */
+  scmd[IWL_SCAN_V17_CHAN + 1] = 1;          /* channel.count = 1 */
+  chans = scmd + IWL_SCAN_V17_CHAN_CFG;
+  /* channel_cfg v2: band 0=2.4 1=5 (Linux); SODOS scan_band e o inverso */
+  put32(chans + 0, 0);
+  chans[4] = scan_ch;
+  chans[5] = (scan_band == PHY_BAND_24) ? 0 : 1;
+  chans[6] = 1;                             /* iter_count */
+  chans[7] = 0;                             /* iter_interval */
+
+  tail = scmd + IWL_SCAN_V17_PERIODIC;
+  tail[2] = 1;                              /* schedule[0].iter_count = 1 */
+  /* probe_params (preq/ssid/bssid) ficam zero: passivo puro */
 
   n_bss = 0;
   scan_done = scan_iter = n_mpdu = n_other = 0;
-  ilog("[iwl] scan: 1 canal do WIFI.CFG, layout UMAC adwell-v2\n");
+  ilog("[iwl] scan: 1 canal, layout UMAC v17\n");
   ilog_hex("[iwl] scan canal ", (uint32_t)scan_ch);
+  ilog_hex("[iwl] SCAN_REQ ver ", IWL_SCAN_REQ_CMD_VER);
   ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
-  if (send_cmd(1, 0x0D, 0, scmd, scan_len, 1000) != 0) {
+  if (send_cmd(1, 0x0D, (uint8_t)IWL_SCAN_REQ_CMD_VER, scmd, scan_len, 1000) != 0) {
     dump_state();
     return fail("SCAN_REQ_UMAC sem resposta");
   }
