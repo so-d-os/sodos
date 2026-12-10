@@ -12,7 +12,7 @@ static int usage(void) {
   puts_k("     net eth               Ethernet RTL8125: link, velocidade, contadores\n");
   puts_k("     net wifi start [cfg]  conecta usando " WIFI_CFG_PATH "\n");
   puts_k("     net wifi scan [canal] procura redes no ar (auto = 5 GHz todo)\n");
-  puts_k("     net wifi intel        placa Intel (AX203): firmware, NVM e MAC\n");
+  puts_k("     net wifi intel        Intel AX203: WIFI.CFG scan/match/auth/assoc\n");
   puts_k("     net wifi stop | status | test | watch [s]\n");
   puts_k("     net wifi drop [placa] simula uma queda (o vigia reconecta)\n");
   puts_k("     net dhcp renew        pede de novo o mesmo IP (INIT-REBOOT)\n");

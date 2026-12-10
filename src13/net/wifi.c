@@ -1502,12 +1502,9 @@ int wifi_start(const char* path) {
     puts_k("NET WIFI START: o Wi-Fi ja esta ligado (reinicio leve), fica como esta.\n");
     return 0;
   }
-  /* Placa Intel (AX203, net/iwl.c): o driver ainda so liga o firmware; scan
-   * e conexao vem nas proximas etapas. Nao adianta procurar o RTW8852B.BIN. */
+  /* Sem Realtek: caminho Intel (AX203) — mesmo WIFI.CFG que o RTL. */
   if (!rtw_present() && iwl_present()) {
-    puts_k("NET WIFI START: esta maquina tem Wi-Fi Intel (AX203). O driver Intel ainda\n");
-    puts_k("  nao conecta: por enquanto so liga o firmware e le o MAC (NET WIFI INTEL).\n");
-    return -1;
+    return iwl_start(path);
   }
   w_state = W_OFF;
   rtw_log_clear();
@@ -1584,6 +1581,12 @@ int wifi_scan(const char* arg) {
     rtw_log(arg);
   }
   rtw_log("\n");
+
+  /* Intel: net wifi scan redireciona ao fluxo WIFI.CFG completo (start).
+   * Scan-only puro fica em iwl_scan via desenvolvimento; no uso diario
+   * Valmor usa start/intel como o Realtek usa start. */
+  if (!rtw_present() && iwl_present())
+    return iwl_start(0);
 
   /* QEMU: WIFI.SIM no lugar da placa (a RTL8852BE nao existe la) */
   if (!rtw_present() && sim_carrega()) {

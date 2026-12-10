@@ -10,6 +10,7 @@
 #include "iwl.h"
 #include "net.h"
 #include "wifi.h"
+#include "wpa.h"
 #include "serial.h"
 #include "xhci.h"
 #include "mm.h"
@@ -105,8 +106,18 @@
 #define MCC_SOURCE_DEFAULT       7u
 #define MAC_CONFIG_CMD           0x08
 #define LINK_CONFIG_CMD          0x09
+#define SESSION_PROTECTION_CMD   0x05
+#define STA_CONFIG_CMD           0x0A
+#define AUX_STA_CMD              0x0B
+#define TX_CMD                   0x1C
 #define IWL_INIT_NVM             (1u << 1)
 #define IWL_ALIVE_STATUS_OK      0xCAFEu
+#define STATION_TYPE_PEER        0
+#define STATION_TYPE_AUX         3
+#define SESSION_PROTECT_CONF_ASSOC 1
+#define IWL_TX_CMD_FLG_ACK       (1u << 3)
+#define IWL_TX_CMD_FLG_SEQ_CTL   (1u << 13)
+#define IWL_TX_CMD_LIFE_INFINITE 0xFFFFFFFFu
 
 #define IWL_VID 0x8086u
 #define BAR_LEN 0x4000u
@@ -671,6 +682,9 @@ struct bss { uint8_t bssid[6]; char ssid[33]; int ch; int rssi; uint16_t cap; in
 static struct bss bss_list[MAX_BSS];
 static int n_bss;
 static int scan_done, scan_iter, n_mpdu, n_other;
+static int auth_seen, auth_status;
+static int assoc_seen;
+static uint16_t assoc_status, assoc_aid;
 
 /* pad: MFLG2_PAD = 2 B apos o MAC hdr (24) antes do body do beacon/probe. */
 static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
@@ -757,6 +771,24 @@ static void on_mpdu(const struct pkt* p) {
   }
   if ((f[0] & 0xFCu) == 0x80u || (f[0] & 0xFCu) == 0x50u)
     bss_add(f, mlen, rssi, pad);
+  /* Auth seq2 / Assoc resp durante connect */
+  if ((f[0] & 0xFCu) == 0xB0u && mlen >= 30) { /* auth */
+    int j, to_us = 1;
+    for (j = 0; j < 6; j++) if (f[4 + j] != mac[j]) to_us = 0;
+    if (to_us && get16(f + 26) == 2) {
+      auth_seen = 1;
+      auth_status = (int)get16(f + 28);
+    }
+  }
+  if ((f[0] & 0xFCu) == 0x10u && mlen >= 30) { /* assoc resp */
+    int j, to_us = 1;
+    for (j = 0; j < 6; j++) if (f[4 + j] != mac[j]) to_us = 0;
+    if (to_us) {
+      assoc_seen = 1;
+      assoc_status = (uint16_t)get16(f + 26);
+      assoc_aid = (uint16_t)get16(f + 28) & 0x3FFFu;
+    }
+  }
 }
 
 static void on_pkt(const struct pkt* p) {
@@ -1101,6 +1133,16 @@ static uint8_t scmd[2048];
 static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
 static uint8_t scan_band = PHY_BAND_5;
 static uint8_t scan_ch_src;              /* 0=def 1=WIFI.CFG 2=IWLCH.TXT */
+static uint8_t scan_chs[12];             /* multi-canal UMAC */
+static int scan_nch;
+static struct wifi_cfg iwl_nets[WIFI_CFG_MAX];
+static int iwl_nets_n;
+static struct wifi_cfg iwl_cfg;          /* rede escolhida (como cfg no Realtek) */
+static uint8_t ap_bssid[6];
+static int iwl_matched = -1;
+static uint8_t iwl_pmk[32];
+#define IWL_AUX_STA_ID           1u
+#define IWL_AP_STA_ID            0u
 
 static uint32_t valid_tx_ant(void) {
   uint32_t a = (fw_phy_cfg >> 16) & 0xFu;
@@ -1140,71 +1182,120 @@ static int read_iwlch_file(const char* path) {
   return ch;
 }
 
-/* Canal: IWLCH.TXT (override A/B) > WIFI.CFG channel= > WIFI_DEF_CHANNEL. */
-static void load_scan_channel(void) {
+static void scan_add_ch(int ch) {
+  int i;
+  if (ch < 1 || ch > 196 || scan_nch >= (int)sizeof scan_chs) return;
+  if (channel_is_dfs(ch)) ch = 36; /* PHY DFS assert 0x20103403 no 433 */
+  for (i = 0; i < scan_nch; i++) if (scan_chs[i] == (uint8_t)ch) return;
+  scan_chs[scan_nch++] = (uint8_t)ch;
+}
+
+/* Multi-canal: WIFI.CFG + IWLCH + UNII-1 (Wasem). IWLCH nao limita sozinho. */
+static void load_scan_channels(void) {
   static const char* cfg_paths[] = {
     "D:\\NET\\WIFI.CFG", "U:\\NET\\WIFI.CFG", "U:\\SODOS\\NET\\WIFI.CFG", 0
   };
   static const char* ch_paths[] = {
     "D:\\NET\\IWLCH.TXT", "U:\\NET\\IWLCH.TXT", 0
   };
-  struct wifi_cfg nets[WIFI_CFG_MAX];
-  int i, n, ch = 0;
-
+  static const uint8_t unii1[] = { 36, 40, 44, 48 };
+  int i;
+  scan_nch = 0;
   scan_ch_src = 0;
+  iwl_nets_n = 0;
+
+  for (i = 0; cfg_paths[i]; i++) {
+    int n;
+    if (file_size(cfg_paths[i]) < 0) continue;
+    n = wifi_cfg_load(cfg_paths[i], iwl_nets, WIFI_CFG_MAX);
+    if (n <= 0) continue;
+    iwl_nets_n = n;
+    ilog("[iwl] WIFI.CFG ");
+    ilog(cfg_paths[i]);
+    ilog("\n");
+    break;
+  }
+  for (i = 0; i < iwl_nets_n; i++) {
+    int ch = iwl_nets[i].channel ? iwl_nets[i].channel : WIFI_DEF_CHANNEL;
+    ilog("[iwl] WIFI.CFG ssid ");
+    ilog(iwl_nets[i].ssid);
+    ilog("\n");
+    if (iwl_nets[i].channel)
+      ilog_hex("[iwl] WIFI.CFG channel ", (uint32_t)iwl_nets[i].channel);
+    scan_add_ch(ch);
+    scan_ch_src = 1;
+  }
   for (i = 0; ch_paths[i]; i++) {
+    int v;
     if (file_size(ch_paths[i]) < 0) continue;
-    ch = read_iwlch_file(ch_paths[i]);
-    if (ch <= 0) continue;
-    scan_ch_src = 2;
+    v = read_iwlch_file(ch_paths[i]);
+    if (v <= 0) continue;
+    scan_add_ch(v);
+    if (!scan_ch_src) scan_ch_src = 2;
     ilog("[iwl] IWLCH.TXT ");
     ilog(ch_paths[i]);
     ilog("\n");
     break;
   }
+  for (i = 0; i < (int)sizeof unii1; i++) scan_add_ch(unii1[i]);
+  if (!scan_nch) scan_add_ch(36);
+  scan_ch = scan_chs[0];
+  scan_band = band_of_channel(scan_ch);
+  ilog_hex("[iwl] scan N canais ", (uint32_t)scan_nch);
+  for (i = 0; i < scan_nch; i++) ilog_hex("[iwl]   canal ", (uint32_t)scan_chs[i]);
+}
 
-  for (i = 0; cfg_paths[i]; i++) {
-    if (file_size(cfg_paths[i]) < 0) continue;
-    n = wifi_cfg_load(cfg_paths[i], nets, WIFI_CFG_MAX);
-    if (n <= 0) continue;
-    ilog("[iwl] WIFI.CFG ");
-    ilog(cfg_paths[i]);
-    ilog("\n");
-    if (nets[0].ssid_len) {
-      ilog("[iwl] WIFI.CFG ssid ");
-      ilog(nets[0].ssid);
-      ilog("\n");
+static int ssid_eq(const char* a, const char* b) {
+  int i;
+  for (i = 0; a[i] || b[i]; i++) if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+/* Como Realtek: BSSID do CFG primeiro, depois SSID. */
+static int match_wifi_cfg(void) {
+  int i, k, j;
+  iwl_matched = -1;
+  for (i = 0; i < iwl_nets_n; i++) {
+    if (!iwl_nets[i].has_bssid) continue;
+    for (k = 0; k < n_bss; k++) {
+      int same = 1;
+      for (j = 0; j < 6; j++)
+        if (bss_list[k].bssid[j] != iwl_nets[i].bssid[j]) same = 0;
+      if (!same) continue;
+      if (!bss_list[k].ssid[0]) {
+        for (j = 0; j < iwl_nets[i].ssid_len && j < 32; j++)
+          bss_list[k].ssid[j] = iwl_nets[i].ssid[j];
+        bss_list[k].ssid[j] = 0;
+      }
+      iwl_matched = i;
+      iwl_cfg = iwl_nets[i];
+      for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
+      if (bss_list[k].ch > 0) {
+        scan_ch = (uint8_t)bss_list[k].ch;
+        scan_band = band_of_channel(scan_ch);
+      }
+      return i;
     }
-    if (scan_ch_src == 0 && nets[0].channel > 0) {
-      ch = nets[0].channel;
-      scan_ch_src = 1;
-    } else if (nets[0].channel > 0) {
-      ilog_hex("[iwl] WIFI.CFG channel (ignorado; IWLCH manda) ",
-               (uint32_t)nets[0].channel);
+  }
+  for (i = 0; i < iwl_nets_n; i++) {
+    for (k = 0; k < n_bss; k++) {
+      if (!bss_list[k].ssid[0] || !ssid_eq(bss_list[k].ssid, iwl_nets[i].ssid))
+        continue;
+      iwl_matched = i;
+      iwl_cfg = iwl_nets[i];
+      for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
+      if (!iwl_cfg.has_bssid) {
+        for (j = 0; j < 6; j++) iwl_cfg.bssid[j] = ap_bssid[j];
+        iwl_cfg.has_bssid = 1;
+      }
+      if (bss_list[k].ch > 0) {
+        scan_ch = (uint8_t)bss_list[k].ch;
+        scan_band = band_of_channel(scan_ch);
+      }
+      return i;
     }
-    break;
   }
-
-  if (ch <= 0) ch = WIFI_DEF_CHANNEL;
-
-  /* Build 433: PHY v4 ok no tamanho, mas canal 52 (DFS) assertou UMAC
-   * 0x20103403 (cmd_header 0x50108). Sem LAR/MCC ainda, o FW rejeita
-   * UNII-2 no PHY_CONTEXT. Remapeia DFS->36 salvo IWLCH forcar o canal
-   * (IWLCH=52 retesta DFS; IWLCH=1 isola 2.4). */
-  if (channel_is_dfs(ch) && scan_ch_src != 2) {
-    ilog_hex("[iwl] canal DFS do CFG (PHY assert 0x20103403 no 433) ",
-             (uint32_t)ch);
-    ilog("[iwl] remap DFS->36 (grave 52 em IWLCH.TXT para forcar DFS)\n");
-    ch = 36;
-  } else if (channel_is_dfs(ch)) {
-    ilog("[iwl] IWLCH forcou canal DFS — PHY pode assertar 0x20103403\n");
-  }
-
-  scan_ch = (uint8_t)ch;
-  scan_band = band_of_channel(ch);
-  ilog_hex("[iwl] canal do scan ", (uint32_t)scan_ch);
-  ilog_hex("[iwl] banda PHY (0=5G 1=2.4) ", (uint32_t)scan_band);
-  ilog_hex("[iwl] origem canal (0=def 1=CFG 2=IWLCH) ", (uint32_t)scan_ch_src);
+  return -1;
 }
 
 /* Sem parse de IWL_UCODE_TLV_CAPA_CDB_SUPPORT: lmac=1 no 5 GHz (builds
@@ -1343,131 +1434,8 @@ static int add_link_ctxt(void) {
   return 0;
 }
 
-int iwl_scan(void) {
-  uint8_t b[32];
-  uint8_t* chans;
-  uint8_t* tail;
-  uint32_t t0, spins = 0, scan_len;
-  uint32_t txa, rxa;
-  uint16_t gen_flags;
+static void log_bss_list(void) {
   int k;
-  ilog("[iwl] etapa 2: radio e scan passivo\n");
-  load_scan_channel();
-  txa = valid_tx_ant();
-  rxa = valid_rx_ant();
-  ilog_hex("[iwl] phy_cfg do firmware ", fw_phy_cfg);
-  ilog_hex("[iwl] antenas TX/RX ", (txa << 8) | rxa);
-
-  /* TX_ANT_CONFIGURATION_CMD (0x98) — iwl_mvm_up */
-  bzero(b, sizeof b);
-  put32(b, txa);
-  if (send_cmd(LEGACY_GROUP, 0x98, 0, b, 4, 500) != 0) {
-    dump_state();
-    return fail("TX_ANT_CONFIG sem resposta");
-  }
-  /* PHY_CONFIGURATION_CMD nao: firmware unificado; assert 0x201010A3 antes. */
-
-  /* POWER_TABLE_CMD (0x77): sem power-save (iwl_mvm_power_update_device) */
-  bzero(b, sizeof b);
-  if (send_cmd(LEGACY_GROUP, 0x77, 0, b, 4, 500) != 0) {
-    dump_state();
-    return fail("POWER_TABLE sem resposta");
-  }
-
-  if (nvm_lar) {
-    if (update_mcc() != 0) return -1;
-  } else {
-    ilog("[iwl] LAR off — MCC_UPDATE pulado\n");
-  }
-
-  if (add_phy_ctxt() != 0) return -1;
-  if (add_mac_ctxt() != 0) return -1;
-  if (add_link_ctxt() != 0) return -1;
-
-  /* SCAN_CFG ver 5 = iwl_scan_config (12 B). Linux MLD (mld/fw.c):
-   * so tx/rx chains; cam/promisc/bcast=0 (bcast deprecated desde ver 5). */
-  bzero(b, sizeof b);
-  /* b[0] enable_cam_mode = 0; b[1] promisc = 0; b[2] bcast_sta_id = 0 */
-  put32(b + 4, txa);
-  put32(b + 8, rxa);
-  ilog_hex("[iwl] SCAN_CFG ver ", IWL_SCAN_CFG_CMD_VER);
-  ilog_hex("[iwl] SCAN_CFG bytes ", 12);
-  if (send_cmd(1, 0x0C, (uint8_t)IWL_SCAN_CFG_CMD_VER, b, 12, 500) != 0) {
-    dump_state();
-    return fail("SCAN_CFG sem resposta");
-  }
-
-  /* SCAN_REQ_UMAC v17: FW assert 0x201002FD no 439 com data2=0x794 /
-   * data3=0x714 (esperado sizeof v17 vs adwell-v2 enviado). */
-  scan_len = IWL_SCAN_REQ_V17_SIZE;
-  if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
-  bzero(scmd, scan_len);
-  put32(scmd + 0, 0);                    /* uid */
-  put32(scmd + 4, 6);                    /* ooc_priority EXT_6 */
-  /* Sem ADAPTIVE_DWELL: dwell fixo (passive) — no 440 o scan fechou em
-   * ~117 ms com so 2 MPDU; queremos beacon interval cheio no canal. */
-  gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE |
-                         IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
-                         IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE);
-  put16(scmd + IWL_SCAN_V17_GEN + 0, gen_flags);
-  scmd[IWL_SCAN_V17_GEN + 3] = 0;        /* scan_start_mac_or_link_id = link 0 */
-  scmd[IWL_SCAN_V17_GEN + 4] = 10;       /* active_dwell LB */
-  scmd[IWL_SCAN_V17_GEN + 5] = 10;       /* active_dwell HB */
-  scmd[IWL_SCAN_V17_GEN + 6] = 2;        /* adwell_default_2g (unused) */
-  scmd[IWL_SCAN_V17_GEN + 7] = 8;        /* adwell_default_5g (unused) */
-  scmd[IWL_SCAN_V17_GEN + 8] = 10;       /* adwell_default_social */
-  scmd[IWL_SCAN_V17_GEN + 9] =
-      (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
-  put16(scmd + IWL_SCAN_V17_GEN + 10, 300); /* adwell_max_budget */
-  /* max_out / suspend = 0 (unassoc) */
-  put32(scmd + IWL_SCAN_V17_GEN + 28, 6);   /* scan_priority EXT_6 */
-  scmd[IWL_SCAN_V17_GEN + 32] = 150;        /* passive_dwell LB */
-  scmd[IWL_SCAN_V17_GEN + 33] = 150;        /* passive_dwell HB */
-
-  scmd[IWL_SCAN_V17_CHAN + 0] = 0;          /* channel.flags */
-  scmd[IWL_SCAN_V17_CHAN + 1] = 1;          /* channel.count = 1 */
-  chans = scmd + IWL_SCAN_V17_CHAN_CFG;
-  /* SCAN_REQ v17+: banda em flags[31:30] = PHY_BAND_* (5=0, 24=1).
-   * Byte apos channel_num e psd_20 (v5), nao band — Linux mld/scan.c. */
-  put32(chans + 0, (uint32_t)scan_band << IWL_CHAN_CFG_FLAGS_BAND_POS);
-  chans[4] = scan_ch;
-  chans[5] = 0;                             /* psd_20 */
-  chans[6] = 1;                             /* iter_count */
-  chans[7] = 0;                             /* iter_interval */
-
-  tail = scmd + IWL_SCAN_V17_PERIODIC;
-  tail[2] = 1;                              /* schedule[0].iter_count = 1 */
-  /* probe_params (preq/ssid/bssid) ficam zero: passivo puro */
-
-  n_bss = 0;
-  scan_done = scan_iter = n_mpdu = n_mpdu_drop = n_other = 0;
-  ilog("[iwl] scan: 1 canal, layout UMAC v17\n");
-  ilog_hex("[iwl] scan canal ", (uint32_t)scan_ch);
-  ilog_hex("[iwl] scan band flags ", (uint32_t)scan_band);
-  ilog_hex("[iwl] SCAN_REQ ver ", IWL_SCAN_REQ_CMD_VER);
-  ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
-  if (send_cmd(1, 0x0D, (uint8_t)IWL_SCAN_REQ_CMD_VER, scmd, scan_len, 1000) != 0) {
-    dump_state();
-    return fail("SCAN_REQ_UMAC sem resposta");
-  }
-  if (resp_len >= 4) ilog_hex("[iwl] SCAN_REQ resposta ", get32(resp));
-  t0 = net_ms();
-  while (!scan_done) {
-    rx_poll(-1);
-    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
-      ilog("[iwl] erro do firmware no scan\n");
-      dump_state();
-      break;
-    }
-    if (late(t0, &spins, 15000)) {
-      ilog("[iwl] scan sem SCAN_COMPLETE em 15 s\n");
-      break;
-    }
-  }
-  ilog_hex("[iwl] scan: ms ", net_ms() - t0);
-  ilog_hex("[iwl] scan: quadros recebidos ", (uint32_t)n_mpdu);
-  ilog_hex("[iwl] scan: MPDU drop ", (uint32_t)n_mpdu_drop);
-  ilog_hex("[iwl] scan: redes ", (uint32_t)n_bss);
   for (k = 0; k < n_bss; k++) {
     static const char hx[] = "0123456789ABCDEF";
     char s[96];
@@ -1500,20 +1468,372 @@ int iwl_scan(void) {
     s[p] = 0;
     ilog(s);
   }
+}
+
+static int radio_up_for_scan(void) {
+  uint8_t b[32];
+  uint32_t txa = valid_tx_ant(), rxa = valid_rx_ant();
+  ilog_hex("[iwl] phy_cfg do firmware ", fw_phy_cfg);
+  ilog_hex("[iwl] antenas TX/RX ", (txa << 8) | rxa);
+  bzero(b, sizeof b);
+  put32(b, txa);
+  if (send_cmd(LEGACY_GROUP, 0x98, 0, b, 4, 500) != 0) {
+    dump_state();
+    return fail("TX_ANT_CONFIG sem resposta");
+  }
+  bzero(b, sizeof b);
+  if (send_cmd(LEGACY_GROUP, 0x77, 0, b, 4, 500) != 0) {
+    dump_state();
+    return fail("POWER_TABLE sem resposta");
+  }
+  if (nvm_lar) {
+    if (update_mcc() != 0) return -1;
+  } else {
+    ilog("[iwl] LAR off — MCC_UPDATE pulado\n");
+  }
+  if (add_phy_ctxt() != 0) return -1;
+  if (add_mac_ctxt() != 0) return -1;
+  if (add_link_ctxt() != 0) return -1;
+  bzero(b, sizeof b);
+  put32(b + 4, txa);
+  put32(b + 8, rxa);
+  ilog_hex("[iwl] SCAN_CFG ver ", IWL_SCAN_CFG_CMD_VER);
+  if (send_cmd(1, 0x0C, (uint8_t)IWL_SCAN_CFG_CMD_VER, b, 12, 500) != 0) {
+    dump_state();
+    return fail("SCAN_CFG sem resposta");
+  }
+  return 0;
+}
+
+int iwl_scan(void) {
+  uint8_t* chans;
+  uint8_t* tail;
+  uint32_t t0, spins = 0, scan_len, wait_ms;
+  uint16_t gen_flags;
+  int i;
+  ilog("[iwl] etapa 2: radio e scan passivo multi-canal\n");
+  load_scan_channels();
+  if (radio_up_for_scan() != 0) return -1;
+
+  scan_len = IWL_SCAN_REQ_V17_SIZE;
+  if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
+  bzero(scmd, scan_len);
+  put32(scmd + 0, 0);
+  put32(scmd + 4, 6);
+  gen_flags = (uint16_t)(IWL_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE |
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
+                         IWL_UMAC_SCAN_GEN_FLAGS_V2_NTFY_ITER_COMPLETE);
+  put16(scmd + IWL_SCAN_V17_GEN + 0, gen_flags);
+  scmd[IWL_SCAN_V17_GEN + 3] = 0;
+  scmd[IWL_SCAN_V17_GEN + 4] = 10;
+  scmd[IWL_SCAN_V17_GEN + 5] = 10;
+  scmd[IWL_SCAN_V17_GEN + 6] = 2;
+  scmd[IWL_SCAN_V17_GEN + 7] = 8;
+  scmd[IWL_SCAN_V17_GEN + 8] = 10;
+  scmd[IWL_SCAN_V17_GEN + 9] =
+      (uint8_t)IWL_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
+  put16(scmd + IWL_SCAN_V17_GEN + 10, 300);
+  put32(scmd + IWL_SCAN_V17_GEN + 28, 6);
+  scmd[IWL_SCAN_V17_GEN + 32] = 120;
+  scmd[IWL_SCAN_V17_GEN + 33] = 120;
+
+  scmd[IWL_SCAN_V17_CHAN + 0] = 0;
+  scmd[IWL_SCAN_V17_CHAN + 1] = (uint8_t)scan_nch;
+  chans = scmd + IWL_SCAN_V17_CHAN_CFG;
+  for (i = 0; i < scan_nch; i++) {
+    uint8_t* c = chans + (uint32_t)i * IWL_SCAN_CHAN_CFG_SIZE;
+    uint8_t band = band_of_channel(scan_chs[i]);
+    put32(c + 0, (uint32_t)band << IWL_CHAN_CFG_FLAGS_BAND_POS);
+    c[4] = scan_chs[i];
+    c[5] = 0;
+    c[6] = 1;
+    c[7] = 0;
+  }
+  tail = scmd + IWL_SCAN_V17_PERIODIC;
+  tail[2] = 1;
+
+  n_bss = 0;
+  scan_done = scan_iter = n_mpdu = n_mpdu_drop = n_other = 0;
+  ilog("[iwl] scan: layout UMAC v17 multi-canal\n");
+  ilog_hex("[iwl] SCAN_REQ ver ", IWL_SCAN_REQ_CMD_VER);
+  ilog_hex("[iwl] SCAN_REQ bytes ", scan_len);
+  if (send_cmd(1, 0x0D, (uint8_t)IWL_SCAN_REQ_CMD_VER, scmd, scan_len, 1000) != 0) {
+    dump_state();
+    return fail("SCAN_REQ_UMAC sem resposta");
+  }
+  wait_ms = 5000u + (uint32_t)scan_nch * 250u;
+  if (wait_ms > 20000u) wait_ms = 20000u;
+  t0 = net_ms();
+  while (!scan_done) {
+    rx_poll(-1);
+    if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
+      ilog("[iwl] erro do firmware no scan\n");
+      dump_state();
+      break;
+    }
+    if (late(t0, &spins, wait_ms)) {
+      ilog("[iwl] scan sem SCAN_COMPLETE a tempo\n");
+      break;
+    }
+  }
+  ilog_hex("[iwl] scan: ms ", net_ms() - t0);
+  ilog_hex("[iwl] scan: quadros recebidos ", (uint32_t)n_mpdu);
+  ilog_hex("[iwl] scan: MPDU drop ", (uint32_t)n_mpdu_drop);
+  ilog_hex("[iwl] scan: redes ", (uint32_t)n_bss);
+  log_bss_list();
   if (!scan_done) return fail("o scan nao terminou");
   ilog("[iwl] etapa 2 ok: scan feito\n");
   return 0;
 }
 
-int iwl_cmd(void) {
-  int rc = iwl_up();
-  if (rc == 0) rc = iwl_scan();
+/* LINK ACTIVE apos achar a rede (data-path / assoc). */
+static int link_activate(void) {
+  uint8_t b[IWL_LINK_CONFIG_SIZE];
+  bzero(b, sizeof b);
+  put32(b + 0, id_color(0, 0));
+  put32(b + 4, FW_CTXT_ACTION_MODIFY);
+  put32(b + 8, LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO);
+  put32(b + 12, 0); /* phy_id */
+  put32(b + 32, 1); /* active */
+  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);
+  put32(b + 40, 0x2011u);
+  put32(b + 44, 0x20002000u);
+  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE\n");
+  if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
+               b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("LINK ACTIVE sem resposta");
+  }
+  return 0;
+}
+
+static int session_protect(void) {
+  uint8_t b[24];
+  bzero(b, sizeof b);
+  put32(b + 0, 0); /* link_id 0 (SESSION_PROTECTION ver2) */
+  put32(b + 4, FW_CTXT_ACTION_ADD);
+  put32(b + 8, SESSION_PROTECT_CONF_ASSOC);
+  put32(b + 12, 300 * 1000 / 1024); /* ~300 ms em TU */
+  ilog("[iwl] SESSION_PROTECTION ASSOC\n");
+  if (send_cmd(MAC_CONF_GROUP, SESSION_PROTECTION_CMD, 2, b, sizeof b, 500) != 0) {
+    ilog("[iwl] SESSION_PROTECTION falhou (seguindo)\n");
+    return -1;
+  }
+  return 0;
+}
+
+static int add_aux_sta(void) {
+  uint8_t b[16];
+  bzero(b, sizeof b);
+  put32(b + 0, IWL_AUX_STA_ID);
+  put32(b + 4, 0); /* lmac */
+  bcopy(b + 8, mac, 6);
+  ilog("[iwl] AUX_STA\n");
+  if (send_cmd(MAC_CONF_GROUP, AUX_STA_CMD, 1, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("AUX_STA sem resposta");
+  }
+  return 0;
+}
+
+static int add_ap_sta(void) {
+  /* iwl_sta_cfg_cmd_v1 sem pkt_ext (zeros) — ~88 B ate uapsd; manda 128 B pad */
+  uint8_t b[128];
+  bzero(b, sizeof b);
+  put32(b + 0, IWL_AP_STA_ID);
+  put32(b + 4, 0); /* link_id */
+  bcopy(b + 8, ap_bssid, 6);
+  bcopy(b + 16, ap_bssid, 6);
+  put32(b + 24, STATION_TYPE_PEER);
+  ilog("[iwl] STA_CONFIG AP peer\n");
+  if (send_cmd(MAC_CONF_GROUP, STA_CONFIG_CMD, 1, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("STA_CONFIG sem resposta");
+  }
+  return 0;
+}
+
+/* TX_CMD legado no anel de comando (mgmt). sta_id = AUX antes do peer OK. */
+static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
+  uint8_t cmd[256];
+  uint32_t n;
+  if (flen + 64u > sizeof cmd) return fail("TX_CMD frame grande");
+  bzero(cmd, sizeof cmd);
+  put16(cmd + 0, (uint16_t)flen);
+  put32(cmd + 4, IWL_TX_CMD_FLG_ACK | IWL_TX_CMD_FLG_SEQ_CTL);
+  put32(cmd + 16, 0x4101u); /* rate_n_flags: OFDM 6 Mbps approx */
+  cmd[20] = sta_id;
+  put32(cmd + 36, IWL_TX_CMD_LIFE_INFINITE);
+  cmd[50] = 3;  /* rts_retry */
+  cmd[51] = 15; /* data_retry */
+  put16(cmd + 54, 2); /* pm_frame_timeout */
+  n = 64;
+  bcopy(cmd + n, frame, flen);
+  n += flen;
+  ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
+  if (send_cmd(LEGACY_GROUP, TX_CMD, 0, cmd, n, 1000) != 0) {
+    dump_state();
+    return fail("TX_CMD sem resposta");
+  }
+  return 0;
+}
+
+static int iwl_authenticate(void) {
+  uint8_t f[30];
+  uint32_t t0, spins = 0;
+  int tries, k;
+  auth_seen = auth_status = 0;
+  bzero(f, sizeof f);
+  f[0] = 0xB0;
+  for (k = 0; k < 6; k++) {
+    f[4 + k] = ap_bssid[k];
+    f[10 + k] = mac[k];
+    f[16 + k] = ap_bssid[k];
+  }
+  f[26] = 0; f[27] = 0; /* open system */
+  f[28] = 1; f[29] = 0; /* seq 1 */
+  for (tries = 0; tries < 6; tries++) {
+    ilog_hex("[iwl] auth tentativa ", (uint32_t)tries + 1u);
+    f[22] = (uint8_t)(tries << 4);
+    if (tx_mgmt(f, sizeof f, (uint8_t)IWL_AUX_STA_ID) != 0) return -1;
+    t0 = net_ms();
+    spins = 0;
+    while (!auth_seen && !late(t0, &spins, 500)) rx_poll(-1);
+    if (auth_seen) {
+      ilog_hex("[iwl] auth status ", (uint32_t)auth_status);
+      return auth_status;
+    }
+  }
+  return fail("auth sem resposta do AP");
+}
+
+static int iwl_associate(uint32_t* aid_out) {
+  uint8_t f[128];
+  uint32_t t0, spins = 0;
+  int n = 0, k, tries;
+  assoc_seen = 0;
+  assoc_status = 0;
+  assoc_aid = 0;
+  bzero(f, sizeof f);
+  f[0] = 0x00; /* assoc req */
+  for (k = 0; k < 6; k++) {
+    f[4 + k] = ap_bssid[k];
+    f[10 + k] = mac[k];
+    f[16 + k] = ap_bssid[k];
+  }
+  n = 24;
+  put16(f + n, 0x0411); n += 2; /* cap ESS+privacy+short */
+  put16(f + n, 10); n += 2;     /* listen interval */
+  f[n++] = 0;                   /* SSID IE */
+  f[n++] = (uint8_t)iwl_cfg.ssid_len;
+  for (k = 0; k < iwl_cfg.ssid_len; k++) f[n++] = (uint8_t)iwl_cfg.ssid[k];
+  f[n++] = 1; f[n++] = 8;       /* rates */
+  f[n++] = 0x8c; f[n++] = 0x12; f[n++] = 0x98; f[n++] = 0x24;
+  f[n++] = 0xb0; f[n++] = 0x48; f[n++] = 0x60; f[n++] = 0x6c;
+  for (k = 0; k < (int)sizeof wpa_rsn_ie; k++) f[n++] = wpa_rsn_ie[k];
+  for (tries = 0; tries < 6; tries++) {
+    ilog_hex("[iwl] assoc tentativa ", (uint32_t)tries + 1u);
+    f[22] = (uint8_t)(tries << 4);
+    if (tx_mgmt(f, (uint32_t)n, (uint8_t)IWL_AUX_STA_ID) != 0) return -1;
+    t0 = net_ms();
+    spins = 0;
+    while (!assoc_seen && !late(t0, &spins, 800)) rx_poll(-1);
+    if (assoc_seen) {
+      ilog_hex("[iwl] assoc status ", (uint32_t)assoc_status);
+      ilog_hex("[iwl] assoc AID ", (uint32_t)assoc_aid);
+      if (assoc_status != 0) return (int)assoc_status;
+      *aid_out = assoc_aid;
+      return 0;
+    }
+  }
+  return fail("assoc sem resposta do AP");
+}
+
+/* Etapas pos-scan: igual Realtek chip_up apos beacons — PMK, auth, assoc. */
+static int iwl_connect(void) {
+  uint32_t aid = 0;
+  int rc;
+  ilog("[iwl] etapa 3: connect WIFI.CFG\n");
+  if (iwl_matched < 0) return fail("nenhuma rede do WIFI.CFG no ar");
+  ilog("[iwl] usando rede ");
+  ilog(iwl_cfg.ssid);
+  ilog("\n");
+  wpa_pmk(iwl_cfg.psk, (const uint8_t*)iwl_cfg.ssid, iwl_cfg.ssid_len, iwl_pmk);
+  ilog("[iwl] PMK calculada\n");
+
+  /* Reaponta PHY ao canal do AP (scan pode ter ficado noutro). */
+  if (add_phy_ctxt() != 0) return -1;
+  if (link_activate() != 0) return -1;
+  session_protect();
+  if (add_aux_sta() != 0) return -1;
+  if (add_ap_sta() != 0) return -1;
+
+  ilog("[iwl] autenticando...\n");
+  rc = iwl_authenticate();
+  if (rc < 0) return -1;
+  if (rc > 0) {
+    ilog_hex("[iwl] AP recusou auth status ", (uint32_t)rc);
+    return fail("AP recusou autenticacao");
+  }
+  ilog("[iwl] autenticado\n");
+
+  ilog("[iwl] associando...\n");
+  rc = iwl_associate(&aid);
+  if (rc != 0) return rc < 0 ? -1 : fail("AP recusou associacao");
+  ilog_hex("[iwl] associado AID ", aid);
+
+  /* WPA/EAPOL + DHCP: falta TXQ de dados + net_link (proximo porte). */
+  ilog("[iwl] WPA2/DHCP: TX de dados ainda nao ligado neste porte\n");
+  ilog("[iwl] etapa 3 parcial: auth+assoc OK; IP fica para TXQ+net_attach\n");
+  return 0;
+}
+
+static void iwl_finish_log(int rc) {
   puts_k(logb);
-  if (file_save("D:\\NET\\IWL.LOG", logb, logn) == 0) puts_k("log gravado em D:\\NET\\IWL.LOG\n");
+  if (file_save("D:\\NET\\IWL.LOG", logb, logn) == 0)
+    puts_k("log gravado em D:\\NET\\IWL.LOG\n");
   if (rc != 0) {
     puts_k("Intel Wi-Fi: falhou: ");
     puts_k(last_err);
     puts_k("\n");
   }
+}
+
+/* net wifi start / intel: WIFI.CFG → scan multi → match → PMK → auth/assoc. */
+int iwl_start(const char* cfg_path) {
+  int rc, wt;
+  (void)cfg_path;
+  logn = 0;
+  logb[0] = 0;
+  last_err = "";
+  puts_k("WiFi Intel: lendo WIFI.CFG e subindo a placa (como net wifi start)\n");
+  rc = wpa_selftest();
+  if (rc) {
+    puts_k("  autoteste WPA2 falhou\n");
+    return -1;
+  }
+  rc = iwl_up();
+  if (rc != 0) { iwl_finish_log(rc); return rc; }
+  rc = iwl_scan();
+  if (rc != 0) { iwl_finish_log(rc); return rc; }
+  wt = match_wifi_cfg();
+  if (wt < 0) {
+    ilog("[iwl] nenhuma rede do WIFI.CFG no ar\n");
+    puts_k("  nenhuma rede do WIFI.CFG apareceu no scan multi-canal\n");
+    iwl_finish_log(fail("WIFI.CFG sem match"));
+    return -1;
+  }
+  puts_k("  usando a rede \"");
+  puts_k(iwl_cfg.ssid);
+  puts_k("\" (psk do WIFI.CFG)\n");
+  rc = iwl_connect();
+  iwl_finish_log(rc);
+  if (rc == 0) {
+    puts_k("  Intel: auth/assoc ok; DHCP/IP exige TXQ de dados (proximo passo)\n");
+  }
   return rc;
+}
+
+int iwl_cmd(void) {
+  return iwl_start(0);
 }

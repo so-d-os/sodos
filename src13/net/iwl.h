@@ -16,12 +16,12 @@ int iwl_present(void);
  * Antes do ALIVE: PCI D3hot->D0, limpa persistence, force_power_gating
  * (AX203/22000 integrado) — recupera NIC sticky apos UMAC fatal. */
 int iwl_up(void);
-/* Etapa 2: MCC (se LAR) + PHY + MAC_CONFIG/LINK (MLD) + SCAN_REQ UMAC.
- * Canal: D:\NET\IWLCH.TXT (override) > WIFI.CFG channel= > default.
- * DFS do CFG remapeia para 36. PHY lmac_id=0 ate parsear capa CDB.
- * PHY_CONTEXT = CMD_VERSIONS ver 4; MAC/LINK = MAC_CONF grp3 ver 2 (MLD). */
+/* Etapa 2: MCC/PHY/MAC/LINK + SCAN_REQ UMAC multi-canal (WIFI.CFG+UNII-1). */
 int iwl_scan(void);
-/* Comando "net wifi intel": etapas 1 e 2, mostra as redes e grava o log. */
+/* Como net wifi start no Realtek: WIFI.CFG → scan → match SSID/BSSID →
+ * PMK → LINK ACTIVE → auth/assoc. DHCP/IP ainda depende de TXQ de dados. */
+int iwl_start(const char* cfg_path);
+/* Comando "net wifi intel": chama iwl_start (fluxo WIFI.CFG completo). */
 int iwl_cmd(void);
 /* MAC lido da placa (valido depois de iwl_up). */
 const uint8_t* iwl_mac(void);
