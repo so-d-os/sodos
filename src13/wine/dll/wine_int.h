@@ -517,6 +517,11 @@ int wspawn_claim(int* argc, char*** argv);
 char* wenv_snapshot(uint32_t* len);
 void wenv_publish(void); /* k32.c: ProcessParameters->Environment no PEB */
 char* wenv_snapshot(uint32_t* len); /* k32.c: bloco do ambiente atual (k_malloc_shared) */   /* no inicio do filho */
+/* k32.c, hora: o relogio do PC esta na hora local do SET FUSO (0 sem ele) */
+int wtz_offset_min(void);  /* hora local - UTC, em minutos (FUSO=-3 -> -180) */
+int64_t wunix_now(void);   /* segundos desde 1970, em UTC */
+void wtz_reload(void);     /* le o FUSO de novo ja (inicio de processo) */
+uint64_t wfiletime_now(void);
 void wspawn_exit(int code);                   /* na saida de qualquer processo */
 /* proc.c: TerminateProcess de um filho (objeto de processo do pai). Pede o
  * fim; com wait_ms, espera e encerra pelo kernel quem nao saiu. 1 = era filho */

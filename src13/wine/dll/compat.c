@@ -363,7 +363,7 @@ static WINAPI DWORD GetLogicalDriveStringsW(DWORD n, wchar16* buf) {
 }
 static WINAPI long CompareFileTime(const uint64_t* a, const uint64_t* b) { return *a < *b ? -1 : *a > *b ? 1 : 0; }
 static WINAPI BOOL LocalFileTimeToFileTime(const uint64_t* a, uint64_t* b) {
-  *b = *a;
+  *b = *a - (uint64_t)((int64_t)wtz_offset_min() * 600000000ll); /* SET FUSO (k32.c) */
   return 1;
 }
 /* FILETIME <-> data/hora do DOS (FAT): por SYSTEMTIME, do misc.c */

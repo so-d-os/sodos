@@ -809,19 +809,71 @@ static uint64_t days_from_civil(int y, unsigned m, unsigned d) {
   doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   return (uint64_t)(era * 146097 + (int)doe - 719468); /* dias desde 1970 */
 }
+/* Fuso do relogio do PC: SET FUSO=-3 (tambem -03:00, -0300, +5:30, UTC-3).
+ * O Windows guarda a hora LOCAL no relogio (RTC) e o SODOS le esse relogio
+ * como se fosse UTC: num PC com Windows em Brasilia todo "agora" dos programas
+ * do Windows saia 3 h atrasado. O Chromium do Claude recusava como "ainda nao
+ * valido" (certificate-error) todo certificado emitido nas ultimas 3 h: no dia
+ * em que o assets-proxy.anthropic.com trocou o certificado o app parou em
+ * "Couldn't finish loading". Sem FUSO nada muda: o relogio vale como UTC (o
+ * QEMU poe UTC no RTC). Devolve hora local - UTC, em minutos (-180 para -3).
+ * O ambiente do SODOS e um so: rele a cada 2 s, porque o GetSystemTime* roda
+ * o tempo todo. */
+static int fuso_parse(const char* s) {
+  int sg = 1, h = 0, m = 0, nd = 0;
+  char p[4] = {0};
+  while (*s == ' ') s++;
+  for (nd = 0; nd < 3 && s[nd]; nd++) p[nd] = (char)(s[nd] & ~0x20); /* maiuscula */
+  if (!strcmp(p, "UTC") || !strcmp(p, "GMT")) s += 3; /* UTC-3, GMT-3 */
+  nd = 0;
+  if (*s == '+' || *s == '-') {
+    if (*s == '-') sg = -1;
+    s++;
+  }
+  while (*s >= '0' && *s <= '9' && nd < 4) {
+    h = h * 10 + (*s - '0');
+    s++;
+    nd++;
+  }
+  if (nd == 4 && !*s) { /* -0300 */
+    m = h % 100;
+    h /= 100;
+  } else if (*s == ':' && s[1] >= '0' && s[1] <= '9' && s[2] >= '0' && s[2] <= '9') {
+    m = (s[1] - '0') * 10 + (s[2] - '0');
+    s += 3;
+  }
+  if (!nd || *s || h > 14 || m > 59) return 0;
+  return sg * (h * 60 + m);
+}
+static volatile int tz_off;
+static volatile uint64_t tz_next; /* k_ms da proxima leitura; 0 = ler ja */
+int wtz_offset_min(void) {
+  uint64_t now = k_ms();
+  if (!tz_next || now >= tz_next) {
+    char v[32];
+    int n = k_getenv("FUSO", v, (int)sizeof(v));
+    tz_off = n > 0 && n < (int)sizeof(v) ? fuso_parse(v) : 0;
+    tz_next = now + 2000;
+  }
+  return tz_off;
+}
+/* inicio de cada processo (main.c): o SET FUSO de agora, sem esperar os 2 s
+ * (o WINE.DLL e um so para todos: a leitura guardada podia ser de antes) */
+void wtz_reload(void) { tz_next = 0; }
+/* segundos desde 1970 (UTC): o relogio do PC menos o fuso */
+int64_t wunix_now(void) {
+  int d = k_date(), t = k_time();
+  int64_t secs;
+  if (d <= 0) d = 20260101;
+  if (t < 0) t = 0;
+  secs = (int64_t)days_from_civil(d / 10000, (unsigned)(d / 100 % 100), (unsigned)(d % 100)) * 86400 +
+         (int64_t)(t / 10000) * 3600 + (int64_t)(t / 100 % 100) * 60 + (int64_t)(t % 100);
+  return secs - (int64_t)wtz_offset_min() * 60;
+}
 uint64_t wfiletime_now(void);
 static WINAPI void GetSystemTimeAsFileTime(uint64_t* ft) { *ft = wfiletime_now(); }
 uint64_t wfiletime_now(void) {
-  uint64_t v;
-  uint64_t* ft = &v;
-  int d = k_date(), t = k_time();
-  uint64_t secs;
-  if (d <= 0) d = 20260101;
-  if (t < 0) t = 0;
-  secs = days_from_civil(d / 10000, (unsigned)(d / 100 % 100), (unsigned)(d % 100)) * 86400u +
-         (uint64_t)(t / 10000) * 3600u + (uint64_t)(t / 100 % 100) * 60u + (uint64_t)(t % 100);
-  *ft = (secs + 11644473600ull) * 10000000ull + (uint64_t)(k_ms() % 1000) * 10000u;
-  return v;
+  return (uint64_t)(wunix_now() + 11644473600ll) * 10000000ull + (uint64_t)(k_ms() % 1000) * 10000u;
 }
 static WINAPI void GetSystemTimePreciseAsFileTime(uint64_t* ft) { GetSystemTimeAsFileTime(ft); }
 

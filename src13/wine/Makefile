@@ -116,7 +116,7 @@ $(B)/wowk64.o: $(B)/wowk64.c | $(B)
 $(B)/wow32bin.o: dll/wow32bin.S $(B32)/WINE32.BIN | $(B)
 	gcc -m64 -c -DWINE32_BIN='"$(B32)/WINE32.BIN"' $< -o $@
 
-TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE
+TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE TZTEST
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
 
 all: $(B)/WINE.DLL tests sysdll
@@ -276,3 +276,8 @@ $(B)/tests/FSTEST.EXE: tests/fstest.c | $(B)/tests
 $(B)/tests/BIGWRITE.EXE: tests/bigwrite.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/BIGWRITE.pdb
+
+# hora e fuso (SET FUSO, k32.c): D:\TZTEST.EXE termina com TZTEST OK
+$(B)/tests/TZTEST.EXE: tests/tztest.c | $(B)/tests
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
+	rm -f $(B)/tests/TZTEST.pdb

@@ -381,7 +381,9 @@ static uint64_t fat_to_filetime(unsigned date, unsigned time) {
   doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
   doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   days = era * 146097 + doe - 719468;
-  return ((uint64_t)days * 86400u + (time >> 11) * 3600u + (time >> 5 & 63) * 60u + (time & 31) * 2u + 11644473600ull) *
+  /* a data do FAT e a do relogio do PC: hora local do SET FUSO (k32.c) */
+  return ((uint64_t)days * 86400u + (time >> 11) * 3600u + (time >> 5 & 63) * 60u + (time & 31) * 2u + 11644473600ull -
+          (uint64_t)((int64_t)wtz_offset_min() * 60)) *
          10000000ull;
 }
 /* Os outros arquivos: a data tem de ficar PARADA enquanto ninguem grava. Com
