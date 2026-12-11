@@ -31,7 +31,12 @@ Para ver as chamadas do hook, crie `D:\TEMP\HOOK.LOG`.
 
 ## O print da BOX
 
-`win_box_rgb` pinta o desktop na tela em RAM só com aquela BOX e as janelas dela (`bx_so`, `bx_some`), copia os pixels e devolve o que estava lá, como as miniaturas do Alt+Tab. Por isso sai inteira mesmo coberta ou minimizada. As janelas na VRAM saem do BO, como no PRTSC. Sem memória para guardar a tela, sai o que o monitor mostra ali.
+`win_box_rgb` pinta o desktop num quadro só do print (`gfx_alvo`), com aquela BOX e as janelas dela (`bx_so`, `bx_some`), e copia os pixels. Por isso sai inteira mesmo coberta ou minimizada, e o quadro do monitor (`gfx_back`) não muda. Sem memória para o quadro, sai o que o monitor mostra ali.
+
+Com a BOX minimizada o print continua vivo (build 456; antes saía a imagem de quando ela sumiu):
+
+- o `k_gui_present` de uma janela minimizada guarda o quadro (`gui_front_save`) e só não o mostra. Serve também para a janela voltar com o conteúdo de agora;
+- a janela que a placa desenha (Firefox) sai do BO, que o programa continua atualizando (`sup_no_print`, `sup_viva`). O `sup_ativa` segue valendo só para o que a placa copia para o monitor. Um menu do WIN aberto também não atrapalha mais.
 
 A tela da BOX começa abaixo do título dela, em 0,0.
 
@@ -40,7 +45,7 @@ A tela da BOX começa abaixo do título dela, em 0,0.
 `TECLA` e `MOUSE` de quem está numa BOX não passam pelo teclado e pelo mouse de verdade: viram eventos numa fila (`bv_q`) e o laço do WIN os entrega direto na fila da janela (`bv_bomba`). O foco e o cursor do usuário (`gui_focus`, `sys_mx`) não mudam: ele digita fora enquanto a IA digita dentro.
 
 - **Janela do teclado:** a última clicada por `MOUSE` ou aberta por `COMMAND`; sem isso, a da frente na BOX que não é de quem pede. Com um diálogo por cima, o diálogo. `BOX JANELAS` a marca com `(teclado da BOX)`.
-- **Mouse:** `x y` contam do canto da BOX, e a seta dela é laranja (some depois de 30 s parada). Vale para as janelas e os atalhos da BOX: clicar, arrastar (o título leva a janela, sem sair da caixa), fechar, ampliar. Minimizar e mudar o tamanho pelo canto, não. Ampliar ocupa a caixa, e de novo volta a 80% dela: só o clique do usuário leva ao monitor inteiro (build 446).
+- **Mouse:** `x y` contam do canto da BOX, e a seta dela é laranja. Ela some depois de 30 s parada e volta ao mover ou clicar; some também enquanto o mouse do usuário está na BOX e volta quando ele sai (`bv_rato`). Sobre uma janela que a placa desenha (Firefox), a cópia da VRAM deixa de fora o lugar da seta (`bv_seta_vista` no `sup_visiveis`; build 447). Vale para as janelas e os atalhos da BOX: clicar, arrastar (o título leva a janela, sem sair da caixa), fechar, ampliar. Minimizar e mudar o tamanho pelo canto, não. Ampliar ocupa a caixa, e de novo volta a 80% dela: só o clique do usuário leva ao monitor inteiro (build 446).
 - **Ordem das janelas:** a clicada sobe só entre as da BOX (`bv_sobe`); as do usuário que estão na frente continuam na frente.
 - **Teclas do sistema** (Win, PrtSc, Alt+Tab, Ctrl+F1..F12, Ctrl+Esc, Ctrl+Backspace, Ctrl+Alt+Del) são recusadas, e nada é digitado. Um `{ESC}` na BOX não fecha o WIN.
 - Um programa que não lê a fila em 5 s perde o que faltava.

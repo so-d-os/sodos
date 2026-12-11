@@ -28,6 +28,9 @@ struct by_handle_info {
   DWORD serial, size_high, size_low, nlinks, idx_high, idx_low;
 } __attribute__((packed));
 
+int wpipe_getmode(HANDLE h, DWORD* v); /* pipe.c */
+int wpipe_setmode(HANDLE h, const DWORD* v);
+
 static int handle_info(HANDLE h, struct by_handle_info* bi) {
   typedef BOOL(WINAPI * gfi)(HANDLE, struct by_handle_info*);
   gfi f = (gfi)builtin_lookup("GetFileInformationByHandle");
@@ -91,6 +94,11 @@ long WINAPI wNtQueryInformationFile(HANDLE h, struct iosb* io, void* buf, DWORD 
           *(DWORD*)(o + 16) = 1;
           done(io, 0, 24);
           return 0;
+        case 23: /* FilePipeInformation */
+          if (len < 8) return STATUS_INFO_LENGTH_MISMATCH_;
+          wpipe_getmode(h, (DWORD*)o);
+          done(io, 0, 8);
+          return 0;
       }
       done(io, STATUS_INVALID_INFO_CLASS_, 0);
       return STATUS_INVALID_INFO_CLASS_;
@@ -116,6 +124,46 @@ long WINAPI wNtQueryInformationFile(HANDLE h, struct iosb* io, void* buf, DWORD 
       *(uint64_t*)o = ((uint64_t)bi.idx_high << 32) | bi.idx_low;
       done(io, 0, 8);
       return 0;
+    case 8: { /* FileAccessInformation */
+      struct wobj* f = wh_get(h, OBJ_FILE);
+      if (len < 4) return STATUS_INFO_LENGTH_MISMATCH_;
+      *(DWORD*)o = f && f->acc ? f->acc : (f && f->writable ? 0x0012019Fu : 0x00120089u);
+      done(io, 0, 4);
+      return 0;
+    }
+    case 59: /* FileIdInformation: numero do volume e FILE_ID_128 */
+      if (len < 24) return STATUS_INFO_LENGTH_MISMATCH_;
+      memset(o, 0, 24);
+      *(uint64_t*)o = VOLUME_SERIAL;
+      *(uint64_t*)(o + 8) = ((uint64_t)bi.idx_high << 32) | bi.idx_low;
+      done(io, 0, 24);
+      return 0;
+    case 68:   /* FileStatInformation (72) */
+    case 77: { /* FileStatBasicInformation (104) */
+      DWORD need = cls == 68 ? 72 : 104;
+      uint64_t size = ((uint64_t)bi.size_high << 32) | bi.size_low, alloc = (size + 4095) & ~4095ull;
+      uint64_t id = ((uint64_t)bi.idx_high << 32) | bi.idx_low;
+      if (len < need) return STATUS_INFO_LENGTH_MISMATCH_;
+      memset(o, 0, need);
+      *(uint64_t*)o = id;
+      memcpy(o + 8, &bi.ctime, 8);
+      memcpy(o + 16, &bi.atime, 8);
+      memcpy(o + 24, &bi.mtime, 8);
+      memcpy(o + 32, &bi.mtime, 8);
+      if (!(bi.attrs & 0x10)) {
+        memcpy(o + 40, &alloc, 8);
+        memcpy(o + 48, &size, 8);
+      }
+      *(DWORD*)(o + 56) = bi.attrs;
+      *(DWORD*)(o + 64) = bi.nlinks ? bi.nlinks : 1;
+      *(DWORD*)(o + 68) = cls == 68 ? 0x001F01FFu : 7; /* EffectiveAccess / FILE_DEVICE_DISK */
+      if (cls == 77) {
+        *(uint64_t*)(o + 80) = VOLUME_SERIAL;
+        *(uint64_t*)(o + 88) = id;
+      }
+      done(io, 0, need);
+      return 0;
+    }
     case 14: /* FilePositionInformation */
       if (len < 8) return STATUS_INFO_LENGTH_MISMATCH_;
       *(int64_t*)o = handle_pos(h);
@@ -352,7 +400,12 @@ long WINAPI wNtQueryDirectoryFile(HANDLE h, HANDLE ev, void* apc, void* ctx, str
 
 long wfile_setinfo(HANDLE h, int cls, const void* buf, DWORD len); /* file.c */
 long WINAPI wNtSetInformationFile(HANDLE h, struct iosb* io, const void* buf, DWORD len, int cls) {
-  long st = wfile_setinfo(h, cls, buf, len);
+  long st;
+  if (cls == 23 && buf && len >= 8 && wpipe_setmode(h, (const DWORD*)buf)) { /* FilePipeInformation */
+    done(io, 0, 0);
+    return 0;
+  }
+  st = wfile_setinfo(h, cls, buf, len);
   done(io, st, st == 0 ? len : 0);
   return st;
 }

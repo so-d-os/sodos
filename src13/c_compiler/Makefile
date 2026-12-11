@@ -304,12 +304,20 @@ CHKDISK_SRC = $(addprefix $(CHKDISK_DIR)/,CHKDISK.C FONTE.C VERIFICA.C)
 $(O)/CHKDISK.EXE: $(CHKDISK_SRC) $(CHKDISK_DIR)/CHKDISK.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(CHKDISK_SRC)
 
-# RECVID.EXE (../../develop/RECVID): grava tela, janela ou webcam com o
-# microfone em AVI (MJPEG + PCM). O BUILD.BAT e o MAKEFILE da pasta fazem o mesmo.
+# RECVID.EXE (../../develop/RECVID): grava tela, janela ou webcam com o som.
+# Com o libvpx, o libopus e o FFmpeg em develop/FFMPEG/SODOS64/OUT sai o de 64
+# bits (BUILD64.SH), que grava MKV (VP9 + Opus). Sem eles, o do nosso cc, que so
+# grava AVI (MJPEG + PCM); o BUILD.BAT e o MAKEFILE da pasta fazem esse.
 RECVID_DIR = ../../develop/RECVID
 RECVID_SRC = $(addprefix $(RECVID_DIR)/,MAIN.C CONTROLE.C GRAVA.C RECTELA.C RECWEBCM.C RECAUDIO.C RECVIDEO.C JPEG.C FAIXAS.C RELOGIO.C)
+RECVID_LIB = ../../develop/FFMPEG/SODOS64/OUT/lib
+ifneq ($(and $(wildcard $(RECVID_LIB)/libvpx.a),$(wildcard $(RECVID_LIB)/libopus.a),$(wildcard $(RECVID_LIB)/libavcodec.a)),)
+$(O)/RECVID.EXE: $(RECVID_SRC) $(RECVID_DIR)/RECMKV.C $(RECVID_DIR)/RECVP9.C $(RECVID_DIR)/RECVID.H $(RECVID_DIR)/BUILD64.SH $(O)/KERNEL.IMP
+	sh $(RECVID_DIR)/BUILD64.SH $@
+else
 $(O)/RECVID.EXE: $(RECVID_SRC) $(RECVID_DIR)/RECVID.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(RECVID_SRC)
+endif
 
 $(HCC): $(CC_SRC) cc/cc.h sox.h | $(B)
 	$(HOSTCC) $(HCFLAGS) -o $@ $(CC_SRC)

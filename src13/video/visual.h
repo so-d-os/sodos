@@ -121,6 +121,12 @@ int win_shown_size(int* w, int* h);
  * devolve o de antes. win_box_txt: 0 arquivos, 1 janelas, 2 uma linha sobre a
  * caixa. win_box_rgb: print so dela (RGB; quem chama solta com ufree). */
 int win_box_minha(void);
+/* Areas de trabalho virtuais (comando AREA, docs/AREAS.md). No win_box_*, a area
+ * n (1..WIN_AREAS) e a caixa WIN_BOX_MAX + n. win_area: op 0 a area do monitor;
+ * 1 mostra a n; 2 quantas janelas a n tem. -1 = nao ha. */
+#define WIN_BOX_MAX 8
+#define WIN_AREAS   4
+int win_area(int op, int n);
 int win_box_entra(int num);
 const char* win_box_quem(const char* pids);
 int win_box_txt(int num, int que, char* out, int max);

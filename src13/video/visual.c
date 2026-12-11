@@ -205,6 +205,11 @@ static uint32_t gfx_front_y;
 static int gfx_dbuf;
 static int gfx_offscreen;
 static uint8_t* gfx_back;
+/* Onde o gfx_offscreen desenha: 0 = gfx_back (o quadro do monitor). O print de
+ * uma BOX (win_box_rgb) poe aqui um quadro so dele, e o gfx_back, que o present
+ * e a seta da RIT (noutra CPU) leem, fica como esta. */
+static uint8_t* gfx_alvo;
+#define GFX_RAM (gfx_alvo ? gfx_alvo : gfx_back)
 /* 1 so enquanto gfx_gpu_try() remonta o quadro para um driver de placa:
  * o driver usa o back buffer em RAM, entao a pagina dupla fica de fora. */
 static int gfx_for_gpu;
@@ -724,7 +729,7 @@ static int gfx_mode_pick(int sel) {
 
 static volatile uint8_t* gfx_at(int x, int y) {
   if (gfx_offscreen)
-    return gfx_back + ((uint32_t)y * gfx_w + (uint32_t)x) * (gfx_bochs ? 4u : 1u);
+    return GFX_RAM + ((uint32_t)y * gfx_w + (uint32_t)x) * (gfx_bochs ? 4u : 1u);
   if (gfx_bochs)
     return gfx_lfb + ((uint32_t)y + gfx_draw_y0) * gfx_pitch_bytes + (uint32_t)x * 4u;
   return fb13 + (uint32_t)y * FB13_W + (uint32_t)x;
@@ -770,13 +775,13 @@ static void gfx_clear(uint32_t c) {
     uint32_t y;
     for (y = 0; y < gfx_h; y++) {
       volatile uint32_t* row = gfx_offscreen
-        ? (volatile uint32_t*)(gfx_back + y * gfx_w * 4u)
+        ? (volatile uint32_t*)(GFX_RAM + y * gfx_w * 4u)
         : (volatile uint32_t*)(gfx_lfb + (y + gfx_draw_y0) * gfx_pitch_bytes);
       fill32(row, w32, gfx_w);
     }
   } else {
     uint8_t v = (uint8_t)(c & 0xFFu);
-    volatile uint8_t* dst = gfx_offscreen ? gfx_back : fb13;
+    volatile uint8_t* dst = gfx_offscreen ? GFX_RAM : fb13;
     uint32_t n = gfx_w * gfx_h;
     uint32_t i;
     for (i = 0; i < n; i++) dst[i] = v;
@@ -1372,7 +1377,7 @@ static void icn_draw(struct icn_ent* e, int x, int y, int s) {
     if (ox + c1 > (int)gfx_w) c1 = (int)gfx_w - ox;
     if (c0 >= c1) continue;
     row = gfx_offscreen
-      ? (volatile uint32_t*)(gfx_back + ((uint32_t)dy * gfx_w + (uint32_t)ox) * 4u)
+      ? (volatile uint32_t*)(GFX_RAM + ((uint32_t)dy * gfx_w + (uint32_t)ox) * 4u)
       : (volatile uint32_t*)(gfx_lfb + ((uint32_t)dy + gfx_draw_y0) * gfx_pitch_bytes +
                              (uint32_t)ox * 4u);
     for (c = c0; c < c1; c++) {
@@ -1405,7 +1410,7 @@ static uint32_t pg_a[PG_MAX * PG_MAX], pg_b[PG_MAX * PG_MAX];
 
 static volatile uint32_t* pg_row(int y) {
   return gfx_offscreen
-           ? (volatile uint32_t*)(gfx_back + (uint32_t)y * gfx_w * 4u)
+           ? (volatile uint32_t*)(GFX_RAM + (uint32_t)y * gfx_w * 4u)
            : (volatile uint32_t*)(gfx_lfb + ((uint32_t)y + gfx_draw_y0) * gfx_pitch_bytes);
 }
 
@@ -1605,6 +1610,7 @@ static const char* th_menu_icon(const char* label) {
     {"Console", "CMD"}, {"Configuracoes de tela", "TELA"}, {"Novo arquivo", "ARQUIVO"},
     {"Fechar ambiente", "ATALHO"}, {"Reiniciar", "REINIC"}, {"Desligar", "SAIR"},
     {"Gerenciador de programas", "GERENC"}, {"Fechar", "SAIR"},
+    {"Novo ambiente", "AMBIENTE"},
   };
   int i;
   for (i = 0; i < (int)(sizeof(map) / sizeof(map[0])); i++)
@@ -1648,6 +1654,15 @@ static void bv_abre(int num, int quieto);
 static void bv_abriu(void);
 static void bv_bomba(void);
 static void bv_setas(void);
+static int bv_seta_vista(int k, int* x, int* y, int* w, int* h);
+/* Areas de trabalho virtuais (docs/AREAS.md; o codigo vem depois do minimizar) */
+#define AV_N     4
+#define AV_MIN0  32     /* min da janela escondida por estar noutra area */
+#define AV_TODAS 0xFF   /* a janela aparece em todas (paineis, SODOS IA) */
+static int av_at;       /* a area que o monitor mostra (0..AV_N - 1) */
+static uint8_t* av_jan(int i);   /* a area da janela i (BX_JAN) */
+static int av_vista(void);
+static int av_na(int i);
 
 /* D:\SODOS\WIN.CFG: cada linha run=<linha do prompt> abre um Command quando
  * o WIN sobe e roda a linha nele, a vista (a API e a PONTE do START.BAT, por
@@ -1751,7 +1766,7 @@ static void gfx_desk_clear(void) {
     for (y = 0; y < gfx_h; y++) {
       uint32_t* src = desk_wall + y * gfx_w;
       volatile uint32_t* dst = gfx_offscreen
-        ? (volatile uint32_t*)(gfx_back + y * gfx_w * 4u)
+        ? (volatile uint32_t*)(GFX_RAM + y * gfx_w * 4u)
         : (volatile uint32_t*)(gfx_lfb + (y + gfx_draw_y0) * gfx_pitch_bytes);
       uint32_t n = gfx_w;
       __asm__ volatile ("rep movsl" : "+S"(src), "+D"(dst), "+c"(n) : : "memory");
@@ -1783,7 +1798,7 @@ static void fill_rect(int x, int y, int w, int h, uint32_t color) {
     uint32_t rw = (uint32_t)(x2 - x1);
     for (dy = y1; dy < y2; dy++) {
       volatile uint32_t* row = gfx_offscreen
-        ? (volatile uint32_t*)(gfx_back + ((uint32_t)dy * gfx_w + (uint32_t)x1) * 4u)
+        ? (volatile uint32_t*)(GFX_RAM + ((uint32_t)dy * gfx_w + (uint32_t)x1) * 4u)
         : (volatile uint32_t*)(gfx_lfb + ((uint32_t)dy + gfx_draw_y0) * gfx_pitch_bytes + (uint32_t)x1 * 4u);
       fill32(row, w32, rw);
     }
@@ -1823,7 +1838,7 @@ static void fill_rect_a(int x, int y, int w, int h, uint32_t rgb, int alpha) {
   sb = (rgb >> 16) & 0xFFu;
   for (dy = y1; dy < y2; dy++) {
     volatile uint32_t* row = gfx_offscreen
-      ? (volatile uint32_t*)(gfx_back + ((uint32_t)dy * gfx_w + (uint32_t)x1) * 4u)
+      ? (volatile uint32_t*)(GFX_RAM + ((uint32_t)dy * gfx_w + (uint32_t)x1) * 4u)
       : (volatile uint32_t*)(gfx_lfb + ((uint32_t)dy + gfx_draw_y0) * gfx_pitch_bytes +
                              (uint32_t)x1 * 4u);
     int dx;
@@ -6842,6 +6857,7 @@ static int wm_alloc(struct wm_win* wins) {
        * a marca velha fecharia a janela nova no proximo programa que acabar */
       wins[i].auto_close = 0;
       wins[i].min = 0;
+      *av_jan(i) = (uint8_t)av_at;
       return i;
     }
   serial_puts("[visual] janelas do WIN: as " WM_MAX_TXT " estao em uso; a nova nao abriu\n");
@@ -7634,10 +7650,11 @@ int gui_open(const char* title) {
     gui.pid = mod_current_pid();   /* programa aninhado (k_exec) herda a janela */
     gui_title(title);
     gui.z = ++zseq;
+    win_api_dirty = 1;
+    if (gui.min == AV_MIN0) return 0;   /* noutra area: nao puxa o usuario para la */
     gui.min = 0;
     gui_focus = gui_ix;
     gui_stole = 1;
-    win_api_dirty = 1;
     return 0;
   }
   for (i = 0; i < GUI_MAX; i++) {
@@ -7736,7 +7753,8 @@ int gui_open(const char* title) {
   }
   /* quem abriu esta numa BOX: a janela nasce dentro dela (docs/BOX.md) */
   bv_poe(WM_MAX + slot, 0, 0);
-  if (!docada) nbox = bv_nova(task_cur, &quieto);
+  if (docada) *av_jan(WM_MAX + slot) = AV_TODAS;
+  else nbox = bv_nova(task_cur, &quieto);
   if (nbox) {
     int th = gui.title_h + gui.ch;
     bv_lugar(WM_MAX + slot, nbox, gui.title_h, &gui.ox, &gui.oy, &gui.cw, &th);
@@ -8080,7 +8098,7 @@ static void gui_blit_win(struct gui_win* w) {
     if (gfx_bochs) {
       uint32_t* s = src + x0;
       volatile uint32_t* dst = gfx_offscreen
-        ? (volatile uint32_t*)(gfx_back + (uint32_t)(y + top) * gfx_w * 4u +
+        ? (volatile uint32_t*)(GFX_RAM + (uint32_t)(y + top) * gfx_w * 4u +
                                (uint32_t)(left + x0) * 4u)
         : (volatile uint32_t*)(gfx_lfb + ((uint32_t)(y + top) + gfx_draw_y0) * gfx_pitch_bytes +
                                (uint32_t)(left + x0) * 4u);
@@ -8156,15 +8174,15 @@ void gui_present(void) {
    * (task_cur < 0) ela cairia no desenho sem WIN, que limpa a tela inteira. */
   if (kt_in_thread()) {
     if (!host_on || !gui_ok()) return;
-    if (gui.min) return;   /* minimizada: nada a mostrar ate restaurar */
-    gui_front_save();
+    gui_front_save();      /* minimizada tambem: o print da BOX e a volta dela usam */
+    if (gui.min) return;   /* nada a mostrar ate restaurar */
     win_api_dirty |= 2;
     if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
     return;
   }
   if (host_on && task_cur >= 0) {
-    if (gui.min) return;   /* minimizada: nada a mostrar ate restaurar */
-    gui_front_save();
+    gui_front_save();      /* minimizada tambem: o print da BOX e a volta dela usam */
+    if (gui.min) return;   /* nada a mostrar ate restaurar */
     /* 2 = so o conteudo desta janela mudou; qualquer outro "= 1" vence */
     win_api_dirty |= 2;
     if (gpu_drv) gfx_dmg_add(gui.ox, gui.oy, gui.cw, gui.title_h + gui.ch);
@@ -11716,6 +11734,7 @@ static void pop_geom(int ax, int ay, int scale, int scr_w, int scr_h, int bar_h,
   int ch = (vga_bios_font_ok ? FONT_H : 8) * scale;
   int item_h = ch + (scale > 1 ? 8 : 4);
   *rw = (pop_kind ? 16 : 22) * FONT_W * scale + 16;
+  if (ui_th.icons) *rw += item_h * 6 / 10 + 10;   /* o icone do menu_row */
   *rh = item_h * pop_count() + 4;
   *x = ax;
   *y = ay;
@@ -11726,6 +11745,14 @@ static void pop_geom(int ax, int ay, int scale, int scr_w, int scr_h, int bar_h,
 }
 
 static int ui_logo_x(int w, int lw);   /* definido junto da barra de tarefas */
+
+/* Linhas do menu Iniciar. */
+#define MENU_N 7
+#define MENU_CFG 3    /* abre o submenu Configuracoes */
+#define MENU_SAIR 6   /* abre o submenu do Sair */
+static const char* const menu_labels[MENU_N] = {
+  "Bloco de notas", "Gerenciador", "Explorer", "Configuracoes", "Navegador", "Command", "Sair"
+};
 
 struct start_menu {
   int x, y, w, h, item_h, n;
@@ -11753,7 +11780,7 @@ static void sair_maquina(int item) {
 
 static void start_menu_geom(struct start_menu* m, int scr_w, int scr_h, int bar_h,
                             int menu_w, int menu_item_h, int scale) {
-  m->n = 7;
+  m->n = MENU_N;
   if (ui_th.icons) menu_w += menu_item_h * 6 / 10 + 10;
   {
     int big = scr_h >= 400;
@@ -11769,7 +11796,7 @@ static void start_menu_geom(struct start_menu* m, int scr_w, int scr_h, int bar_
   m->sub_w = 18 * FONT_W * scale + 16 + (ui_th.icons ? menu_item_h * 6 / 10 + 10 : 0);
   m->sub_h = menu_item_h * 7 + 4;
   m->sub_x = m->x + m->w - 4;
-  m->sub_y = m->y + 3 * menu_item_h;
+  m->sub_y = m->y + MENU_CFG * menu_item_h;
   if (m->sub_x + m->sub_w > scr_w - 2)
     m->sub_x = m->x - m->sub_w + 4;
   if (m->sub_y + m->sub_h > scr_h - bar_h)
@@ -11786,7 +11813,7 @@ static void start_menu_geom(struct start_menu* m, int scr_w, int scr_h, int bar_
   m->sair_w = m->sub_w;
   m->sair_h = menu_item_h * SAIR_N + 4;
   m->sair_x = m->x + m->w - 4;
-  m->sair_y = m->y + 6 * menu_item_h;
+  m->sair_y = m->y + MENU_SAIR * menu_item_h;
   if (m->sair_x + m->sair_w > scr_w - 2)
     m->sair_x = m->x - m->sair_w + 4;
   if (m->sair_y + m->sair_h > scr_h - bar_h)
@@ -11859,15 +11886,16 @@ static int run_hidden(struct wm_win* w) {
   return 0;
 }
 
+static int bx_some(int i, int min);
 static int stack_top_z(struct wm_win* wins) {
   int i, top = 0;
   if (wins) {
     for (i = 0; i < WM_MAX; i++)
-      if (wins[i].used && !wins[i].min && !run_hidden(&wins[i]) && wins[i].z > top)
+      if (wins[i].used && !bx_some(i, wins[i].min) && !run_hidden(&wins[i]) && wins[i].z > top)
         top = wins[i].z;
   }
   if (gwins) for (i = 0; i < GUI_MAX; i++)
-    if (gwins[i].open && !gwins[i].min && gwins[i].z > top) top = gwins[i].z;
+    if (gwins[i].open && !bx_some(WM_MAX + i, gwins[i].min) && gwins[i].z > top) top = gwins[i].z;
   return top;
 }
 
@@ -12465,7 +12493,7 @@ static void gui_max_pump(void) {
     if (!op) continue;
     gui_max_req[i] = 0;
     op--;
-    if (!gwins[i].open || gwins[i].panel || gwins[i].min) continue;
+    if (!gwins[i].open || gwins[i].panel || (gwins[i].min && gwins[i].min != AV_MIN0)) continue;
     if (op >= 3) {   /* tela cheia: 3 sai, 4 entra */
       if ((op == 4) != gw_is_full(&gwins[i]) && !gwins[i].raw) gw_toggle_full(i);
       continue;
@@ -12771,7 +12799,8 @@ static int sup_tira(struct sup_r* v, int n, struct sup_r r) {
 static int bx_rect(int i, int* z, int* x, int* y, int* w, int* h);
 static void bx_draw_faixa(int z0, int z1, int scale);
 /* Print de uma BOX (win_box_rgb): enquanto bx_so >= 0 so a caixa bx[bx_so] e as
- * janelas dela sao pintadas. bx_some: a janela i, com esse min, fica de fora. */
+ * janelas dela sao pintadas (BX_MAX + a: a area a, com as BOX dela). bx_some: a
+ * janela i, com esse min, fica de fora. */
 static int bx_so = -1;
 static int bx_some(int i, int min);
 static void chrome_paint_under(void);
@@ -12812,15 +12841,31 @@ static int sup_visiveis(int g, struct sup_r* v) {
   for (i = 0; i < s->nfuros && n > 0; i++)
     n = sup_tira(v, n, (struct sup_r){w->ox + s->furo[i].x, w->oy + w->title_h + s->furo[i].y,
                                       s->furo[i].w, s->furo[i].h});
+  for (i = 0; n > 0; i++) {
+    /* a seta de uma BOX (bv_setas) esta no back buffer: a copia da placa a
+     * apagava em cima do Firefox */
+    struct sup_r b;
+    int r = bv_seta_vista(i, &b.x, &b.y, &b.w, &b.h);
+    if (r < 0) break;
+    if (r) n = sup_tira(v, n, b);
+  }
   return n;
 }
 
-/* a janela g esta com a copia pela placa ligada agora */
-static int sup_ativa(int g) {
+/* o conteudo da janela g esta num BO da placa (o programa continua desenhando
+ * nele com ela minimizada, ou com um menu do WIN aberto) */
+static int sup_viva(int g) {
   struct gui_gpu_sup* s = &gui_sup[g];
   struct gui_win* w = gwins ? &gwins[g] : 0;
-  return s->bo && w && w->open && !w->min && w->pid == s->pid && !gui_sup_bloq && sup_gpu_ok();
+  return s->bo && w && w->open && w->pid == s->pid && sup_gpu_ok();
 }
+
+/* ... e a placa a copia para o monitor agora */
+static int sup_ativa(int g) { return sup_viva(g) && !gwins[g].min && !gui_sup_bloq; }
+
+/* ... e o print le o BO: o do monitor, so as que estao nele; o de uma BOX, as
+ * dela (quem escolhe e o bx_some) */
+static int sup_no_print(int g) { return bx_so >= 0 ? sup_viva(g) : sup_ativa(g); }
 
 /* r (n 0 = a tela toda) menos as partes visiveis das janelas com BO: o que o
  * present ainda tira do back buffer. -1 = pedacos demais (present inteiro). */
@@ -12969,7 +13014,7 @@ static void sup_shot_prepara(void) {
   sup_shot_solta();
   sup_shot.usado = 0;
   for (g = 0; g < GUI_MAX; g++)
-    if (sup_ativa(g)) break;
+    if (sup_no_print(g)) break;
   if (g < GUI_MAX) {   /* o maior caso: a tela toda pela placa */
     sup_shot.buf_px = gfx_w * gfx_h;
     sup_shot.buf = (uint32_t*)umalloc_owned(sup_shot.buf_px * 4u, 0);
@@ -12979,7 +13024,7 @@ static void sup_shot_prepara(void) {
     struct gui_gpu_sup* s = &gui_sup[g];
     struct gui_win* w;
     struct gpu3d b;
-    if (!sup_ativa(g)) continue;
+    if (!sup_no_print(g)) continue;
     w = &gwins[g];
     if (bx_some(WM_MAX + g, w->min)) continue;
     for (i = 0; i < (int)sizeof(b); i++) ((uint8_t*)&b)[i] = 0;
@@ -13325,11 +13370,11 @@ static void at_snap(struct wm_win* wins, int title_h, int scale, uint32_t col_wi
       int z;
       if (used[i]) continue;
       if (i < WM_MAX) {
-        if (!wins[i].used || run_hidden(&wins[i])) continue;
+        if (!wins[i].used || run_hidden(&wins[i]) || !av_na(i)) continue;
         z = wins[i].z;
       } else {
         struct gui_win* g = gwins ? &gwins[i - WM_MAX] : 0;
-        if (!g || !g->open || g->panel) continue;
+        if (!g || !g->open || g->panel || !av_na(i)) continue;
         z = g->z;
       }
       if (z > bz) {
@@ -13610,6 +13655,7 @@ int gui_panel_open(const char* title, int x, int y, int w, int h) {
   gui.title_h = 0;
   gui.panel = 1;
   gui.menu = 0;
+  if (*av_jan(WM_MAX + gui_ix) == av_at) *av_jan(WM_MAX + gui_ix) = AV_TODAS;
   if (at_on) at_gid = gui_ix;
   win_api_dirty = 1;
   return 0;
@@ -13724,19 +13770,27 @@ static int z_livre(struct wm_win* wins, int x, int y) {
 #define BX_FECHA  4   /* os botoes do titulo */
 #define BX_AMPLIA 5
 #define BX_ESCONDE 6
+#define BX_MENU  7   /* as tres linhas a esquerda do titulo */
+#define BX_NOME   28  /* nome da BOX salva, com o 0 (o arquivo, com .box, fica em 31) */
 #define BX_MIN0   16  /* min das janelas escondidas com a BOX num: BX_MIN0 + num */
 #define BX_JAN    (WM_MAX + GUI_MAX)   /* janela i: wins[i] ou gwins[i - WM_MAX] */
 
 struct wmbox {
   int x, y, w, h;
   int z;   /* ordem com as janelas (zseq); 0 = atras de todas */
-  int hid; /* minimizada: so o numero na barra */
+  int hid; /* bit 0 minimizada: so o numero na barra; bit 1 noutra area */
   int max; /* ocupa a tela onde esta; rx..rh = o lugar de antes */
   int rx, ry, rw, rh;
   int num; /* o numero dela (1..8): nao muda quando outra e fechada */
+  char nome[BX_NOME];   /* o do arquivo dela (menu > Salvar); vazio = nunca salva */
+  int av;  /* a area em que esta */
 };
 
-static struct wmbox bx[BX_MAX];
+/* As ultimas AV_N sao as areas vistas como uma BOX do tamanho da tela, sem
+ * moldura: assim o PRTSC, as JANELAS, a TECLA e o MOUSE da BOX servem para elas.
+ * O numero da area a e AV_NUM(a); bx_n nunca chega nelas (bx_de_num as preenche). */
+#define AV_NUM(a) (BX_MAX + 1 + (a))
+static struct wmbox bx[BX_MAX + AV_N];
 static int bx_n;
 static int bx_sel = -1;
 static int bx_modo;          /* 0 parado; 1 desenhando; 2 arrastando; 3 tamanho;
@@ -13768,6 +13822,8 @@ struct bx_mem {
 static struct bx_mem bx_mem[BX_JAN];
 static int bx_nmem;
 
+static void av_vai(int n);
+static void av_inicio(void);
 /* altura do titulo da BOX */
 static int bx_th(void) { return c_scale > 1 ? 26 : 14; }
 
@@ -13822,6 +13878,10 @@ static int bx_idx, bx_idy;       /* rato dentro do icone */
 
 static int dnd_pin(const char* path, int dir);
 static int bx_em(int x, int y);
+static int bxm_num;   /* menu da BOX, mais abaixo */
+static void bxm_abre(int k);
+static void bxm_fecha(void);
+static int bxr_ativo;
 static void bv_esquece(int num);
 static void bv_arrastou(int k);
 static void bv_ent_zera(int num);
@@ -13851,7 +13911,10 @@ static void bx_inicio(void) {
   bx_modo = 0;
   bx_nmem = 0;
   bx_ip = -1;
+  bxm_fecha();
+  bxr_ativo = 0;
   bv_esquece(0);
+  av_inicio();
   for (i = 0; i < BX_JAN; i++) {
     bx_elo[i] = 0;
     bx_an[i].tipo = 0;
@@ -14088,10 +14151,17 @@ static void bx_ic_solta(int i, struct wm_win* wins, int mx, int my, int h, int b
   }
 }
 
+/* a caixa k nao e pintada agora (no monitor, ou no print em curso) */
+static int bx_fora(int k) {
+  if (bx_so < 0) return bx[k].hid != 0;
+  if (bx_so >= BX_MAX) return bx[k].av != bx_so - BX_MAX || (bx[k].hid & 1);
+  return k != bx_so;
+}
+
 /* a BOX i, para quem corta por ela (sup_visiveis); 0 = acabou */
 static int bx_rect(int i, int* z, int* x, int* y, int* w, int* h) {
   if (i < 0 || i >= bx_n) return 0;
-  *z = (bx_so < 0 ? bx[i].hid : i != bx_so) ? -1 : bx[i].z;
+  *z = bx_fora(i) ? -1 : bx[i].z;
   *x = bx[i].x;
   *y = bx[i].y;
   *w = bx[i].w;
@@ -14103,6 +14173,8 @@ static int bx_z(int k) { return bx[k].z; }
 
 static int bx_some(int i, int min) {
   if (bx_so < 0) return min != 0;
+  if (min == AV_MIN0) min = 0;
+  if (bx_so >= BX_MAX) return !av_na(i) || min;
   return bx_elo[i] != bx_so + 1 || (min && min != BX_MIN0 + bx[bx_so].num);
 }
 
@@ -14186,12 +14258,21 @@ static void bx_btn(const struct wmbox* b, int qual, int* x, int* y, int* s) {
   *y = b->y + 4;
 }
 
-/* titulo: faixa mais escura, o nome em letra pequena e os tres botoes */
+/* o botao do menu, na ponta esquerda do titulo */
+static void bx_btn_menu(const struct wmbox* b, int* x, int* y, int* s) {
+  *s = bx_th() - 8;
+  *x = b->x + 6;
+  *y = b->y + 4;
+}
+
+/* titulo: o menu (tres linhas), o nome em letra pequena e os tres botoes, numa
+ * faixa mais escura */
 static void bx_titulo(int k, int scale) {
   struct wmbox* b = &bx[k];
   uint32_t texto = gui_col(0xE8EDF2), fg = gui_col(ui_th.modern ? 0xFFFFFFu : UI_TEXT);
   int th = bx_th(), x, y, s, m, i, q;
-  char nome[8];
+  int tx, e = scale > 1 ? 2 : 1;
+  char nome[12 + BX_NOME];
   fill_rect_a(b->x + 1, b->y + 1, b->w - 2, th - 1, gui_col(0x000000), gfx_bochs ? 130 : 255);
   fill_rect_a(b->x + 1, b->y + th - 1, b->w - 2, 1, gui_col(0xFFFFFF), gfx_bochs ? 36 : 255);
   nome[0] = 'B';
@@ -14200,13 +14281,24 @@ static void bx_titulo(int k, int scale) {
   nome[3] = ' ';
   nome[4] = (char)('0' + b->num);
   nome[5] = 0;
+  if (b->nome[0]) {
+    nome[5] = nome[7] = ' ';
+    nome[6] = '-';
+    wm_copy_str(nome + 8, BX_NOME, b->nome);
+  }
+  bx_btn_menu(b, &x, &y, &s);
+  if (bxm_num == b->num)
+    fill_rect_a(x - 2, y - 1, s + 4, s + 2, gui_col(0xFFFFFF), gfx_bochs ? 50 : 255);
+  for (i = -1; i <= 1; i++)
+    fill_rect(x + 1, y + s / 2 - e / 2 + i * (s / 4 + 1), s - 2, e, texto);
+  tx = x + s + 8;
   bx_btn(b, 2, &x, &y, &s);
   if (wf_box_on())
-    wf_text_f(wf_box, b->x + 10, b->y + (th - wfont_face_height(wf_box)) / 2, nome, texto, x - 6);
+    wf_text_f(wf_box, tx, b->y + (th - wfont_face_height(wf_box)) / 2, nome, texto, x - 6);
   else if (wf_on())
-    wf_text(b->x + 10, b->y + (th - wfont_height()) / 2, nome, texto, x - 6);
+    wf_text(tx, b->y + (th - wfont_height()) / 2, nome, texto, x - 6);
   else
-    draw_text_t(b->x + 10, b->y + (th - glyph_rows()) / 2, nome, texto, 1);
+    draw_text_t(tx, b->y + (th - glyph_rows()) / 2, nome, texto, 1);
   title_min_btn(x, y, s);
   bx_btn(b, 1, &x, &y, &s);
   title_max_btn(x, y, s, b->max);
@@ -14241,7 +14333,7 @@ static void bx_pinta(int k, int scale) {
 static void bx_draw_z(int z0, int z1, int fundo, int scale) {
   int feito[BX_MAX], k, m;
   for (k = 0; k < bx_n; k++)
-    feito[k] = (bx_so < 0 ? bx[k].hid : k != bx_so) || bx[k].z < z0 || bx[k].z >= z1 || bx_no_fundo(k) != fundo;
+    feito[k] = bx_fora(k) || bx[k].z < z0 || bx[k].z >= z1 || bx_no_fundo(k) != fundo;
   for (;;) {
     m = -1;
     for (k = 0; k < bx_n; k++)
@@ -14324,6 +14416,11 @@ static int bx_hit(int x, int y, int* parte) {
       int px, py, s;
       bx_btn(&bx[k], q, &px, &py, &s);
       if (wm_pt(x, y, px - 2, py - 3, s + 4, s + 6)) *parte = botao[q];
+    }
+    {
+      int px, py, s;
+      bx_btn_menu(&bx[k], &px, &py, &s);
+      if (wm_pt(x, y, px - 4, py - 3, s + 8, s + 6)) *parte = BX_MENU;
     }
   } else if (!bx[k].max && x >= bx[k].x + bx[k].w - 16 && y >= bx[k].y + bx[k].h - 16) {
     *parte = BX_CANTO;
@@ -14655,6 +14752,11 @@ static void bx_esconde(int k, struct wm_win* wins) {
 static void bx_volta(int k, struct wm_win* wins) {
   struct bx_jan j;
   if (k < 0 || k >= bx_n || !wins) return;
+  if (bx[k].av != av_at) av_vai(bx[k].av);   /* ela esta noutra area */
+  if (!bx[k].hid) {
+    bx_frente(k, wins);
+    return;
+  }
   bx[k].hid = 0;
   bx_frente(k, wins);
   for (;;) {
@@ -14709,6 +14811,10 @@ static int bx_clique(int x, int y, struct wm_win* wins) {
   }
   bx_sel = k;
   bx_frente(k, wins);
+  if (parte == BX_MENU) {
+    bxm_abre(k);
+    return 1;
+  }
   if (parte == BX_ESCONDE) {
     bx_esconde(k, wins);
     return 1;
@@ -14764,6 +14870,16 @@ static void bx_novo(int mx, int my) {
   app_status_set("BOX: arraste o rato; Esc cancela");
 }
 
+/* o menor numero de BOX livre */
+static int bx_livre(void) {
+  int num = 0, i;
+  do {
+    num++;
+    for (i = 0; i < bx_n && bx[i].num != num; i++) { }
+  } while (i < bx_n && num < BX_MAX);
+  return num;
+}
+
 static void bx_criar(int x0, int y0, int x1, int y1, int w, int h, int bar_h,
                      struct wm_win* wins) {
   struct wmbox b;
@@ -14787,24 +14903,20 @@ static void bx_criar(int x0, int y0, int x1, int y1, int w, int h, int bar_h,
     return;
   }
   b.z = b.hid = b.max = 0;
+  b.av = av_at;
   b.rx = b.ry = b.rw = b.rh = 0;
   bx_limite(&b, w, h, bar_h);
   if (bx_n >= BX_MAX) {
     app_status_set("BOX: ja tem 8");
     return;
   }
-  b.num = 0;
-  do {   /* o menor numero livre */
-    int i;
-    b.num++;
-    for (i = 0; i < bx_n && bx[i].num != b.num; i++) { }
-    if (i == bx_n) break;
-  } while (b.num < BX_MAX);
+  b.num = bx_livre();
+  b.nome[0] = 0;
   bx[bx_n] = b;
   bx_sel = bx_n;
   bx_n++;
   bx_frente(bx_sel, wins);
-  app_status_set("BOX criada: o X dela desfaz");
+  app_status_set("BOX criada: o menu dela salva");
   serial_puts("[visual] BOX criada\n");
 }
 
@@ -14863,9 +14975,33 @@ static void bv_esquece(int num) {
 
 static int bx_de_num(int num) {
   int k;
+  if (num > BX_MAX && num <= BX_MAX + AV_N) {   /* uma area: a tela inteira */
+    struct wmbox* b = &bx[k = num - 1];
+    b->x = 0;
+    b->y = -bx_th();
+    b->w = (int)gfx_w;
+    b->h = (int)gfx_h + bx_th();
+    b->z = 0;
+    b->max = 1;   /* nao adota janelas */
+    b->num = num;
+    b->av = k - BX_MAX;
+    b->hid = b->av != av_at;
+    return k;
+  }
   for (k = 0; k < bx_n; k++)
     if (num > 0 && bx[k].num == num) return k;
   return -1;
+}
+
+/* a janela i e da caixa (ou da area) k */
+static int bv_da(int k, int i) {
+  return k < BX_MAX ? bx_elo[i] == k + 1 : *av_jan(i) == k - BX_MAX;
+}
+
+/* a caixa ou area num nao esta no monitor */
+static int av_num_fora(int num) {
+  int k = bx_de_num(num);
+  return k >= 0 && bx[k].av != av_at;
 }
 
 static int bv_parente(uint32_t a, uint32_t b) {
@@ -14923,11 +15059,12 @@ const char* win_box_quem(const char* pids) {
   return antes;
 }
 
-/* A BOX de quem pede agora (o numero dela); 0 = nenhuma. */
+static int av_de_quem(const uint32_t* v, int n, const struct cmd_con* c);
+/* A BOX de quem pede agora (o numero dela; AV_NUM(a) = a area a); 0 = nenhuma. */
 int win_box_minha(void) {
   uint32_t v[8];
   int n, i, j, r;
-  if (!c_wins || !bx_n) return 0;
+  if (!c_wins) return 0;
   for (i = 0; i < bx_n; i++)
     if (!bx[i].hid) bx_adota(i, c_wins);
   n = bv_pids(v, 8);
@@ -14936,7 +15073,9 @@ int win_box_minha(void) {
       if (bv_liga[j].pid == v[i]) return bx_de_num(bv_liga[j].num) < 0 ? 0 : bv_liga[j].num;
   for (i = 0; i < n; i++)
     if ((r = bv_da_janela(v[i])) != 0) return r;
-  return !n && !bv_quem ? bv_do_command(cons_cap) : 0;
+  if (!n && !bv_quem && (r = bv_do_command(cons_cap)) != 0) return r;
+  /* a janela dele esta numa area que o monitor nao mostra: a tela dele e ela */
+  return av_de_quem(v, n, !n && !bv_quem ? cons_cap : 0);
 }
 
 /* O usuario arrastou uma janela para a caixa k: desfaz o BOX SAI dos programas
@@ -15042,15 +15181,16 @@ static struct bv_ent {
   int arr, ox, oy;       /* arrastando a janela cap pelo titulo */
   int ic;                /* atalho + 1 apertado */
   int vis;               /* a seta aparece */
+  int rato;              /* o mouse do usuario esta na caixa: ela espera */
   uint32_t t;            /* ultimo uso */
   uint32_t dono[4];      /* pids de quem pediu: a janela dele nao e alvo */
   int nd;
-} bv_e[BX_MAX + 1];
+} bv_e[BX_MAX + 1 + AV_N];
 #define BV_SETA_MS 30000u
 
 static void bv_ent_zera(int num) {
   int i;
-  for (i = 0; i <= BX_MAX; i++)
+  for (i = 0; i <= BX_MAX + AV_N; i++)
     if (!num || i == num) gui_zero(&bv_e[i], (uint32_t)sizeof(bv_e[i]));
   if (!num) bv_qt = bv_qh;
 }
@@ -15067,7 +15207,7 @@ static void bv_sobe(int k, int i, int nova) {
   int a, ref = bx[k].z, *z, *zi = bv_pz(i);
   if (!zi) return;
   for (a = 0; a < BX_JAN; a++)
-    if (a != i && bx_elo[a] == k + 1 && (z = bv_pz(a)) != 0 && *z > ref) ref = *z;
+    if (a != i && bv_da(k, a) && (z = bv_pz(a)) != 0 && *z > ref) ref = *z;
   if (!nova && *zi > ref) return;
   for (a = 0; a < BX_JAN; a++)
     if (a != i && (z = bv_pz(a)) != 0 && *z > ref) ++*z;
@@ -15081,7 +15221,7 @@ static void bv_sobe(int k, int i, int nova) {
 /* Tamanho e lugar de uma janela nova (h com o titulo th) dentro da BOX. */
 static void bv_lugar(int i, int num, int th, int* x, int* y, int* w, int* h) {
   int k = bx_de_num(num), ax, ay, aw, ah, a, n = 0;
-  if (k < 0) return;
+  if (k < 0 || k >= BX_MAX) return;   /* numa area: o lugar de sempre */
   bx_area(i, k, &ax, &ay, &aw, &ah);
   for (a = 0; a < BX_JAN; a++)
     if (a != i && bx_elo[a] == k + 1 && bv_pz(a)) n++;
@@ -15101,18 +15241,20 @@ static void bv_lugar(int i, int num, int th, int* x, int* y, int* w, int* h) {
 /* A janela i acabou de nascer: fica na BOX num (0 = em nenhuma; a vaga podia
  * ter sido de outra). */
 static void bv_poe(int i, int num, int quieto) {
-  int k = bx_de_num(num);
+  int k = bx_de_num(num), oc;
   if (i < 0 || i >= BX_JAN) return;
   bx_elo[i] = 0;
+  *av_jan(i) = (uint8_t)av_at;
   if (k < 0) return;
-  bx_elo[i] = (uint8_t)(k + 1);
+  if (k < BX_MAX) bx_elo[i] = (uint8_t)(k + 1);
+  *av_jan(i) = (uint8_t)bx[k].av;
   if (i < WM_MAX) {
     struct wm_win* w = &c_wins[i];
     bv_lugar(i, num, c_title_h, &w->x, &w->y, &w->w, &w->h);
-    if (bx[k].hid) w->min = BX_MIN0 + num;
-  } else if (bx[k].hid) {
-    gwins[i - WM_MAX].min = BX_MIN0 + num;
   }
+  oc = k < BX_MAX && (bx[k].hid & 1) ? BX_MIN0 + num : bx[k].av != av_at ? AV_MIN0 : 0;
+  if (oc && i < WM_MAX) c_wins[i].min = oc;
+  else if (oc) gwins[i - WM_MAX].min = oc;
   if (quieto) {
     bv_sobe(k, i, 1);
     if (i < WM_MAX || !gwins[i - WM_MAX].panel) bv_e[num].jan = i + 1;
@@ -15136,12 +15278,13 @@ static int bv_pedido_quieto(void) {
   return !(gui_focus >= 0 && gui_focus < GUI_MAX && bv_parente(v[0], gwins[gui_focus].pid));
 }
 
-/* A BOX em que nasce a janela que a tarefa ti abre agora; 0 = nenhuma. */
+static int av_do_prog(uint32_t pid, int ti, int so_dele);
+/* A BOX (ou area) em que nasce a janela que a tarefa ti abre agora; 0 = nenhuma. */
 static int bv_nova(int ti, int* quieto) {
   uint32_t pid = mod_current_pid();
   int r = 0, i;
   *quieto = 0;
-  if (!bx_n || !c_wins || !gtasks || ti < 0 || ti >= TASK_MAX) return 0;
+  if (!c_wins || !gtasks || ti < 0 || ti >= TASK_MAX) return 0;
   r = bv_tar[ti] & 15;
   *quieto = (bv_tar[ti] & 0x80) != 0;
   if (!r) r = bv_do_command(gtasks[ti].con);
@@ -15149,6 +15292,11 @@ static int bv_nova(int ti, int* quieto) {
   for (i = 0; !r && gwins && i < GUI_MAX; i++)
     if (gwins[i].open && bx_elo[WM_MAX + i] && mod_chain_has(pid, gwins[i].pid))
       r = bx[bx_elo[WM_MAX + i] - 1].num;
+  /* a area em que o programa (ou quem o abriu) ja tem janela */
+  if (!r || r > BX_MAX) {
+    i = av_do_prog(pid, ti, r != 0);
+    if (i && (r || i - 1 != av_at)) r = AV_NUM(i - 1);
+  }
   if (bx_de_num(r) < 0) return 0;
   /* O usuario esta no programa: a janela nova ganha o foco, como sempre. Esta em
    * outro, e o programa ja tinha janela: e a IA que mexe nele, sem tirar o foco. */
@@ -15156,6 +15304,7 @@ static int bv_nova(int ti, int* quieto) {
     if (gwins[gui_focus].pid == pid) *quieto = 0;
     else if (bv_tem_janela(pid)) *quieto = 1;
   }
+  if (av_num_fora(r)) *quieto = 1;   /* noutra area: o foco fica com o usuario */
   return r;
 }
 
@@ -15175,7 +15324,7 @@ static void bv_abre(int num, int quieto) {
   bv_ab.f = c_focus ? *c_focus : -1;
   bv_ab.jan = bv_e[num].jan;
   bv_nasce = num;
-  bv_quieto = quieto;
+  bv_quieto = quieto || av_num_fora(num);
 }
 
 static void bv_abriu(void) {
@@ -15205,8 +15354,8 @@ static void bv_abriu(void) {
 /* a janela i da BOX recebe teclas e cliques? (a minimizada junto com a BOX sim) */
 static int bv_usavel(int k, int i) {
   struct bx_jan j;
-  if (bx_elo[i] != k + 1 || !bx_janela(i, c_wins, &j)) return 0;
-  return !*j.min || *j.min == BX_MIN0 + bx[k].num;
+  if (!bv_da(k, i) || !bx_janela(i, c_wins, &j)) return 0;
+  return !*j.min || *j.min == AV_MIN0 || *j.min == BX_MIN0 + bx[k].num;
 }
 
 /* A janela que recebe o teclado da BOX: a ultima clicada por ela, ou a da
@@ -15298,6 +15447,8 @@ int win_box_mouse(int num, int* x, int* y, int move, const uint8_t* btn, int n) 
   *x = b->lx;
   *y = b->ly;
   if (!qt) return 0;
+  b->vis = 1;   /* ja: a entrega espera se a janela estiver ocupada */
+  b->t = (uint32_t)irq_ticks();
   if (!bx[k].hid) bx_adota(k, c_wins);
   b->nd = bv_pids(b->dono, 4);
   e.num = (uint8_t)num;
@@ -15533,14 +15684,15 @@ static int bv_no_ponto(int k, int x, int y) {
   int i, best = -1, bz = -1, oc = BX_MIN0 + bx[k].num;
   for (i = 0; i < WM_MAX; i++) {
     struct wm_win* w = &c_wins[i];
-    if (!w->used || bx_elo[i] != k + 1 || (w->min && w->min != oc) || run_hidden(w)) continue;
+    if (!w->used || !bv_da(k, i) || (w->min && w->min != oc && w->min != AV_MIN0) || run_hidden(w))
+      continue;
     if (w->z < bz || !wm_pt(x, y, w->x, w->y, w->w, w->h)) continue;
     bz = w->z;
     best = i;
   }
   for (i = 0; gwins && i < GUI_MAX; i++) {
     struct gui_win* g = &gwins[i];
-    if (!g->open || bx_elo[WM_MAX + i] != k + 1 || (g->min && g->min != oc)) continue;
+    if (!g->open || !bv_da(k, WM_MAX + i) || (g->min && g->min != oc && g->min != AV_MIN0)) continue;
     if (g->z < bz || !gw_pega(g, x, y)) continue;
     bz = g->z;
     best = WM_MAX + i;
@@ -15608,7 +15760,7 @@ static int bv_da_rato(int k, const struct bv_ev* e) {
   bv_tela(k, &tx, &ty, &tw, &th);
   x = tx + e->x;
   y = ty + e->y;
-  if (b->cap && (bx_elo[b->cap - 1] != k + 1 || !bv_pz(b->cap - 1))) b->cap = b->arr = 0;
+  if (b->cap && (!bv_da(k, b->cap - 1) || !bv_pz(b->cap - 1))) b->cap = b->arr = 0;
   a = b->cap ? b->cap - 1 : bv_no_ponto(k, x, y);
   if (a >= WM_MAX) g = &gwins[a - WM_MAX];
   if (g && g->qn > GUI_Q - 8) return 0;
@@ -15654,7 +15806,7 @@ static int bv_da_rato(int k, const struct bv_ev* e) {
   if (desce) {   /* clique fora de um painel de menu da BOX: ele fecha */
     for (i = 0; gwins && i < GUI_MAX; i++) {
       struct gui_win* m = &gwins[i];
-      if (!m->open || !m->menu || bx_elo[WM_MAX + i] != k + 1 || WM_MAX + i == a) continue;
+      if (!m->open || !m->menu || !bv_da(k, WM_MAX + i) || WM_MAX + i == a) continue;
       m->menu = 0;
       gq_push(m, GUI_EV_FORA, 0, 0, 0);
     }
@@ -15674,11 +15826,33 @@ static int bv_da_rato(int k, const struct bv_ev* e) {
   return 1;
 }
 
+/* A seta da BOX sai enquanto o mouse do usuario esta na caixa (sem uma janela
+ * de fora na frente) e volta, no lugar dela, quando ele sai. */
+static void bv_rato(void) {
+  int k, x = (int)sys_mx, y = (int)sys_my, hk = HIT_NONE, a = z_top(c_wins, x, y, &hk);
+  int em = bx_em(x, y);
+  for (k = 0; k < bx_n; k++) {
+    struct bv_ent* b = &bv_e[bx[k].num];
+    int d = k == em;
+    if (hk == HIT_WM && bx_elo[a] != k + 1) d = 0;
+    if (hk == HIT_GUI && bx_elo[WM_MAX + a] != k + 1) d = 0;
+    if (d == b->rato) continue;
+    b->rato = d;
+    if (!b->usado) continue;
+    if (!d) {   /* saiu: a seta volta, mesmo apagada pelo tempo */
+      b->vis = 1;
+      b->t = (uint32_t)irq_ticks();
+    }
+    win_api_dirty = 1;
+  }
+}
+
 /* Uma volta do laco do WIN: entrega o que houver na fila. */
 static void bv_bomba(void) {
   uint32_t now = (uint32_t)irq_ticks();
   int n, i;
-  for (i = 1; i <= BX_MAX; i++)
+  if (bx_n) bv_rato();
+  for (i = 1; i <= BX_MAX + AV_N; i++)
     if (bv_e[i].vis && now - bv_e[i].t > BV_SETA_MS) {
       bv_e[i].vis = 0;   /* parada ha um tempo: a seta some */
       win_api_dirty = 1;
@@ -15711,23 +15885,44 @@ static void bv_bomba(void) {
   }
 }
 
-/* As setas das BOX, por cima das janelas (nao as de fora que cobrem a BOX). */
+/* A seta da BOX bx[k] aparece agora? 1 e o lugar dela na tela, 0 se nao, -1
+ * se nao ha essa caixa. Uma janela de fora que cobre a BOX a esconde. */
+static int bv_seta_vista(int k, int* x, int* y, int* w, int* h) {
+  const struct bv_ent* b;
+  int s = cur_scale(), tx, ty, tw, th;
+  if (k < 0 || k >= bx_n + AV_N || !c_wins) return -1;
+  if (k >= bx_n) {   /* depois das BOX, as areas */
+    k = bx_de_num(AV_NUM(k - bx_n));
+    b = &bv_e[bx[k].num];
+    if (!b->vis || (bx_so < 0 ? bx[k].hid : k != bx_so)) return 0;
+    *x = b->x;
+    *y = b->y;
+    *w = CUR_W * s;
+    *h = CUR_H * s;
+    return 1;
+  }
+  b = &bv_e[bx[k].num];
+  if (!b->vis || (bx_so < 0 ? bx[k].hid || b->rato : bx_fora(k))) return 0;
+  bv_tela(k, &tx, &ty, &tw, &th);
+  *x = tx + b->x;
+  *y = ty + b->y;
+  *w = CUR_W * s;
+  *h = CUR_H * s;
+  if (bx_so < 0) {
+    int hk = HIT_NONE, a = z_top(c_wins, *x, *y, &hk);
+    if (hk == HIT_WM && bx_elo[a] != k + 1) return 0;
+    if (hk == HIT_GUI && bx_elo[WM_MAX + a] != k + 1) return 0;
+  }
+  return 1;
+}
+
+/* As setas das BOX, por cima das janelas. */
 static void bv_setas(void) {
-  int k, s = cur_scale(), dx, dy;
-  for (k = 0; k < bx_n; k++) {
-    const struct bv_ent* b = &bv_e[bx[k].num];
-    int tx, ty, tw, th, x, y;
-    if (!b->vis || (bx_so < 0 ? bx[k].hid : k != bx_so)) continue;
-    bv_tela(k, &tx, &ty, &tw, &th);
-    x = tx + b->x;
-    y = ty + b->y;
-    if (bx_so < 0) {
-      int hk = HIT_NONE, a = z_top(c_wins, x, y, &hk);
-      if (hk == HIT_WM && bx_elo[a] != k + 1) continue;
-      if (hk == HIT_GUI && bx_elo[WM_MAX + a] != k + 1) continue;
-    }
-    for (dy = 0; dy < CUR_H * s; dy++)
-      for (dx = 0; dx < CUR_W * s; dx++) {
+  int k, r, s = cur_scale(), dx, dy, x, y, w, h;
+  for (k = 0; (r = bv_seta_vista(k, &x, &y, &w, &h)) >= 0; k++) {
+    if (!r) continue;
+    for (dy = 0; dy < h; dy++)
+      for (dx = 0; dx < w; dx++) {
         char c = cur_row[dy / s][dx / s];
         if (c == ' ' || x + dx >= (int)gfx_w || y + dy >= (int)gfx_h) continue;
         put_pixel(x + dx, y + dy, gui_col(c == 'W' ? 0xFF9A3Cu : 0x000000u));
@@ -15743,7 +15938,7 @@ static void bv_janelas(struct bv_txt* t, int k) {
   bv_tela(k, &tx, &ty, &tw, &th);
   bv_e[bx[k].num].nd = bv_pids(bv_e[bx[k].num].dono, 4);
   alvo = bv_alvo(k);
-  for (i = 0; i < BX_JAN; i++) feito[i] = bx_elo[i] != k + 1 || !bx_janela(i, c_wins, &j);
+  for (i = 0; i < BX_JAN; i++) feito[i] = !bv_da(k, i) || !bx_janela(i, c_wins, &j);
   for (;;) {
     int mz = -1;
     m = -1;
@@ -15768,18 +15963,19 @@ static void bv_janelas(struct bv_txt* t, int k) {
     bv_n(t, j.w);
     bv_s(t, " ");
     bv_n(t, j.h);
-    if (*j.min && *j.min != BX_MIN0 + bx[k].num) bv_s(t, " (minimizada)");
-    if (m == alvo) bv_s(t, " (teclado da BOX)");
+    if (*j.min && *j.min != BX_MIN0 + bx[k].num && *j.min != AV_MIN0) bv_s(t, " (minimizada)");
+    if (m == alvo) bv_s(t, k < BX_MAX ? " (teclado da BOX)" : " (teclado da area)");
     bv_s(t, "\n");
   }
   if (!n) bv_s(t, "  (nenhuma)\n");
 }
 
+static int av_quantas(int a);
 /* Texto sobre a BOX num: 0 = os arquivos; 1 = as janelas; 2 = uma linha (numero,
  * tamanho, lugar). Devolve o tamanho; -1 nao ha essa caixa. */
 int win_box_txt(int num, int que, char* out, int max) {
   struct bv_txt t;
-  int k = bx_de_num(num), x, y, w, h;
+  int k = bx_de_num(num), x, y, w, h, i;
   if (!out || max < 2) return -1;
   out[0] = 0;
   if (!c_wins || k < 0) return -1;
@@ -15791,6 +15987,19 @@ int win_box_txt(int num, int que, char* out, int max) {
     bv_arquivos(&t, k);
   } else if (que == 1) {
     bv_janelas(&t, k);
+  } else if (k >= BX_MAX) {
+    bv_tela(k, &x, &y, &w, &h);
+    bv_s(&t, "AREA ");
+    bv_n(&t, k - BX_MAX + 1);
+    bv_s(&t, ": ");
+    bv_n(&t, w);
+    bv_s(&t, "x");
+    bv_n(&t, h);
+    bv_s(&t, " pixels, ");
+    i = av_quantas(k - BX_MAX);
+    bv_n(&t, i);
+    bv_s(&t, i == 1 ? " janela" : " janelas");
+    bv_s(&t, bx[k].hid ? "" : ", no monitor agora");
   } else {
     bv_tela(k, &x, &y, &w, &h);
     bv_s(&t, "BOX ");
@@ -15804,20 +16013,24 @@ int win_box_txt(int num, int que, char* out, int max) {
     bv_s(&t, ",");
     bv_n(&t, y);
     bv_s(&t, " do monitor");
-    if (bx[k].hid) bv_s(&t, ", minimizada");
+    if (bx[k].hid & 1) bv_s(&t, ", minimizada");
+    if (bx[k].hid & 2) {
+      bv_s(&t, ", na area ");
+      bv_n(&t, bx[k].av + 1);
+    }
   }
   return t.n;
 }
 
+static void draw_taskbar(int w, int h, int bar_h, int ch, int scale, int start_w);
 /* Print da BOX num: so a caixa e as janelas dela, mesmo com outras por cima ou
- * com ela minimizada. Como nas miniaturas do Alt+Tab, pinta na tela em RAM e
- * depois poe de volta o que estava la; nada disso chega ao monitor. Sem tela em
- * RAM, ou sem memoria para guardar ela, sai o que o monitor mostra ali. *rgb (3 bytes por pixel) e de quem chama
+ * com ela minimizada. Pinta tudo num quadro so do print (gfx_alvo); o do monitor
+ * nao muda. Sem memoria para ele, sai o que o monitor mostra ali. *rgb (3 bytes por pixel) e de quem chama
  * (ufree). 0 ok; -1 sem essa caixa ou o WIN fora da tela; -3 sem memoria. */
 int win_box_rgb(int num, uint8_t** rgb, int* pw, int* ph) {
   int k = bx_de_num(num), x, y, w, h, px, py, ant_only = paint_only, ant_off = gfx_offscreen;
   uint32_t ant_y0 = gfx_draw_y0, npx = gfx_w * gfx_h;
-  uint32_t* guarda = 0;
+  uint32_t* quadro = 0;
   uint8_t *d, *linha;
   if (!c_wins || k < 0 || !win_shown_size(0, 0)) return -1;
   if (!bx[k].hid) bx_adota(k, c_wins);
@@ -15825,29 +16038,34 @@ int win_box_rgb(int num, uint8_t** rgb, int* pw, int* ph) {
   if (w < 1 || h < 1) return -1;
   linha = (uint8_t*)kmalloc(gfx_w * 3u);
   d = (uint8_t*)umalloc_owned((uint32_t)w * (uint32_t)h * 3u, 0);
-  if (at_back_ok()) guarda = (uint32_t*)umalloc_top(npx * 4u);
-  if (!linha || !d || (!guarda && bx[k].hid)) {
+  if (gfx_bochs) quadro = (uint32_t*)umalloc_top(npx * 4u);
+  if (!linha || !d || (!quadro && bx[k].hid)) {
     if (linha) kfree(linha);
     if (d) ufree(d);
-    if (guarda) ufree(guarda);
+    if (quadro) ufree(quadro);
     return -3;
   }
-  if (guarda) {
+  if (quadro) {
     bx_so = k;
-    at_copy32(guarda, gfx_back, npx);
+    gfx_alvo = (uint8_t*)quadro;
     gfx_offscreen = 1;
     gfx_draw_y0 = 0;
     paint_only = 0;
     chrome_paint_under();
+    if (k >= BX_MAX) {   /* uma area: com a barra de tarefas dela */
+      draw_taskbar((int)gfx_w, (int)gfx_h, c_bar_h, (vga_bios_font_ok ? FONT_H : 8) * c_scale,
+                   c_scale, c_start_w);
+      win_api_dirty = 1;   /* os botoes da barra voltam a ser os do monitor */
+    }
     sup_shot_prepara();   /* as janelas dela que estao na VRAM */
   } else {
     win_shot_vram(1);
   }
   for (py = 0; py < h; py++) {
     uint8_t* o = d + (uint32_t)py * (uint32_t)w * 3u;
-    if (guarda) {
+    if (quadro) {
       for (px = x; px < x + w; px++) {
-        uint32_t c = at_rgb(px, y + py);
+        uint32_t c = quadro[(uint32_t)(y + py) * gfx_w + (uint32_t)px];   /* 0xRRGGBB */
         linha[px * 3] = (uint8_t)c;
         linha[px * 3 + 1] = (uint8_t)(c >> 8);
         linha[px * 3 + 2] = (uint8_t)(c >> 16);
@@ -15864,13 +16082,12 @@ int win_box_rgb(int num, uint8_t** rgb, int* pw, int* ph) {
   }
   win_shot_vram(0);
   bx_so = -1;
-  if (guarda) {
-    at_copy32(gfx_back, guarda, npx);
-    ufree(guarda);
+  if (quadro) {
+    gfx_alvo = 0;
+    ufree(quadro);
     gfx_offscreen = ant_off;
     gfx_draw_y0 = ant_y0;
     paint_only = ant_only;
-    win_api_dirty = 1;
   }
   kfree(linha);
   *rgb = d;
@@ -16000,6 +16217,12 @@ int win_windows(char* out, int max) {
     int32_to_string(c_wins[i].h, num, (int)sizeof(num));
     if (pos < max - 1) out[pos++] = ' ';
     for (k = 0; num[k] && pos < max - 2; k++) out[pos++] = num[k];
+    if (*av_jan(i) != av_at && *av_jan(i) != AV_TODAS) {
+      const char* z = " (area ";
+      for (k = 0; z[k] && pos < max - 4; k++) out[pos++] = z[k];
+      if (pos < max - 4) out[pos++] = (char)('1' + *av_jan(i));
+      if (pos < max - 4) out[pos++] = ')';
+    }
     if (pos < max - 1) out[pos++] = '\n';
     n++;
   }
@@ -16022,7 +16245,12 @@ int win_windows(char* out, int max) {
       bv_n(&t, g->cw);
       bv_s(&t, " ");
       bv_n(&t, g->title_h + g->ch);
-      bv_s(&t, g->min ? " (minimizada)\n" : "\n");
+      if (*av_jan(WM_MAX + i) != av_at && *av_jan(WM_MAX + i) != AV_TODAS) {
+        bv_s(&t, " (area ");
+        bv_n(&t, *av_jan(WM_MAX + i) + 1);
+        bv_s(&t, ")");
+      }
+      bv_s(&t, g->min && g->min != AV_MIN0 ? " (minimizada)\n" : "\n");
       n++;
     }
     pos = t.n;
@@ -16058,6 +16286,960 @@ int win_close(const char* name) {
   return -1;
 }
 
+/* ---- o menu da BOX (as tres linhas a esquerda do titulo) -------------------
+ * Arquivo > (Abrir BOX, Salvar, Salvar como), Excluir e Sair. Uma BOX salva e
+ * um arquivo de texto, D:\user\default\box\NOME.box: o lugar, o tamanho, os
+ * atalhos e os programas dela (bxr_*). Com o menu ou um dialogo
+ * aberto, o mouse e o teclado do usuario sao dele (bxm_rato, bxm_tecla). */
+#define BXA_DIR  "D:\\user\\default\\box"
+#define BXA_MAX  64      /* arquivos na lista do Abrir */
+#define BXA_BUF  32768
+#define BXM_N    3       /* Arquivo, Excluir, Sair */
+#define BXM_SUB  3       /* Abrir BOX..., Salvar, Salvar como... */
+#define BXD_ABRIR   1
+#define BXD_SALVAR  2
+#define BXD_EXCLUIR 3
+#define BXD_REABRIR 4    /* a BOX aberta tinha programas: abre tambem? */
+#define BXD_LINHAS  8    /* da lista, a vista */
+static void menu_panel(int x, int y, int w, int h);
+static int bxm_num;      /* o menu esta aberto nesta BOX (0 = fechado) */
+static int bxm_sub;      /* com o submenu do Arquivo */
+static int bxm_hot, bxm_shot;   /* linha marcada de cada um (-1 = nenhuma) */
+static int bxd_tipo;     /* dialogo aberto (BXD_*; 0 = nenhum) */
+static int bxd_num;      /* a BOX dele */
+static int bxd_hot;      /* botao sob o mouse: 0 ok, 1 cancelar, -1 */
+static char bxd_txt[BX_NOME];   /* o nome em edicao */
+static int bxd_len, bxd_car;
+static int bxd_de_novo;  /* ja existe um arquivo com esse nome: avisou */
+static const char* bxd_msg;     /* aviso no dialogo */
+static char (*bxd_lista)[BX_NOME];
+static int bxd_ln, bxd_sel, bxd_off;
+
+/* 1 = o menu ou um dialogo da BOX esta aberto. A BOX sumiu: fecha. */
+static int bxm_on(void) {
+  int k;
+  if (bxm_num && ((k = bx_de_num(bxm_num)) < 0 || bx[k].hid)) bxm_num = 0;
+  if (bxd_tipo && bx_de_num(bxd_num) < 0) bxd_tipo = 0;
+  return bxm_num || bxd_tipo;
+}
+
+static void bxm_fecha(void) {
+  bxm_num = 0;
+  bxd_tipo = 0;
+}
+
+static void bxm_abre(int k) {
+  bxd_tipo = 0;
+  bxm_num = bx[k].num;
+  bxm_sub = 0;
+  bxm_hot = bxm_shot = -1;
+}
+
+/* ---- o arquivo ---- */
+
+static void bxa_caminho(char* d, int max, const char* nome) {
+  struct bv_txt t;
+  t.d = d;
+  t.n = 0;
+  t.max = max;
+  bv_s(&t, BXA_DIR "\\");
+  bv_s(&t, nome);
+  bv_s(&t, ".box");
+}
+
+/* um inteiro da linha, e o espaco depois dele */
+static int bxa_int(const char** s) {
+  int v = 0, neg = 0;
+  if (**s == '-') {
+    neg = 1;
+    (*s)++;
+  }
+  while (**s >= '0' && **s <= '9') {
+    if (v < 100000) v = v * 10 + (**s - '0');
+    (*s)++;
+  }
+  while (**s == ' ') (*s)++;
+  return neg ? -v : v;
+}
+
+static int bxa_comeca(const char* s, const char* p) {
+  while (*p)
+    if (*s++ != *p++) return 0;
+  return 1;
+}
+
+/* ---- reabrir os programas ---------------------------------------------------
+ * A BOX salva guarda tambem os programas que estavam nela: o que abre cada um
+ * (o caminho, ou "#Command" e os outros do WIN, como nos fixados da barra) e o
+ * lugar da janela, contado do canto da caixa. Ao abrir a BOX o WIN pergunta; no
+ * Sim, o bxr_passo abre um por vez, sem argumentos (a tela inicial), e poe a
+ * janela no lugar quando ela aparece. */
+#define BXR_MAX 16
+#define BXR_KEY 80       /* = TB_KEY */
+#define BXR_ESPERA 120000u   /* quanto se espera a janela de um programa */
+static void tb_abre(const char* key);
+static int tb_interno(const char* key, int abre);
+static void tb_key_wm(const struct wm_win* w, char* key);
+static int tb_eq(const char* a, const char* b);
+static void tb_nome(const char* key, char* out);
+static struct bxr {
+  char key[BXR_KEY];
+  int x, y, w, h, ocupa;   /* ocupa: a janela tomava a caixa inteira */
+  int est;                 /* 0 vago, 1 na fila, 2 aberto (espera a janela), 3 posta */
+  int jan;                 /* est 3: a janela */
+  int acerto;              /* est 3: falta conferir o lugar mais uma vez */
+  uint32_t t;
+} bxr[BXR_MAX];
+static int bxr_num;        /* a BOX deles */
+static int bxr_ativo;
+static uint32_t bxr_t;     /* quando abriu o ultimo */
+static uint8_t bxr_viu[BX_JAN];   /* janela que ja existia */
+
+static int bxr_existe(int i) {
+  return i < WM_MAX ? c_wins && c_wins[i].used : gwins && gwins[i - WM_MAX].open;
+}
+
+/* O programa da tarefa t: o caminho dele, ou o do .BAT que o BAT.EXE roda. */
+static int bxr_tarefa(int t, char* key) {
+  const char* p = gtasks[t].path;
+  int n = 0, i = 0;
+  while (p[n]) n++;
+  for (i = n; i > 0 && p[i - 1] != '\\' && p[i - 1] != ':'; i--) { }
+  if (desk_nome_eq(p + i, "BAT.EXE")) {
+    p = gtasks[t].argbig ? gtasks[t].argbig : gtasks[t].args;
+    if (gtasks[t].argc < 2) return 0;
+    while (*p) p++;
+    p++;
+    for (n = 0; p[n]; n++) { }
+  }
+  if (n < 7 || n >= BXR_KEY || p[1] != ':' || p[2] != '\\') return 0;
+  wm_copy_str(key, BXR_KEY, p);
+  return file_size(key) >= 0;
+}
+
+/* O que abre de novo a janela i; 0 = nada. Um programa com varias janelas so
+ * conta na maior. */
+static int bxr_chave(int i, char* key) {
+  int t, g, o;
+  if (!bxr_existe(i)) return 0;
+  if (i < WM_MAX) {
+    const struct wm_win* w = &c_wins[i];
+    if (w->kind != WM_KIND_RUN) {
+      tb_key_wm(w, key);
+      return tb_interno(key, 0);
+    }
+    for (t = 0; gtasks && t < task_n; t++)
+      if (gtasks[t].used && gtasks[t].run == w) return bxr_tarefa(t, key);
+    return 0;
+  }
+  g = i - WM_MAX;
+  for (t = 0; gtasks && t < task_n; t++) {
+    if (!gtasks[t].used || (gtasks[t].gid != g && GOWN(g) != t + 1)) continue;
+    for (o = 0; o < GUI_MAX; o++) {
+      int ao = gwins[o].cw * gwins[o].ch, ag = gwins[g].cw * gwins[g].ch;
+      if (o == g || !gwins[o].open || gwins[o].panel) continue;
+      if (gtasks[t].gid != o && GOWN(o) != t + 1) continue;
+      if (bx_elo[WM_MAX + o] == bx_elo[i] && (ao > ag || (ao == ag && o < g))) return 0;
+    }
+    return bxr_tarefa(t, key);
+  }
+  return 0;
+}
+
+/* as linhas "janela" do arquivo, da de tras para a da frente */
+static void bxr_salva(struct bv_txt* t, int k) {
+  uint8_t feito[BX_JAN];
+  struct bx_jan j;
+  char key[BXR_KEY];
+  int i, m, n = 0;
+  for (i = 0; i < BX_JAN; i++) feito[i] = bx_elo[i] != k + 1 || !bx_janela(i, c_wins, &j);
+  while (n < BXR_MAX) {
+    int mz = 0;
+    m = -1;
+    for (i = 0; i < BX_JAN; i++) {
+      if (feito[i] || !bx_janela(i, c_wins, &j)) continue;
+      if (m < 0 || *j.z < mz) {
+        m = i;
+        mz = *j.z;
+      }
+    }
+    if (m < 0) break;
+    feito[m] = 1;
+    if (!bxr_chave(m, key) || !bx_janela(m, c_wins, &j)) continue;
+    bv_s(t, "janela ");
+    bv_n(t, *j.x - bx[k].x);
+    bv_s(t, " ");
+    bv_n(t, *j.y - bx[k].y);
+    bv_s(t, " ");
+    bv_n(t, j.w);
+    bv_s(t, " ");
+    bv_n(t, j.h);
+    bv_s(t, bx_ocupa(m) || j.cheia ? " 1 " : " 0 ");
+    bv_s(t, key);
+    bv_s(t, "\r\n");
+    n++;
+  }
+}
+
+/* uma linha "janela" do arquivo: s depois da palavra, fim = o fim dela */
+static void bxr_le(const char* s, const char* fim) {
+  struct bxr* r = 0;
+  int i, q = 0;
+  for (i = 0; i < BXR_MAX && !r; i++)
+    if (!bxr[i].est) r = &bxr[i];
+  if (!r) return;
+  r->x = bxa_int(&s);
+  r->y = bxa_int(&s);
+  r->w = bxa_int(&s);
+  r->h = bxa_int(&s);
+  r->ocupa = bxa_int(&s);
+  while (s < fim && *s != '\r' && *s != '\n' && q < BXR_KEY - 1) r->key[q++] = *s++;
+  r->key[q] = 0;
+  if (s < fim && *s != '\r' && *s != '\n') return;   /* caminho grande demais */
+  if (r->key[0] == '#' ? !tb_interno(r->key, 0) : q < 7 || file_size(r->key) < 0) return;
+  r->est = 1;
+  r->jan = -1;
+  r->acerto = 0;
+}
+
+/* Programa que ficou aberto no mesmo lugar (a BOX foi fechada e aberta de
+ * novo): a janela dele volta a ser dela e ele nao abre outra vez. */
+static void bxr_adota(int k) {
+  struct bx_jan j;
+  char key[BXR_KEY];
+  int e, i;
+  for (e = 0; e < BXR_MAX; e++) {
+    struct bxr* r = &bxr[e];
+    if (r->est != 1) continue;
+    for (i = 0; i < BX_JAN; i++) {
+      int dx, dy;
+      if (bx_elo[i] || !bx_janela(i, c_wins, &j) || *j.min || j.cheia) continue;
+      dx = *j.x - bx[k].x - r->x;
+      dy = *j.y - bx[k].y - r->y;
+      if (dx < -40 || dx > 40 || dy < -40 || dy > 40) continue;
+      if (!bxr_chave(i, key) || !tb_eq(key, r->key)) continue;
+      bx_elo[i] = (uint8_t)(k + 1);
+      *j.z = ++zseq;
+      r->est = 0;
+      break;
+    }
+  }
+}
+
+static int bxr_quantos(void) {
+  int e, n = 0;
+  for (e = 0; e < BXR_MAX; e++) n += bxr[e].est == 1;
+  return n;
+}
+
+/* a pergunta respondida com Sim */
+static void bxr_comeca(void) {
+  int i;
+  for (i = 0; i < BX_JAN; i++) bxr_viu[i] = (uint8_t)bxr_existe(i);
+  bxr_t = (uint32_t)irq_ticks() - 1000u;
+  bxr_ativo = 1;
+}
+
+/* a janela i no lugar e no tamanho que o programa tinha */
+static void bxr_poe(int k, const struct bxr* r, int i) {
+  struct bx_jan j;
+  int x = bx[k].x + r->x, y = bx[k].y + r->y, w = r->w, h = r->h;
+  if (!bx_janela(i, c_wins, &j)) return;
+  if (w > bx[k].w - 4) w = bx[k].w - 4;
+  if (h > bx[k].h - bx_th() - 4) h = bx[k].h - bx_th() - 4;
+  if (w < 160) w = 160;
+  if (h < 90) h = 90;
+  if (r->ocupa) bx_area(i, k, &x, &y, &w, &h);
+  if (i < WM_MAX) {
+    c_wins[i].w = w;
+    c_wins[i].h = h;
+  } else {
+    struct gui_win* g = &gwins[i - WM_MAX];
+    if (!(g->estilo & GUI_EST_SEM_RESIZE) && g->raw != 1 && (w != j.w || h != j.h) &&
+        gw_set_rect(g, x, y, w, h - g->title_h) == 0)
+      g->maxed = 0;
+  }
+  if (!bx_janela(i, c_wins, &j)) return;
+  *j.x = x;
+  *j.y = y;
+  if (!r->ocupa) bx_prende_uma(k, &j);
+  win_api_dirty = 1;
+}
+
+/* Uma volta do laco do WIN, com programas a reabrir. */
+static void bxr_passo(void) {
+  uint32_t now = (uint32_t)irq_ticks();
+  char key[BXR_KEY];
+  int k = bx_de_num(bxr_num), e, i, falta = 0, fila = -1;
+  if (k < 0) {   /* a BOX fechou no meio */
+    bxr_ativo = 0;
+    return;
+  }
+  for (i = 0; i < BX_JAN; i++) {
+    int ha = bxr_existe(i);
+    if (!ha && bxr_viu[i]) {
+      /* fechou: se era a de abertura do programa (a "splash"), vale a outra,
+       * que pode ter aparecido antes de ela fechar */
+      for (e = 0; e < BXR_MAX; e++)
+        if (bxr[e].est == 3 && bxr[e].jan == i) {
+          int o, v;
+          bxr[e].est = 2;
+          bxr[e].t = now;
+          for (o = 0; o < BX_JAN; o++) {
+            for (v = 0; v < BXR_MAX && !(bxr[v].est == 3 && bxr[v].jan == o); v++) { }
+            if (v == BXR_MAX && bx_elo[o] == k + 1 && bxr_chave(o, key) && tb_eq(key, bxr[e].key))
+              bxr_viu[o] = 0;
+          }
+        }
+      bxr_viu[i] = 0;
+    }
+    if (!ha || bxr_viu[i] || bx_elo[i] != k + 1) continue;
+    if (i >= WM_MAX && gwins[i - WM_MAX].panel) continue;   /* menu, dica */
+    bxr_viu[i] = 1;
+    if (!bxr_chave(i, key)) continue;
+    for (e = 0; e < BXR_MAX; e++) {
+      struct bxr* r = &bxr[e];
+      if (r->est != 2 || !tb_eq(r->key, key)) continue;
+      r->est = 3;
+      r->jan = i;
+      r->t = now;
+      r->acerto = 1;
+      bxr_poe(k, r, i);
+      break;
+    }
+  }
+  for (e = 0; e < BXR_MAX; e++) {
+    struct bxr* r = &bxr[e];
+    if (r->est == 1 && fila < 0) fila = e;
+    if (r->est == 3 && r->acerto && now - r->t > 800u) {
+      r->acerto = 0;   /* o programa pode ter mexido nela ao comecar */
+      bxr_poe(k, r, r->jan);
+    }
+    if (r->est == 2 && now - r->t > BXR_ESPERA) r->est = 0;   /* nao abriu janela */
+    if (r->est == 3 && now - r->t > BXR_ESPERA) r->est = 0;
+    if (r->est == 1 || r->est == 2 || r->est == 3) falta = 1;
+  }
+  if (!falta) {
+    bxr_ativo = 0;
+    return;
+  }
+  if (fila < 0 || now - bxr_t < 500u) return;
+  bxr[fila].est = 2;
+  bxr[fila].t = bxr_t = now;
+  bv_abre(bxr_num, 0);
+  if (bxr[fila].key[0] == '#') (void)tb_interno(bxr[fila].key, 1);
+  else tb_abre(bxr[fila].key);
+  bv_abriu();
+  win_api_dirty = 1;
+}
+
+/* Grava a BOX k com o nome dado. 1 = gravou. */
+static int bxa_salva(int k, const char* nome) {
+  struct wmbox* b = &bx[k];
+  struct bv_txt t;
+  char path[120];
+  int i, ok;
+  t.n = 0;
+  t.max = BXA_BUF;
+  t.d = (char*)kmalloc(BXA_BUF);
+  if (!t.d) {
+    app_status_set("BOX: sem memoria");
+    return 0;
+  }
+  bv_s(&t, "SODOS-BOX 1\r\ncaixa ");
+  /* ampliada: o lugar para onde ela volta */
+  bv_n(&t, b->max ? b->rx : b->x);
+  bv_s(&t, " ");
+  bv_n(&t, b->max ? b->ry : b->y);
+  bv_s(&t, " ");
+  bv_n(&t, b->max ? b->rw : b->w);
+  bv_s(&t, " ");
+  bv_n(&t, b->max ? b->rh : b->h);
+  bv_s(&t, " ");
+  bv_n(&t, b->max);
+  bv_s(&t, "\r\n");
+  for (i = 0; bx_ic && i < BX_IC_MAX; i++) {
+    const struct bx_icone* c = &bx_ic[i];
+    if (c->num != b->num) continue;
+    bv_s(&t, "atalho ");
+    bv_n(&t, c->x);
+    bv_s(&t, " ");
+    bv_n(&t, c->y);
+    bv_s(&t, c->it.dir ? " 1 " : " 0 ");
+    bv_nome(&t, c->it.path);
+    bv_s(&t, "|");   /* nao existe em nome de arquivo */
+    bv_nome(&t, c->rot);
+    bv_s(&t, "\r\n");
+  }
+  bxr_salva(&t, k);
+  (void)drives_mkdir(BXA_DIR);
+  bxa_caminho(path, (int)sizeof(path), nome);
+  ok = t.n < t.max - 1 && file_save(path, t.d, t.n) >= 0;
+  kfree(t.d);
+  if (!ok) {
+    app_status_set("BOX: nao gravou");
+    return 0;
+  }
+  wm_copy_str(b->nome, (int)sizeof(b->nome), nome);
+  app_status_set("BOX salva");
+  return 1;
+}
+
+/* Abre a BOX salva com esse nome (a que ja esta aberta vem para a frente). */
+static void bxa_abre(const char* nome, struct wm_win* wins) {
+  struct wmbox b;
+  char path[120], *d, *l;
+  int n, k, i, max, outra;
+  for (k = 0; k < bx_n; k++)
+    if (desk_nome_eq(bx[k].nome, nome)) {
+      if (bx[k].hid) bx_volta(k, wins);
+      else bx_frente(k, wins);
+      bx_sel = k;
+      app_status_set("essa BOX ja esta aberta");
+      return;
+    }
+  if (bx_n >= BX_MAX) {
+    app_status_set("BOX: ja tem 8");
+    return;
+  }
+  bxa_caminho(path, (int)sizeof(path), nome);
+  d = (char*)kmalloc(BXA_BUF);
+  if (!d) {
+    app_status_set("BOX: sem memoria");
+    return;
+  }
+  n = file_load(path, d, BXA_BUF - 1);
+  if (n < 0) n = 0;
+  if (n > BXA_BUF - 1) n = BXA_BUF - 1;
+  d[n] = 0;
+  for (l = d; *l && *l != '\n'; l++) { }
+  if (!bxa_comeca(d, "SODOS-BOX 1") || !*l || !bxa_comeca(l + 1, "caixa ")) {
+    kfree(d);
+    app_status_set("BOX: arquivo invalido");
+    return;
+  }
+  {
+    const char* s = l + 7;
+    b.x = bxa_int(&s);
+    b.y = bxa_int(&s);
+    b.w = bxa_int(&s);
+    b.h = bxa_int(&s);
+    max = bxa_int(&s);
+  }
+  b.hid = b.max = 0;
+  b.av = av_at;
+  b.rx = b.ry = b.rw = b.rh = 0;
+  wm_copy_str(b.nome, (int)sizeof(b.nome), nome);
+  bxr_ativo = 0;
+  for (i = 0; i < BXR_MAX; i++) bxr[i].est = 0;
+  do {   /* em cima de outra: um pouco para o lado */
+    outra = 0;
+    for (i = 0; i < bx_n; i++)
+      if (bx[i].x == b.x && bx[i].y == b.y) outra = 1;
+    if (outra) {
+      b.x += 28;
+      b.y += 28;
+    }
+  } while (outra);
+  bx_limite(&b, (int)gfx_w, (int)gfx_h, c_bar_h);
+  b.num = bx_livre();
+  b.z = ++zseq;   /* acima das janelas do lugar: elas nao passam a ser dela */
+  k = bx_n;
+  bx[k] = b;
+  bx_n++;
+  bx_sel = k;
+  while (*l) {
+    char* p = ++l;   /* o comeco da linha */
+    while (*l && *l != '\n') l++;
+    if (bxa_comeca(p, "atalho ")) {
+      const char* s = p + 7;
+      char alvo[DESK_PATH], rot[32];
+      int x = bxa_int(&s), y = bxa_int(&s), dir = bxa_int(&s), q = 0;
+      while (s < l && *s != '|' && *s != '\r' && q < (int)sizeof(alvo) - 1) alvo[q++] = *s++;
+      alvo[q] = 0;
+      q = 0;
+      if (*s == '|')
+        for (s++; s < l && *s != '\r' && q < (int)sizeof(rot) - 1;) rot[q++] = *s++;
+      rot[q] = 0;
+      if (alvo[0])
+        (void)bx_poe_icone(k, alvo, dir != 0, rot[0] ? rot : 0, bx[k].x + x + bx_ic_lado() / 2,
+                           bx[k].y + y + bx_ic_lado() / 2);
+    } else if (bxa_comeca(p, "janela ")) {
+      bxr_le(p + 7, l);
+    }
+  }
+  kfree(d);
+  bx_frente(k, wins);
+  if (max) bx_amplia(k, wins);
+  bxr_num = bx[k].num;
+  bxr_adota(k);
+  if (bxr_quantos()) {   /* pergunta; o bxd_ok chama o bxr_comeca */
+    bxd_tipo = BXD_REABRIR;
+    bxd_num = bxr_num;
+    bxd_hot = -1;
+    bxd_msg = 0;
+  }
+  app_status_set("BOX aberta");
+  win_api_dirty = 1;
+}
+
+/* a lista do Abrir: os NOME.box da pasta */
+static void bxa_lista(void) {
+  char* t;
+  int n, p = 0;
+  bxd_ln = 0;
+  if (!bxd_lista) bxd_lista = (char (*)[BX_NOME])kmalloc((uint32_t)BXA_MAX * BX_NOME);
+  t = (char*)kmalloc(BXA_BUF);
+  if (!t || !bxd_lista) {
+    if (t) kfree(t);
+    return;
+  }
+  n = file_list_long(BXA_DIR "\\", t, BXA_BUF);
+  while (p < n && bxd_ln < BXA_MAX) {
+    int a = p, k;
+    while (p < n && t[p] != '\n' && t[p] != '\r') p++;
+    k = p - a;
+    if (p < n) t[p++] = 0;
+    if (k < 5 || k - 4 >= BX_NOME || !desk_ext_is(t + a, "BOX")) continue;
+    t[a + k - 4] = 0;
+    /* por ordem de nome: os maiores andam uma linha */
+    for (k = bxd_ln++; k > 0; k--) {
+      const char *u = bxd_lista[k - 1], *v = t + a;
+      while (*u && bx_ci(*u) == bx_ci(*v)) u++, v++;
+      if (bx_ci(*u) <= bx_ci(*v)) break;
+      wm_copy_str(bxd_lista[k], BX_NOME, bxd_lista[k - 1]);
+    }
+    wm_copy_str(bxd_lista[k], BX_NOME, t + a);
+  }
+  kfree(t);
+}
+
+/* ---- os dialogos ---- */
+
+static void bxd_abre(int tipo, int num) {
+  int k = bx_de_num(num);
+  if (k < 0) return;
+  bxm_num = 0;
+  bxd_tipo = tipo;
+  bxd_num = num;
+  bxd_hot = -1;
+  bxd_msg = 0;
+  bxd_de_novo = 0;
+  bxd_sel = bxd_off = 0;
+  bxd_len = 0;
+  if (tipo == BXD_SALVAR) {
+    wm_copy_str(bxd_txt, (int)sizeof(bxd_txt), bx[k].nome);
+    while (bxd_txt[bxd_len]) bxd_len++;
+  }
+  bxd_car = bxd_len;
+  bxd_txt[bxd_len] = 0;
+  if (tipo == BXD_ABRIR) bxa_lista();
+}
+
+/* o botao da esquerda do dialogo (ou Enter) */
+static void bxd_ok(struct wm_win* wins) {
+  int k = bx_de_num(bxd_num);
+  char path[120];
+  if (k < 0) {
+    bxd_tipo = 0;
+    return;
+  }
+  if (bxd_tipo == BXD_ABRIR) {
+    char nome[BX_NOME];
+    if (bxd_sel < 0 || bxd_sel >= bxd_ln) return;
+    wm_copy_str(nome, (int)sizeof(nome), bxd_lista[bxd_sel]);
+    bxd_tipo = 0;
+    bxa_abre(nome, wins);
+  } else if (bxd_tipo == BXD_SALVAR) {
+    while (bxd_len > 0 && (bxd_txt[bxd_len - 1] == ' ' || bxd_txt[bxd_len - 1] == '.'))
+      bxd_txt[--bxd_len] = 0;
+    if (bxd_car > bxd_len) bxd_car = bxd_len;
+    if (!bxd_len) {
+      bxd_msg = "Digite um nome.";
+      return;
+    }
+    bxa_caminho(path, (int)sizeof(path), bxd_txt);
+    if (!bxd_de_novo && !desk_nome_eq(bxd_txt, bx[k].nome) && file_size(path) >= 0) {
+      bxd_de_novo = 1;
+      bxd_msg = "Ja existe. Salvar de novo troca.";
+      return;
+    }
+    if (bxa_salva(k, bxd_txt)) bxd_tipo = 0;
+    else bxd_msg = "Nao foi possivel gravar.";
+  } else if (bxd_tipo == BXD_REABRIR) {
+    bxd_tipo = 0;
+    bxr_comeca();
+  } else if (bxd_tipo == BXD_EXCLUIR) {
+    char nome[BX_NOME];
+    wm_copy_str(nome, (int)sizeof(nome), bx[k].nome);
+    bxd_tipo = 0;
+    if (nome[0]) {
+      bxa_caminho(path, (int)sizeof(path), nome);
+      if (file_size(path) >= 0 && drives_del(path) != 0) {
+        app_status_set("BOX: nao apagou o arquivo");
+        return;
+      }
+    }
+    bx_apaga(k);
+    app_status_set("BOX excluida");
+  }
+}
+
+static int bxd_tw(const char* s, int n, int scale);
+
+/* Texto na fonte do WIN (TrueType, se ha). Devolve a largura. */
+static int bxd_texto(int x, int y, const char* s, uint32_t cor, int x_lim, int scale) {
+  int n = 0;
+  if (wf_on()) return wf_text(x, y, s, cor, x_lim);
+  while (s[n]) n++;
+  draw_text_t(x, y, s, cor, scale);
+  return bxd_tw(s, n, scale);
+}
+static int bxd_tw(const char* s, int n, int scale) {
+  (void)s;
+  return n * FONT_W * scale;
+}
+static int bxd_ch(int scale) {
+  return wf_on() ? wfont_height() : glyph_rows() * scale;
+}
+
+struct bxd_geo {
+  int x, y, w, h, m;        /* o dialogo e a margem */
+  int cx, cy, cw, chh;      /* o campo do nome ou a lista */
+  int lh;                   /* altura de uma linha */
+  int bx0, bx1, by, bw, bh; /* os dois botoes */
+};
+static void bxd_geom(struct bxd_geo* g, int scale) {
+  int k = bx_de_num(bxd_num), ch = bxd_ch(scale), meio, topo, x0, tw;
+  int corpo;
+  g->m = scale > 1 ? 16 : 8;
+  g->lh = ch + (scale > 1 ? 10 : 4);
+  g->w = scale > 1 ? 460 : 230;
+  corpo = bxd_tipo == BXD_ABRIR ? g->lh * BXD_LINHAS + 4
+        : bxd_tipo == BXD_SALVAR ? g->lh + 6 : 0;
+  g->bh = g->lh + 4;
+  g->bw = (g->w - 3 * g->m) / 2;
+  /* titulo, corpo, linha de aviso (duas no Excluir) e botoes */
+  g->h = g->m + g->lh + corpo + g->lh * (bxd_tipo >= BXD_EXCLUIR ? 2 : 1) + g->bh + 2 * g->m;
+  if (g->h > (int)gfx_h - 8) g->h = (int)gfx_h - 8;
+  meio = k >= 0 ? bx[k].x + bx[k].w / 2 : (int)gfx_w / 2;
+  topo = k >= 0 ? bx[k].y + (bx[k].h - g->h) / 2 : 0;
+  gfx_tela_de(meio, &x0, &tw);
+  g->x = meio - g->w / 2;
+  if (g->x + g->w > x0 + tw - 4) g->x = x0 + tw - 4 - g->w;
+  if (g->x < x0 + 4) g->x = x0 + 4;
+  g->y = topo;
+  if (g->y + g->h > (int)gfx_h - c_bar_h - 4) g->y = (int)gfx_h - c_bar_h - 4 - g->h;
+  if (g->y < 4) g->y = 4;
+  g->cx = g->x + g->m;
+  g->cy = g->y + g->m + g->lh;
+  g->cw = g->w - 2 * g->m;
+  g->chh = corpo;
+  g->by = g->y + g->h - g->m - g->bh;
+  g->bx0 = g->x + g->m;
+  g->bx1 = g->bx0 + g->bw + g->m;
+}
+
+static int bxd_botao(const struct bxd_geo* g, int x, int y) {
+  if (wm_pt(x, y, g->bx0, g->by, g->bw, g->bh)) return 0;
+  if (wm_pt(x, y, g->bx1, g->by, g->bw, g->bh)) return 1;
+  return -1;
+}
+
+static void bxd_rola(int d) {
+  bxd_off += d;
+  if (bxd_off > bxd_ln - BXD_LINHAS) bxd_off = bxd_ln - BXD_LINHAS;
+  if (bxd_off < 0) bxd_off = 0;
+}
+
+static void bxd_anda(int d) {
+  bxd_sel += d;
+  if (bxd_sel >= bxd_ln) bxd_sel = bxd_ln - 1;
+  if (bxd_sel < 0) bxd_sel = 0;
+  if (bxd_sel < bxd_off) bxd_off = bxd_sel;
+  if (bxd_sel >= bxd_off + BXD_LINHAS) bxd_off = bxd_sel - BXD_LINHAS + 1;
+}
+
+static void bxd_pinta(int scale) {
+  static const char* const titulo[5] = {"", "Abrir BOX", "Salvar BOX como", "Excluir a BOX",
+                                        "Reabrir os programas desta BOX?"};
+  static const char* const botao[5] = {"", "Abrir", "Salvar", "Excluir", "Sim"};
+  struct bxd_geo g;
+  uint32_t texto = gui_col(UI_TEXT), fraco = gui_col(UI_DIM);
+  int i, xl, ch = bxd_ch(scale), k = bx_de_num(bxd_num);
+  if (k < 0) return;
+  bxd_geom(&g, scale);
+  xl = g.x + g.w - g.m;
+  fill_round(g.x, g.y, g.w, g.h, UI_RADIUS, gui_col(UI_PANEL));
+  menu_frame(g.x, g.y, g.w, g.h, 0);
+  (void)bxd_texto(g.cx, g.y + g.m, titulo[bxd_tipo], texto, xl, scale);
+  if (bxd_tipo == BXD_ABRIR) {
+    bx_borda(g.cx, g.cy, g.cw, g.chh, gui_col(UI_BORDER), 255);
+    if (!bxd_ln)
+      (void)bxd_texto(g.cx + 8, g.cy + 2 + (g.lh - ch) / 2, "Nenhuma BOX salva.", fraco, xl, scale);
+    for (i = 0; i < BXD_LINHAS && bxd_off + i < bxd_ln; i++) {
+      int y = g.cy + 2 + i * g.lh, s = bxd_off + i == bxd_sel;
+      if (s) fill_round(g.cx + 2, y, g.cw - 4, g.lh, 4, gui_col(UI_HOT));
+      (void)bxd_texto(g.cx + 10, y + (g.lh - ch) / 2, bxd_lista[bxd_off + i],
+                      gui_col(s ? UI_HOT_TEXT : UI_TEXT), xl - 8, scale);
+    }
+    if (bxd_ln > BXD_LINHAS) {   /* barra: quanto da lista esta a vista */
+      int tam = (g.chh - 4) * BXD_LINHAS / bxd_ln;
+      int pos = (g.chh - 4 - tam) * bxd_off / (bxd_ln - BXD_LINHAS);
+      fill_rect(g.cx + g.cw - 5, g.cy + 2 + pos, 3, tam, fraco);
+    }
+  } else if (bxd_tipo == BXD_SALVAR) {
+    char c = bxd_txt[bxd_car];
+    int y = g.cy + (g.chh - ch) / 2, x = g.cx + 8, p;
+    bx_borda(g.cx, g.cy, g.cw, g.chh, gui_col(UI_ACCENT), 255);
+    bxd_txt[bxd_car] = 0;
+    p = bxd_car ? bxd_texto(x, y, bxd_txt, texto, xl - 4, scale) : 0;
+    bxd_txt[bxd_car] = c;
+    if (bxd_car < bxd_len) (void)bxd_texto(x + p, y, bxd_txt + bxd_car, texto, xl - 4, scale);
+    fill_rect(x + p, y, scale > 1 ? 2 : 1, ch, texto);
+  } else if (bxd_tipo == BXD_EXCLUIR) {
+    struct bv_txt t;
+    char l[80];
+    t.d = l;
+    t.n = 0;
+    t.max = (int)sizeof(l);
+    bv_s(&t, bx[k].nome[0] ? "Apagar o arquivo salvo \"" : "Desfazer a BOX ");
+    if (bx[k].nome[0]) {
+      bv_s(&t, bx[k].nome);
+      bv_s(&t, "\"?");
+    } else {
+      bv_n(&t, bx[k].num);
+      bv_s(&t, "?");
+    }
+    (void)bxd_texto(g.cx, g.cy, l, texto, xl, scale);
+    (void)bxd_texto(g.cx, g.cy + g.lh, "As janelas e os originais ficam.", fraco, xl, scale);
+  }
+  if (bxd_tipo == BXD_REABRIR) {
+    struct bv_txt t;
+    char l[160], nm[16];
+    t.d = l;
+    t.n = 0;
+    t.max = (int)sizeof(l);
+    l[0] = 0;
+    for (i = 0; i < BXR_MAX; i++) {
+      if (bxr[i].est != 1) continue;
+      if (t.n) bv_s(&t, ", ");
+      tb_nome(bxr[i].key, nm);
+      bv_s(&t, nm);
+    }
+    (void)bxd_texto(g.cx, g.cy, l, texto, xl, scale);
+    (void)bxd_texto(g.cx, g.cy + g.lh, "Eles abrem na tela inicial.", fraco, xl, scale);
+  }
+  if (bxd_msg) (void)bxd_texto(g.cx, g.cy + g.chh + 4, bxd_msg, fraco, xl, scale);
+  for (i = 0; i < 2; i++) {
+    int x = i ? g.bx1 : g.bx0, v = bxd_hot == i;
+    uint32_t f = i ? UI_PANEL : bxd_tipo == BXD_EXCLUIR ? ui_th.close : UI_ACCENT;
+    fill_round(x, g.by, g.bw, g.bh, 6, gui_col(v && i ? UI_HOT : f));
+    bx_borda(x, g.by, g.bw, g.bh, gui_col(v ? UI_TEXT : UI_BORDER), i ? 255 : v ? 255 : 0);
+    (void)bxd_texto(x + g.m, g.by + (g.bh - ch) / 2, !i ? botao[bxd_tipo] : bxd_tipo == BXD_REABRIR ? "Nao" : "Cancelar",
+                    i ? gui_col(v ? UI_HOT_TEXT : UI_TEXT) : gui_col(0xFFFFFF), x + g.bw, scale);
+  }
+}
+
+/* ---- o menu ---- */
+
+static void bxm_geom(int scale, int* x, int* y, int* w, int* ih, int* sx, int* sy, int* sw) {
+  int k = bx_de_num(bxm_num), cw = FONT_W * scale, x0, tw, h;
+  *ih = glyph_rows() * scale + (scale > 1 ? 8 : 4);
+  *w = 14 * cw + 16;
+  *sw = 18 * cw + 16;
+  h = *ih * BXM_N + 4;
+  *x = k >= 0 ? bx[k].x + 4 : 4;
+  *y = k >= 0 ? bx[k].y + bx_th() : 4;
+  gfx_tela_de(k >= 0 ? bx[k].x + bx_th() : 0, &x0, &tw);
+  if (*x + *w > x0 + tw - 2) *x = x0 + tw - 2 - *w;
+  if (*x < x0 + 2) *x = x0 + 2;
+  if (*y + h > (int)gfx_h - c_bar_h - 2) *y = (int)gfx_h - c_bar_h - 2 - h;
+  if (*y < 2) *y = 2;
+  *sx = *x + *w - 4;
+  *sy = *y;
+  if (*sx + *sw > x0 + tw - 2) *sx = *x - *sw + 4;
+  if (*sx < x0 + 2) *sx = x0 + 2;
+}
+
+static void bxm_pinta(int scale) {
+  static const char* const linha[BXM_N] = {"Arquivo", "Excluir", "Sair"};
+  static const char* const sub[BXM_SUB] = {"Abrir BOX...", "Salvar", "Salvar como..."};
+  int x, y, w, ih, sx, sy, sw, i;
+  if (bxd_tipo) {
+    bxd_pinta(scale);
+    return;
+  }
+  bxm_geom(scale, &x, &y, &w, &ih, &sx, &sy, &sw);
+  menu_panel(x, y, w, ih * BXM_N + 4);
+  for (i = 0; i < BXM_N; i++)
+    menu_row(x + 1, y + 2 + i * ih, w - 2, ih, linha[i], bxm_hot == i || (!i && bxm_sub), i == 0,
+             0, 0, 0, 0, scale);
+  menu_frame(x, y, w, ih * BXM_N + 4, 0);
+  if (!bxm_sub) return;
+  menu_panel(sx, sy, sw, ih * BXM_SUB + 4);
+  for (i = 0; i < BXM_SUB; i++)
+    menu_row(sx + 1, sy + 2 + i * ih, sw - 2, ih, sub[i], bxm_shot == i, 0, 0, 0, 0, 0, scale);
+  menu_frame(sx, sy, sw, ih * BXM_SUB + 4, 0);
+}
+
+/* escolheu a linha (sub 1: do submenu) */
+static void bxm_faz(int sub, int item) {
+  int num = bxm_num, k = bx_de_num(num);
+  if (k < 0) {
+    bxm_num = 0;
+    return;
+  }
+  if (!sub && item == 0) {   /* Arquivo */
+    bxm_sub = 1;
+    return;
+  }
+  bxm_num = 0;
+  if (!sub) {
+    if (item == 1) bxd_abre(BXD_EXCLUIR, num);
+    else bx_apaga(k);   /* Sair: como o X; o arquivo salvo fica */
+  } else if (item == 0) {
+    bxd_abre(BXD_ABRIR, num);
+  } else if (item == 1 && bx[k].nome[0]) {
+    (void)bxa_salva(k, bx[k].nome);
+  } else {
+    bxd_abre(BXD_SALVAR, num);
+  }
+}
+
+/* Mouse do usuario com o menu ou o dialogo aberto. clique: o botao esquerdo
+ * acabou de descer; dir: o direito. 1 = redesenhar. */
+static int bxm_rato(int mx, int my, int clique, int dir, int roda, int scale,
+                    struct wm_win* wins) {
+  int x, y, w, ih, sx, sy, sw, hot, shot = -1, sub;
+  if (bxd_tipo) {
+    struct bxd_geo g;
+    int b, red = 0;
+    bxd_geom(&g, scale);
+    b = bxd_botao(&g, mx, my);
+    if (b != bxd_hot) {
+      bxd_hot = b;
+      red = 1;
+    }
+    if (roda && bxd_tipo == BXD_ABRIR) {
+      bxd_rola(roda);
+      red = 1;
+    }
+    if (dir || !clique) return red;
+    if (b == 0) {
+      bxd_ok(wins);
+    } else if (b == 1 || !wm_pt(mx, my, g.x, g.y, g.w, g.h)) {
+      bxd_tipo = 0;
+    } else if (bxd_tipo == BXD_ABRIR && wm_pt(mx, my, g.cx, g.cy + 2, g.cw, g.lh * BXD_LINHAS)) {
+      int i = bxd_off + (my - g.cy - 2) / g.lh;
+      if (i < bxd_ln) {
+        bxd_sel = i;
+        if (dbl_click(3100 + i, mx, my)) bxd_ok(wins);
+      }
+    }
+    return 1;
+  }
+  bxm_geom(scale, &x, &y, &w, &ih, &sx, &sy, &sw);
+  sub = bxm_sub;
+  hot = wm_pt(mx, my, x, y + 2, w, ih * BXM_N) ? (my - y - 2) / ih : -1;
+  if (sub && wm_pt(mx, my, sx, sy + 2, sw, ih * BXM_SUB)) {
+    shot = (my - sy - 2) / ih;
+    hot = -1;
+  }
+  if (hot >= 0) sub = hot == 0;   /* parar no Arquivo abre o submenu */
+  if (clique || dir) {
+    if (shot >= 0) bxm_faz(1, shot);
+    else if (hot >= 0) bxm_faz(0, hot);
+    else bxm_num = 0;
+    return 1;
+  }
+  if (hot == bxm_hot && shot == bxm_shot && sub == bxm_sub) return 0;
+  bxm_hot = hot;
+  bxm_shot = shot;
+  bxm_sub = sub;
+  return 1;
+}
+
+/* Tecla do usuario: c = o caractere, ou 0 e ext = o codigo da tecla estendida
+ * (setas, Home, End, Del). */
+static void bxm_tecla(int c, int ext, struct wm_win* wins) {
+  int i;
+  if (c == 27) {
+    if (bxm_num && bxm_sub) {
+      bxm_sub = 0;
+      bxm_hot = 0;
+      bxm_shot = -1;
+    } else {
+      bxm_fecha();
+    }
+    return;
+  }
+  if (bxm_num) {
+    int* p = bxm_sub ? &bxm_shot : &bxm_hot;
+    int n = bxm_sub ? BXM_SUB : BXM_N;
+    if (ext == 0x50) *p = (*p + 1) % n;
+    else if (ext == 0x48) *p = (*p <= 0 ? n : *p) - 1;
+    else if (ext == 0x4D && !bxm_sub && bxm_hot <= 0) {
+      bxm_sub = 1;
+      bxm_hot = -1;
+      bxm_shot = 0;
+    } else if (ext == 0x4B && bxm_sub) {
+      bxm_sub = 0;
+      bxm_hot = 0;
+      bxm_shot = -1;
+    } else if ((c == '\r' || c == '\n') && *p >= 0) {
+      int s = bxm_sub;
+      bxm_faz(s, *p);
+      if (!s && bxm_num && bxm_sub) bxm_shot = 0;
+    }
+    return;
+  }
+  if (c == '\r' || c == '\n') {
+    bxd_ok(wins);
+    return;
+  }
+  if (bxd_tipo == BXD_ABRIR) {
+    if (ext == 0x50) bxd_anda(1);
+    else if (ext == 0x48) bxd_anda(-1);
+    else if (ext == 0x51) bxd_anda(BXD_LINHAS);
+    else if (ext == 0x49) bxd_anda(-BXD_LINHAS);
+    else if (ext == 0x47) bxd_anda(-bxd_ln);
+    else if (ext == 0x4F) bxd_anda(bxd_ln);
+    return;
+  }
+  if (bxd_tipo == BXD_REABRIR) {
+    if (c == 's' || c == 'S') bxd_ok(wins);
+    else if (c == 'n' || c == 'N') bxd_tipo = 0;
+    return;
+  }
+  if (bxd_tipo != BXD_SALVAR) return;
+  if (ext == 0x4B) {
+    if (bxd_car > 0) bxd_car--;
+  } else if (ext == 0x4D) {
+    if (bxd_car < bxd_len) bxd_car++;
+  } else if (ext == 0x47) {
+    bxd_car = 0;
+  } else if (ext == 0x4F) {
+    bxd_car = bxd_len;
+  } else if (c == 8 || ext == 0x53) {
+    int a = c == 8 ? bxd_car - 1 : bxd_car;
+    if (a < 0 || a >= bxd_len) return;
+    for (i = a; i < bxd_len; i++) bxd_txt[i] = bxd_txt[i + 1];
+    bxd_len--;
+    bxd_car = a;
+  } else if (c >= 32 && c < 127 && bxd_len < BX_NOME - 1 && c != '\\' && c != '/' && c != ':' &&
+             c != '*' && c != '?' && c != '"' && c != '<' && c != '>' && c != '|' &&
+             !(c == ' ' && !bxd_len)) {
+    for (i = bxd_len; i >= bxd_car; i--) bxd_txt[i + 1] = bxd_txt[i];
+    bxd_txt[bxd_car++] = (char)c;
+    bxd_len++;
+  } else {
+    return;
+  }
+  bxd_msg = 0;
+  bxd_de_novo = 0;
+}
+
 static void chrome_paint_under(void) {
   int w = (int)gfx_w;
   int h = (int)gfx_h;
@@ -16082,7 +17264,7 @@ static void chrome_paint_under(void) {
   desk_draw(c_icon, (vga_bios_font_ok ? FONT_H : 8) * c_scale, c_scale, w, h, c_bar_h,
             c_desk, c_white, c_black);
   paint_stacked(c_wins, c_title_h, c_scale, c_win, c_title, c_white, c_black, c_btn, c_inactive);
-  if (bx_n) bv_setas();
+  bv_setas();
 }
 
 /* Fundo dos menus: opaco ou translucido conforme a opcao "glass". */
@@ -16258,19 +17440,19 @@ static void tb_monta(void) {
   tb_n = 0;
   for (i = 0; i < tb_nfix; i++) (void)tb_add(tb_fix[i], 1);
   for (i = 0; c_wins && i < WM_MAX; i++) {
-    if (!c_wins[i].used || run_hidden(&c_wins[i])) continue;
+    if (!c_wins[i].used || run_hidden(&c_wins[i]) || !av_na(i)) continue;
     tb_key_wm(&c_wins[i], key);
     if ((j = tb_add(key, 0)) < 0) continue;
     tb[j].n++;
-    if (c_wins[i].min) tb[j].nmin++;
+    if (c_wins[i].min && c_wins[i].min != AV_MIN0) tb[j].nmin++;
     else if (gui_focus < 0 && c_focus && *c_focus == i) tb[j].foco = 1;
   }
   for (i = 0; gwins && i < GUI_MAX; i++) {
-    if (!gwins[i].open || gwins[i].panel) continue;
+    if (!gwins[i].open || gwins[i].panel || !av_na(WM_MAX + i)) continue;
     tb_key_gui(i, key);
     if ((j = tb_add(key, 0)) < 0) continue;
     tb[j].n++;
-    if (gwins[i].min) tb[j].nmin++;
+    if (gwins[i].min && gwins[i].min != AV_MIN0) tb[j].nmin++;
     else if (gui_focus == i) tb[j].foco = 1;
   }
 }
@@ -16397,6 +17579,24 @@ static void tb_abre(const char* key) {
     app_status_set("nao sei abrir este arquivo");
 }
 
+/* Os programas do proprio WIN (#Command...). 1 = conhece; abre: abre tambem. */
+static int tb_interno(const char* key, int abre) {
+  static const char* const nome[] = {"#Command", "#Bloco de notas", "#Gerenciador", "#Explorer",
+                                     "#Navegador", "#Configuracoes de tela", "#Fontes"};
+  int i, n = (int)(sizeof(nome) / sizeof(nome[0]));
+  for (i = 0; i < n && !tb_eq(key, nome[i]); i++) { }
+  if (i == n) return 0;
+  if (!abre) return 1;
+  if (i == 0) wm_open_command(c_wins, c_focus, c_big);
+  else if (i == 1) wm_open_notepad(c_wins, c_focus, c_big);
+  else if (i == 2) wm_open_mgr(c_wins, c_focus, c_big);
+  else if (i == 3) wm_open_explorer(c_wins, c_focus, c_big);
+  else if (i == 4) wm_open_browser(c_wins, c_focus, c_big);
+  else if (i == 5) wm_open_display(c_wins, c_focus, c_big);
+  else wm_open_fonts(c_wins, c_focus, c_big);
+  return 1;
+}
+
 /* Clique num botao da barra. 1 = tratado. Esquerdo: abre o fixado fechado
  * ou traz para a frente a proxima janela do programa. Direito (tb_direito):
  * fixa ou desafixa. */
@@ -16423,20 +17623,14 @@ static int tb_clique(int x, int y) {
   }
   if (t->n == 0) {
     if (t->key[0] != '#') tb_abre(t->key);
-    else if (tb_eq(t->key, "#Command")) wm_open_command(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Bloco de notas")) wm_open_notepad(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Gerenciador")) wm_open_mgr(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Explorer")) wm_open_explorer(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Navegador")) wm_open_browser(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Configuracoes de tela")) wm_open_display(c_wins, c_focus, c_big);
-    else if (tb_eq(t->key, "#Fontes")) wm_open_fonts(c_wins, c_focus, c_big);
-    else app_status_set("nao sei abrir este atalho");
+    else if (!tb_interno(t->key, 1)) app_status_set("nao sei abrir este atalho");
     win_api_dirty = 1;
     return 1;
   }
   /* a janela seguinte do programa, depois da que esta na frente */
   for (k = 0; k < WM_MAX + GUI_MAX; k++) {
     int g = k >= WM_MAX, ix = g ? k - WM_MAX : k, eh_foco;
+    if (!av_na(k)) continue;
     if (g) {
       if (!gwins || !gwins[ix].open || gwins[ix].panel) continue;
       tb_key_gui(ix, key);
@@ -16837,7 +18031,7 @@ static int bx_barra(int xr, int xmin, int by, int bar_h, int scale, int tela) {
   for (k = bx_n - 1; k >= 0; k--) {
     char num[2];
     int y = by + (bar_h - s) / 2, tw;
-    if (!bx[k].hid || xr - s < xmin) continue;
+    if (!(bx[k].hid & 1) || bx[k].av != av_vista() || xr - s < xmin) continue;
     xr -= s;
     bx_ix[k][tela] = xr;
     num[0] = (char)('0' + bx[k].num);
@@ -16863,7 +18057,7 @@ static int bx_barra_clique(int x, int y) {
   if (!c_wins || bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h || fs_ativa()) return 0;
   for (k = 0; k < bx_n; k++)
     for (t = 0; t < 2; t++)
-      if (bx[k].hid && bx_ix[k][t] >= 0 && x >= bx_ix[k][t] - 3 &&
+      if ((bx[k].hid & 1) && bx[k].av == av_at && bx_ix[k][t] >= 0 && x >= bx_ix[k][t] - 3 &&
           x < bx_ix[k][t] + bx_ilado + 3) {
         bx_volta(k, c_wins);
         return 1;
@@ -16871,6 +18065,8 @@ static int bx_barra_clique(int x, int y) {
   return 0;
 }
 
+static int av_barra(int xr, int xmin, int by, int bar_h, int tela);
+static int av_barra_clique(int x, int y);
 /* Fim de uma tela na barra (xr = borda direita): "mostrar desktop", hora,
  * data e bandeja, da direita para a esquerda, sem passar de xmin. */
 static void bar_direita(int xr, int xmin, int by, int bar_h, int ty, int cw, int scale, int tela) {
@@ -16906,6 +18102,7 @@ static void bar_direita(int xr, int xmin, int by, int bar_h, int ty, int cw, int
     }
   }
   /* bandeja (SET BANDEJA=1), a esquerda da data */
+  x = av_barra(x - 14, xmin, by, bar_h, tela);
   x = bx_barra(x - 14, xmin, by, bar_h, scale, tela);
   (void)bj_desenha(x, xmin, by, bar_h, scale, tela);
   {
@@ -17305,6 +18502,259 @@ static void mn_toca(int mx, int my, uint32_t col_cursor) {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Areas de trabalho virtuais (2026-12-11, docs/AREAS.md): AV_N areas, e o
+ * monitor mostra uma (av_at). Cada janela tem a sua (av_de); a das outras areas
+ * fica com min = AV_MIN0, e assim a pintura, o clique, o foco e a placa a deixam
+ * de fora, como uma minimizada. O programa continua rodando.
+ *   Ctrl+Win+setas, Win+1..4   mostra outra area
+ *   Win+Shift+1..4             leva a janela em foco (e a BOX dela) para la
+ * Tudo estatico novo: so com boot, sem TROCA.
+ * ------------------------------------------------------------------------- */
+static uint8_t av_de[BX_JAN];
+static int av_pede;         /* comando AREA n: n, o laco do WIN atende */
+static int av_ix[2] = {-1, -1};   /* x dos quadradinhos na barra de cada tela (-1 = nao ha) */
+static int av_lw;           /* largura de um */
+#define AV_VAO 5
+
+static uint8_t* av_jan(int i) { return &av_de[i]; }
+
+/* a area que esta sendo pintada: a do monitor, ou a do print em curso */
+static int av_vista(void) { return bx_so >= BX_MAX ? bx_so - BX_MAX : av_at; }
+static int av_na(int i) { return av_de[i] == AV_TODAS || av_de[i] == av_vista(); }
+
+static void av_inicio(void) {
+  int i;
+  av_at = av_pede = 0;
+  av_ix[0] = av_ix[1] = -1;
+  for (i = 0; i < BX_JAN; i++) av_de[i] = 0;
+}
+
+/* o min da janela i (0 = a vaga esta vazia) */
+static int* av_min(int i) {
+  if (i < WM_MAX) return c_wins && c_wins[i].used ? &c_wins[i].min : 0;
+  return gwins && gwins[i - WM_MAX].open ? &gwins[i - WM_MAX].min : 0;
+}
+
+/* a janela i some ou volta conforme a area dela */
+static void av_acerta(int i) {
+  int* m = av_min(i);
+  if (!m || av_de[i] == AV_TODAS) return;
+  if (av_de[i] != av_at) {
+    if (!*m) *m = AV_MIN0;
+  } else if (*m == AV_MIN0) {
+    *m = 0;
+  }
+}
+
+static void av_diz(const char* t, int a) {
+  char s[48];
+  int n = 0;
+  while (*t && n < (int)sizeof(s) - 2) s[n++] = *t++;
+  s[n++] = (char)('1' + a);
+  s[n] = 0;
+  app_status_set(s);
+}
+
+/* O monitor passa a mostrar a area n. */
+static void av_vai(int n) {
+  int i;
+  if (n < 0 || n >= AV_N || n == av_at || !c_wins) return;
+  if (mn.pede || mn.n) mn_fim();   /* uma animacao no meio poria min = 0 depois */
+  av_at = n;
+  for (i = 0; i < BX_JAN; i++) av_acerta(i);
+  for (i = 0; i < bx_n; i++) bx[i].hid = (bx[i].hid & 1) | (bx[i].av != n ? 2 : 0);
+  bx_sel = -1;
+  mn_focus_top();
+  av_diz("area ", n);
+  win_api_dirty = 1;
+}
+
+/* Leva para a area n a janela em foco, com os dialogos do programa; a que esta
+ * numa BOX vai com a BOX inteira. O monitor fica onde esta. */
+static void av_leva(int n) {
+  struct bx_jan j;
+  int i, k, dono = 0, f = gui_focus >= 0 ? WM_MAX + gui_focus : c_focus ? *c_focus : -1;
+  if (n < 0 || n >= AV_N || n == av_at || f < 0 || !bx_janela(f, c_wins, &j)) return;
+  if (av_de[f] == AV_TODAS) return;
+  if (mn.pede || mn.n) mn_fim();
+  k = bx_elo[f] - 1;
+  if (k >= 0 && k < bx_n) {
+    bx[k].av = n;
+    bx[k].hid |= 2;
+    bx_sel = -1;
+  } else {
+    k = -1;
+    for (i = 0; f >= WM_MAX && i < GUI_MAX; i++)   /* ha um dialogo: vao todas */
+      if (gwins[i].open && gwins[i].pid == gwins[f - WM_MAX].pid &&
+          (gwins[i].estilo & GUI_EST_MODELO))
+        dono = 1;
+  }
+  for (i = 0; i < BX_JAN; i++) {
+    if (!av_min(i) || av_de[i] == AV_TODAS) continue;
+    if (i != f && !(k >= 0 && bx_elo[i] == k + 1) &&
+        !(dono && i >= WM_MAX && !gwins[i - WM_MAX].panel &&
+          gwins[i - WM_MAX].pid == gwins[f - WM_MAX].pid))
+      continue;
+    av_de[i] = (uint8_t)n;
+    av_acerta(i);
+  }
+  mn_focus_top();
+  av_diz(k >= 0 ? "BOX levada para a area " : "janela levada para a area ", n);
+  win_api_dirty = 1;
+}
+
+/* A cada volta do laco do WIN: a janela de outra area que alguem trouxe para a
+ * frente (min 0) leva o monitor ate ela. A janela de saida de um programa segue
+ * a do programa. */
+static void av_vigia(void) {
+  int i, t, m = -1, mz = 0;
+  if (av_pede) {
+    i = av_pede - 1;
+    av_pede = 0;
+    av_vai(i);
+  }
+  for (i = 0; i < BX_JAN; i++) {
+    int z, *p;
+    if (av_de[i] == AV_TODAS || !(p = av_min(i)) || (av_de[i] == av_at && *p != AV_MIN0)) continue;
+    if (i < WM_MAX && run_hidden(&c_wins[i])) {
+      for (t = 0; t < task_n; t++)
+        if (gtasks[t].used && gtasks[t].run == &c_wins[i] && gtasks[t].gid >= 0 &&
+            gtasks[t].gid < GUI_MAX && av_de[WM_MAX + gtasks[t].gid] != AV_TODAS)
+          av_de[i] = av_de[WM_MAX + gtasks[t].gid];
+      av_acerta(i);
+      continue;
+    }
+    if (*p) {
+      av_acerta(i);
+      continue;
+    }
+    z = i < WM_MAX ? c_wins[i].z : gwins[i - WM_MAX].z;
+    if (m < 0 || z > mz) {
+      m = i;
+      mz = z;
+    }
+  }
+  if (m >= 0) av_vai(av_de[m]);
+}
+
+/* quantas janelas a area a tem */
+static int av_quantas(int a) {
+  struct bx_jan j;
+  int i, n = 0;
+  for (i = 0; i < BX_JAN; i++)
+    if (av_de[i] == a && bx_janela(i, c_wins, &j)) n++;
+  return n;
+}
+
+/* A area (+ 1) da janela do Command c. 0 = nao tem. */
+static int av_do_command(const struct cmd_con* c) {
+  int i;
+  for (i = 0; c && c_wins && i < WM_MAX; i++)
+    if (c_wins[i].used && c_wins[i].kind == WM_KIND_CMD &&
+        c_wins[i].st == (struct app_state*)(void*)c)
+      return av_de[i] + 1;
+  return 0;
+}
+
+/* A area (+ 1) do programa pid, na tarefa ti: a da janela dele em foco, a de
+ * outra dele e, sem so_dele, a de quem o abriu. 0 = ninguem tem janela. */
+static int av_do_prog(uint32_t pid, int ti, int so_dele) {
+  int i, volta, r;
+  for (volta = 0; gwins && pid && volta < (so_dele ? 2 : 3); volta++)
+    for (i = 0; i < GUI_MAX; i++) {
+      if (!gwins[i].open || gwins[i].panel || av_de[WM_MAX + i] == AV_TODAS) continue;
+      if (volta == 0 && (i != gui_focus || gwins[i].pid != pid)) continue;
+      if (volta == 1 && gwins[i].pid != pid) continue;
+      if (volta == 2 && !mod_chain_has(pid, gwins[i].pid)) continue;
+      return av_de[WM_MAX + i] + 1;
+    }
+  if (so_dele) return 0;
+  r = av_do_command(gtasks[ti].con);
+  if (!r && gtasks[ti].run && c_wins) r = av_de[gtasks[ti].run - c_wins] + 1;
+  return r;
+}
+
+/* Quem pede (pids v, ou o Command c) tem janela so em areas que o monitor nao
+ * mostra: o numero (AV_NUM) da area dele. 0 = esta no monitor, ou nao tem. */
+static int av_de_quem(const uint32_t* v, int n, const struct cmd_con* c) {
+  int i, q, r = av_do_command(c);
+  for (q = 0; !r && q < n; q++) {
+    for (i = 0; gwins && i < GUI_MAX; i++) {
+      if (!gwins[i].open || gwins[i].panel || !bv_parente(v[q], gwins[i].pid)) continue;
+      if (av_de[WM_MAX + i] == av_at || av_de[WM_MAX + i] == AV_TODAS) return 0;
+      r = av_de[WM_MAX + i] + 1;
+    }
+    for (i = 0; !r && gtasks && i < task_n; i++)
+      if (gtasks[i].used && gtasks[i].con && bv_parente(v[q], gtasks[i].cpu.pid))
+        r = av_do_command(gtasks[i].con);
+  }
+  return r && r - 1 != av_at && r <= AV_N ? AV_NUM(r - 1) : 0;
+}
+
+/* Os quadradinhos das areas na barra, a esquerda da data: cheio = a que o
+ * monitor mostra; claro = tem janelas. Devolve o x que sobra. */
+static int av_barra(int xr, int xmin, int by, int bar_h, int tela) {
+  int a, w = tb_lado(bar_h) * 5 / 8, h, y;
+  if (w < 8) w = 8;
+  h = w * 11 / 16;
+  y = by + (bar_h - h) / 2;
+  av_lw = w;
+  av_ix[tela] = -1;
+  if (xr - AV_N * (w + AV_VAO) < xmin) return xr;
+  xr -= AV_N * (w + AV_VAO) - AV_VAO;
+  av_ix[tela] = xr;
+  for (a = 0; a < AV_N; a++) {
+    int x = xr + a * (w + AV_VAO), b = w > 12 ? 2 : 1, q = av_quantas(a);
+    uint32_t c = gui_col(a == av_vista() ? UI_ACCENT : q ? UI_TEXT : UI_DIM);
+    if (a == av_vista()) {
+      fill_round(x, y, w, h, 2, c);
+      continue;
+    }
+    fill_rect(x, y, w, b, c);
+    fill_rect(x, y + h - b, w, b, c);
+    fill_rect(x, y, b, h, c);
+    fill_rect(x + w - b, y, b, h, c);
+    if (q) fill_rect(x + w / 4, y + h / 3, w / 2, h / 3, c);   /* uma janelinha dentro */
+  }
+  return xr;
+}
+
+/* Clique num quadradinho da barra. 1 = era um. */
+static int av_barra_clique(int x, int y) {
+  int t, d, bh = c_bar_h;
+  if (!c_wins || bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h || fs_ativa()) return 0;
+  for (t = 0; t < 2; t++) {
+    if (av_ix[t] < 0) continue;
+    d = x - av_ix[t] + AV_VAO / 2;
+    if (d < 0 || d >= AV_N * (av_lw + AV_VAO)) continue;
+    av_vai(d / (av_lw + AV_VAO));
+    return 1;
+  }
+  return 0;
+}
+
+/* Comando AREA. op 0: a area do monitor (1..AV_N); 1: mostra a area n; 2:
+ * quantas janelas a area n tem. -1 = nao ha essa area, ou o WIN nao abriu. */
+int win_area(int op, int n) {
+  if (!c_wins) return -1;
+  if (op == 0) return av_at + 1;
+  if (n < 1 || n > AV_N) return -1;
+  if (op == 2) return av_quantas(n - 1);
+  av_pede = n;
+  win_api_dirty = 1;
+  return 0;
+}
+
+/* Win+1..4, Win+Shift+1..4 e Ctrl+Win+setas (sc = o scancode). preso: o botao do
+ * mouse esta apertado (um arrasto no meio segura a troca). */
+static void av_tecla(uint8_t sc, int shift, int preso) {
+  if (preso || note_dlg || bxd_tipo) return;
+  if (sc == 0x4B || sc == 0x4D) av_vai(av_at + (sc == 0x4D ? 1 : -1));
+  else if (shift) av_leva(sc - 0x02);
+  else av_vai(sc - 0x02);
+}
+
 /* ---- "Mostrar desktop" (canto direito da barra) --------------------------- */
 static int sd_larg(int bar_h) {
   int s = bar_h * 3 / 4;
@@ -17323,9 +18773,9 @@ static int sd_vistas(void) {
 static int sd_escondidas(void) {
   int i, n = 0;
   for (i = 0; c_wins && i < WM_MAX; i++)
-    if (c_wins[i].used && c_wins[i].min == 2) n++;
+    if (c_wins[i].used && c_wins[i].min == 2 && av_na(i)) n++;
   for (i = 0; gwins && i < GUI_MAX; i++)
-    if (gwins[i].open && gwins[i].min == 2) n++;
+    if (gwins[i].open && gwins[i].min == 2 && av_na(WM_MAX + i)) n++;
   return n;
 }
 
@@ -17339,9 +18789,9 @@ static void sd_alterna(void) {
   int i;
   if (sd_vistas() > 0) {
     for (i = 0; c_wins && i < WM_MAX; i++)
-      if (c_wins[i].used && c_wins[i].min == 2) c_wins[i].min = 1;
+      if (c_wins[i].used && c_wins[i].min == 2 && av_na(i)) c_wins[i].min = 1;
     for (i = 0; gwins && i < GUI_MAX; i++)
-      if (gwins[i].open && gwins[i].min == 2) gwins[i].min = 1;
+      if (gwins[i].open && gwins[i].min == 2 && av_na(WM_MAX + i)) gwins[i].min = 1;
     for (i = 0; c_wins && i < WM_MAX; i++)
       if (c_wins[i].used && !c_wins[i].min && !run_hidden(&c_wins[i])) mn_minimiza(i, -1, 2);
     for (i = 0; gwins && i < GUI_MAX; i++)
@@ -17349,9 +18799,9 @@ static void sd_alterna(void) {
     serial_puts("[visual] mostrar desktop: 1\n");
   } else {
     for (i = 0; c_wins && i < WM_MAX; i++)
-      if (c_wins[i].used && c_wins[i].min == 2) mn_restaura(i, -1, 0);
+      if (c_wins[i].used && c_wins[i].min == 2 && av_na(i)) mn_restaura(i, -1, 0);
     for (i = 0; gwins && i < GUI_MAX; i++)
-      if (gwins[i].open && gwins[i].min == 2) mn_restaura(-1, i, 0);
+      if (gwins[i].open && gwins[i].min == 2 && av_na(WM_MAX + i)) mn_restaura(-1, i, 0);
     serial_puts("[visual] mostrar desktop: 0\n");
   }
   win_api_dirty = 1;
@@ -17483,19 +18933,17 @@ static void chrome_paint_over(void) {
   if (!chrome_menu) return;
   start_menu_geom(&gm, w, h, c_bar_h, c_menu_w, c_item_h, c_scale);
   draw_taskbar(w, h, c_bar_h, ch, c_scale, c_start_w);
+  if (bxm_on()) bxm_pinta(c_scale);
   if (!*chrome_menu) return;
   {
-    static const char* labels[] = {
-      "Bloco de notas", "Gerenciador", "Explorer", "Configuracoes", "Navegador", "Command", "Sair"
-    };
     menu_panel(gm.x, gm.y, gm.w, gm.h);
     for (mi = 0; mi < gm.n; mi++) {
-      int hot = (mi == 3 && c_cfg && *c_cfg == 1) || (mi == 6 && c_cfg && *c_cfg == 2) ||
+      int hot = (mi == MENU_CFG && c_cfg && *c_cfg == 1) || (mi == MENU_SAIR && c_cfg && *c_cfg == 2) ||
                 ((int)sys_mx >= gm.x && (int)sys_mx < gm.x + gm.w &&
                  (int)sys_my >= gm.y + mi * gm.item_h &&
                  (int)sys_my < gm.y + (mi + 1) * gm.item_h);
       menu_row(gm.x + 1, gm.y + 2 + mi * gm.item_h, gm.w - 2, gm.item_h - 2,
-               labels[mi], hot, mi == 3 || mi == 6, c_win, c_title, c_white, c_black, c_scale);
+               menu_labels[mi], hot, mi == MENU_CFG || mi == MENU_SAIR, c_win, c_title, c_white, c_black, c_scale);
     }
     menu_frame(gm.x, gm.y, gm.w, gm.h, c_black);
   }
@@ -17733,10 +19181,10 @@ static int chrome_on_click(int x, int y) {
   }
   if (*chrome_menu && wm_pt(x, y, gm.x, gm.y, gm.w, gm.h)) {
     int item = (y - gm.y) / c_item_h;
-    if (item == 3) {
+    if (item == MENU_CFG) {
       *c_cfg = 1;
       *c_tela = 0;
-    } else if (item >= 6) {
+    } else if (item >= MENU_SAIR) {
       *c_cfg = 2;   /* submenu: Fechar ambiente, Reiniciar, Desligar */
       *c_tela = 0;
     } else {
@@ -17757,7 +19205,7 @@ static int chrome_on_click(int x, int y) {
     *c_tela = 0;
     return 1;
   }
-  if (!*chrome_menu && !tb_direito && bx_barra_clique(x, y)) return 1;
+  if (!*chrome_menu && !tb_direito && (av_barra_clique(x, y) || bx_barra_clique(x, y))) return 1;
   if (!*chrome_menu && bj_clique(x, y, tb_direito ? 2 : 1)) return 1;
   if (!*chrome_menu && tb_clique(x, y)) return 1;
   if (*chrome_menu) {
@@ -17807,6 +19255,11 @@ static int wm_present_win(struct wm_win* w) {
   /* Fora da area livre (sobre a barra de tarefas, por exemplo). */
   if (x0 < 0 || y0 < 0 || x1 > (int)gfx_w || y1 > (int)gfx_h - c_bar_h) return 0;
   if (bx_cobre(w->z, x0, y0, w->w, w->h)) return 0;   /* sob o vidro de uma BOX */
+  for (r = 0;; r++) {   /* com a seta de uma BOX em cima: so o quadro inteiro a pinta */
+    int sx, sy, sw, sh, v = bv_seta_vista(r, &sx, &sy, &sw, &sh);
+    if (v < 0) break;
+    if (v && sx < x1 && sx + sw > x0 && sy < y1 && sy + sh > y0) return 0;
+  }
   /* Seta da RIT: fica na tela enquanto a janela e pintada no back buffer, e a
    * copia a compoe (rc_copy_rect). Tirar antes fazia a seta sumir durante a
    * pintura inteira: piscava a cada tecla no Command. */
@@ -18333,7 +19786,8 @@ static int win_wm_run_u(void) {
     }
     gui_paste_pump();
     gui_max_pump();
-    if (bx_n) bv_bomba();   /* teclado e mouse das BOX */
+    bv_bomba();   /* teclado e mouse das BOX e das areas */
+    av_vigia();
     gui_modelo_acima();
     if (win_api_dirty) {
       /* 2: so janelas de programa mudaram; vira need_draw 2 se nada mais pediu */
@@ -18367,6 +19821,8 @@ static int win_wm_run_u(void) {
       bv_abriu();
       DV.launch_ok = 0;   /* nao abriu Command nem programa: nao fica para o proximo */
       need_draw = 1;
+    } else if (bxr_ativo) {
+      bxr_passo();   /* os programas de uma BOX salva */
     }
     killq_service();
     if (run_close_pending) {
@@ -18458,7 +19914,7 @@ static int win_wm_run_u(void) {
         need_draw = 1;
       }
     }
-    wm_no_partial = menu_open || pop_open || note_dlg || note_file_menu || mgr_menu;
+    wm_no_partial = menu_open || pop_open || note_dlg || note_file_menu || mgr_menu || bxm_on();
     wk_vigia();   /* menu da tecla Win aberto e uma janela apareceu: fecha */
     /* Programa do Command passou a usar a tela 80x25: a janela cresce. */
     if (cons_dirty && cons_dirty->tty && cons_dirty->tty->on && cons_dirty->tty->fit) {
@@ -18541,12 +19997,12 @@ static int win_wm_run_u(void) {
        * nova, e a janela arrastada sai das partes visiveis pelo z; so a foto
        * dele sai da RAM. Este estado so muda em quadro inteiro, e o arraste
        * rapido nao faz nenhum. */
-      sup_estado(menu_open || pop_open || note_dlg || note_file_menu || mgr_menu || dnd.on ||
+      sup_estado(menu_open || pop_open || note_dlg || note_file_menu || mgr_menu || bxm_on() || dnd.on ||
                      g_rs >= 0 || bx_modo == 4,
                  fs_ativa() ? h : h - bar_h);
       paint_stacked(wins, title_h, scale, col_win, col_title, col_white, col_black,
                     col_btn, col_inactive);
-      if (bx_n) bv_setas();
+      bv_setas();
       draw_taskbar(w, h, bar_h, ch, scale, start_w);
       if (gwins && g_rs >= 0) {
         /* contorno do novo tamanho enquanto arrasta o canto */
@@ -18570,17 +20026,14 @@ static int win_wm_run_u(void) {
         dnd_desenha(wins, desk_items[desk_press].path, desk_items[desk_press].dir, -1, (int)mx,
                     (int)my, icon, ch, scale, w, h, bar_h);
       if (menu_open) {
-        static const char* labels[] = {
-          "Bloco de notas", "Gerenciador", "Explorer", "Configuracoes", "Navegador", "Command", "Sair"
-        };
         menu_panel(gm.x, gm.y, gm.w, gm.h);
         for (mi = 0; mi < gm.n; mi++) {
-          int hot = (mi == 3 && menu_cfg == 1) || (mi == 6 && menu_cfg == 2) ||
+          int hot = (mi == MENU_CFG && menu_cfg == 1) || (mi == MENU_SAIR && menu_cfg == 2) ||
                     ((int)mx >= gm.x && (int)mx < gm.x + gm.w &&
                      (int)my >= gm.y + mi * gm.item_h &&
                      (int)my < gm.y + (mi + 1) * gm.item_h);
           menu_row(gm.x + 1, gm.y + 2 + mi * gm.item_h, gm.w - 2, gm.item_h - 2,
-                   labels[mi], hot, mi == 3 || mi == 6, col_win, col_title, col_white, col_black,
+                   menu_labels[mi], hot, mi == MENU_CFG || mi == MENU_SAIR, col_win, col_title, col_white, col_black,
                    scale);
         }
         menu_frame(gm.x, gm.y, gm.w, gm.h, col_black);
@@ -18727,6 +20180,7 @@ static int win_wm_run_u(void) {
         }
         menu_frame(px, py, pw, ph, col_black);
       }
+      if (bxm_on()) bxm_pinta(scale);
       if (dc.capture) {
         /* A janela pode estar meio fora da tela: a foto e tirada com ela
          * toda dentro (sx,sy) e depois dc_place a poe no lugar certo. */
@@ -18817,7 +20271,7 @@ static int win_wm_run_u(void) {
       if (kind == 0) {
         int rf = gui_raw_focus(1);
         /* Janela crua (emulador): o byte vai inteiro, exceto as teclas do SO. */
-        if (rf >= 0 && !win_os_key(scb)) {
+        if (rf >= 0 && !win_os_key(scb) && !bxm_on()) {
           gq_push(&gwins[rf], GUI_EV_SCAN, 0, 0, scb);
           win_api_dirty = 1;
           continue;
@@ -18831,6 +20285,16 @@ static int win_wm_run_u(void) {
           sys_mouse_place(mx + (int8_t)packet[1], my - (int8_t)packet[2]);
         mx = sys_mx;
         my = sys_my;
+        if (bxm_on()) {   /* menu ou dialogo de uma BOX: o mouse e dele */
+          int l = packet[0] & 1, r = (packet[0] >> 1) & 1;
+          if (bxm_rato((int)mx, (int)my, l && !prev_left, r && !prev_right, mouse_wheel(), scale,
+                       wins))
+            need_draw = 1;
+          prev_left = l;
+          prev_right = r;
+          if (!need_draw && !dc.on) cursor_draw((int)mx, (int)my, col_cursor);
+          continue;
+        }
         {
           int rf = gui_raw_focus(0);
           if (rf >= 0) {
@@ -18851,7 +20315,7 @@ static int win_wm_run_u(void) {
           int tela = menu_tela;
           int over_cfg, over_tela, over_font, over_adv, over_modes, over_main, over_sair;
           start_menu_geom(&gm, w, h, bar_h, menu_w, menu_item_h, scale);
-          over_cfg = wm_pt((int)mx, (int)my, gm.x, gm.y + 3 * gm.item_h, gm.w, gm.item_h);
+          over_cfg = wm_pt((int)mx, (int)my, gm.x, gm.y + MENU_CFG * gm.item_h, gm.w, gm.item_h);
           over_tela = menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y, gm.sub_w, gm.item_h);
           over_font = menu_cfg == 1 && wm_pt((int)mx, (int)my, gm.sub_x, gm.sub_y + gm.item_h,
                                             gm.sub_w, gm.item_h);
@@ -18860,7 +20324,7 @@ static int win_wm_run_u(void) {
           over_modes = menu_tela && wm_pt((int)mx, (int)my, gm.mode_x, gm.mode_y, gm.mode_w, gm.mode_h);
           over_main = wm_pt((int)mx, (int)my, gm.x, gm.y, gm.w, gm.h);
           /* a linha do Sair, ou o proprio submenu dele ja aberto */
-          over_sair = wm_pt((int)mx, (int)my, gm.x, gm.y + 6 * gm.item_h, gm.w, gm.item_h) ||
+          over_sair = wm_pt((int)mx, (int)my, gm.x, gm.y + MENU_SAIR * gm.item_h, gm.w, gm.item_h) ||
                       (menu_cfg == 2 && sair_item(&gm, (int)mx, (int)my) >= 0);
           if (over_modes || over_tela) {
             cfg = 1;
@@ -19274,7 +20738,8 @@ static int win_wm_run_u(void) {
             note_file_menu = 0;
             handled = 1;
             need_draw = 1;
-          } else if (!menu_open && left && bx_barra_clique((int)mx, (int)my)) {
+          } else if (!menu_open && left &&
+                     (av_barra_clique((int)mx, (int)my) || bx_barra_clique((int)mx, (int)my))) {
             handled = 1;
             need_draw = 1;
           } else if (!menu_open && left && bj_clique((int)mx, (int)my, 1)) {
@@ -19353,10 +20818,10 @@ static int win_wm_run_u(void) {
               need_draw = 1;
             } else if (wm_pt((int)mx, (int)my, gm.x, gm.y, gm.w, gm.h)) {
               int item = ((int)my - gm.y) / gm.item_h;
-              if (item == 3) {
+              if (item == MENU_CFG) {
                 menu_cfg = 1;
                 menu_tela = 0;
-              } else if (item >= 6) {
+              } else if (item >= MENU_SAIR) {
                 menu_cfg = 2;   /* submenu: Fechar ambiente, Reiniciar, Desligar */
                 menu_tela = 0;
               } else {
@@ -19978,6 +21443,18 @@ static int win_wm_run_u(void) {
         need_draw = 1;
         continue;
       }
+      /* Areas: Win+1..4, Win+Shift+1..4, Ctrl+Win+setas (com o menu da tecla Win
+       * aberto ele fecha antes, devolvendo as janelas que escondeu) */
+      if (wk_held && wk_limpo && !(sc & 0x80) && sc != 0xE0 && !kbd_alt_down() &&
+          ((kbd_e0 && kbd_ctrl_down() && (sc == 0x4B || sc == 0x4D)) ||
+           (!kbd_e0 && !kbd_ctrl_down() && sc >= 0x02 && sc < 0x02 + AV_N))) {
+        wk_outra = 1;
+        if (wk_gid() >= 0) wk_toca(wins, &focus, big);
+        av_tecla(sc, shift_on, prev_left);
+        kbd_e0 = 0;
+        need_draw = 1;
+        continue;
+      }
       /* Ctrl+Esc: o mesmo que a tecla Win (teclados e notebooks sem ela, ou
        * com ela presa pelo Fn). O Esc nao vai a janela nenhuma, nem o de
        * soltar: no desktop um Esc sozinho fecha o WIN. */
@@ -20042,6 +21519,20 @@ static int win_wm_run_u(void) {
       }
       if (keymap_kp_nav(sc)) kbd_e0 = 1; /* NumLock desligado: vira seta, Home... */
       if (kbd_e0 && !(sc & 0x80)) kp = keymap_ext_char(sc);
+      if (bxm_on()) {
+        /* menu ou dialogo de uma BOX: o teclado e dele */
+        if (sc == 0xE0) {
+          kbd_e0 = 1;
+          continue;
+        }
+        if (!(sc & 0x80) && sc != SCANCODE_LSHIFT && sc != SCANCODE_RSHIFT) {
+          if (kbd_e0 && !kp) bxm_tecla(0, sc, wins);
+          else bxm_tecla(syn ? syn : kp ? kp : win_keychar(sc), 0, wins);
+          need_draw = 1;
+        }
+        kbd_e0 = 0;
+        continue;
+      }
       if (desk_ren >= 0) {
         /* nome de icone do desktop em edicao: o teclado e dele. Setas, Home,
          * End e Del (E0 + codigo) andam no nome; antes o E0 se perdia aqui. */

@@ -19,7 +19,7 @@ CFLAGS = -pipe -m64 -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns 
   -fno-pic -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large -mstackrealign \
   -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include -Wall -Wno-unused-function
 
-SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt wtls winhttp wcab wxml wrpc wsvc winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet dotnet winapp winui alpc
+SRC = wow64 main pe k32 crt util vm obj exc file sys tables net reg misc crypt wtls winhttp wcab wxml wrpc wsvc winrt pkg zip proc bashbox sig compat user gdi ctl dlg text wfont shell uimisc comctl procmisc sec map safearray ordtab ttf dwrite nt pipe fill profsave picker mf wasapi api32 ucrt kbd mshtml ogl ogl_gen oglu cabinet dotnet winapp winui alpc ntio
 # Navegador do SODOS (c_compiler/browser) dentro do WINE.DLL: o IE dos programas
 # Windows (dll/mshtml.c) monta e desenha as paginas com os mesmos fontes. O
 # malloc da libc guarda estado num static (compartilhado pelos processos no
@@ -45,7 +45,7 @@ CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox mf wasapi picker dwrite wow64 api32 kbd mshtml dotnet winapp winui alpc wrpc wsvc,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox mf wasapi picker dwrite wow64 api32 kbd mshtml dotnet winapp winui alpc ntio wrpc wsvc,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
   $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC))

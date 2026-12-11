@@ -43,7 +43,12 @@ Hoje o SODOS usa o FFmpeg de tres jeitos:
      Decodifica o video do YouTube para MJPEG. Pode passar a usar o do
      item 1 (tem tudo o que ele usa).
 
-Proximo passo: o FFmpeg nativo do SODOS
+  4. Nativo no SODOS, 64 bits (SODOS64\)
+     BUILD.SH    FFmpeg so com decodificadores: o MPLAY (develop\VLC)
+     VPXOPUS.SH  libvpx e libopus, do port do Firefox: o RECVID grava MKV
+                 (VP9 + Opus) com elas
+
+Proximo passo: H.264 nativo no SODOS
   Para um programa do SODOS gravar MP4/H.264 sem a VM (o RECVID direto em
   MP4, ou um gravador estilo OBS), as bibliotecas precisam rodar no proprio
   SODOS. O caminho e o do item 2: o mesmo toolchain do Firefox

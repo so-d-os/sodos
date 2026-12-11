@@ -1,9 +1,11 @@
 /* RECVID.H - o que as partes do RECVID dividem entre si.
  *
  * O RECVID grava a tela, uma janela ou a webcam, com o som do microfone,
- * do PC (o que a placa esta tocando) ou dos dois, num arquivo AVI (video MJPEG
- * + som PCM de 16 bits). O VIDPLAY toca o video; qualquer player (VLC,
- * ffmpeg) toca os dois. Para MP4/H.264 use o develop\FFMPEG (LEIA.TXT de la).
+ * do PC (o que a placa esta tocando) ou dos dois. Dois formatos de arquivo:
+ *   MKV (o padrao): video VP9 + som Opus. Leve e sem limite de tamanho; so no
+ *       RECVID.EXE de 64 bits (BUILD64.SH, que define RECVID_MKV).
+ *   AVI: video MJPEG + som PCM de 16 bits. Grande, ate 1,9 GB; e o que sai
+ *       do cc do SODOS (BUILD.BAT), e o /AVI do outro.
  *
  * Cada fonte cuida de uma coisa:
  *   MAIN.C      linha de comando (sem argumentos abre a janela de controle)
@@ -15,7 +17,9 @@
  *   RECAUDIO.C  captura do som: microfone (k_mic_*) ou o som do PC
  *               (k_audio_capture_*, o loopback do kernel)
  *   RECVIDEO.C  o arquivo AVI: cabecalho, quadros, som e indice
- *   JPEG.C      codificador JPEG (o que vira cada quadro da tela)
+ *   RECMKV.C    o arquivo MKV (so RECVID_MKV)
+ *   RECVP9.C    a compressao do MKV: VP9, Opus e o MJPEG da webcam
+ *   JPEG.C      codificador JPEG (o que vira cada quadro da tela no AVI)
  *   RELOGIO.C   relogio em ms pelo TSC, calibrado pelo CMOS
  *
  * Todas as funcoes do kernel que nao existem em todas as versoes sao
@@ -135,6 +139,26 @@ int avi_fecha(void);                               /* indice e cabecalho final *
 unsigned avi_bytes(void);                          /* tamanho ate agora */
 const char* avi_erro(void);
 
+/* ---------- arquivo MKV (RECMKV.C, RECVP9.C; so com RECVID_MKV) ---------- */
+/* rate = 0: sem som. opus: o OpusHead (nopus bytes). 0 ok, -1 erro (mkv_erro). */
+int mkv_abre(const char* path, int w, int h, int rate, int canais, const unsigned char* opus, int nopus,
+             int preskip);
+/* Um pedaco comprimido: trilha 1 = video, 2 = som; ms desde o comeco do arquivo. */
+int mkv_bloco(int trilha, unsigned ms, int chave, const unsigned char* d, int n);
+int mkv_fecha(unsigned dur_ms);
+unsigned mkv_bytes(void);
+const char* mkv_erro(void);
+
+int cod_video_abre(int w, int h, int qualidade);
+void cod_faixa_video(quadro_t* q);                 /* 0-255 -> 16-235 */
+int cod_video(const quadro_t* q, unsigned ms, int* chave, const unsigned char** p, int* n);
+int cod_som_taxa(int hz);                          /* 1 = o Opus aceita essa taxa */
+int cod_som_abre(int hz, int canais, unsigned char* cab, int* preskip);
+int cod_som(const unsigned char* pcm, int amostras, unsigned char* out, int max);
+int cod_jpeg(const unsigned char* d, int n, quadro_t* q);   /* JPEG -> quadro */
+void cod_fecha(void);
+const char* cod_erro(void);
+
 /* ---------- o motor (GRAVA.C) ---------- */
 #define ORIGEM_TELA   0   /* retangulo x, y, w, h (uma tela ou o ambiente inteiro) */
 #define ORIGEM_JANELA 1   /* janela pelo titulo */
@@ -153,7 +177,8 @@ typedef struct {
   int som_mic;             /* 1 = grava o microfone */
   int som_pc;              /* 1 = grava o som do PC (loopback); com som_mic, os dois */
   int mic;                 /* 1..n: o microfone n de MIC /L (vira SET MIC); 0 = o do SET MIC */
-  char arquivo[128];       /* "" = D:\TEMP\RChhmmss.AVI */
+  int avi;                 /* 1 = AVI em vez de MKV (um nome .AVI tambem vale) */
+  char arquivo[128];       /* "" = D:\TEMP\RChhmmss.MKV (ou .AVI) */
   /* preenchidos por grava_inicia */
   int vw, vh;              /* tamanho do video */
   char aviso[192];         /* "sem som: ..." */
@@ -166,7 +191,10 @@ int grava_ativa(void);
 const grava_cfg* grava_atual(void);     /* a configuracao em uso (arquivo, aviso...) */
 unsigned grava_ms(void);
 unsigned grava_quadros(void);
-unsigned grava_repetidos(void);
+unsigned grava_repetidos(void);         /* AVI: quadros repetidos; MKV: pulados */
+unsigned grava_kb(void);                /* o que ja foi gravado, em KB */
+int grava_tem_mkv(void);                /* 1 = este RECVID.EXE grava MKV */
+int grava_mkv(void);                    /* 1 = a gravacao de agora e MKV */
 int grava_com_som(void);
 const char* grava_erro(void);
 /* k_rec do kernel (REC.DLL); -9 num kernel sem ele (antes do build 315). */

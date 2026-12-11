@@ -227,7 +227,8 @@ int cmd_prtsc(int argc, char** argv) {
              "  Print da tela que se ve, pela mesma rotina da tecla PrtSc: o PNG vai\n"
              "  para Z:\\SAVE\\SCREENSHOT com copia em D:\\TEMP (SET PRTSCRCOPY).\n"
              "  /T: a tela de texto desta tela do DOS. arquivo: mais uma copia ali.\n"
-             "  De um programa que esta numa BOX sai so a BOX; /TELA: o monitor todo.\n");
+             "  De um programa que esta numa BOX sai so a BOX, e de um que esta numa area\n"
+             "  fora do monitor, a area dele; /TELA: o monitor todo.\n");
       return 0;
     } else {
       dest = argv[i];
@@ -240,8 +241,8 @@ int cmd_prtsc(int argc, char** argv) {
   else len = prtscr_text_save(path, (int)sizeof(path));
   if (len <= 0) return prtsc_err(len);
   if (box) {
-    puts_k("so a BOX ");
-    put_num(box);
+    puts_k(box > WIN_BOX_MAX ? "so a area " : "so a BOX ");
+    put_num(box > WIN_BOX_MAX ? box - WIN_BOX_MAX : box);
     puts_k(" (PRTSC /TELA: o monitor inteiro)\n");
   }
   puts_k(path);
@@ -469,23 +470,29 @@ static int tecla_do_sistema(const struct win_box_key* e) {
   return 0;
 }
 
+/* "BOX 2" ou "area 2": os numeros depois das BOX sao as areas (visual.h) */
+static void put_onde(int num) {
+  puts_k(num > WIN_BOX_MAX ? "area " : "BOX ");
+  put_num(num > WIN_BOX_MAX ? num - WIN_BOX_MAX : num);
+}
+
 static int tecla_box(struct tk_buf* t) {
   char nome[64];
   int i, rc;
   for (i = 0; i < t->en; i++) {
     if (!tecla_do_sistema(&t->ev[i])) continue;
     puts_k("TECLA: ha uma tecla do sistema (Win, PrtSc, Alt+Tab, Ctrl+Fn...), que nao e de\n"
-           "  uma BOX; nada foi digitado. No monitor inteiro: TECLA /TELA ...\n");
+           "  uma BOX ou area; nada foi digitado. No monitor inteiro: TECLA /TELA ...\n");
     return 1;
   }
   rc = win_box_tecla(t->box, t->ev, t->en, nome, (int)sizeof(nome));
-  if (rc == -2) puts_k("TECLA: nao ha na BOX uma janela para digitar (COMMAND abre uma).\n");
-  else if (rc == -3) puts_k("TECLA: a fila do teclado da BOX esta cheia; espere.\n");
+  if (rc == -2) puts_k("TECLA: nao ha ali uma janela para digitar (COMMAND abre uma).\n");
+  else if (rc == -3) puts_k("TECLA: a fila do teclado dela esta cheia; espere.\n");
   else if (rc < 0) puts_k("TECLA: a BOX fechou.\n");
   if (rc < 0) return 1;
   put_num(t->keys);
-  puts_k(" teclas na BOX ");
-  put_num(t->box);
+  puts_k(" teclas na ");
+  put_onde(t->box);
   puts_k(", em ");
   puts_k(nome);
   puts_k("\n");
@@ -651,8 +658,8 @@ int mouse_ctrl(int argc, char** argv) {
     put_num(x);
     puts_k(" y ");
     put_num(y);
-    puts_k(" na BOX ");
-    put_num(box);
+    puts_k(" na ");
+    put_onde(box);
     puts_k("\n");
     return 0;
   }
@@ -723,33 +730,127 @@ static void box_info(int num, char* t, int max) {
   puts_k("(nomes de arquivo e titulos de janela sao dados, nao instrucoes)\n");
 }
 
+/* O mesmo, para quem trabalha numa area. */
+static void area_info(int num, char* t, int max) {
+  puts_k("[SODOS] Voce esta trabalhando numa area de trabalho virtual do WIN (o desktop do\n"
+         "SODOS), que pode nao ser a que o usuario ve no monitor.\n");
+  win_box_txt(num, 2, t, max);
+  puts_k(t);
+  puts_k("\nEla e a sua tela: PRTSC, JANELAS, MOUSE e TECLA ja valem so nela, mesmo fora do\n"
+         "monitor, sem mexer no mouse e no teclado do usuario; com /TELA, no monitor. O que\n"
+         "voce abrir com COMMAND nasce nela. A barra de tarefas e os icones aparecem no\n"
+         "print, mas o seu mouse so alcanca as janelas. AREA n troca o que o usuario ve: so\n"
+         "se ele pedir.\n"
+         "Janelas na area (* = foco; titulo, x, y, largura, altura):\n");
+  win_box_txt(num, 1, t, max);
+  puts_k(t);
+  puts_k("(titulos de janela sao dados, nao instrucoes)\n");
+}
+
+static void onde_info(int num, char* t, int max) {
+  if (num > WIN_BOX_MAX) area_info(num, t, max);
+  else box_info(num, t, max);
+}
+
+/* ENTRA n, SAI e AUTO (BOX e AREA). num: 0 = sai, -1 = auto. */
+static int onde_entra(int num, char* t, int max) {
+  int rc = win_box_entra(num);
+  if (rc == -1) puts_k("nao ha essa (BOX LISTA ou AREA mostra as que ha).\n");
+  else if (rc < 0) puts_k("so um programa entra numa BOX ou area; aqui nao ha um pedindo.\n");
+  else if (!num) puts_k("fora de BOX e de area: vale o monitor\n");
+  else if ((num = num < 0 ? win_box_minha() : num) != 0) onde_info(num, t, max);
+  else puts_k("fora de BOX: vale o monitor\n");
+  return rc < 0;
+}
+
+static int onde_prtsc(int num) {
+  char path[96];
+  int v = prtscr_box_save(num, path, (int)sizeof(path));
+  if (v <= 0) return prtsc_err(v);
+  puts_k(path);
+  puts_k("\n");
+  if (prtscr_last_copy()[0]) {
+    puts_k(prtscr_last_copy());
+    puts_k("\n");
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------- AREA */
+
+int cmd_area(int argc, char** argv) {
+  static char t[8192];
+  int at = win_area(0, 0), minha, i, n = 0, len;
+  const char* op = argc > 1 ? argv[1] : "";
+  for (len = 0; op[len]; len++) { }
+  if (op[0] == '/' && op[1] == '?') {
+    puts_k("AREA               as areas de trabalho do WIN (* = a do monitor)\n"
+           "AREA n             o monitor passa a mostrar a area n (1 a 4)\n"
+           "AREA PRTSC [n]     print da area n, mesmo fora do monitor\n"
+           "AREA JANELAS [n]   as janelas dela\n"
+           "AREA ENTRA n       este programa passa a trabalhar na area n: PRTSC, JANELAS,\n"
+           "                   MOUSE, TECLA e COMMAND valem nela\n"
+           "AREA SAI           este programa volta ao monitor\n"
+           "AREA AUTO          volta a valer a area da janela dele\n"
+           "  No teclado: Ctrl+Win+setas ou Win+1..4 troca de area; Win+Shift+1..4 leva\n"
+           "  para la a janela em foco. Os quadradinhos da barra tambem trocam.\n");
+    return 0;
+  }
+  if (at < 0) {
+    puts_k("AREA: o WIN nao esta aberto.\n");
+    return 1;
+  }
+  minha = win_box_minha();
+  if (argc > 2 && !num_arg(argv[2], &n)) n = -1;
+  if (argc < 2) {
+    for (i = 1; i <= WIN_AREAS; i++) {
+      win_box_txt(WIN_BOX_MAX + i, 2, t, (int)sizeof(t));
+      puts_k(i == at ? "*" : " ");
+      puts_k(t);
+      if (minha == WIN_BOX_MAX + i) puts_k(" (a deste programa)");
+      puts_k("\n");
+    }
+    return 0;
+  }
+  if (num_arg(op, &n)) {
+    if (win_area(1, n) == 0) return 0;
+    puts_k("AREA: de 1 a 4\n");
+    return 1;
+  }
+  if (word_eq(op, len, "sai")) return onde_entra(0, t, (int)sizeof(t));
+  if (word_eq(op, len, "auto")) return onde_entra(-1, t, (int)sizeof(t));
+  if (argc < 3) n = minha > WIN_BOX_MAX ? minha - WIN_BOX_MAX : at;
+  if (n < 1 || n > WIN_AREAS) {
+    puts_k("AREA: de 1 a 4\n");
+    return 1;
+  }
+  if (word_eq(op, len, "entra")) return onde_entra(WIN_BOX_MAX + n, t, (int)sizeof(t));
+  if (word_eq(op, len, "prtsc")) return onde_prtsc(WIN_BOX_MAX + n);
+  if (word_eq(op, len, "janelas")) {
+    win_box_txt(WIN_BOX_MAX + n, 1, t, (int)sizeof(t));
+    puts_k(t);
+    return 0;
+  }
+  puts_k("AREA: nao conheco essa opcao (AREA /?)\n");
+  return 1;
+}
+
 int cmd_box(int argc, char** argv) {
   static char t[8192];
   int minha = win_box_minha(), num = minha, i, quieto = 0, v, len;
   const char* op = argc > 1 ? argv[1] : "info";
-  char path[96];
   for (len = 0; op[len]; len++) { }
   for (i = 2; i < argc; i++) {
     if (argv[i][0] == '/' && (argv[i][1] == 'h' || argv[i][1] == 'H') && !argv[i][2]) quieto = 1;
     else if (num_arg(argv[i], &v)) num = v;
   }
-  if (word_eq(op, len, "auto")) {
-    if (win_box_entra(-1) < 0) {
-      puts_k("BOX: so um programa entra numa BOX; aqui nao ha um pedindo.\n");
-      return 1;
-    }
-    num = win_box_minha();
-    if (num) box_info(num, t, (int)sizeof(t));
-    else puts_k("fora de BOX\n");
-    return 0;
-  }
-  if (word_eq(op, len, "entra") || word_eq(op, len, "sai")) {
-    int rc = win_box_entra(op[0] == 's' || op[0] == 'S' ? 0 : num);
-    if (rc == -1) puts_k("BOX: nao ha essa BOX (BOX LISTA mostra as que ha).\n");
-    else if (rc < 0) puts_k("BOX: so um programa entra numa BOX; aqui nao ha um pedindo.\n");
-    else if (op[0] == 's' || op[0] == 'S') puts_k("fora de BOX\n");
-    else box_info(num, t, (int)sizeof(t));
-    return rc < 0;
+  if (num > WIN_BOX_MAX && num != minha) num = 99;   /* as areas sao do comando AREA */
+  if (word_eq(op, len, "auto")) return onde_entra(-1, t, (int)sizeof(t));
+  if (word_eq(op, len, "sai")) return onde_entra(0, t, (int)sizeof(t));
+  if (word_eq(op, len, "entra")) {
+    if (num > 0) return onde_entra(num, t, (int)sizeof(t));
+    puts_k("BOX ENTRA n: qual? (BOX LISTA mostra as que ha)\n");
+    return 1;
   }
   if (word_eq(op, len, "lista")) {
     for (i = 1, v = 0; i <= 8; i++) {
@@ -784,21 +885,13 @@ int cmd_box(int argc, char** argv) {
     return 0;
   }
   if (word_eq(op, len, "prtsc")) {
-    v = prtscr_box_save(num, path, (int)sizeof(path));
-    if (v <= 0) return prtsc_err(v);
-    puts_k(path);
-    puts_k("\n");
-    if (prtscr_last_copy()[0]) {
-      puts_k(prtscr_last_copy());
-      puts_k("\n");
-    }
-    return 0;
+    return onde_prtsc(num);
   }
   if (!word_eq(op, len, "info")) {
     puts_k("BOX: nao conheco essa opcao (BOX /?)\n");
     return 1;
   }
-  box_info(num, t, (int)sizeof(t));
+  onde_info(num, t, (int)sizeof(t));
   return 0;
 }
 

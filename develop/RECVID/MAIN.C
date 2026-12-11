@@ -1,5 +1,5 @@
 /* MAIN.C - RECVID: grava a tela, uma janela, uma tela de texto ou a webcam,
- * com o microfone, num arquivo AVI (MJPEG + PCM). LEIA.TXT tem o uso.
+ * com o microfone, em MKV (VP9 + Opus) ou AVI (MJPEG + PCM). LEIA.TXT tem o uso.
  *
  *   recvid               janela de controle (CONTROLE.C): escolhe e clica REC
  *   recvid [opcoes] ...  grava pela linha de comando, no Command
@@ -12,10 +12,22 @@
 #include <so.h>
 #include "RECVID.H"
 
+#ifdef RECVID_MKV
+/* O malloc grande pega a memoria acima de 4 GB, e nao a arena baixa que o WIN
+ * e o WINE dividem (c_compiler/lib/stdlib.c; o MPLAY faz o mesmo). */
+const unsigned long __so_malloc_high_min = 1;
+
+/* Sem nenhuma variavel __thread o port usa threads cooperativas na CPU do
+ * WIN, e a compressao travaria o desktop. Com uma, cada pthread vira uma
+ * k_thread em outra CPU (src13/firefox/sodos/port/sodos_thread.c). */
+static __thread volatile int tls_marca;
+#endif
+
 static void uso(void) {
-  printf("RECVID - grava a tela, uma janela ou a webcam, com o microfone, em AVI\n\n");
+  printf("RECVID - grava a tela, uma janela ou a webcam, com o microfone, em %s\n\n",
+         grava_tem_mkv() ? "MKV" : "AVI");
   printf("  recvid                abre a janela de controle (escolhe e clica REC)\n");
-  printf("  recvid [opcoes] [ARQUIVO.AVI]\n\n");
+  printf("  recvid [opcoes] [ARQUIVO]\n\n");
   printf("  (sem opcao)   a tela principal inteira, reduzida a metade se for grande\n");
   printf("  /M:n          a tela n do monitor (1 = principal)\n");
   printf("  /A            o ambiente completo (todas as telas)\n");
@@ -25,14 +37,17 @@ static void uso(void) {
   printf("  /W            a webcam USB;  /WR:LxA escolhe o tamanho\n");
   printf("  /E:pct        escala da tela, 10..100 (padrao 50 acima de 1280 px)\n");
   printf("  /Q:n          quadros por segundo (padrao 10; webcam 15)\n");
-  printf("  /C:n          qualidade do JPEG, 1..100 (padrao 75)\n");
+  printf("  /C:n          qualidade da imagem, 1..100 (padrao 75)\n");
   printf("  /S:n          para depois de n segundos (senao Esc ou Q)\n");
   printf("  /T:n          espera n segundos antes de comecar\n");
   printf("  /N            sem microfone;  /HZ:n taxa do som (48000);  /ST estereo\n");
   printf("  /PC           grava tambem o som do PC (o que esta tocando); /N /PC so ele\n");
+  if (grava_tem_mkv())
+    printf("  /AVI          grava em AVI (MJPEG + PCM: grande, ate 1,9 GB) em vez de MKV\n");
   printf("  /L            lista janelas, modos da webcam e microfones\n");
   printf("  /B            mede: ms para tirar e codificar cada quadro (nada e gravado)\n\n");
-  printf("  Sem ARQUIVO: D:\\TEMP\\RChhmmss.AVI. Enquanto grava, o \"mostrar desktop\"\n");
+  printf("  Sem ARQUIVO: D:\\TEMP\\RChhmmss.%s. Enquanto grava, o \"mostrar desktop\"\n",
+         grava_tem_mkv() ? "MKV" : "AVI");
   printf("  da barra tem um ponto vermelho piscando (REC.DLL).\n");
 }
 
@@ -117,6 +132,8 @@ static int le_opcoes(int argc, char** argv, grava_cfg* c, int* espera) {
         printf("RECVID: nao ha a tela %s\n", v);
         return -1;
       }
+    } else if (opcao(a, "AVI", &v)) {
+      c->avi = 1;
     } else if (opcao(a, "A", &v)) {
       c->x = c->y = 0;
       k_win_size(&c->w, &c->h);
@@ -195,8 +212,8 @@ static int mede(grava_cfg* c) {
 
 static void status(void) {
   unsigned s = grava_ms() / 1000;
-  printf("\r  %02u:%02u  %u quadros (%u repetidos)  %u KB%s   ", s / 60, s % 60, grava_quadros(),
-         grava_repetidos(), avi_bytes() / 1024, grava_com_som() ? "  com som" : "");
+  printf("\r  %02u:%02u  %u quadros (%u %s)  %u KB%s   ", s / 60, s % 60, grava_quadros(),
+         grava_repetidos(), grava_mkv() ? "pulados" : "repetidos", grava_kb(), grava_com_som() ? "  com som" : "");
   fflush(stdout);
 }
 
@@ -206,6 +223,9 @@ int main(int argc, char** argv) {
   int r, espera, parar = 0, falhou = 0;
   unsigned ult = 0;
 
+#ifdef RECVID_MKV
+  tls_marca = 1;
+#endif
   if (argc < 2) return controle();
   r = le_opcoes(argc, argv, &c, &espera);
   if (r) return r < 0 ? 1 : 0;
@@ -222,7 +242,8 @@ int main(int argc, char** argv) {
   }
   g = grava_atual();
   if (g->aviso[0]) printf("RECVID: %s\n", g->aviso);
-  printf("RECVID: %d x %d, %d q/s, qualidade %d%s\n", g->vw, g->vh, g->qps, g->qualidade,
+  printf("RECVID: %s, %d x %d, %d q/s, qualidade %d%s\n", grava_mkv() ? "MKV (VP9)" : "AVI (MJPEG)", g->vw,
+         g->vh, g->qps, g->qualidade,
          grava_com_som() ? ", com som" : ", sem som");
   printf("  -> %s   (Esc ou Q para)\n", g->arquivo);
 
@@ -249,6 +270,6 @@ int main(int argc, char** argv) {
     printf("RECVID: %s\n", grava_erro());
     return 1;
   }
-  printf("RECVID: gravado %s (%u KB)\n", g->arquivo, avi_bytes() / 1024);
+  printf("RECVID: gravado %s (%u KB)\n", g->arquivo, grava_kb());
   return falhou;
 }

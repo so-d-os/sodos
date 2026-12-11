@@ -80,6 +80,7 @@ struct pinst {
   DWORD pid[2];
   struct chunk *q[2], *qt[2]; /* q[x] = o que o lado x vai ler */
   int msg_read[2];
+  int nowait[2];           /* FILE_PIPE_COMPLETE_OPERATION: ler vazio falha na hora */
   struct pend rd[2];
   struct pend conn;        /* ConnectNamedPipe pendente */
   struct wobj* obj[2];     /* objeto do handle de cada lado (para a IOCP) */
@@ -402,6 +403,35 @@ int wpipe_mode(HANDLE h) {
   fl = end == 0 ? pi->omode : pi->cflags;
   return (fl & 0x40000000u) ? 0 : 0x20;
 }
+/* FilePipeInformation (nt.c): {ReadMode, CompletionMode}. O Bun 1.4.6 poe o
+ * pipe em modo nao bloqueante assim para escrever e para ler o que houver. */
+int wpipe_getmode(HANDLE h, DWORD* v) {
+  int x;
+  struct pinst* pi = pipe_of(h, &x);
+  if (!pi) return 0;
+  v[0] = pi->msg_read[x] != 0;
+  v[1] = pi->nowait[x] != 0;
+  return 1;
+}
+int wpipe_setmode(HANDLE h, const DWORD* v) {
+  int x;
+  struct pinst* pi = pipe_of(h, &x);
+  if (!pi) return 0;
+  pi->msg_read[x] = v[0] == 1 && (pi->pmode & PIPE_TYPE_MESSAGE);
+  pi->nowait[x] = v[1] == 1;
+  return 1;
+}
+/* ponta do cliente a partir do handle do servidor (NtOpenFile com o servidor
+ * em RootDirectory e nome vazio: os pipes anonimos do Windows 10) */
+HANDLE wpipe_open_end(HANDLE server, DWORD flags) {
+  int x;
+  struct pinst* pi = pipe_of(server, &x);
+  if (!pi || x != 0) {
+    wset_lasterr(ERROR_INVALID_HANDLE);
+    return INVALID_HANDLE_VALUE;
+  }
+  return wpipe_open(pi->name, flags);
+}
 /* GetFileInformationByHandleEx num pipe (file.c): -1 = nao e pipe. O
  * crashpad-handler pede FileNameInfo no pipe herdado para saber o nome; o
  * Windows responde "\\nome", relativo a \\.\pipe. */
@@ -608,6 +638,15 @@ int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ovp) {
     if (x == 0 && !pi->connected && !pi->ever_client) {
       wunlock();
       wset_lasterr(ERROR_PIPE_LISTENING);
+      return 0;
+    }
+    if (pi->nowait[x]) {
+      wunlock();
+      wset_lasterr(ERROR_NO_DATA);
+      if (ov) {
+        ov->internal = 0xC00000D9u; /* STATUS_PIPE_EMPTY */
+        ov->internal_high = 0;
+      }
       return 0;
     }
     if (!ov && !pi->rd[x].used && !wp()->exiting) {

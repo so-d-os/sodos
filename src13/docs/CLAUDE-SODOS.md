@@ -95,6 +95,17 @@ Dentro de uma BOX, `prtsc` sai só com ela, mesmo coberta ou minimizada, e `jane
 - `command PROG`: a janela nasce dentro da BOX.
 - `mouse /tela ...` e `tecla /tela ...` usam o mouse e o teclado de verdade: só se o usuário pedir algo fora da BOX.
 
+## Quando você está numa área de trabalho
+
+O WIN tem quatro áreas de trabalho virtuais, e o monitor mostra uma. Se a janela do programa em que você roda está numa que o monitor não mostra (ou depois de `area entra N`), o aviso do hook começa com `[SODOS] Voce esta trabalhando numa area`. Aí ela é a sua tela, como se fosse uma BOX do tamanho do monitor: `prtsc`, `janelas`, `mouse`, `tecla` e `command` valem só nela, sem mexer no que o usuário vê. O mouse alcança só as janelas; a barra e os ícones aparecem no print, mas não respondem.
+
+| Linha | O que faz |
+|---|---|
+| `area` | As áreas, com quantas janelas cada uma tem (`*` = a do monitor). |
+| `area entra N` / `area sai` / `area auto` | Esta sessão passa a trabalhar na área N / no monitor / de novo na da sua janela. |
+| `area prtsc N`, `area janelas N` | O print e as janelas de uma área, mesmo fora do monitor. |
+| `area N` | Troca a área que o usuário vê: só se ele pedir. |
+
 ## Trocar kernel ou WINE.DLL sem reiniciar
 
 Num kernel com a troca a quente (`TROCA` sem argumentos responde), um kernel ou WINE.DLL novo não precisa de reboot:
@@ -119,4 +130,4 @@ O número do build (`ver`, `TROCA`, `\LOG\BOOT.LOG`) é sequencial e fica em `sr
 - No desktop, sem janela com foco, `{ESC}` fecha o WIN inteiro. `{CTRL+ALT+DEL}` leva o sistema para a tela 1 (Ctrl+F1); na tela 1 reinicia o computador. Não mande essas teclas sem necessidade.
 - A pasta atual do `sodos` é a do SODOS, não a do Linux: use caminhos completos ou mande antes `sh /d/WSL/SODOS cd /d/PASTA`. Ela é a do desktop do WIN: o `command` aberto depois começa nela. Cada Command e cada programa do WIN tem a sua pasta, e o `cd` de um não muda a dos outros.
 - O SODOS aceita nomes longos (VFAT LFN, em FAT16 e FAT32): os programas recebem até 31 caracteres, e um nome mais longo chega como o apelido 8.3 (`NOME~1.EXT`). Não é preciso encolher nomes para 8.3. O texto dos programas é em CP850. Para compilar: `sh /d/WSL/SODOS cc -I /d/ -L /d/ -o /d/PASTA/PROG.EXE /d/PASTA/PROG.C`.
-- Mais detalhes no repositório do SODOS: `src13/docs/CONTROLE.md` e, sobre a BOX, `src13/docs/BOX.md`.
+- Mais detalhes no repositório do SODOS: `src13/docs/CONTROLE.md` sobre a BOX, `src13/docs/BOX.md`, e sobre as áreas, `src13/docs/AREAS.md`.

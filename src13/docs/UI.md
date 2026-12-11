@@ -188,9 +188,9 @@ mais opaca a cada tecla. Em 8bpp tudo fica opaco.
 
 ## BOX: ambientes de janelas no desktop (Win+Enter)
 
-`Win+Enter`, ou **Novo ambiente** no botao direito do desktop, arma o desenho: o
-primeiro clique fixa um canto, arrastar mostra o retangulo (com o tamanho em
-pixels) e soltar cria a BOX, com no minimo 160x80. `Esc` cancela o desenho;
+`Win+Enter`, ou **Novo ambiente** (icone de quadrado) no botao direito do
+desktop, arma o desenho: o primeiro clique fixa um canto, arrastar mostra o
+retangulo (com o tamanho em pixels) e soltar cria a BOX, com no minimo 160x80. `Esc` cancela o desenho;
 arrastando ou mudando o tamanho, devolve a caixa e as janelas ao que eram.
 
 A BOX e uma placa de vidro escuro com um fio de borda de 1 px e um titulo mais
@@ -207,6 +207,28 @@ Titulo: arrasta a caixa; o duplo clique amplia. A direita dele:
 - **ampliar**: ocupa o monitor onde ela esta (acima da barra); de novo, volta;
 - **X**: desfaz a caixa e todas as ligacoes. As janelas ficam onde estao.
   `Win+Shift+Enter` faz o mesmo com a BOX sob o rato.
+
+A esquerda do titulo, as tres linhas abrem o **menu** da BOX (`bxm_*`):
+
+- **Arquivo > Abrir BOX**: a lista das salvas (duplo clique ou Enter abre). Ela
+  nasce como outra BOX, no lugar em que foi salva; a que ja esta aberta vem para
+  a frente;
+- **Arquivo > Salvar** e **Salvar como**: grava `D:\user\default\box\NOME.box`
+  (texto: lugar, tamanho, atalhos e programas abertos nela) e poe o nome no
+  titulo. Sem nome ainda, o Salvar pede um;
+- **Excluir**: pede confirmacao, apaga o arquivo salvo e desfaz a BOX;
+- **Sair**: o mesmo que o X. O arquivo salvo fica.
+
+Programas (`bxr_*`): cada linha `janela x y w h ocupa PROGRAMA` do arquivo e um
+programa que estava na BOX ao salvar: o caminho (de um `.BAT`, o dele) ou
+`#Command` e os outros do WIN. Ao abrir a BOX o WIN pergunta se reabre; no Sim,
+`bxr_passo` abre um a cada meio segundo, sem argumentos (a tela inicial), e poe
+a janela no lugar e no tamanho de antes quando ela aparece (espera ate 2 min). O
+que continua aberto no mesmo lugar volta a ser da BOX sem abrir de novo. De um
+programa com varias janelas so conta a maior.
+
+As setas, Enter e Esc andam no menu e nos dialogos (`bxd_*`). Enquanto um deles
+esta aberto, o mouse e o teclado do usuario sao dele.
 
 O canto de baixo a direita muda o tamanho. As janelas da caixa acompanham na
 largura (`bx_marca`, `bx_aplica`), e o mesmo vale ao ampliar e ao voltar:
@@ -248,6 +270,10 @@ que estiver sob o rato.
 
 A BOX tambem e o espaco de trabalho do Claude e dos outros programas que estao
 nela (comando `BOX`): ver `docs/BOX.md`.
+
+## Areas de trabalho virtuais (Ctrl+Win+setas)
+
+Quatro areas; `Win+1..4` troca, `Win+Shift+1..4` leva a janela. Ver `docs/AREAS.md`.
 
 ## Ctrl+Enter (build 76)
 

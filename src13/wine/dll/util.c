@@ -880,6 +880,8 @@ void wine_pid_gone(uint32_t kpid) {
   {
     void wrpc_pid_gone(uint32_t kpid); /* wrpc.c: servidor RPC do processo */
     void wsvc_pid_gone(uint32_t kpid); /* wsvc.c: servico que rodava nele */
+    void wnt_pid_gone(uint32_t kpid);  /* ntio.c: pedidos NtReadFile... dele */
+    wnt_pid_gone(kpid);
     wrpc_pid_gone(kpid);
     wsvc_pid_gone(kpid);
   }

@@ -215,6 +215,9 @@ static uintptr_t notimpl_value(const char* n) {
   if (strncmp(n, "Jet", 3) == 0) return RV_INVALID;
   if (strncmp(n, "HidP_", 5) == 0) return 0xC0110020u; /* HIDP_STATUS_NOT_IMPLEMENTED */
   if (strncmp(n, "NCrypt", 6) == 0) return 0x80090029u; /* NTE_NOT_SUPPORTED */
+  /* firewall (fwpuclnt) e contas (netapi32): DWORD de erro. Com 0 o teste da
+   * caixa de areia do Claude Code achava que tinha aberto o firewall */
+  if (strncmp(n, "Fwpm", 4) == 0 || strncmp(n, "NetUser", 7) == 0 || strncmp(n, "NetLocalGroup", 13) == 0) return RV_ERR;
   /* Windows Installer: UINT de erro (0 = ERROR_SUCCESS) */
   if (strncmp(n, "Msi", 3) == 0 || strncmp(n, "msi.dll#", 8) == 0) return RV_ERR;
   return 0;
@@ -383,6 +386,14 @@ static void* nt_stub(const char* name) {
 }
 
 #endif
+/* import estatico Nt e Zw que falta (pe.c): responde NOT_IMPLEMENTED em vez de
+ * encerrar o processo com 0xC0000139 (o Claude Code 2.1.345, 11/12/2026) */
+void* wine_nt_stub(const char* dll, const char* name) {
+  if (strncmp(dll, "ntdll", 5) != 0 && strncmp(dll, "NTDLL", 5) != 0) return 0;
+  if (!((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w')) || name[2] < 'A' || name[2] > 'Z')
+    return 0;
+  return nt_stub(name);
+}
 
 static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
   struct wmod* m = pe_from_handle(h);
