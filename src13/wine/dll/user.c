@@ -489,6 +489,14 @@ void wgui_world_service(void) {
     menu_fn mf = (menu_fn)k_dl_sym(0, "k_gui_menu", 0);
     int rc = k_gui_panel(g->req_title, g->req_x, g->req_y, g->req_w, g->req_h);
     if (rc == 0 && mf) mf(1);
+    /* Painel transparente: o menu do Electron (cantos redondos e sombra, alfa
+     * do UpdateLayeredWindow) aparecia sobre um retangulo claro do tamanho da
+     * janela, porque o canvas do painel era opaco (sys_color 15). */
+    if (rc == 0) {
+      typedef int (*transp_fn)(int);
+      transp_fn tf = (transp_fn)k_dl_sym(0, "k_gui_transp", 0);
+      g->canvas_transp = tf && tf(1) == 0;
+    }
     g->req_rc = rc;
     if (rc != 0) wlogx("k_gui_panel falhou: ", (uint64_t)(int64_t)rc);
   } else if (g->req == 1) {
@@ -791,6 +799,7 @@ static void tray_menu_pos(struct wgui* g, struct wwin* main) {
   int sw = 0, sh = 0, pw = 0, ph = 0, lo, hi, x, y;
   g->req_panel = 0;
   g->canvas_panel = 0;
+  g->canvas_transp = 0;
   g->scr_dx = g->scr_dy = 0;
   if (!g->tray_at || wnow_ms() - g->tray_at > 3000 || !win_popup(main) || !win_menu_like(main)) return;
   k_win_size(&sw, &sh);
@@ -1021,13 +1030,31 @@ static void surf_blend_pm(struct surf* dst, int dx, int dy, const struct surf* s
         d[0] = s[0];
         d[1] = s[1];
         d[2] = s[2];
+        d[3] = 255;
       } else if (a) {
         k = 255 - a;
         for (j = 0; j < 3; j++) {
           c = s[j] + (d[j] * k + 127) / 255;
           d[j] = (uint8_t)(c > 255 ? 255 : c);
         }
+        /* alfa tambem (so conta no painel transparente; no opaco fica 255) */
+        c = a + (d[3] * k + 127) / 255;
+        d[3] = (uint8_t)(c > 255 ? 255 : c);
       }
+    }
+  }
+}
+/* Canvas do painel transparente: composto pre-multiplicado (fundo 0), vai
+ * para o k_gui_pixels com o alfa direto, como o WIN mistura. */
+static void surf_unpremul(struct surf* s) {
+  size_t i, n = (size_t)s->w * (size_t)s->h;
+  uint8_t* p = s->px;
+  for (i = 0; i < n; i++, p += 4) {
+    unsigned a = p[3], j, c;
+    if (a == 255 || !a) continue;
+    for (j = 0; j < 3; j++) {
+      c = (p[j] * 255u + a / 2) / a;
+      p[j] = (uint8_t)(c > 255 ? 255 : c);
     }
   }
 }
@@ -1036,15 +1063,19 @@ static void compose_on(struct wgui* g, struct wwin* root) {
   struct wwin* v[32];
   int n, i;
   struct surf* cv = scr_canvas(g, root);
+  int clear = !root && g->canvas_panel && g->canvas_transp;
   if (root ? !xtra_of(g, root) : !g->canvas_open) return;
   if (!cv->px) return;
   n = visible_on(g, root, v, 32);
   layout_on(g, root);
   /* Fundo cinza so se a principal nao cobre o canvas todo (o Claude e
    * outros apps ocupam a tela toda: pintar de cinza e cobrir de novo
-   * custava uma copia a mais por quadro). */
-  if (!n || v[0] != scr_main(g, root) || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < cv->w ||
-      v[0]->cy + v[0]->s.h < cv->h)
+   * custava uma copia a mais por quadro). No painel transparente (menu da
+   * bandeja) o fundo e invisivel: aparece o desktop atras. */
+  if (clear)
+    memset(cv->px, 0, (size_t)cv->w * (size_t)cv->h * 4u);
+  else if (!n || v[0] != scr_main(g, root) || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < cv->w ||
+           v[0]->cy + v[0]->s.h < cv->h)
     surf_fill(cv, 0, 0, cv->w, cv->h, sys_color(15));
   for (i = 0; i < n; i++) {
     struct wwin* w = v[i];
@@ -1068,6 +1099,7 @@ static void compose_on(struct wgui* g, struct wwin* root) {
     if (w->mb) menubar_paint(g, cv, w);
   }
   menupop_paint(g, cv, root); /* menu aberto por cima de tudo */
+  if (clear) surf_unpremul(cv);
   if (!root) g->canvas_dirty = 0;
 }
 

@@ -307,6 +307,7 @@ struct wgui {
   int tray_cx, tray_cy; /* onde foi (tela do WIN) */
   /* menu da bandeja: painel sem moldura do WIN no ponto do clique */
   int canvas_panel;
+  int canvas_transp;    /* o painel e transparente (k_gui_transp): o canvas leva o alfa */
   int scr_dx, scr_dy;   /* canvas (0,0) em coordenadas de tela do programa */
   int req_panel, req_x, req_y;
   /* Janelas a mais do WIN (k_gui_win_*, kernel de 2026-12-03 em diante): cada
