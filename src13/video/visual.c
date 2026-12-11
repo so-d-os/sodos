@@ -1659,10 +1659,14 @@ static int bv_seta_vista(int k, int* x, int* y, int* w, int* h);
 #define AV_N     4
 #define AV_MIN0  32     /* min da janela escondida por estar noutra area */
 #define AV_TODAS 0xFF   /* a janela aparece em todas (paineis, SODOS IA) */
+#define AV_PRINC 0xFE   /* dois monitores: na tela da esquerda, que nao troca */
 static int av_at;       /* a area que o monitor mostra (0..AV_N - 1) */
 static uint8_t* av_jan(int i);   /* a area da janela i (BX_JAN) */
 static int av_vista(void);
 static int av_na(int i);
+static int av_ve(int a);
+static int av_na_a(int a);
+static int av_x2(void);
 
 /* D:\SODOS\WIN.CFG: cada linha run=<linha do prompt> abre um Command quando
  * o WIN sobe e roda a linha nele, a vista (a API e a PONTE do START.BAT, por
@@ -13655,7 +13659,7 @@ int gui_panel_open(const char* title, int x, int y, int w, int h) {
   gui.title_h = 0;
   gui.panel = 1;
   gui.menu = 0;
-  if (*av_jan(WM_MAX + gui_ix) == av_at) *av_jan(WM_MAX + gui_ix) = AV_TODAS;
+  if (av_ve(*av_jan(WM_MAX + gui_ix))) *av_jan(WM_MAX + gui_ix) = AV_TODAS;
   if (at_on) at_gid = gui_ix;
   win_api_dirty = 1;
   return 0;
@@ -14752,7 +14756,7 @@ static void bx_esconde(int k, struct wm_win* wins) {
 static void bx_volta(int k, struct wm_win* wins) {
   struct bx_jan j;
   if (k < 0 || k >= bx_n || !wins) return;
-  if (bx[k].av != av_at) av_vai(bx[k].av);   /* ela esta noutra area */
+  if (!av_ve(bx[k].av)) av_vai(bx[k].av);   /* ela esta noutra area */
   if (!bx[k].hid) {
     bx_frente(k, wins);
     return;
@@ -14977,9 +14981,9 @@ static int bx_de_num(int num) {
   int k;
   if (num > BX_MAX && num <= BX_MAX + AV_N) {   /* uma area: a tela inteira */
     struct wmbox* b = &bx[k = num - 1];
-    b->x = 0;
+    b->x = av_x2();   /* dois monitores: a area e so a tela da direita */
     b->y = -bx_th();
-    b->w = (int)gfx_w;
+    b->w = (int)gfx_w - b->x;
     b->h = (int)gfx_h + bx_th();
     b->z = 0;
     b->max = 1;   /* nao adota janelas */
@@ -15001,7 +15005,7 @@ static int bv_da(int k, int i) {
 /* a caixa ou area num nao esta no monitor */
 static int av_num_fora(int num) {
   int k = bx_de_num(num);
-  return k >= 0 && bx[k].av != av_at;
+  return k >= 0 && !av_ve(bx[k].av);
 }
 
 static int bv_parente(uint32_t a, uint32_t b) {
@@ -15252,7 +15256,7 @@ static void bv_poe(int i, int num, int quieto) {
     struct wm_win* w = &c_wins[i];
     bv_lugar(i, num, c_title_h, &w->x, &w->y, &w->w, &w->h);
   }
-  oc = k < BX_MAX && (bx[k].hid & 1) ? BX_MIN0 + num : bx[k].av != av_at ? AV_MIN0 : 0;
+  oc = k < BX_MAX && (bx[k].hid & 1) ? BX_MIN0 + num : !av_ve(bx[k].av) ? AV_MIN0 : 0;
   if (oc && i < WM_MAX) c_wins[i].min = oc;
   else if (oc) gwins[i - WM_MAX].min = oc;
   if (quieto) {
@@ -16217,7 +16221,7 @@ int win_windows(char* out, int max) {
     int32_to_string(c_wins[i].h, num, (int)sizeof(num));
     if (pos < max - 1) out[pos++] = ' ';
     for (k = 0; num[k] && pos < max - 2; k++) out[pos++] = num[k];
-    if (*av_jan(i) != av_at && *av_jan(i) != AV_TODAS) {
+    if (!av_ve(*av_jan(i))) {
       const char* z = " (area ";
       for (k = 0; z[k] && pos < max - 4; k++) out[pos++] = z[k];
       if (pos < max - 4) out[pos++] = (char)('1' + *av_jan(i));
@@ -16245,7 +16249,7 @@ int win_windows(char* out, int max) {
       bv_n(&t, g->cw);
       bv_s(&t, " ");
       bv_n(&t, g->title_h + g->ch);
-      if (*av_jan(WM_MAX + i) != av_at && *av_jan(WM_MAX + i) != AV_TODAS) {
+      if (!av_ve(*av_jan(WM_MAX + i))) {
         bv_s(&t, " (area ");
         bv_n(&t, *av_jan(WM_MAX + i) + 1);
         bv_s(&t, ")");
@@ -18031,7 +18035,7 @@ static int bx_barra(int xr, int xmin, int by, int bar_h, int scale, int tela) {
   for (k = bx_n - 1; k >= 0; k--) {
     char num[2];
     int y = by + (bar_h - s) / 2, tw;
-    if (!(bx[k].hid & 1) || bx[k].av != av_vista() || xr - s < xmin) continue;
+    if (!(bx[k].hid & 1) || !av_na_a(bx[k].av) || xr - s < xmin) continue;
     xr -= s;
     bx_ix[k][tela] = xr;
     num[0] = (char)('0' + bx[k].num);
@@ -18057,7 +18061,7 @@ static int bx_barra_clique(int x, int y) {
   if (!c_wins || bh <= 0 || y < (int)gfx_h - bh || y >= (int)gfx_h || fs_ativa()) return 0;
   for (k = 0; k < bx_n; k++)
     for (t = 0; t < 2; t++)
-      if ((bx[k].hid & 1) && bx[k].av == av_at && bx_ix[k][t] >= 0 && x >= bx_ix[k][t] - 3 &&
+      if ((bx[k].hid & 1) && av_ve(bx[k].av) && bx_ix[k][t] >= 0 && x >= bx_ix[k][t] - 3 &&
           x < bx_ix[k][t] + bx_ilado + 3) {
         bx_volta(k, c_wins);
         return 1;
@@ -18519,9 +18523,32 @@ static int av_lw;           /* largura de um */
 
 static uint8_t* av_jan(int i) { return &av_de[i]; }
 
+/* Dois monitores (tela estendida): a tela da esquerda e a principal e nao troca
+ * de area; so a da direita mostra as AV_N areas. Uma janela (ou BOX) a vista
+ * com o centro na esquerda fica com AV_PRINC; levada para a direita, passa a
+ * ser da area do monitor (av_reclassifica). O x onde comeca a tela das areas;
+ * 0 = uma tela so, ou areas=juntas no [video] do SODOS.CFG (as duas trocam). */
+static int av_x2(void) {
+  int x2 = tela2_x();
+#ifdef AV_TESTE_X2   /* so no teste do QEMU: finge a segunda tela na metade da direita */
+  if (!x2) x2 = (int)gfx_w / 2;
+#endif
+  return x2 && !gpu_areas_juntas() ? x2 : 0;
+}
+
+/* a area a aparece no monitor agora */
+static int av_ve(int a) { return a == av_at || a == AV_PRINC || a == AV_TODAS; }
+
 /* a area que esta sendo pintada: a do monitor, ou a do print em curso */
 static int av_vista(void) { return bx_so >= BX_MAX ? bx_so - BX_MAX : av_at; }
-static int av_na(int i) { return av_de[i] == AV_TODAS || av_de[i] == av_vista(); }
+/* o que esta na area a entra na pintura de agora (o print de uma area nao leva
+ * a tela principal) */
+static int av_na_a(int a) {
+  return a == AV_TODAS || a == av_vista() || (a == AV_PRINC && bx_so < BX_MAX);
+}
+static int av_na(int i) { return av_na_a(av_de[i]); }
+/* a area (+ 1) de quem esta na tela principal e a do monitor */
+static int av_um(int a) { return (a == AV_PRINC ? av_at : a) + 1; }
 
 static void av_inicio(void) {
   int i;
@@ -18540,6 +18567,10 @@ static int* av_min(int i) {
 static void av_acerta(int i) {
   int* m = av_min(i);
   if (!m || av_de[i] == AV_TODAS) return;
+  if (av_de[i] == AV_PRINC) {
+    if (*m == AV_MIN0) *m = 0;
+    return;
+  }
   if (av_de[i] != av_at) {
     if (!*m) *m = AV_MIN0;
   } else if (*m == AV_MIN0) {
@@ -18556,32 +18587,100 @@ static void av_diz(const char* t, int a) {
   app_status_set(s);
 }
 
-/* O monitor passa a mostrar a area n. */
-static void av_vai(int n) {
+/* Dois monitores: a janela i, que nao esta numa BOX, vai para a tela das areas
+ * se o centro dela esta na principal. */
+static void av_pra_direita(int i, int x2) {
+  struct bx_jan j;
+  if (!x2 || bx_elo[i] || !bx_janela(i, c_wins, &j) || *j.x + j.w / 2 >= x2) return;
+  *j.x += x2;
+  if (*j.x + j.w > (int)gfx_w && j.w <= (int)gfx_w - x2) *j.x = (int)gfx_w - j.w;
+}
+
+/* ... e a BOX k, com as janelas dela */
+static void av_box_pra_direita(int k, int x2) {
+  struct bx_jan j;
   int i;
+  if (!x2 || k < 0 || k >= bx_n || bx[k].x + bx[k].w / 2 >= x2) return;
+  bx[k].x += x2;
+  for (i = 0; i < BX_JAN; i++)
+    if (bx_elo[i] == k + 1 && bx_janela(i, c_wins, &j)) *j.x += x2;
+}
+
+/* A janela em foco (BX_JAN; -1 = nenhuma) */
+static int av_foco(void) {
+  return gui_focus >= 0 ? WM_MAX + gui_focus : c_focus ? *c_focus : -1;
+}
+
+/* O monitor passa a mostrar a area n. Com dois monitores, so a tela da direita
+ * troca: o que a area n deixou na esquerda vai para a direita, e o foco fica
+ * na janela da tela principal em que o usuario esta. */
+static void av_vai(int n) {
+  int i, x2 = av_x2(), f;
   if (n < 0 || n >= AV_N || n == av_at || !c_wins) return;
   if (mn.pede || mn.n) mn_fim();   /* uma animacao no meio poria min = 0 depois */
+  for (i = 0; x2 && i < BX_JAN; i++)
+    if (av_de[i] == n) av_pra_direita(i, x2);
+  for (i = 0; x2 && i < bx_n; i++)
+    if (bx[i].av == n) av_box_pra_direita(i, x2);
   av_at = n;
   for (i = 0; i < BX_JAN; i++) av_acerta(i);
-  for (i = 0; i < bx_n; i++) bx[i].hid = (bx[i].hid & 1) | (bx[i].av != n ? 2 : 0);
+  for (i = 0; i < bx_n; i++) bx[i].hid = (bx[i].hid & 1) | (!av_ve(bx[i].av) ? 2 : 0);
   bx_sel = -1;
-  mn_focus_top();
-  av_diz("area ", n);
+  f = av_foco();
+  if (!(x2 && f >= 0 && f < BX_JAN && av_de[f] == AV_PRINC && av_min(f) && !*av_min(f)))
+    mn_focus_top();
+  av_diz(x2 ? "tela da direita: area " : "area ", n);
   win_api_dirty = 1;
+}
+
+/* A cada volta do laco, com dois monitores: a janela (ou BOX) a vista com o
+ * centro na tela da esquerda fica na principal (AV_PRINC); com o centro na da
+ * direita, na area do monitor. Uma tela so: a principal volta a ser uma area. */
+static void av_reclassifica(void) {
+  struct bx_jan j;
+  int i, k, x2 = av_x2(), novo;
+  for (k = 0; k < bx_n; k++) {
+    if (bx[k].av != AV_PRINC && bx[k].av != av_at) continue;
+    novo = x2 && !(bx[k].hid & 1) && bx[k].x + bx[k].w / 2 < x2 ? AV_PRINC
+         : x2 && (bx[k].hid & 1) ? bx[k].av : av_at;
+    if (novo == bx[k].av) continue;
+    bx[k].av = novo;
+    for (i = 0; i < BX_JAN; i++)
+      if (bx_elo[i] == k + 1 && av_de[i] != AV_TODAS) av_de[i] = (uint8_t)novo;
+    win_api_dirty = 1;
+  }
+  for (i = 0; i < BX_JAN; i++) {
+    if (av_de[i] != AV_PRINC && av_de[i] != av_at) continue;
+    if (!x2) {
+      if (av_de[i] == AV_PRINC) av_de[i] = (uint8_t)av_at;
+      continue;
+    }
+    /* a minimizada fica onde estava; a da BOX segue a BOX */
+    if (bx_elo[i] || !bx_janela(i, c_wins, &j) || *j.min) continue;
+    novo = *j.x + j.w / 2 < x2 ? AV_PRINC : av_at;
+    if (novo != av_de[i]) {
+      av_de[i] = (uint8_t)novo;
+      win_api_dirty = 1;
+    }
+  }
 }
 
 /* Leva para a area n a janela em foco, com os dialogos do programa; a que esta
  * numa BOX vai com a BOX inteira. O monitor fica onde esta. */
 static void av_leva(int n) {
   struct bx_jan j;
-  int i, k, dono = 0, f = gui_focus >= 0 ? WM_MAX + gui_focus : c_focus ? *c_focus : -1;
-  if (n < 0 || n >= AV_N || n == av_at || f < 0 || !bx_janela(f, c_wins, &j)) return;
+  int i, k, dono = 0, f = av_foco(), x2 = av_x2(), princ;
+  if (n < 0 || n >= AV_N || f < 0 || !bx_janela(f, c_wins, &j)) return;
   if (av_de[f] == AV_TODAS) return;
+  /* dois monitores: a da tela principal vai para a da direita, na area n */
+  princ = x2 && av_de[f] == AV_PRINC;
+  if (n == av_at && !princ) return;
   if (mn.pede || mn.n) mn_fim();
   k = bx_elo[f] - 1;
   if (k >= 0 && k < bx_n) {
+    if (princ) av_box_pra_direita(k, x2);
     bx[k].av = n;
-    bx[k].hid |= 2;
+    if (n != av_at) bx[k].hid |= 2;
     bx_sel = -1;
   } else {
     k = -1;
@@ -18596,11 +18695,14 @@ static void av_leva(int n) {
         !(dono && i >= WM_MAX && !gwins[i - WM_MAX].panel &&
           gwins[i - WM_MAX].pid == gwins[f - WM_MAX].pid))
       continue;
+    if (princ && k < 0) av_pra_direita(i, x2);
     av_de[i] = (uint8_t)n;
     av_acerta(i);
   }
   mn_focus_top();
-  av_diz(k >= 0 ? "BOX levada para a area " : "janela levada para a area ", n);
+  av_diz(k >= 0 ? (princ ? "BOX levada para a direita, area " : "BOX levada para a area ")
+                : (princ ? "janela levada para a direita, area " : "janela levada para a area "),
+         n);
   win_api_dirty = 1;
 }
 
@@ -18614,9 +18716,10 @@ static void av_vigia(void) {
     av_pede = 0;
     av_vai(i);
   }
+  av_reclassifica();
   for (i = 0; i < BX_JAN; i++) {
     int z, *p;
-    if (av_de[i] == AV_TODAS || !(p = av_min(i)) || (av_de[i] == av_at && *p != AV_MIN0)) continue;
+    if (av_de[i] == AV_TODAS || !(p = av_min(i)) || (av_ve(av_de[i]) && *p != AV_MIN0)) continue;
     if (i < WM_MAX && run_hidden(&c_wins[i])) {
       for (t = 0; t < task_n; t++)
         if (gtasks[t].used && gtasks[t].run == &c_wins[i] && gtasks[t].gid >= 0 &&
@@ -18653,7 +18756,7 @@ static int av_do_command(const struct cmd_con* c) {
   for (i = 0; c && c_wins && i < WM_MAX; i++)
     if (c_wins[i].used && c_wins[i].kind == WM_KIND_CMD &&
         c_wins[i].st == (struct app_state*)(void*)c)
-      return av_de[i] + 1;
+      return av_um(av_de[i]);
   return 0;
 }
 
@@ -18667,11 +18770,11 @@ static int av_do_prog(uint32_t pid, int ti, int so_dele) {
       if (volta == 0 && (i != gui_focus || gwins[i].pid != pid)) continue;
       if (volta == 1 && gwins[i].pid != pid) continue;
       if (volta == 2 && !mod_chain_has(pid, gwins[i].pid)) continue;
-      return av_de[WM_MAX + i] + 1;
+      return av_um(av_de[WM_MAX + i]);
     }
   if (so_dele) return 0;
   r = av_do_command(gtasks[ti].con);
-  if (!r && gtasks[ti].run && c_wins) r = av_de[gtasks[ti].run - c_wins] + 1;
+  if (!r && gtasks[ti].run && c_wins) r = av_um(av_de[gtasks[ti].run - c_wins]);
   return r;
 }
 
@@ -18682,7 +18785,7 @@ static int av_de_quem(const uint32_t* v, int n, const struct cmd_con* c) {
   for (q = 0; !r && q < n; q++) {
     for (i = 0; gwins && i < GUI_MAX; i++) {
       if (!gwins[i].open || gwins[i].panel || !bv_parente(v[q], gwins[i].pid)) continue;
-      if (av_de[WM_MAX + i] == av_at || av_de[WM_MAX + i] == AV_TODAS) return 0;
+      if (av_ve(av_de[WM_MAX + i])) return 0;
       r = av_de[WM_MAX + i] + 1;
     }
     for (i = 0; !r && gtasks && i < task_n; i++)
@@ -18701,6 +18804,8 @@ static int av_barra(int xr, int xmin, int by, int bar_h, int tela) {
   y = by + (bar_h - h) / 2;
   av_lw = w;
   av_ix[tela] = -1;
+  /* dois monitores: a tela principal nao troca, os quadradinhos so na direita */
+  if (tela == 0 && av_x2()) return xr;
   if (xr - AV_N * (w + AV_VAO) < xmin) return xr;
   xr -= AV_N * (w + AV_VAO) - AV_VAO;
   av_ix[tela] = xr;
@@ -21438,7 +21543,7 @@ static int win_wm_run_u(void) {
       if (wk_held && wk_limpo && !(sc & 0x80) && !kbd_e0 && sc == 0x1C && wk_gid() < 0 &&
           !kbd_ctrl_down() && !kbd_alt_down()) {
         wk_outra = 1;
-        if (shift_on) bx_apaga_sob((int)mx, (int)my);
+        if (keymap_shift()) bx_apaga_sob((int)mx, (int)my);
         else bx_novo((int)mx, (int)my);
         need_draw = 1;
         continue;
@@ -21450,7 +21555,9 @@ static int win_wm_run_u(void) {
            (!kbd_e0 && !kbd_ctrl_down() && sc >= 0x02 && sc < 0x02 + AV_N))) {
         wk_outra = 1;
         if (wk_gid() >= 0) wk_toca(wins, &focus, big);
-        av_tecla(sc, shift_on, prev_left);
+        /* o Shift do teclado: o shift_on fica preso quando a soltura vai para
+         * o programa do Command em foco (o Win+3 seguinte virava Win+Shift+3) */
+        av_tecla(sc, keymap_shift(), prev_left);
         kbd_e0 = 0;
         need_draw = 1;
         continue;
@@ -22739,4 +22846,25 @@ int gui_hang_task(uint32_t* vez_ms, int* ix, int* gid, int* ok) {
   *ok = gwins && gui_ix >= 0 && gui_ix < GUI_MAX && gui.open &&
         (gtasks[task_cur].gid == gui_ix || GOWN(gui_ix) == task_cur + 1);
   return 1;
+}
+
+/* k_gui_min (WINE.DLL: SC_MINIMIZE e ShowWindow(SW_MINIMIZE/SW_RESTORE) do
+ * programa; e o "_" que o Claude Desktop e o DeepSeek Harness, Electron sem
+ * moldura, desenham no proprio titulo). op 1 minimiza (como o botao "_" do
+ * WIN, com a animacao), 0 restaura e traz para a frente, < 0 so consulta.
+ * Devolve 1 minimizada, 0 nao, -1 sem janela. A escondida por estar noutra
+ * area (AV_MIN0) nao conta como minimizada. Funcao nova no fim do arquivo:
+ * o TROCA KERNEL nao mexe nas do laco do WIN. */
+int gui_min_set(int op) {
+  int m;
+  if (!gui_ok()) return -1;
+  m = gui.min && gui.min != AV_MIN0;
+  if (op == 1 && !gui.min && !gui.panel && !(gui.estilo & GUI_EST_SEM_MIN)) {
+    mn_minimiza(-1, gui_ix, 1);
+    m = gui.min != 0;
+  } else if (op == 0 && m) {
+    mn_restaura(-1, gui_ix, 1);
+    m = 0; /* volta no fim da animacao */
+  }
+  return m;
 }

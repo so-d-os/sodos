@@ -1438,6 +1438,14 @@ static int k_gui_max(int op) {
   gui_thread_leave(g);
   return r;
 }
+/* Minimizar/restaurar a janela do programa (WINE.DLL: SC_MINIMIZE e
+ * ShowWindow(SW_MINIMIZE/SW_RESTORE), os botoes desenhados pelo Electron). */
+static int k_gui_min(int op) {
+  int g = gui_thread_enter();
+  int r = gui_min_set(op);
+  gui_thread_leave(g);
+  return r;
+}
 /* Tela cheia (F11) da janela do programa: id < 0 a principal (k_gui_open),
  * senao uma do k_gui_win_open. op < 0 consulta, 0 sai, 1 entra. Devolve 1 em
  * tela cheia, 0 nao, -1 sem janela. O Firefox acompanha por aqui o F11 do WIN
@@ -2370,6 +2378,8 @@ static const struct kexp table[] = {
   EXP(k_cam_select),
   EXP(k_cam_count),
   EXP(k_sched_ctl),
+  /* minimizar/restaurar a janela do programa (build 465) */
+  EXP(k_gui_min),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

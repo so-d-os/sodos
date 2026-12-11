@@ -329,6 +329,7 @@ struct wgui {
   int warp_dx, warp_dy;  /* SetCursorPos: diferenca para o cursor do WIN (user.c) */
   volatile int max_want; /* ChangeDisplaySettings: 1 maximizar, 2 restaurar (no pump_scr) */
   unsigned char scan_down[256];
+  int max_seen; /* a janela do WIN ja foi ampliada: o pop-up principal nao a reabre mais pelo SetWindowPos */
 };
 void wgui_want_raw(void); /* user.c: o processo e um jogo (teclas apertadas/soltas de verdade) */
 

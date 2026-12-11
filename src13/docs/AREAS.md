@@ -1,6 +1,6 @@
 # Áreas de trabalho virtuais do WIN (comando AREA)
 
-Quatro áreas, e o monitor mostra uma. As janelas das outras ficam escondidas e os programas delas continuam rodando. Com a tela estendida, as duas telas trocam juntas. Nome "área" porque "tela" são os Ctrl+F1..F12 (`kernel/vt.c`, que param o WIN) e "ambiente" é a BOX.
+Quatro áreas, e o monitor mostra uma. As janelas das outras ficam escondidas e os programas delas continuam rodando. Nome "área" porque "tela" são os Ctrl+F1..F12 (`kernel/vt.c`, que param o WIN) e "ambiente" é a BOX.
 
 ## Usar
 
@@ -15,6 +15,19 @@ Quatro áreas, e o monitor mostra uma. As janelas das outras ficam escondidas e 
 - O SODOS IA e os painéis aparecem em todas. A barra, o Alt+Tab e o "mostrar desktop" valem só para a área do monitor.
 - Com o botão do mouse apertado (um arrasto) as teclas não trocam de área.
 - Os limites de 64 janelas do WIN e 64 de programas são da soma das áreas. Ao sair do WIN, volta tudo à área 1.
+
+## Dois monitores (tela estendida)
+
+Com `telas=estendida`, a tela da esquerda é a principal: ela não troca de área. Só a da direita mostra as áreas 1 a 4, e só a barra dela tem os quadradinhos. Dá para continuar trabalhando na esquerda enquanto se olha as outras janelas na direita.
+
+- Uma janela (ou BOX) com o centro na tela da esquerda é da principal e aparece sempre. Arrastada para a direita, passa a ser da área que a direita mostra; arrastada de volta, volta a ser da principal.
+- Trocar de área (`Ctrl+Win+setas`, `Win+1..4`, os quadradinhos) não mexe na esquerda, e o foco fica na janela da esquerda em que o usuário está.
+- `Win+Shift+n` numa janela da esquerda a leva para a tela da direita, na área n (se n é a área à vista, ela só muda de tela).
+- Uma janela de área que estava na esquerda (um programa a pôs lá, escondida) vai para a direita quando a área dela aparece: a principal só recebe o que o usuário põe nela.
+- Para uma IA, a área é a tela da direita: o `PRTSC`, o `MOUSE` e as coordenadas do `JANELAS` da área contam do canto dela.
+- `areas=juntas` no `[video]` do `SODOS.CFG` volta ao jeito antigo: as duas telas trocam juntas.
+
+No código: `av_x2()` (onde a tela das áreas começa; 0 = uma tela só ou `areas=juntas`), `AV_PRINC` (a área das janelas da principal), `av_reclassifica` (a cada volta do laço, pela posição), `av_ve(a)` (a área a está no monitor). Para testar no QEMU, que não tem duas telas, compile com `-DAV_TESTE_X2`: a metade direita da tela finge ser a segunda.
 
 ## Uma IA numa área
 

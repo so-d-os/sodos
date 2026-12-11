@@ -795,10 +795,17 @@ static void spawn_gone_locked(uint32_t kpid) {
     }
   }
 }
+/* Laco do WIN (wine_pid_gone): spawn_lock com prazo. Ocupada, o pid fica na
+ * fila e sai no proximo fim de processo. */
+static struct wgone spawn_gone;
 void wspawn_pid_gone(uint32_t kpid) {
-  if (!kpid) return;
-  sp_lock();
-  spawn_gone_locked(kpid);
+  uint32_t g;
+  if (!wgone_add(&spawn_gone, kpid)) wlogx("spawn: fila de fim de processo cheia, pid ", kpid);
+  if (!wglock_ms(&spawn_lock, WGONE_MS)) {
+    wlogx("spawn: trava ocupada no fim do processo (fica para o proximo), pid ", kpid);
+    return;
+  }
+  while ((g = wgone_next(&spawn_gone))) spawn_gone_locked(g);
   sp_unlock();
 }
 

@@ -423,6 +423,56 @@ static inline void wgunlock(volatile int* l) {
   wnokill_down();
 }
 
+/* Fim de processo (util.c, wine_pid_gone): roda no laco do WIN (o KILL, a API)
+ * e nao pode esperar uma trava sem prazo. Se o dono estiver esperando o
+ * proprio WIN, ou tiver morrido com ela, o WIN para para sempre: o KILL pelo
+ * /exec e o "kill claude" do Ctrl+F1 prenderam a CPU0 no wine_pid_gone em
+ * 11/12/2026 (HANG.LOG 20261211-172608). Com a trava ocupada alem do prazo,
+ * o pid fica numa fila (wgone) e a limpeza dele sai na proxima vez. */
+#define WGONE_MS 100u
+#define WGONE_MAX 32
+struct wgone {
+  volatile uint32_t k[WGONE_MAX];
+};
+uint64_t wnow_ms(void);
+/* wglock com prazo em ms. 1 = pegou (soltar com wgunlock). */
+static inline int wglock_ms(volatile int* l, uint32_t ms) {
+  uint64_t t0 = wnow_ms();
+  wnokill_up();
+  while (__sync_lock_test_and_set(l, 1)) {
+    wnokill_down();
+    if (wnow_ms() - t0 >= ms) return 0;
+    k_thread_yield();
+    wnokill_up();
+  }
+  return 1;
+}
+/* poe kpid na fila (repetido nao entra; cheia: perde, e o log diz) */
+static inline int wgone_add(struct wgone* q, uint32_t kpid) {
+  int i;
+  if (!kpid) return 1;
+  for (i = 0; i < WGONE_MAX; i++)
+    if (q->k[i] == kpid) return 1;
+  for (i = 0; i < WGONE_MAX; i++)
+    if (__sync_bool_compare_and_swap(&q->k[i], 0u, kpid)) return 1;
+  return 0;
+}
+/* tira um pid da fila (0 = vazia); chamar com a trava da fila */
+static inline uint32_t wgone_next(struct wgone* q) {
+  int i;
+  for (i = 0; i < WGONE_MAX; i++) {
+    uint32_t k = q->k[i];
+    if (k && __sync_bool_compare_and_swap(&q->k[i], k, 0u)) return k;
+  }
+  return 0;
+}
+static inline int wgone_any(const struct wgone* q) {
+  int i;
+  for (i = 0; i < WGONE_MAX; i++)
+    if (q->k[i]) return 1;
+  return 0;
+}
+
 /* ---------- pe.c ---------- */
 struct wmod* pe_load(const char* name, int is_exe);
 void* pe_getproc(struct wmod* m, const char* name);

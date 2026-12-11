@@ -274,6 +274,7 @@ uint32_t gpu_find_display(void);
 const char* gpu_card_name(void);
 /* telas= do [video] do SODOS.CFG: 1 = estendida, 0 = espelho (o padrao). */
 int gpu_telas_cfg(void);
+int gpu_areas_juntas(void);   /* areas=juntas no [video] do SODOS.CFG */
 /* Repassa ao driver ativo (GPU_TELAS_*); -1 se ele nao tem duas telas.
  * Se o driver falhar, ele e desligado e o quadro volta a CPU. */
 int gpu_telas(int op, struct gpu_telas* t, const struct gpu_mode* m);

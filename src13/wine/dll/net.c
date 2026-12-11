@@ -431,11 +431,23 @@ static void lb_info(int k, int* lport, int* rport) {
   }
 }
 /* fim de um processo (wine_pid_gone): as portas e conexoes dele saem */
+static void lb_gone_locked(struct lb_tab* t, uint32_t kpid);
+/* Laco do WIN: trava com prazo; ocupada, o pid sai no proximo fim de processo. */
+static struct wgone lb_gone;
 void wnet_pid_gone(uint32_t kpid) {
   struct lb_tab* t = lb_get(0);
+  uint32_t g;
+  if (!t) return;
+  if (!wgone_add(&lb_gone, kpid)) wlogx("net: fila de fim de processo cheia, pid ", kpid);
+  if (!wglock_ms(&t->lock, WGONE_MS)) {
+    wlogx("net: trava do TCP local ocupada no fim do processo (fica para o proximo), pid ", kpid);
+    return;
+  }
+  while ((g = wgone_next(&lb_gone))) lb_gone_locked(t, g);
+  wgunlock(&t->lock);
+}
+static void lb_gone_locked(struct lb_tab* t, uint32_t kpid) {
   int i;
-  if (!t || !kpid) return;
-  wglock(&t->lock);
   for (i = 0; i < LB_PORTS; i++)
     if (t->L[i].used && t->L[i].kpid == kpid) t->L[i].used = 0;
   for (i = 0; i < LB_CONNS; i++) {
@@ -449,7 +461,6 @@ void wnet_pid_gone(uint32_t kpid) {
       }
     if (c->gone[0] && c->gone[1]) lb_free_conn_locked(t, i);
   }
-  wgunlock(&t->lock);
 }
 /* o resto do net.c chama estas no lugar do k_sock_* */
 static int sk_poll(int k) { return lb_is(k) ? lb_poll(k) : k_sock_poll(k); }

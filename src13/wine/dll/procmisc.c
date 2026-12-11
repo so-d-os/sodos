@@ -398,24 +398,36 @@ void wjob_close(struct wobj* o) {
  * (encerrado pelo kernel). Os Jobs dele com KILL_ON_JOB_CLOSE que so ele
  * segurava encerram os processos: so o pedido, sem esperar (aqui pode ser o
  * laco do WIN). Os objetos ficam: a referencia era da tabela dele. */
+/* Laco do WIN: a trava global com prazo (wlock_try_ms); ocupada, o pid fica
+ * na fila e sai no proximo fim de processo. */
+static struct wgone job_gone;
 void wjob_pid_gone(uint32_t kpid) {
   struct wobj* hit[16];
+  uint32_t hkpid[16];
+  uint32_t g;
   int i, n = 0;
-  if (!kpid) return;
-  wlock();
-  for (i = 0; i < JOB_REG_MAX && n < 16; i++) {
-    struct wobj* o = job_reg[i];
-    if (!o || (uint32_t)(uintptr_t)o->p2 != kpid) continue;
-    job_reg[i] = 0;
-    if ((o->u2 & JOB_KILL_ON_CLOSE) && !(o->u2 & JOB_GONE_DONE) && o->refs == 1 && job_count(o)) {
-      o->u2 |= JOB_GONE_DONE;
-      o->refs++; /* fora do lock */
-      hit[n++] = o;
+  if (!wgone_add(&job_gone, kpid)) wlogx("Job: fila de fim de processo cheia, pid ", kpid);
+  if (!wlock_try_ms(WGONE_MS)) {
+    wlogx("Job: trava global ocupada no fim do processo (fica para o proximo), pid ", kpid);
+    return;
+  }
+  while (n < 16 && (g = wgone_next(&job_gone))) {
+    for (i = 0; i < JOB_REG_MAX && n < 16; i++) {
+      struct wobj* o = job_reg[i];
+      if (!o || (uint32_t)(uintptr_t)o->p2 != g) continue;
+      job_reg[i] = 0;
+      if ((o->u2 & JOB_KILL_ON_CLOSE) && !(o->u2 & JOB_GONE_DONE) && o->refs == 1 && job_count(o)) {
+        o->u2 |= JOB_GONE_DONE;
+        o->refs++; /* fora do lock */
+        hkpid[n] = g;
+        hit[n++] = o;
+      }
     }
+    if (n >= 16) wgone_add(&job_gone, g); /* o resto dele na proxima vez */
   }
   wunlock();
   for (i = 0; i < n; i++) {
-    wlogx("Job de um processo encerrado pelo kernel: fecha, pid ", kpid);
+    wlogx("Job de um processo encerrado pelo kernel: fecha, pid ", hkpid[i]);
     job_kill_all(hit[i], 1, 0);
     /* a nossa e a da tabela do processo que acabou (ninguem mais a solta):
      * o Job fecha e solta os processos */

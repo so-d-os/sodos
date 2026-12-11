@@ -247,9 +247,10 @@ $(O)/WIFI.EXE: ../wifi/wifi.cpp $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 $(O)/XCOPY.EXE: ../cmd/xcopy/xcopy.cpp $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ ../cmd/xcopy/xcopy.cpp
 
-# GIT.EXE (../git): clone/pull raso por HTTPS, status, log, add, commit, diff e push. BUILD.BAT idem.
-GIT_SRC = ../git/git.c ../git/http.c ../git/pack.c ../git/sha1.c ../git/zinf.c
-$(O)/GIT.EXE: $(GIT_SRC) ../git/git.h $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
+# GIT.EXE (../git): clone/pull raso por HTTPS ou SSH, status, log, add, commit, diff e push. BUILD.BAT idem.
+# O SSH usa o crypto.c do TLS (SHA-256, HMAC, X25519) compilado junto.
+GIT_SRC = ../git/git.c ../git/http.c ../git/ssh.c ../git/sshcrypt.c tls/crypto.c ../git/pack.c ../git/sha1.c ../git/zinf.c
+$(O)/GIT.EXE: $(GIT_SRC) ../git/git.h ../git/sshcrypt.h tls/crypto.h $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(GIT_SRC) $(O)/TLS.DLL
 
 # MAKE.EXE (../../develop/make): port do pdpmake. As receitas rodam no prompt

@@ -178,6 +178,7 @@ int gui_transp_set(int on);
  * O laco do WIN aplica. Devolve 1 ampliada, 0 nao, -1 sem janela. */
 int gui_max_set(int op);
 int gui_full_set(int op);
+int gui_min_set(int op);
 /* G4d/J2 (docs/GPU.md): superficie da janela num BO da placa (bo 0 desliga) e
  * aviso de quadro novo nele; ambos na janela de gui_ix. */
 int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid);
