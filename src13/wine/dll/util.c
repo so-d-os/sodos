@@ -199,6 +199,39 @@ int wcon_readline(char* buf, int max) {
   return len;
 }
 
+/* stdin lido como arquivo (ReadFile, ReadConsole): le uma linha, poe \r\n e
+ * entrega aos pedacos de ate n bytes; so pede outra quando esta acabou.
+ * whole_utf8: nao corta no meio de um caractere UTF-8 (ReadConsoleW, que
+ * converte para UTF-16). Devolve quantos bytes foram para buf. */
+int wcon_read(char* buf, int n, int whole_utf8) {
+  struct wproc* p = wp();
+  int k;
+  if (n <= 0) return 0;
+  if (p->in_pi >= p->in_pn) {
+    int len = wcon_readline(p->in_pend, WCON_LINE);
+    if (len < 0) len = 0;
+    p->in_pend[len++] = '\r';
+    p->in_pend[len++] = '\n';
+    p->in_pn = len;
+    p->in_pi = 0;
+  }
+  k = p->in_pn - p->in_pi;
+  if (k > n) {
+    k = n;
+    if (whole_utf8) {
+      /* volta ate o comeco do caractere que nao coube inteiro */
+      int e = p->in_pi + k;
+      while (k > 1 && ((uint8_t)p->in_pend[e] & 0xC0) == 0x80) {
+        k--;
+        e--;
+      }
+    }
+  }
+  memcpy(buf, p->in_pend + p->in_pi, (size_t)k);
+  p->in_pi += k;
+  return k;
+}
+
 int wcon_getc(void) {
   struct wproc* p = wp();
   int c;

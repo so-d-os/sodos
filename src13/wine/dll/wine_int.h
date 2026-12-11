@@ -228,6 +228,7 @@ int wdir_watch_cancel(struct wobj* f); /* fill.c: 1 se havia vigia pendente */
 #define WHANDLE_MAX 4096 /* o renderer do Claude passa de 1000 (threads, secoes, eventos) */
 #define WATEXIT_MAX 64
 #define WVEH_MAX 16
+#define WCON_LINE 16384 /* linha do console (wcon_readline) */
 
 struct wproc {
   uint8_t peb[PEB_SIZE];        /* TEM de ser o primeiro campo */
@@ -285,7 +286,12 @@ struct wproc {
   volatile int clk;
   volatile int in_req;          /* 1 = linha pedida, 2 = pronta; 3/4 = tecla */
   int in_len;
-  char in_line[260];
+  char in_line[WCON_LINE];      /* era 260: linha colada maior chegava cortada */
+  /* ReadFile/ReadConsole do stdin: o que sobrou da ultima linha (com \r\n)
+   * para as chamadas seguintes (wcon_read). Antes um ReadFile menor que a
+   * linha jogava o resto fora. */
+  char in_pend[WCON_LINE + 2];
+  int in_pn, in_pi;
   /* processo filho pedido a tarefa principal (proc.c) */
   volatile int spawn_req;
   char* spawn_cmd;
@@ -618,6 +624,7 @@ void wsay(const char* a, const char* b);           /* console + serial */
 void wcon_write(const char* s, size_t n);          /* console (tira o \r de \r\n) */
 void wcon_flush(void);                             /* tarefa principal: escreve o que as threads deixaram */
 int wcon_readline(char* buf, int max);
+int wcon_read(char* buf, int n, int whole_utf8); /* stdin como arquivo: a linha sai aos pedacos */
 int wcon_getc(void);
 void wlower(char* d, const char* s, int max);
 void wbase(char* d, const char* path, int max);    /* sem pasta, minusculas */

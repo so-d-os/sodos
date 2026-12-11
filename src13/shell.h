@@ -152,7 +152,8 @@ extern const struct executable_entry* find_executable(const char* name);
 extern const struct executable_entry executables[];
 extern const int executable_count;
 
-extern char history[32][128];
+#define HIST_LEN 1024 /* comando do historico (com o NUL) */
+extern char history[32][HIST_LEN];
 extern int history_count;
 
 unsigned char shell_inb(unsigned short port);

@@ -883,15 +883,12 @@ static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct ov
   struct wobj* f;
   if (done) *done = 0;
   if (h == H_STDIN) {
-    char line[256];
+    /* a linha (com \r\n) sai aos pedacos: um ReadFile menor que ela deixa
+     * o resto para o proximo (antes o resto se perdia e a linha cortava
+     * em 253) */
     int len;
     if (!n) return 1;
-    len = wcon_readline(line, (int)sizeof(line) - 2);
-    if (len < 0) len = 0;
-    line[len++] = '\r';
-    line[len++] = '\n';
-    if ((DWORD)len > n) len = (int)n;
-    memcpy(buf, line, (size_t)len);
+    len = wcon_read((char*)buf, n > 0x7fffffffu ? 0x7fffffff : (int)n, 0);
     if (done) *done = (DWORD)len;
     return 1;
   }

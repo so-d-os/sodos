@@ -256,6 +256,23 @@ static int k_readline(char* buf, int max) {
         }
         continue;
       }
+      if (c == 22) {
+        /* Ctrl+V: a area de transferencia entra na linha (quebras viram
+         * espaco, como no prompt). Antes o 22 se perdia: colar num programa
+         * que le a linha (git, ssh, EXE do Windows) nao dava nada. Copia
+         * tudo antes do eco, que pode ceder a vez. */
+        int cn, k, a = n;
+        const char* t = clip_text(&cn);
+        while (cn > 0 && (t[cn - 1] == '\n' || t[cn - 1] == '\r')) cn--;
+        for (k = 0; k < cn && n < max - 1; k++) {
+          unsigned char ch = (unsigned char)t[k];
+          if (ch == '\n' || ch == '\t') ch = ' ';
+          if (ch < 32 || ch == 127) continue;
+          buf[n++] = (char)ch;
+        }
+        for (k = a; k < n; k++) con_out((unsigned char)buf[k]);
+        continue;
+      }
       if (c >= 32 && c < 256 && n < max - 1) {
         buf[n++] = (char)c;
         con_out(c);

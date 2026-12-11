@@ -449,13 +449,17 @@ static WINAPI void OutputDebugStringW(const wchar16* s) {
 }
 static WINAPI void OutputDebugStringA(const char* s) { wlog("OutputDebugString: ", s ? s : ""); }
 static WINAPI BOOL ReadConsoleW(HANDLE h, wchar16* buf, DWORD n, DWORD* got, void* ctl) {
-  char line[256];
-  int len = wcon_readline(line, (int)sizeof(line) - 2), w;
+  /* a linha (com \r\n) sai aos pedacos de ate n: com o buffer menor que
+   * ela, o resto vem na proxima chamada (antes: linha cortada em 253) */
+  char line[4096];
+  int len, w;
   (void)h;
   (void)ctl;
-  if (len < 0) len = 0;
-  line[len++] = 13;
-  line[len++] = 10;
+  if (!buf || !n) {
+    if (got) *got = 0;
+    return 1;
+  }
+  len = wcon_read(line, n < sizeof(line) ? (int)n : (int)sizeof(line), 1);
   w = wutf8_to_16(line, len, buf, (int)n);
   if (got) *got = (DWORD)w;
   return 1;
