@@ -3293,6 +3293,25 @@ static WCDECL int64_t u_mktime64(struct mstm* tm) {
   to_tm(t, tm);
   return t;
 }
+/* localtime, mktime e ctime: a hora local do SET FUSO (k32.c); sem ele, a
+ * mesma do gmtime e do _mkgmtime */
+static int64_t u_tz_secs(void) { return (int64_t)wtz_offset_min() * 60; }
+static WCDECL struct mstm* u_localtime64(const int64_t* t) {
+  int64_t l;
+  if (!t) return 0;
+  l = *t + u_tz_secs();
+  return u_gmtime64(&l);
+}
+static WCDECL int u_localtime64_s(struct mstm* tm, const int64_t* t) {
+  int64_t l;
+  if (!tm || !t) return U_EINVAL;
+  l = *t + u_tz_secs();
+  return u_gmtime64_s(tm, &l);
+}
+static WCDECL int64_t u_mktime64_local(struct mstm* tm) {
+  if (!tm) return -1;
+  return u_mktime64(tm) - u_tz_secs();
+}
 static WCDECL double u_difftime64(int64_t a, int64_t b) { return (double)(a - b); }
 static const char* const wd_short[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static const char* const wd_long[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
@@ -3304,7 +3323,7 @@ static WCDECL char* u_ctime64(const int64_t* t) {
   struct ucrt_state* s = us();
   struct mstm tm;
   if (!t || !s) return 0;
-  to_tm(*t, &tm);
+  to_tm(*t + u_tz_secs(), &tm);
   snprintf(s->ctime_buf, sizeof(s->ctime_buf), "%s %s %2d %02d:%02d:%02d %d\n", wd_short[tm.wday],
            mo_short[tm.mon], tm.mday, tm.hour, tm.min, tm.sec, tm.year + 1900);
   return s->ctime_buf;
@@ -3316,7 +3335,7 @@ static WCDECL void u_ftime64(int64_t* tb) {
   if (!tb) return;
   tb[0] = now ? now(0) : 0;
   ((unsigned short*)(tb + 1))[0] = (unsigned short)(k_ms() % 1000);
-  ((short*)(tb + 1))[1] = 0;
+  ((short*)(tb + 1))[1] = (short)-wtz_offset_min(); /* minutos a oeste do UTC */
   ((short*)(tb + 1))[2] = 0;
 }
 static WCDECL int u_ftime64_s(int64_t* tb) {
@@ -3747,8 +3766,8 @@ const struct wine_sym ucrt_syms[] = {
     /* utilidades */
     S(bsearch), S(div), S(ldiv), S(rand), S(srand), S(abs), S(labs), S(llabs),
     /* tempo */
-    N("_gmtime64", u_gmtime64), N("_localtime64", u_gmtime64), N("_gmtime64_s", u_gmtime64_s),
-    N("_localtime64_s", u_gmtime64_s), N("_mktime64", u_mktime64), N("_mkgmtime64", u_mktime64),
+    N("_gmtime64", u_gmtime64), N("_localtime64", u_localtime64), N("_gmtime64_s", u_gmtime64_s),
+    N("_localtime64_s", u_localtime64_s), N("_mktime64", u_mktime64_local), N("_mkgmtime64", u_mktime64),
     N("_difftime64", u_difftime64), N("_ctime64", u_ctime64), N("_ftime64", u_ftime64),
     N("_ftime64_s", u_ftime64_s), S(strftime), S(wcsftime),
     N("__initialize_lconv_for_unsigned_char", u_initialize_lconv_for_unsigned_char), N("wmemcpy_s", u_wmemcpy_s),

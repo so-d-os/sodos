@@ -102,7 +102,26 @@ struct waccept {
   DWORD rlen, llen;         /* bytes para dados e para o endereco local em buf */
 };
 
+/* Um IOCTL_AFD_POLL pendente (NtDeviceIoControlFile, ntio.c). O Bun 1.4.6 espera
+ * os soquetes assim: um soquete auxiliar (peer), ligado a porta de conclusao,
+ * recebe o pedido, que diz qual soquete e quais eventos. */
+struct ntiosb {
+  uintptr_t status, info;
+};
+struct wafd {
+  struct wafd* next;
+  struct wsock* peer;       /* soquete auxiliar: porta e chave da conclusao */
+  struct wsock* s;          /* o soquete vigiado */
+  uintptr_t h;              /* o handle dele */
+  struct ntiosb* io;
+  void* ctx;                /* o que sai da porta */
+  uint8_t* out;             /* AFD_POLL_INFO de quem pediu */
+  uint32_t want;
+  int excl;
+  uint64_t until;           /* wnow_ms do prazo; 0 = sem prazo */
+};
 struct wnet {
+  struct wafd* afd;
   int trace_n;              /* rastro de dados por processo (WINEDEBUG=2) */
   struct wsock* socks;
   int started;
@@ -412,11 +431,23 @@ static void lb_info(int k, int* lport, int* rport) {
   }
 }
 /* fim de um processo (wine_pid_gone): as portas e conexoes dele saem */
+static void lb_gone_locked(struct lb_tab* t, uint32_t kpid);
+/* Laco do WIN: trava com prazo; ocupada, o pid sai no proximo fim de processo. */
+static struct wgone lb_gone;
 void wnet_pid_gone(uint32_t kpid) {
   struct lb_tab* t = lb_get(0);
+  uint32_t g;
+  if (!t) return;
+  if (!wgone_add(&lb_gone, kpid)) wlogx("net: fila de fim de processo cheia, pid ", kpid);
+  if (!wglock_ms(&t->lock, WGONE_MS)) {
+    wlogx("net: trava do TCP local ocupada no fim do processo (fica para o proximo), pid ", kpid);
+    return;
+  }
+  while ((g = wgone_next(&lb_gone))) lb_gone_locked(t, g);
+  wgunlock(&t->lock);
+}
+static void lb_gone_locked(struct lb_tab* t, uint32_t kpid) {
   int i;
-  if (!t || !kpid) return;
-  wglock(&t->lock);
   for (i = 0; i < LB_PORTS; i++)
     if (t->L[i].used && t->L[i].kpid == kpid) t->L[i].used = 0;
   for (i = 0; i < LB_CONNS; i++) {
@@ -430,7 +461,6 @@ void wnet_pid_gone(uint32_t kpid) {
       }
     if (c->gone[0] && c->gone[1]) lb_free_conn_locked(t, i);
   }
-  wgunlock(&t->lock);
 }
 /* o resto do net.c chama estas no lugar do k_sock_* */
 static int sk_poll(int k) { return lb_is(k) ? lb_poll(k) : k_sock_poll(k); }
@@ -464,6 +494,168 @@ static void complete(struct wsock* s, struct overlapped* ov, uint32_t status, ui
       wsignal();
     }
   }
+}
+
+/* ---------- IOCTL_AFD_POLL ---------- */
+#define AFD_RECEIVE 0x1u
+#define AFD_SEND 0x4u
+#define AFD_DISCONNECT 0x8u
+#define AFD_ABORT 0x10u
+#define AFD_LOCAL_CLOSE 0x20u
+#define AFD_ACCEPT 0x80u
+#define AFD_CONNECT_FAIL 0x100u
+/* dos eventos pedidos, os que ja valem */
+static uint32_t afd_ready(struct wsock* k, uint32_t want) {
+  uint32_t ev = 0;
+  int st;
+  if (!k->k) return 0;
+  st = sk_poll(k->k);
+  if (k->listening) return (st & 1) ? want & AFD_ACCEPT : 0;
+  if (st & 8) k->connected = 1;
+  if (!k->connected) {
+    if (!(st & 4)) return 0;
+    k->failed = 1; /* SO_ERROR */
+    return want & (AFD_CONNECT_FAIL | AFD_ABORT);
+  }
+  if (st & 1) ev |= AFD_RECEIVE;
+  if (st & 2) ev |= AFD_SEND | 0x40u /* CONNECT */;
+  if (st & 4) ev |= AFD_RECEIVE | AFD_DISCONNECT; /* recv devolve 0 ou o erro */
+  ev &= want;
+  if (!ev && (st & 4) && !(want & (AFD_RECEIVE | AFD_DISCONNECT))) ev = want & (AFD_ABORT | AFD_SEND);
+  return ev;
+}
+/* termina um pedido ja fora da lista */
+static void afd_done(struct wafd* a, uint32_t status, uint32_t ev, int post) {
+  struct wobj* o = a->peer ? a->peer->obj : 0;
+  uint32_t n = status || !ev ? 0 : 1, bytes = status ? 0 : 16 + 16 * n;
+  if (status == 0x102u) *(uint32_t*)(a->out + 8) = 0; /* prazo: nenhum soquete pronto */
+  if (!status) {
+    *(uint32_t*)(a->out + 8) = n;
+    *(uintptr_t*)(a->out + 16) = a->h;
+    *(uint32_t*)(a->out + 24) = ev;
+    *(uint32_t*)(a->out + 28) = (ev & AFD_CONNECT_FAIL) ? ST_REFUSED : 0;
+  }
+  a->io->info = bytes;
+  __atomic_store_n(&a->io->status, (uintptr_t)status, __ATOMIC_RELEASE);
+  if (post && o && o->p1 && a->ctx) wiocp_post((struct wobj*)o->p1, bytes, (uintptr_t)o->u1, a->ctx);
+  k_free(a);
+}
+/* wnet_poll, com a trava dos soquetes */
+static void afd_step(struct wnet* n) {
+  struct wafd** pp = &n->afd;
+  while (*pp) {
+    struct wafd* a = *pp;
+    uint32_t ev = afd_ready(a->s, a->want);
+    int late = !ev && a->until && wnow_ms() >= a->until;
+    if (!ev && !late) {
+      pp = &a->next;
+      continue;
+    }
+    *pp = a->next;
+    afd_done(a, late ? 0x102u /* STATUS_TIMEOUT */ : 0, ev, 1);
+  }
+}
+/* wsock_close: o soquete vigiado ou o auxiliar fechou */
+static void afd_sock_gone(struct wnet* n, struct wsock* s) {
+  struct wafd** pp = &n->afd;
+  while (*pp) {
+    struct wafd* a = *pp;
+    if (a->s != s && a->peer != s) {
+      pp = &a->next;
+      continue;
+    }
+    *pp = a->next;
+    if (a->peer == s) afd_done(a, ST_CANCELLED, 0, 0);
+    else afd_done(a, 0, AFD_LOCAL_CLOSE, 1);
+  }
+}
+/* 1 = atendido, status em *st; 0 = o handle nao e um soquete */
+int wafd_poll(HANDLE h, struct ntiosb* io, void* ctx, const void* in, DWORD nin, void* out, DWORD nout, long* st) {
+  struct wobj *po = wh_get(h, OBJ_SOCKET), *so;
+  struct wsock *peer = po ? (struct wsock*)po->p2 : 0, *s;
+  const uint8_t* q = (const uint8_t*)in;
+  struct wnet* n = net_get();
+  struct wafd* a;
+  int64_t tmo;
+  uint32_t ev;
+  int skip;
+  if (!peer || !n) return 0;
+  if (!io || !in || !out || nin < 32 || nout < 32) {
+    *st = (long)0xC000000Du;
+    return 1;
+  }
+  tmo = *(const int64_t*)q;
+  so = wh_get(*(HANDLE const*)(q + 16), OBJ_SOCKET);
+  s = so ? (struct wsock*)so->p2 : 0;
+  if (!s || *(const uint32_t*)(q + 8) != 1) {
+    *st = s ? (long)0xC000000Du : (long)0xC0000008u; /* so um soquete por pedido */
+    return 1;
+  }
+  a = (struct wafd*)wzalloc(sizeof(*a));
+  if (!a) {
+    *st = (long)0xC0000017u;
+    return 1;
+  }
+  a->peer = peer;
+  a->s = s;
+  a->h = *(const uintptr_t*)(q + 16);
+  a->io = io;
+  a->ctx = ctx;
+  a->out = (uint8_t*)out;
+  a->want = *(const uint32_t*)(q + 24);
+  a->excl = *(const uint32_t*)(q + 12) != 0;
+  skip = peer->skip_ok;
+  k_net_pump();
+  wglock(net_lockw());
+  if (a->excl) { /* um pedido exclusivo encerra os exclusivos anteriores do soquete */
+    struct wafd** pp = &n->afd;
+    while (*pp) {
+      struct wafd* b = *pp;
+      if (!b->excl || b->s != s || b->peer != peer) {
+        pp = &b->next;
+        continue;
+      }
+      *pp = b->next;
+      afd_done(b, ST_CANCELLED, 0, 1);
+    }
+  }
+  ev = afd_ready(s, a->want);
+  if (ev || tmo == 0) {
+    *st = ev ? 0 : 0x102;
+    afd_done(a, ev ? 0 : 0x102u, ev, !skip);
+    wgunlock(net_lockw());
+    return 1;
+  }
+  if (tmo < 0) a->until = wnow_ms() + (uint64_t)(-tmo / 10000) + 1;
+  io->status = 0x103;
+  io->info = 0;
+  a->next = n->afd;
+  n->afd = a;
+  wgunlock(net_lockw());
+  wsignal(); /* quem espera na porta passa a vigiar a rede */
+  *st = 0x103;
+  return 1;
+}
+/* NtCancelIoFileEx: io = 0 cancela todos os do soquete auxiliar */
+int wafd_cancel(HANDLE h, struct ntiosb* io) {
+  struct wobj* po = wh_get(h, OBJ_SOCKET);
+  struct wnet* n = (struct wnet*)wp()->net;
+  struct wafd** pp;
+  int hit = 0;
+  if (!po || !po->p2 || !n) return 0;
+  wglock(net_lockw());
+  for (pp = &n->afd; *pp;) {
+    struct wafd* a = *pp;
+    if (a->peer != (struct wsock*)po->p2 || (io && a->io != io)) {
+      pp = &a->next;
+      continue;
+    }
+    *pp = a->next;
+    afd_done(a, ST_CANCELLED, 0, 1);
+    hit++;
+  }
+  wgunlock(net_lockw());
+  return hit;
 }
 
 static void count_io(struct wsock* s, int rx, int n) {
@@ -670,6 +862,7 @@ void wnet_poll(void) {
   struct wsock* s;
   int pending = 0;
   if (!n || !n->socks) return;
+  if (n->afd) pending = 1;
   /* uma thread por vez mexe nos soquetes */
   if (!wgtrylock(&n->poll_busy)) return;
   /* sem operacao pendente nao ha o que conferir: nada de chamar o kernel */
@@ -681,6 +874,7 @@ void wnet_poll(void) {
       sock_step(s);
       sock_events(s);
     }
+    afd_step(n);
   }
   wgunlock(&n->poll_busy);
 }
@@ -950,6 +1144,7 @@ void wsock_close(struct wobj* o) {
         *pp = s->next;
         break;
       }
+  if (n) afd_sock_gone(n, s);
   wgunlock(net_lockw());
   /* operacoes pendentes terminam canceladas */
   if (s->c_ov) complete(s, s->c_ov, ST_CANCELLED, 0);
@@ -997,8 +1192,30 @@ static WINAPI int ms_setsockopt(uintptr_t s, int lvl, int opt, const char* v, in
 static WINAPI int ms_getsockopt(uintptr_t s, int lvl, int opt, char* v, int* len) {
   NTR("ms_getsockopt", s);
   struct wsock* k = sock_of(s, 0);
-  (void)lvl;
   if (!k) return SOCKET_ERROR;
+  if (lvl == 0xFFFF && (opt == 0x2005 || opt == 0x2004)) {
+    /* SO_PROTOCOL_INFOW/A: TCP em IPv4. O ProviderId fica zerado: a libuv so usa
+     * o AFD com os provedores que conhece e segue no caminho lento de sempre. */
+    uint8_t* e = (uint8_t*)v;
+    int need = opt == 0x2005 ? 628 : 372;
+    if (!v || !len || *len < need) {
+      wset_lasterr(WSAEFAULT);
+      return SOCKET_ERROR;
+    }
+    memset(e, 0, (size_t)need);
+    *(DWORD*)(e + 0) = 0x20066u;
+    *(DWORD*)(e + 16) = 8;
+    *(DWORD*)(e + 36) = 1001;
+    *(int*)(e + 40) = 1;
+    *(int*)(e + 72) = 2;
+    *(int*)(e + 76) = 2;  /* AF_INET */
+    *(int*)(e + 80) = 16;
+    *(int*)(e + 84) = 16;
+    *(int*)(e + 88) = 1;  /* SOCK_STREAM */
+    *(int*)(e + 92) = 6;  /* IPPROTO_TCP */
+    *len = need;
+    return 0;
+  }
   if (v && len && *len >= 4) {
     *(int*)v = 0;
     if (opt == 0x1007 /* SO_ERROR */ && k->failed) *(int*)v = WSAECONNREFUSED;
@@ -1353,6 +1570,8 @@ static WINAPI BOOL SetFileCompletionNotificationModes(HANDLE h, uint8_t flags) {
     o->skip_ok = flags & 1;
     if (wine_debug >= 2) wlogx("pipe: SetFileCompletionNotificationModes ", flags);
   }
+  o = wh_get(h, OBJ_FILE);
+  if (o) o->skip_ok = flags & 1; /* NtReadFile/NtWriteFile (fill.c) */
   return 1;
 }
 

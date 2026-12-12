@@ -259,15 +259,28 @@ static WINAPI int GetNumberFormatW(DWORD lcid, DWORD fl, const wchar16* v, const
   memcpy(buf, v, (size_t)(len + 1) * 2);
   return len + 1;
 }
+/* SYSTEMTIME UTC <-> local pelo Bias (UTC - local, minutos) do tz dado, sem
+ * horario de verao, ou, com tz nulo, pelo do SET FUSO (k32.c) */
+static BOOL st_shift(const void* tz, const struct systemtime* a, struct systemtime* b, int to_local) {
+  typedef BOOL(WINAPI * s2f)(const struct systemtime*, uint64_t*);
+  typedef BOOL(WINAPI * f2s)(const uint64_t*, struct systemtime*);
+  s2f s2 = (s2f)builtin_lookup("SystemTimeToFileTime");
+  f2s f2 = (f2s)builtin_lookup("FileTimeToSystemTime");
+  int32_t bias = -wtz_offset_min();
+  uint64_t ft;
+  if (tz) memcpy(&bias, tz, 4);
+  if (!bias || !s2 || !f2 || !s2(a, &ft)) {
+    *b = *a;
+    return 1;
+  }
+  ft += (uint64_t)((to_local ? -(int64_t)bias : (int64_t)bias) * 600000000ll);
+  return f2(&ft, b);
+}
 static WINAPI BOOL SystemTimeToTzSpecificLocalTime(const void* tz, const struct systemtime* a, struct systemtime* b) {
-  (void)tz;
-  *b = *a;
-  return 1;
+  return st_shift(tz, a, b, 1);
 }
 static WINAPI BOOL TzSpecificLocalTimeToSystemTime(const void* tz, const struct systemtime* a, struct systemtime* b) {
-  (void)tz;
-  *b = *a;
-  return 1;
+  return st_shift(tz, a, b, 0);
 }
 
 /* ---------- variaveis de condicao e SRW compartilhado ---------- */

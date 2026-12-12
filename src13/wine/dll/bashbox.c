@@ -30,6 +30,7 @@
 void* k_svc_get(const char* name);
 struct wobj* wthread_internal(void* start, void* param); /* obj.c */
 DWORD wnew_pid(void);                                     /* proc.c */
+int wspawn_kpids(uint32_t* v, int max);                   /* proc.c */
 
 struct bjob {
   struct wobj* proc;   /* o processo que o pai recebeu (o pai espera nele) */
@@ -110,6 +111,27 @@ static char* win2lin(const char* in, uint32_t* len) {
   return out;
 }
 
+/* O comando leva os pids do SODOS deste processo e dos pais dele: o script
+ * /d/WSL/SODOS os manda a API, que assim sabe de que programa e o pedido e em
+ * que BOX do WIN ele esta (docs/BOX.md). */
+static void quem_pede(struct bjob* j) {
+  uint32_t v[6];
+  char pre[96], *c;
+  int n, i, o;
+  if (!j->cmd) return;
+  n = wspawn_kpids(v, 6);
+  o = snprintf(pre, sizeof pre, "export SODOS_PIDS=");
+  for (i = 0; i < n; i++) o += snprintf(pre + o, sizeof pre - (size_t)o, i ? ",%u" : "%u", (unsigned)v[i]);
+  pre[o++] = '\n';
+  c = (char*)k_malloc((unsigned)o + j->len + 1);
+  if (!c) return;
+  memcpy(c, pre, (unsigned)o);
+  memcpy(c + o, j->cmd, j->len + 1);
+  k_free(j->cmd);
+  j->cmd = c;
+  j->len += (uint32_t)o;
+}
+
 /* bash [-l|--login] [-i] -c "comando" (wsl/main.c bash_main) */
 static void parse_args(struct bjob* j, int argc, char** argv) {
   const char* cmd = 0;
@@ -151,6 +173,7 @@ static void parse_args(struct bjob* j, int argc, char** argv) {
   }
   j->len = (uint32_t)strlen(cmd);
   j->cmd = win2lin(cmd, &j->len);
+  quem_pede(j);
 }
 
 /* ---------- a thread ---------- */

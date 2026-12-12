@@ -634,8 +634,8 @@ static WINAPI DWORD GetErrorMode(void) { return 0; }
 /* Contextos de ativacao (SxS): nao ha. O Firebird 2.5 (mod_loader.cpp) pega
  * FindActCtxSectionStringA e as *ActCtx pelo GetProcAddress e chama a
  * primeira sem conferir NULL (antes: call 0). "Nao achou" e "nao criou" o
- * fazem seguir sem contexto. A versao W continua ausente (k32.c,
- * keep_absent): com ela o msvcr80 da R6034. */
+ * fazem seguir sem contexto. A versao W (msvcr80) esta no sys.c; ver
+ * tambem o GetSystemDirectoryW (file.c). */
 static WINAPI BOOL FindActCtxSectionStringA(DWORD fl, const void* guid, DWORD id, const char* name, void* data) {
   (void)fl;
   (void)guid;

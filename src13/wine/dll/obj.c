@@ -1154,6 +1154,9 @@ int wiocp_post(struct wobj* port, DWORD bytes, uintptr_t key, void* ov) {
 }
 
 void wnet_poll(void); /* net.c: transforma soquetes prontos em conclusoes */
+#ifndef __i386__
+void wnt_translate(void* entries, DWORD n); /* ntio.c */
+#endif
 
 static WINAPI HANDLE CreateIoCompletionPort(HANDLE file, HANDLE existing, uintptr_t key, DWORD n) {
   struct wobj* port;
@@ -1243,6 +1246,9 @@ static BOOL gqcs_in(HANDLE h, struct ov_entry* ents, DWORD max, DWORD* got, DWOR
       port->qn--;
     }
     wunlock();
+#ifndef __i386__
+    if (n) wnt_translate(ents, n); /* pedidos da ntdll: contexto e IO_STATUS_BLOCK (ntio.c) */
+#endif
     if (n) {
       if (wine_debug >= 2) wlogx("porta: retirou de ", (uint64_t)(uintptr_t)port);
       wleave(b);

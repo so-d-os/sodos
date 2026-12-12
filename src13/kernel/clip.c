@@ -44,6 +44,11 @@ int clip_get(char* out, int max) {
 
 int clip_len(void) { return clip_n; }
 
+const char* clip_text(int* n) {
+  if (n) *n = clip_n;
+  return clip_buf;
+}
+
 static void put32(unsigned char* p, uint32_t v) {
   p[0] = (unsigned char)v;
   p[1] = (unsigned char)(v >> 8);

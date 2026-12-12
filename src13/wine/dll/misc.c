@@ -46,8 +46,10 @@ static void ft_to_st(uint64_t ft, struct systemtime* st) {
   st->second = (uint16_t)(rem % 60);
   st->ms = (uint16_t)(ft / 10000ull % 1000);
 }
+/* hora local - UTC em FILETIME (100 ns), do SET FUSO (k32.c); 0 sem ele */
+static int64_t tz_ft_off(void) { return (int64_t)wtz_offset_min() * 600000000ll; }
 static WINAPI void GetSystemTime(struct systemtime* st) { ft_to_st(wfiletime_now(), st); }
-static WINAPI void GetLocalTime(struct systemtime* st) { ft_to_st(wfiletime_now(), st); }
+static WINAPI void GetLocalTime(struct systemtime* st) { ft_to_st(wfiletime_now() + (uint64_t)tz_ft_off(), st); }
 static WINAPI BOOL FileTimeToSystemTime(const uint64_t* ft, struct systemtime* st) {
   ft_to_st(*ft, st);
   return 1;
@@ -69,20 +71,47 @@ static WINAPI BOOL SystemTimeToFileTime(const struct systemtime* st, uint64_t* f
   return 1;
 }
 static WINAPI BOOL FileTimeToLocalFileTime(const uint64_t* a, uint64_t* b) {
-  *b = *a;
+  *b = *a + (uint64_t)tz_ft_off();
   return 1;
 }
-/* Fuso: UTC, sem horario de verao (o relogio do SODOS e UTC). */
+/* "UTC" ou, com SET FUSO=-3, "UTC-03:00" */
+static void tz_name(wchar16* o, int off) {
+  static const char hx[] = "0123456789";
+  int a = off < 0 ? -off : off, i = 0;
+  o[i++] = 'U';
+  o[i++] = 'T';
+  o[i++] = 'C';
+  if (off) {
+    o[i++] = off < 0 ? '-' : '+';
+    o[i++] = hx[a / 600 % 10];
+    o[i++] = hx[a / 60 % 10];
+    o[i++] = ':';
+    o[i++] = hx[a % 60 / 10];
+    o[i++] = hx[a % 60 % 10];
+  }
+  o[i] = 0;
+}
+/* Fuso: o do SET FUSO, sem horario de verao; sem FUSO, UTC (o relogio do PC
+ * vale como UTC). Bias = UTC - hora local, em minutos. */
 static WINAPI DWORD GetTimeZoneInformation(uint8_t* tz) {
-  static const wchar16 utc[] = {'U', 'T', 'C', 0};
+  int off = wtz_offset_min();
+  int32_t bias = -off;
   memset(tz, 0, 172);
-  memcpy(tz + 4, utc, sizeof(utc));
-  memcpy(tz + 4 + 64 + 16 + 4, utc, sizeof(utc));
+  memcpy(tz, &bias, 4);
+  tz_name((wchar16*)(tz + 4), off);           /* StandardName */
+  tz_name((wchar16*)(tz + 4 + 64 + 16 + 4), off); /* DaylightName */
   return 0; /* TIME_ZONE_ID_UNKNOWN */
 }
 static WINAPI DWORD GetDynamicTimeZoneInformation(uint8_t* tz) {
   memset(tz, 0, 432);
-  return GetTimeZoneInformation(tz);
+  GetTimeZoneInformation(tz);
+  if (wtz_offset_min()) {
+    /* Com nome de chave e horario de verao desligado, o ICU (Chromium, V8,
+     * Bun: uprv_detectWindowsTimeZone) usa so o Bias: Etc/GMT+3. */
+    tz_name((wchar16*)(tz + 172), wtz_offset_min()); /* TimeZoneKeyName */
+    tz[428] = 1;                                      /* DynamicDaylightTimeDisabled */
+  }
+  return 0;
 }
 
 /* ---------- processo ---------- */

@@ -705,6 +705,7 @@ struct winmenu {
   struct winmenu* next;
   uint32_t kpid; /* sai no fim do processo (wprops_pid_gone) */
   HANDLE hwnd, menu;
+  HANDLE sys; /* menu de sistema (GetSystemMenu), criado no primeiro pedido */
 };
 static struct winmenu* wmenus;
 struct wscroll;
@@ -757,17 +758,74 @@ static WINAPI BOOL DrawMenuBar(HANDLE h) {
   if (w) win_menu_changed(w);
   return w != 0;
 }
+/* Menu de sistema da janela, com os itens do Windows. O Electron so fecha
+ * uma janela (BrowserWindow.close, app.quit) se GetMenuItemInfo(SC_CLOSE)
+ * deste menu achar o item habilitado (NativeWindowViews::IsClosable): com o
+ * menu vazio o fechamento era cancelado, o app.quit nao terminava e o
+ * DeepSeek Harness e o Claude deixavam 4 EXEs vivos depois do Quit (11/12). */
+static void sysmenu_add(struct wmenu* m, DWORD fl, DWORD id, const char* s) {
+  wchar16 t[32];
+  int i;
+  struct mitem* it = menu_insert(m, -1);
+  if (!it) return;
+  for (i = 0; s && s[i] && i < 31; i++) t[i] = (wchar16)(uint8_t)s[i];
+  t[i] = 0;
+  item_set(it, fl, id, s ? t : 0);
+}
+static struct wmenu* sysmenu_new(void) {
+  struct wmenu* m = menu_new();
+  if (!m) return 0;
+  sysmenu_add(m, 0, 0xF120, "&Restaurar");
+  sysmenu_add(m, 0, 0xF010, "&Mover");
+  sysmenu_add(m, 0, 0xF000, "&Tamanho");
+  sysmenu_add(m, 0, 0xF020, "Mi&nimizar");
+  sysmenu_add(m, 0, 0xF030, "Ma&ximizar");
+  sysmenu_add(m, MF_SEPARATOR, 0, 0);
+  sysmenu_add(m, 0, 0xF060, "&Fechar\tAlt+F4");
+  return m;
+}
 static WINAPI HANDLE GetSystemMenu(HANDLE h, BOOL revert) {
-  /* um por processo: a memoria do menu e de quem o criou */
-  static struct wmenu* sys;
-  static uint32_t sys_kpid;
-  (void)h;
-  (void)revert;
-  if (!sys || sys_kpid != wp()->kpid) {
-    sys = menu_new();
-    sys_kpid = wp()->kpid;
+  struct winmenu* x;
+  uint32_t kpid = wp()->kpid;
+  HANDLE r = 0, old = 0;
+  if (!win_of(h)) return 0;
+  wlock();
+  for (x = wmenus; x; x = x->next)
+    if (x->hwnd == h && x->kpid == kpid) break;
+  if (!x) {
+    x = (struct winmenu*)k_malloc_shared(sizeof(*x));
+    if (x) {
+      memset(x, 0, sizeof(*x));
+      x->kpid = kpid;
+      x->hwnd = h;
+      x->next = wmenus;
+      wmenus = x;
+    }
   }
-  return (HANDLE)sys;
+  if (x && revert) {
+    old = x->sys;
+    x->sys = 0;
+  }
+  if (x && !revert && !menu_of(x->sys)) x->sys = 0;
+  r = x ? x->sys : 0;
+  wunlock();
+  if (old) menu_free(menu_of(old));
+  if (revert) return 0; /* o Windows volta ao padrao e devolve NULL */
+  if (!r) {
+    struct wmenu* m = sysmenu_new();
+    if (!m) return 0;
+    wlock();
+    if (x->sys && menu_of(x->sys)) {
+      r = x->sys; /* outra thread criou antes */
+    } else {
+      x->sys = (HANDLE)m;
+      r = (HANDLE)m;
+      m = 0;
+    }
+    wunlock();
+    if (m) menu_free(m);
+  }
+  return r;
 }
 /* ---------- barra de menus e menus suspensos ----------
  * O desenho, a geometria e o teclado/rato do menu sao os do NOTEPAD.EXE, no

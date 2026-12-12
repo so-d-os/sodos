@@ -151,6 +151,8 @@ int env_set(const char* name, const char* val) {
   if (gen != g && (name_is(name, "AUDIO") || name_is(name, "PATHSODOS"))) audio_env_changed();
   /* MIC=n escolhe o microfone; MIC=0 para quem grava (mic.c) */
   if (gen != g && name_is(name, "MIC")) mic_env_changed();
+  /* AUDIODESK=0 desliga o loopback ("som do PC", audio.c) e solta quem grava */
+  if (gen != g && name_is(name, "AUDIODESK")) audio_env_changed();
   /* WINWOKE=0: o WIN volta ao round-robin sem a vez das acordadas (visual.c) */
   if (gen != g && name_is(name, "WINWOKE")) gui_woke_env_changed();
   if (gen != g && name_is(name, "DISKSYNC")) vt_service_check();

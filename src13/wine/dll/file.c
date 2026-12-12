@@ -381,7 +381,9 @@ static uint64_t fat_to_filetime(unsigned date, unsigned time) {
   doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
   doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   days = era * 146097 + doe - 719468;
-  return ((uint64_t)days * 86400u + (time >> 11) * 3600u + (time >> 5 & 63) * 60u + (time & 31) * 2u + 11644473600ull) *
+  /* a data do FAT e a do relogio do PC: hora local do SET FUSO (k32.c) */
+  return ((uint64_t)days * 86400u + (time >> 11) * 3600u + (time >> 5 & 63) * 60u + (time & 31) * 2u + 11644473600ull -
+          (uint64_t)((int64_t)wtz_offset_min() * 60)) *
          10000000ull;
 }
 /* Os outros arquivos: a data tem de ficar PARADA enquanto ninguem grava. Com
@@ -881,15 +883,12 @@ static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct ov
   struct wobj* f;
   if (done) *done = 0;
   if (h == H_STDIN) {
-    char line[256];
+    /* a linha (com \r\n) sai aos pedacos: um ReadFile menor que ela deixa
+     * o resto para o proximo (antes o resto se perdia e a linha cortava
+     * em 253) */
     int len;
     if (!n) return 1;
-    len = wcon_readline(line, (int)sizeof(line) - 2);
-    if (len < 0) len = 0;
-    line[len++] = '\r';
-    line[len++] = '\n';
-    if ((DWORD)len > n) len = (int)n;
-    memcpy(buf, line, (size_t)len);
+    len = wcon_read((char*)buf, n > 0x7fffffffu ? 0x7fffffff : (int)n, 0);
     if (done) *done = (DWORD)len;
     return 1;
   }
@@ -1780,7 +1779,17 @@ static WINAPI DWORD GetTempFileNameW(const wchar16* dir, const wchar16* pre, DWO
   put16(name, out, 260);
   return u ? u : 1;
 }
-static WINAPI DWORD GetSystemDirectoryW(wchar16* buf, DWORD n) { return put16(wine_dir("SYSTEM32"), buf, n); }
+/* O msvcr80/msvcr90 compara a propria pasta com a de sistema no DllMain e, se
+ * forem iguais, da R6034 sem olhar mais nada: no Windows ele so vale no
+ * WinSxS. Aqui nao ha WinSxS e os instaladores (Firebird 2.5) o poem no
+ * SYSTEM32, de onde o fbclient.dll o usa (IBOConsole e os Delphi com
+ * Firebird). So para ele, a pasta de sistema e outra. */
+static WINAPI DWORD GetSystemDirectoryW(wchar16* buf, DWORD n) {
+  struct wmod* who = pe_from_addr((uint64_t)(uintptr_t)__builtin_return_address(0));
+  if (who && !who->builtin && (strncmp(who->name, "msvcr8", 6) == 0 || strncmp(who->name, "msvcr9", 6) == 0))
+    return put16(WINE_ROOT "\\SYSTEM", buf, n);
+  return put16(wine_dir("SYSTEM32"), buf, n);
+}
 static WINAPI DWORD GetSystemDirectoryA(char* buf, DWORD n) { return put8(wine_dir("SYSTEM32"), buf, n); }
 /* SysWOW64: com o IsWow64Process verdadeiro nos EXEs de 32 bits, o Inno
  * Setup quer a pasta ({syswow64}: "Cannot expand syswow64 constant" no

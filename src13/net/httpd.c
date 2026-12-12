@@ -138,8 +138,9 @@ static int is_win_word(const char* s) {
 }
 
 /* 1 = a conexao ainda e a mesma e a resposta pode sair. */
-static int run_cmd(const char* cmd, char* out, int* outn, int max) {
+static int run_cmd(const char* cmd, const char* pids, char* out, int* outn, int max) {
   char line[240];
+  const char* quem;
   static char saved[CAP_MAX];
   int saved_n = 0;
   int i = 0;
@@ -176,6 +177,7 @@ static int run_cmd(const char* cmd, char* out, int* outn, int max) {
    * ou programa que estiver rodando quando o pedido chega: o cd da API
    * mudava a pasta dele. O Command aberto pelo COMMAND da API comeca nelas. */
   dprev = drives_state_use(0);
+  quem = win_box_quem(pids);   /* a BOX de quem pede (docs/BOX.md) */
   {
     /* prazo do programa que ela abrir no laco do WIN (gui_world_leave) */
     extern volatile uint32_t api_exec_t0;
@@ -184,6 +186,7 @@ static int run_cmd(const char* cmd, char* out, int* outn, int max) {
     shell_exec_line(line);
     api_exec_t0 = antes;
   }
+  (void)win_box_quem(quem);
   drives_state_use(dprev);
   poll_lock = 1;
   in_cmd = nested;
@@ -468,6 +471,7 @@ static void handle(char* req) {
   }
   if (eq(path, "/exec")) {
     char cmd[240];
+    char pids[80];
     cmd[0] = 0;
     if (!form_get(q, "cmd", cmd, (int)sizeof(cmd)))
       form_get(body, "cmd", cmd, (int)sizeof(cmd));
@@ -484,7 +488,11 @@ static void handle(char* req) {
       reply(400, "Bad Request", "comando vazio\n", 14, head);
       return;
     }
-    if (run_cmd(cmd, out, &outn, (int)sizeof(out)))
+    /* pids do SODOS do programa que pede, e dos pais dele (SODOS_PIDS) */
+    pids[0] = 0;
+    if (!form_get(q, "pids", pids, (int)sizeof(pids)) && body)
+      form_get(body, "pids", pids, (int)sizeof(pids));
+    if (run_cmd(cmd, pids, out, &outn, (int)sizeof(out)))
       reply(200, "OK", out, outn, head);
     return;
   }
@@ -612,7 +620,7 @@ static void handle(char* req) {
         reply(400, "Bad Request", "comando vazio\n", 14, head);
         return;
       }
-      if (run_cmd(cmd, out, &outn, (int)sizeof(out)))
+      if (run_cmd(cmd, "", out, &outn, (int)sizeof(out)))
         reply(200, "OK", out, outn, head);
       return;
     }

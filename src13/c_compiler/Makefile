@@ -247,9 +247,10 @@ $(O)/WIFI.EXE: ../wifi/wifi.cpp $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 $(O)/XCOPY.EXE: ../cmd/xcopy/xcopy.cpp $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ ../cmd/xcopy/xcopy.cpp
 
-# GIT.EXE (../git): clone/pull raso por HTTPS, status, log, add, commit, diff e push. BUILD.BAT idem.
-GIT_SRC = ../git/git.c ../git/http.c ../git/pack.c ../git/sha1.c ../git/zinf.c
-$(O)/GIT.EXE: $(GIT_SRC) ../git/git.h $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
+# GIT.EXE (../git): clone/pull raso por HTTPS ou SSH, status, log, add, commit, diff e push. BUILD.BAT idem.
+# O SSH usa o crypto.c do TLS (SHA-256, HMAC, X25519) compilado junto.
+GIT_SRC = ../git/git.c ../git/http.c ../git/ssh.c ../git/sshcrypt.c tls/crypto.c ../git/pack.c ../git/sha1.c ../git/zinf.c
+$(O)/GIT.EXE: $(GIT_SRC) ../git/git.h ../git/sshcrypt.h tls/crypto.h $(O)/TLS.DLL $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(GIT_SRC) $(O)/TLS.DLL
 
 # MAKE.EXE (../../develop/make): port do pdpmake. As receitas rodam no prompt
@@ -304,12 +305,20 @@ CHKDISK_SRC = $(addprefix $(CHKDISK_DIR)/,CHKDISK.C FONTE.C VERIFICA.C)
 $(O)/CHKDISK.EXE: $(CHKDISK_SRC) $(CHKDISK_DIR)/CHKDISK.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(CHKDISK_SRC)
 
-# RECVID.EXE (../../develop/RECVID): grava tela, janela ou webcam com o
-# microfone em AVI (MJPEG + PCM). O BUILD.BAT e o MAKEFILE da pasta fazem o mesmo.
+# RECVID.EXE (../../develop/RECVID): grava tela, janela ou webcam com o som.
+# Com o libvpx, o libopus e o FFmpeg em develop/FFMPEG/SODOS64/OUT sai o de 64
+# bits (BUILD64.SH), que grava MKV (VP9 + Opus). Sem eles, o do nosso cc, que so
+# grava AVI (MJPEG + PCM); o BUILD.BAT e o MAKEFILE da pasta fazem esse.
 RECVID_DIR = ../../develop/RECVID
 RECVID_SRC = $(addprefix $(RECVID_DIR)/,MAIN.C CONTROLE.C GRAVA.C RECTELA.C RECWEBCM.C RECAUDIO.C RECVIDEO.C JPEG.C FAIXAS.C RELOGIO.C)
+RECVID_LIB = ../../develop/FFMPEG/SODOS64/OUT/lib
+ifneq ($(and $(wildcard $(RECVID_LIB)/libvpx.a),$(wildcard $(RECVID_LIB)/libopus.a),$(wildcard $(RECVID_LIB)/libavcodec.a)),)
+$(O)/RECVID.EXE: $(RECVID_SRC) $(RECVID_DIR)/RECMKV.C $(RECVID_DIR)/RECVP9.C $(RECVID_DIR)/RECVID.H $(RECVID_DIR)/BUILD64.SH $(O)/KERNEL.IMP
+	sh $(RECVID_DIR)/BUILD64.SH $@
+else
 $(O)/RECVID.EXE: $(RECVID_SRC) $(RECVID_DIR)/RECVID.H $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ $(RECVID_SRC)
+endif
 
 $(HCC): $(CC_SRC) cc/cc.h sox.h | $(B)
 	$(HOSTCC) $(HCFLAGS) -o $@ $(CC_SRC)

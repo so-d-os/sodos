@@ -114,6 +114,31 @@ int mouse_api_busy(void);
 /* 1 se o WIN e a tela que se ve agora (qualquer que seja a tela de quem
  * pergunta, ao contrario do win_screen_size). */
 int win_shown_size(int* w, int* h);
+/* A BOX como espaco de trabalho (comando BOX, docs/BOX.md). win_box_minha: a
+ * BOX de quem pede agora (numero; 0 = nenhuma); win_box_entra liga quem pede a
+ * ela (0 = a nenhuma; -1 = a da janela dele). win_box_quem: pids do SODOS de quem fez o pedido da API
+ * ("12,7", do mais perto ao mais longe; "" = nao disse; 0 = nao e da API) e
+ * devolve o de antes. win_box_txt: 0 arquivos, 1 janelas, 2 uma linha sobre a
+ * caixa. win_box_rgb: print so dela (RGB; quem chama solta com ufree). */
+int win_box_minha(void);
+/* Areas de trabalho virtuais (comando AREA, docs/AREAS.md). No win_box_*, a area
+ * n (1..WIN_AREAS) e a caixa WIN_BOX_MAX + n. win_area: op 0 a area do monitor;
+ * 1 mostra a n; 2 quantas janelas a n tem. -1 = nao ha. */
+#define WIN_BOX_MAX 8
+#define WIN_AREAS   4
+int win_area(int op, int n);
+int win_box_entra(int num);
+const char* win_box_quem(const char* pids);
+int win_box_txt(int num, int que, char* out, int max);
+int win_box_rgb(int num, uint8_t** rgb, int* w, int* h);
+/* Teclado e mouse da BOX (TECLA e MOUSE de quem esta nela): os do usuario nao
+ * mudam. mods: 1 Shift, 2 Ctrl, 4 Alt; ch: CP850; sc: scancode (0x100 = E0). */
+struct win_box_key {
+  uint16_t sc;
+  uint8_t mods, ch;
+};
+int win_box_tecla(int num, const struct win_box_key* v, int n, char* nome, int max);
+int win_box_mouse(int num, int* x, int* y, int move, const uint8_t* btn, int n);
 /* COMMAND [linha]: Command novo no WIN rodando a linha. 0 ok, -1 sem WIN,
  * -2 outro pedido de abertura na fila. */
 int win_command(const char* line);
@@ -153,6 +178,7 @@ int gui_transp_set(int on);
  * O laco do WIN aplica. Devolve 1 ampliada, 0 nao, -1 sem janela. */
 int gui_max_set(int op);
 int gui_full_set(int op);
+int gui_min_set(int op);
 /* G4d/J2 (docs/GPU.md): superficie da janela num BO da placa (bo 0 desliga) e
  * aviso de quadro novo nele; ambos na janela de gui_ix. */
 int gui_win_gpu(int bo, unsigned pitch, unsigned alt, uint32_t pid);

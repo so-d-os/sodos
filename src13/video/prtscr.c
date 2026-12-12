@@ -182,6 +182,18 @@ int prtscr_save(char* out_path, int max) {
   return shot_store(path, rgb, w, h, out_path, max);
 }
 
+int prtscr_box_save(int num, char* out_path, int max) {
+  char path[80];
+  uint8_t* rgb = 0;
+  int w = 0, h = 0, rc;
+  shot_last_copy[0] = 0;
+  rc = shot_path(path);
+  if (rc < 0) return rc;
+  rc = win_box_rgb(num, &rgb, &w, &h);
+  if (rc < 0) return rc;
+  return shot_store(path, rgb, w, h, out_path, max);
+}
+
 /* Paleta VGA padrao do modo texto (a mesma do fbcon). */
 static const uint8_t txt_rgb[16][3] = {
   {0x00, 0x00, 0x00}, {0x00, 0x00, 0xAA}, {0x00, 0xAA, 0x00}, {0x00, 0xAA, 0xAA},

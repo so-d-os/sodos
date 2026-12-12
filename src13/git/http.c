@@ -246,6 +246,9 @@ int http_req(const char* url, const char* ctype, const char* body, int blen, cha
   int hop;
   *out = 0;
   *olen = 0;
+  if (ssh_url(url)) return ssh_req(url, body, blen, out, olen, err);
+  /* uma conexao TCP por vez: a do SSH fecha antes */
+  ssh_close();
   if (url_parse(url, &u) != 0) {
     sprintf(err, "url invalida: %s", url);
     return -1;

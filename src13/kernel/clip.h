@@ -1,7 +1,8 @@
 /* clip.h - Area de transferencia do kernel: uma so para o WIN e o DOS. */
 #pragma once
 
-#define CLIP_MAX 4096
+/* Era 4096: um texto maior colado no Command chegava cortado. */
+#define CLIP_MAX (64 * 1024)
 
 /* Guarda n bytes de s (corta em CLIP_MAX - 1). n < 0: ate o '\0'. */
 void clip_set(const char* s, int n);
@@ -9,6 +10,8 @@ void clip_set(const char* s, int n);
 int clip_get(char* out, int max);
 /* Tamanho do texto guardado. */
 int clip_len(void);
+/* O texto guardado, sem copiar (*n = tamanho). Vale ate o proximo clip_set. */
+const char* clip_text(int* n);
 
 /* Imagem na area de transferencia (Ctrl+Shift+S, RECORTE.EXE). Guarda o PNG
  * e o mesmo quadro como DIB do Windows (BITMAPINFOHEADER de 40 bytes e linhas

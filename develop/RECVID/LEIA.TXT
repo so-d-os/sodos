@@ -1,7 +1,11 @@
-RECVID - grava a tela, uma janela ou a webcam, com o microfone, em AVI
+RECVID - grava a tela, uma janela ou a webcam, com o som, em MKV ou AVI
 
-Escrito para o SODOS (nao e port). Sem dependencias: so a LIBC.DLL e o
-kernel. O primeiro passo de um gravador estilo OBS; o caminho daqui em
+Escrito para o SODOS (nao e port). Sao dois .EXE do mesmo fonte:
+  64 bits (BUILD64.SH)  grava MKV: video VP9 e som Opus. E o do icone. Usa o
+                        libvpx, o libopus e o FFmpeg de develop\FFMPEG.
+  32 bits (BUILD.BAT)   grava so AVI (MJPEG + PCM). Sem dependencias: so a
+                        LIBC.DLL e o kernel.
+O primeiro passo de um gravador estilo OBS; o caminho daqui em
 diante esta em "Proximos passos".
 
 Janela de controle (recvid sem argumentos)
@@ -11,10 +15,14 @@ Janela de controle (recvid sem argumentos)
     n  Ambiente completo      todas as telas juntas
     n  Ambiente texto F1..F6  uma tela de texto Ctrl+F1..F6, mesmo com o
                               WIN na frente (precisa do REC.DLL)
-    [x] Microfone  [x] Metade do tamanho
+    Microfone  < nome >       o do SET MIC ou outro de MIC /L
+    [ ] Som do PC             grava o que a placa toca (tecla P);
+                              com o microfone, os dois juntos
+    [x] Metade do tamanho
+    [x] MKV (arquivo pequeno) desmarcado, grava em AVI (tecla K)
   O botao vira PARAR. Enquanto grava, o "mostrar desktop" (canto direito
   da barra de tarefas) tem um ponto vermelho piscando, como um REC.
-  Esc fecha (parando antes). O arquivo vai para D:\TEMP\RChhmmss.AVI.
+  Esc fecha (parando antes). O arquivo vai para D:\TEMP\RChhmmss.MKV.
   Ao lado do nome do arquivo, "Abrir pasta" abre o EXPLORER na pasta dele
   com o arquivo marcado (EXPLORER arquivo; EXPLORER.EXE de 02/12/26).
 
@@ -39,30 +47,54 @@ Uso (num Command do WIN)
   recvid /?                 todas as opcoes
 
   Outras opcoes: /E:pct escala da tela (10..100), /Q:n quadros por segundo
-  (padrao 10; webcam 15), /C:n qualidade do JPEG (padrao 75), /S:n para
-  depois de n segundos, /T:n espera n segundos antes de comecar, /N sem som,
+  (padrao 10; webcam 15), /AVI grava em AVI (um nome de arquivo .AVI
+  tambem), /C:n qualidade da imagem (padrao 75), /S:n para
+  depois de n segundos, /T:n espera n segundos antes de comecar, /N sem microfone,
   /HZ:n taxa do som (padrao 48000), /ST som estereo.
+  /PC grava o som do PC (o que a placa esta tocando: Firefox, WINE, o MPLAY,
+  qualquer programa) junto com o microfone, somados numa trilha so;
+  /N /PC grava so o som do PC. Com o microfone ligado use fones: senao ele
+  grava tambem o som das caixas. O loopback do kernel entrega
+  sempre 48000 Hz estereo, e o AVI fica com essa taxa (com /PC, /HZ e /ST
+  nao mudam nada). No MKV a taxa e uma das do Opus: 8, 12, 16, 24 ou 48 kHz
+  (outra vira 48000).
 
-  Esc ou Q para a gravacao. Sem nome de arquivo: D:\TEMP\RChhmmss.AVI
+  Esc ou Q para a gravacao. Sem nome de arquivo: D:\TEMP\RChhmmss.MKV
   (hora UTC).
 
-  O som vem do microfone escolhido com SET MIC=n (MIC /L lista). Com
-  SET MIC=0 o RECVID avisa e grava so o video.
+  O microfone e o escolhido com SET MIC=n (MIC /L lista).
+  Com SET MIC=0 o RECVID avisa e grava so o video. Na janela de controle, a
+  caixa "Som do PC" (tecla P) faz o mesmo que /PC.
+  O som do PC precisa de um kernel com k_audio_capture_* (10/12/2026 em
+  diante): num kernel antigo o RECVID avisa e grava so o video. Com
+  SET AUDIODESK=0 (ou SET AUDIO=0, que nao tem som nenhum) o kernel desliga
+  o loopback e nem o anel de 256 KB e alocado; o RECVID avisa e grava so o
+  video.
 
 Exemplos
-  recvid /S:30 /T:3 D:\TEMP\AULA.AVI     30 s da tela, comecando em 3 s
+  recvid /S:30 /T:3 D:\TEMP\AULA.MKV     30 s da tela, comecando em 3 s
   recvid /J:Notepad /Q:15                a janela do Notepad a 15 q/s
   recvid /W /N                           a webcam, sem som
 
-O arquivo
+O arquivo MKV (o padrao)
+  Video VP9 e som Opus. Toca no MPLAY e no VLC; com o nome em .WEBM sai um
+  WebM, o formato do Firefox. O VP9 guarda so o que mudou de um quadro para o
+  outro, e um quadro igual ao anterior nem e gravado.
+  Tamanho medido (11/12/26, build 446):
+    tela parada, 960x540, 12 s com som       AVI 11,1 MB   MKV 0,3 MB
+    1920x1080 (/E:100 /Q:30), video na tela, 15 s com som  MKV 3 MB
+  Sem limite de tamanho: o SODOS nao abre arquivo de 2 GB ou mais, entao em
+  1,9 GB a gravacao continua sozinha em NOME_2.MKV, NOME_3.MKV...
+  Se a gravacao for interrompida (queda de luz, disco cheio), o que ja foi
+  gravado toca, menos os ultimos 2 s; so faltam a duracao e o indice.
+
+O arquivo AVI (/AVI)
   AVI 1.0: video MJPEG (cada quadro e um JPEG) e som PCM de 16 bits. Toca
-  no VIDPLAY (so o video), no VLC e no ffmpeg. Para MP4 (H.264 + AAC, para
-  celular e internet), no Linux do WSL:
+  no VIDPLAY (so o video), no VLC e no ffmpeg. A tela em 960x540 a 10 q/s da
+  ~30 MB por minuto ou mais. Limite de 1,9 GB por arquivo: a gravacao para.
+  Para passar um AVI para MP4, no Linux do WSL:
     sh /d/develop/ffmpeg/linux/AVI2MP4.SH /d/TEMP/AULA.AVI
   (develop\FFMPEG\LEIA.TXT).
-  Tamanho: a tela em 960x540 a 10 q/s da ~30 MB por minuto (cada quadro e
-  um JPEG inteiro); o MP4 fica bem menor.
-  Limite de 1,9 GB por arquivo (AVI 1.0).
 
 Como funciona (um fonte por parte)
   MAIN.C      opcoes e o laco do Command; sem argumentos, a janela
@@ -76,11 +108,16 @@ Como funciona (um fonte por parte)
   RECWEBCM.C  webcam (k_cam_*): MJPEG vai direto para o AVI (so ganha a
               tabela de Huffman quando a camera nao manda); YUY2 vira
               4:2:0 e passa pelo JPEG.C.
-  RECAUDIO.C  microfone (k_mic_*): PCM como chega.
+  RECAUDIO.C  o som: microfone (k_mic_*) e/ou o som do PC (k_audio_capture_*,
+              o loopback do kernel); PCM como chega.
   RECVIDEO.C  o arquivo AVI: cabecalho fixo de 512 bytes (regravado no fim
               com os totais), pedacos 00dc/01wb e o indice idx1. Grava em
               partes com k_fwrite_at (o fopen da libc guarda o arquivo
               inteiro na memoria ate o fclose).
+  RECMKV.C    o arquivo MKV: Clusters de ate 2 s montados na memoria e
+              gravados inteiros; no fim, o indice (Cues) e a duracao.
+  RECVP9.C    a compressao do MKV: VP9 (libvpx, modo tela, qualidade fixa),
+              Opus (20 ms por pedaco) e o MJPEG da webcam aberto pelo FFmpeg.
   JPEG.C      codificador JPEG baseline 4:2:0, so inteiros.
   RELOGIO.C   relogio pelo TSC calibrado pelo CMOS (o k_ms atrasa com
               carga; ideia do develop\PLAY).
@@ -89,6 +126,9 @@ Como funciona (um fonte por parte)
   O laco: le o som; pelo relogio ve quantos quadros o video ja devia ter;
   se falta, captura, codifica e grava; se o quadro demorou, repete o ultimo
   ate alcancar o relogio (o video fica do tamanho certo e casa com o som).
+  No MKV o laco so tira a tela; uma thread em outra CPU (o "obreiro" do
+  GRAVA.C) le o som, converte, comprime e grava, e o desktop nao para. Cada
+  quadro leva a sua hora no arquivo: o que atrasa e pulado, nao repetido.
 
 Velocidade (02/12/26, build 313)
   Tela 3840x1080 estendida, tela principal 1920x1080 a 50% (960x540),
@@ -102,18 +142,20 @@ Velocidade (02/12/26, build 313)
 Limites
   - A janela do Claude e outros programas do WINE nao aparecem no JANELAS:
     grave-os com /R ou com a tela inteira.
-  - Sem pausa, sem tela + webcam juntas, sem som do sistema (so microfone).
+  - Sem pausa, sem tela + webcam juntas.
+  - O som do PC (/PC) grava o que a placa toca. Programa que toca com o
+    driver nulo (SET AUDIO=0) nao chega; e, enquanto nada toca, o arquivo
+    fica em silencio.
   - O tamanho do video e o do comeco: se a janela mudar de tamanho, o
     quadro continua o mesmo retangulo.
 
 Compilar
-  No SODOS:  cd \develop\recvid  e  build  (ou make, com o MAKE.EXE).
-  No Linux (src13):  make -C c_compiler out/RECVID.EXE
+  O de 64 bits, no Linux (src13):  make -C c_compiler out/RECVID.EXE
+    (e o do icone; chama o BUILD64.SH). Precisa, uma vez, das bibliotecas:
+    develop\FFMPEG\SODOS64\BUILD.SH e VPXOPUS.SH. Sem elas o make faz o de 32.
+  O de 32 bits, no SODOS:  cd \develop\recvid  e  build  (ou make).
 
 Proximos passos (rumo a um gravador estilo OBS)
   1. Pausa e uma janela de controle (GUI.DLL) com botao e contador.
   2. Webcam por cima da tela (picture-in-picture): os dois quadros ja sao
      YCbCr 4:2:0, e so copiar o menor para um canto.
-  3. Som do sistema: precisa de loopback no AUDIO do kernel.
-  4. Gravar direto em MP4/H.264: com as bibliotecas do develop\FFMPEG
-     compiladas para o SODOS (ver o LEIA.TXT de la).

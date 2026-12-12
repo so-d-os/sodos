@@ -68,7 +68,7 @@ struct __so_file {
 
 struct io_state {
   FILE* open_list;
-  char inbuf[256];
+  char inbuf[4096]; /* era 256: linha colada no Command cortava em 253 */
   int inpos;
   int inlen;
 };

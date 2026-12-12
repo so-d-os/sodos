@@ -256,6 +256,23 @@ static int k_readline(char* buf, int max) {
         }
         continue;
       }
+      if (c == 22) {
+        /* Ctrl+V: a area de transferencia entra na linha (quebras viram
+         * espaco, como no prompt). Antes o 22 se perdia: colar num programa
+         * que le a linha (git, ssh, EXE do Windows) nao dava nada. Copia
+         * tudo antes do eco, que pode ceder a vez. */
+        int cn, k, a = n;
+        const char* t = clip_text(&cn);
+        while (cn > 0 && (t[cn - 1] == '\n' || t[cn - 1] == '\r')) cn--;
+        for (k = 0; k < cn && n < max - 1; k++) {
+          unsigned char ch = (unsigned char)t[k];
+          if (ch == '\n' || ch == '\t') ch = ' ';
+          if (ch < 32 || ch == 127) continue;
+          buf[n++] = (char)ch;
+        }
+        for (k = a; k < n; k++) con_out((unsigned char)buf[k]);
+        continue;
+      }
       if (c >= 32 && c < 256 && n < max - 1) {
         buf[n++] = (char)c;
         con_out(c);
@@ -1438,6 +1455,14 @@ static int k_gui_max(int op) {
   gui_thread_leave(g);
   return r;
 }
+/* Minimizar/restaurar a janela do programa (WINE.DLL: SC_MINIMIZE e
+ * ShowWindow(SW_MINIMIZE/SW_RESTORE), os botoes desenhados pelo Electron). */
+static int k_gui_min(int op) {
+  int g = gui_thread_enter();
+  int r = gui_min_set(op);
+  gui_thread_leave(g);
+  return r;
+}
 /* Tela cheia (F11) da janela do programa: id < 0 a principal (k_gui_open),
  * senao uma do k_gui_win_open. op < 0 consulta, 0 sai, 1 entra. Devolve 1 em
  * tela cheia, 0 nao, -1 sem janela. O Firefox acompanha por aqui o F11 do WIN
@@ -2087,6 +2112,18 @@ static int k_cam_count(int* sel) {
   return n;
 }
 
+/* Som do PC (loopback do kernel/audio.c): o k_audio_capture_read espera
+ * amostras, entao sai como o k_mic_read - sem o BKL nas threads e com ele
+ * no mundo. */
+static int k_audio_capture_read(void* buf, int bytes, int timeout_ms) {
+  int r;
+  if (kt_in_thread()) return audio_capture_read(buf, bytes, timeout_ms);
+  kt_bkl_enter();
+  r = audio_capture_read(buf, bytes, timeout_ms);
+  kt_bkl_leave();
+  return r;
+}
+
 /* Microfone (kernel/mic.c). k_mic_read espera amostras: como o k_cam_frame,
  * sem o BKL nas threads e com ele no mundo. */
 static int k_mic_read(void* buf, int bytes, int timeout_ms) {
@@ -2320,6 +2357,13 @@ static const struct kexp table[] = {
   EXP(k_audio_volume),
   EXP(k_audio_beep),
   EXP(k_audio_info),
+  /* som do PC (loopback do audio.c): o que a placa toca, para o RECVID */
+  EXP(k_audio_capture_open),
+  EXP_NOLOCK(k_audio_capture_read),
+  EXP(k_audio_capture_rate),
+  EXP(k_audio_capture_avail),
+  EXP(k_audio_capture_close),
+  EXP(k_audio_capture_perdidos),
   /* microfone (kernel/mic.c, docs/MIC.md) */
   EXP(k_mic_open),
   EXP_NOLOCK(k_mic_read),
@@ -2351,6 +2395,8 @@ static const struct kexp table[] = {
   EXP(k_cam_select),
   EXP(k_cam_count),
   EXP(k_sched_ctl),
+  /* minimizar/restaurar a janela do programa (build 465) */
+  EXP(k_gui_min),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

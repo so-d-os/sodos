@@ -12,6 +12,8 @@
 #include <string.h>
 #include "wine_int.h"
 
+void* wine_nt_stub(const char* dll, const char* name); /* k32.c */
+
 #define RD16(p) (*(const uint16_t*)(p))
 #define RD32(p) (*(const uint32_t*)(p))
 #define RD64(p) (*(const uint64_t*)(p))
@@ -764,6 +766,7 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
       if (!fn) {
         if (wine_debug) wlog("nao implementado (stub): ", fname);
         fn = THUNK_ORD(t) ? 0 : wine_api_stub(dll, fname);
+        if (!fn && !THUNK_ORD(t)) fn = wine_nt_stub(dll, fname);
         if (!fn) fn = wine_make_stub(dll, fname);
         if (!fn) return -1;
       }

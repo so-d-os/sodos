@@ -1,7 +1,8 @@
 /* git.h - git minimo do SODOS: clone e pull (raso), commit e push por
- * HTTPS, status, diff e log. Os arquivos ficam com o nome longo de verdade;
- * a lista esta em <pasta>\.git\sodos\NAMES.TXT.
- *   cc -o GIT.EXE git.c http.c pack.c sha1.c zinf.c TLS.DLL */
+ * HTTPS ou SSH, status, diff e log. Os arquivos ficam com o nome longo de
+ * verdade; a lista esta em <pasta>\.git\sodos\NAMES.TXT.
+ *   cc -o GIT.EXE git.c http.c ssh.c sshcrypt.c ..\c_compiler\tls\crypto.c
+ *      pack.c sha1.c zinf.c TLS.DLL */
 #ifndef GIT_H
 #define GIT_H
 
@@ -45,6 +46,21 @@ extern char http_auth[400];   /* "Authorization: Basic ..." ou vazio */
 extern char http_ua[64];      /* User-Agent; vazio = o do git */
 int http_req(const char* url, const char* ctype, const char* body, int blen, char** out, int* olen,
              char* err);
+
+/* ---------- ssh.c ---------- */
+/* 1 se a URL e de SSH: ssh://[usuario@]servidor[:porta]/caminho ou
+ * [usuario@]servidor:caminho (git@github.com:dono/projeto.git) */
+int ssh_url(const char* url);
+/* o http_req de uma URL de SSH (veja ssh.c) */
+int ssh_req(const char* url, const char* body, int blen, char** out, int* olen, char* err);
+/* fecha a conexao SSH (o http_req chama antes de usar o TCP) */
+void ssh_close(void);
+/* git ssh-test [usuario@servidor]: 0 = login aceito */
+int ssh_test(const char* who, char* err);
+/* caminho da chave; vazio = git config sshkey, GIT_SSH_KEY ou \USER\DEFAULT\SSH */
+extern char ssh_key_path[260];
+/* git.c: chave do GITCONF.TXT (global); 1 = achou */
+int git_cfg(const char* key, char* out, int max);
 
 /* ---------- pack.c ---------- */
 #define OBJ_COMMIT 1

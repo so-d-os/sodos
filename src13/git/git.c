@@ -1,5 +1,6 @@
 /* git.c - comandos do git do SODOS.
  *   git clone https://github.com/dono/projeto [pasta]
+ *   git clone git@github.com:dono/projeto.git [pasta]   (SSH, veja ssh.c)
  *   git pull [pasta]       busca o commit novo e atualiza os arquivos
  *   git pull --rebase [--autostash]   refaz os commits daqui por cima do servidor
  *   git status [pasta]     o que mudou (staged, nao staged, nao rastreado)
@@ -89,6 +90,15 @@
  *           (2) git pull mostra o resumo como o git: cada arquivo com as
  *           linhas que entraram e sairam (+ e -), o total, e os criados e
  *           apagados.
+ *   1.0.20  git por SSH: clone, pull e push com git@github.com:dono/projeto
+ *           ou ssh://[usuario@]servidor[:porta]/caminho (ssh.c). Login pela
+ *           chave ed25519 do OpenSSH como ela esta (id_ed25519, com senha:
+ *           bcrypt + aes256-ctr), procurada em git config --global sshkey,
+ *           SET GIT_SSH_KEY ou X:\USER\DEFAULT\SSH\id_ed25519. A senha e
+ *           pedida na tela (SET GIT_SSH_PASSPHRASE evita). curve25519-sha256,
+ *           ssh-ed25519, chacha20-poly1305 ou aes-ctr + hmac-sha2-256; as
+ *           chaves dos servidores no known_hosts ao lado da chave (a do
+ *           github.com ja vem no GIT.EXE). Push por SSH nao usa o token.
  *
  * Repositorio no formato padrao, em .git:
  *   HEAD, config, refs\heads\<ramo>, refs\remotes\origin\<ramo>, logs\HEAD
@@ -110,7 +120,7 @@
  * O que e so do git do SODOS (estado, lista de nomes, o que vai no
  * commit) fica em .git\sodos. Repositorios antigos (_GIT) sao migrados
  * sozinhos no primeiro comando. */
-#define GIT_SODOS_VER "1.0.19"
+#define GIT_SODOS_VER "1.0.20"
 #define GITDIR ".git\\sodos"
 #define OLDDIR "_GIT"
 #define PATHMAX 260
@@ -1628,6 +1638,8 @@ static int cfg_get(const char* root, const char* key, char* out, int max) {
   return cfg_read(path, key, out, max);
 }
 
+int git_cfg(const char* key, char* out, int max) { return cfg_get(0, key, out, max); }
+
 static int cfg_set(const char* path, const char* key, const char* val) {
   struct sbuf s;
   int len, kl = (int)strlen(key), r, done = 0;
@@ -1806,6 +1818,7 @@ static int cmd_clone(int argc, char** argv) {
   int n;
   if (argc < 3) {
     printf("uso: git clone https://servidor/dono/projeto [pasta]\n");
+    printf("     git clone git@servidor:dono/projeto.git [pasta]   (SSH)\n");
     return 1;
   }
   memset(&r, 0, sizeof(r));
@@ -1821,7 +1834,7 @@ static int cmd_clone(int argc, char** argv) {
   } else {
     last = r.url;
     for (p = r.url; *p; p++)
-      if (*p == '/') last = p + 1;
+      if (*p == '/' || (*p == ':' && ssh_url(r.url))) last = p + 1;
     strncpy(name, last, sizeof(name) - 1);
     name[sizeof(name) - 1] = 0;
     n = (int)strlen(name);
@@ -5103,7 +5116,9 @@ static int cmd_push(int argc, char** argv) {
     printf("o ramo %s nao e um refs/heads/...: nao sei para onde mandar\n", r.ref);
     return 1;
   }
-  if (!cfg_get(root, "token", token, sizeof(token)) || !token[0]) {
+  if (ssh_url(r.url)) {
+    /* SSH: o login e pela chave (ssh.c), sem token */
+  } else if (!cfg_get(root, "token", token, sizeof(token)) || !token[0]) {
     if (!ci_start(r.url, "https://github.com/")) {
       printf("falta o token de acesso deste servidor. Guarde com:\n");
       printf("  git config --global token SEU_TOKEN     (ou SET GIT_TOKEN=...)\n");
@@ -5115,10 +5130,12 @@ static int cmd_push(int argc, char** argv) {
     if (!cfg_get(root, "token", token, sizeof(token)) || !token[0]) return 1;
     printf("\n");
   }
-  if (!cfg_get(root, "user", login, sizeof(login)) || !login[0]) strcpy(login, "x-access-token");
-  sprintf(line, "%s:%s", login, token);
-  base64((unsigned char*)line, (int)strlen(line), cred);
-  sprintf(http_auth, "Authorization: Basic %s", cred);
+  if (!ssh_url(r.url)) {
+    if (!cfg_get(root, "user", login, sizeof(login)) || !login[0]) strcpy(login, "x-access-token");
+    sprintf(line, "%s:%s", login, token);
+    base64((unsigned char*)line, (int)strlen(line), cred);
+    sprintf(http_auth, "Authorization: Basic %s", cred);
+  }
   if (!k_net_ready()) {
     printf("rede nao pronta\n");
     return 1;
@@ -5940,6 +5957,7 @@ static int log_wants_fmt(int argc, char** argv) {
 static void usage(void) {
   printf("git do SODOS %s (clone raso)\n", GIT_SODOS_VER);
   printf("  git clone https://github.com/dono/projeto [pasta]\n");
+  printf("  git clone git@github.com:dono/projeto.git [pasta]   por SSH (chave em \\USER\\DEFAULT\\SSH)\n");
   printf("  git pull [pasta]        atualiza para o ultimo commit\n");
   printf("  git pull                com commits daqui, refaz por cima dos do servidor\n");
   printf("  git pull --rebase       (o mesmo; --no-rebase nao junta)\n");
@@ -5954,8 +5972,9 @@ static void usage(void) {
   printf("  git push [-n]           manda os commits (o primeiro pede o login); -n so mostra\n");
   printf("  git login               entra no GitHub: abre github.com/login/device e digita o codigo\n");
   printf("  git logout              apaga o token guardado\n");
+  printf("  git ssh-test [-i chave] [git@servidor]   confere a chave SSH e o login (padrao: github.com)\n");
   printf("  git log [pasta]\n");
-  printf("  git config [--global] chave [valor]   user.name, user.email, token, tz (-0300)\n");
+  printf("  git config [--global] chave [valor]   user.name, user.email, token, tz (-0300), sshkey\n");
 }
 
 static int git_main(int argc, char** argv);
@@ -6110,6 +6129,26 @@ static int git_main(int argc, char** argv) {
   if (strcmp(argv[1], "config") == 0) return cmd_config(argc, argv);
   if (strcmp(argv[1], "login") == 0) return cmd_login();
   if (strcmp(argv[1], "logout") == 0) return cmd_logout();
+  if (strcmp(argv[1], "ssh-test") == 0) {
+    if (!k_net_ready()) {
+      printf("rede nao pronta\n");
+      return 1;
+    }
+    const char* who = 0;
+    int i;
+    for (i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+        strncpy(ssh_key_path, argv[++i], sizeof(ssh_key_path) - 1);
+      } else {
+        who = argv[i];
+      }
+    }
+    if (ssh_test(who, err) != 0) {
+      printf("erro: %s\n", err);
+      return 1;
+    }
+    return 0;
+  }
   printf("git: '%s' is not a git command (git do SODOS). Veja 'git --help'.\n", argv[1]);
   return 1;
 }

@@ -1226,7 +1226,8 @@ void pause(void) {
 
 // Histórico de comandos
 #define MAX_HISTORY 32
-char history[MAX_HISTORY][128];
+/* HIST_LEN (shell.h): era 128 e a seta para cima trazia o comando colado cortado */
+char history[MAX_HISTORY][HIST_LEN];
 int history_count = 0;
 static int history_index = -1; // -1 significa que não está navegando no histórico
 
@@ -1271,10 +1272,10 @@ static void load_history_from_file(void) {
   // Processa linha por linha
   const char* content = file->content;
   uint32_t size = file->size;
-  char line[128];
+  char line[HIST_LEN];
   int line_pos = 0;
   
-  for (uint32_t i = 0; i < size && line_pos < 127; i++) {
+  for (uint32_t i = 0; i < size && line_pos < HIST_LEN - 1; i++) {
     char c = content[i];
     
     if (c == '\n' || c == '\r') {
@@ -2185,23 +2186,16 @@ static int exec_redir(char* line, char* gt) {
 }
 
 static int exec_line(char* line, int history) {
-  char raw[256];
   char* argv[31]; /* o loader passa ate 31 */
   int argc;
   int i;
   char letter = 0;
-  int k = 0;
   if (!line) return 0;
   /* Ctrl+C no boot: nenhuma linha do AUTOEXEC.BAT roda mais. */
   if (kbd_boot_break()) return MOD_EXIT_BREAK;
-  if (history) {
-    while (line[k] && k < (int)sizeof(raw) - 1) {
-      raw[k] = line[k];
-      k++;
-    }
-    raw[k] = '\0';
-    if (raw[0]) add_to_history(raw);
-  }
+  /* add_to_history copia (ate HIST_LEN) antes de a linha ser picada; antes
+   * passava por um raw[256] na pilha */
+  if (history && line[0]) add_to_history(line);
   {
     /* COMMAND e TECLA: a linha inteira, com | > < (cmd_ctrl.c) */
     int rc;
@@ -2426,6 +2420,8 @@ void shell_register_all(void) {
   register_builtin("prtsc", cmd_prtsc);
   register_builtin("tecla", cmd_tecla);
   register_builtin("janelas", cmd_janelas);
+  register_builtin("box", cmd_box);
+  register_builtin("area", cmd_area);
 }
 
 extern char __bss_start[];

@@ -495,6 +495,27 @@ static void sp_lock(void) {
 }
 static void sp_unlock(void) { wgunlock(&spawn_lock); }
 
+/* Pids do SODOS deste processo, do pai, do avo... (bashbox.c). */
+int wspawn_kpids(uint32_t* v, int max) {
+  struct wproc* p = wp();
+  int n = 0, i, achou;
+  if (max < 1) return 0;
+  v[n++] = p->kpid;
+  sp_lock();
+  do {
+    achou = 0;
+    for (i = 0; i < SPAWN_MAX && n < max; i++) {
+      struct spawnrec* r = &spawns[i];
+      if (!r->used || !r->claimed || r->ckpid != v[n - 1] || !r->parent || !r->pkpid) continue;
+      v[n++] = r->pkpid;
+      achou = 1;
+      break;
+    }
+  } while (achou && n < max);
+  sp_unlock();
+  return n;
+}
+
 DWORD wnew_pid(void) { return 0x100u + 4u * (DWORD)__sync_fetch_and_add(&pid_seq, 1); }
 
 static int split_args(char* s, char** argv, int max);
@@ -774,10 +795,17 @@ static void spawn_gone_locked(uint32_t kpid) {
     }
   }
 }
+/* Laco do WIN (wine_pid_gone): spawn_lock com prazo. Ocupada, o pid fica na
+ * fila e sai no proximo fim de processo. */
+static struct wgone spawn_gone;
 void wspawn_pid_gone(uint32_t kpid) {
-  if (!kpid) return;
-  sp_lock();
-  spawn_gone_locked(kpid);
+  uint32_t g;
+  if (!wgone_add(&spawn_gone, kpid)) wlogx("spawn: fila de fim de processo cheia, pid ", kpid);
+  if (!wglock_ms(&spawn_lock, WGONE_MS)) {
+    wlogx("spawn: trava ocupada no fim do processo (fica para o proximo), pid ", kpid);
+    return;
+  }
+  while ((g = wgone_next(&spawn_gone))) spawn_gone_locked(g);
   sp_unlock();
 }
 

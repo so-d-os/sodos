@@ -489,6 +489,14 @@ void wgui_world_service(void) {
     menu_fn mf = (menu_fn)k_dl_sym(0, "k_gui_menu", 0);
     int rc = k_gui_panel(g->req_title, g->req_x, g->req_y, g->req_w, g->req_h);
     if (rc == 0 && mf) mf(1);
+    /* Painel transparente: o menu do Electron (cantos redondos e sombra, alfa
+     * do UpdateLayeredWindow) aparecia sobre um retangulo claro do tamanho da
+     * janela, porque o canvas do painel era opaco (sys_color 15). */
+    if (rc == 0) {
+      typedef int (*transp_fn)(int);
+      transp_fn tf = (transp_fn)k_dl_sym(0, "k_gui_transp", 0);
+      g->canvas_transp = tf && tf(1) == 0;
+    }
     g->req_rc = rc;
     if (rc != 0) wlogx("k_gui_panel falhou: ", (uint64_t)(int64_t)rc);
   } else if (g->req == 1) {
@@ -606,6 +614,42 @@ static int scr_any(struct wgui* g) {
  * menus do Chrome apareciam no meio, com titulo e vazios. */
 static int win_popup(struct wwin* w) {
   return (w->exstyle & WS_EX_LAYERED) || ((w->style & WS_POPUP) && (w->style & WS_CAPTION) != WS_CAPTION);
+}
+/* Ampliar (k_gui_max, build 76) e minimizar (k_gui_min, build 465) a janela
+ * do WIN do programa: op 1, 0 restaura, < 0 consulta. -1 = o kernel nao tem
+ * ou o programa nao tem janela. */
+typedef int (*gui_op_fn)(int);
+/* sem o simbolo, procura de novo a cada 3 s: o kernel pode ganhar a funcao
+ * num TROCA KERNEL com o programa aberto (o IsIconic do Chromium e chamado o
+ * tempo todo e guardava o "nao tem" do kernel antigo) */
+static gui_op_fn gui_op_sym(const char* name, gui_op_fn* f, uint64_t* next) {
+  uint64_t now;
+  if (*f) return *f;
+  now = wnow_ms();
+  if (now < *next) return 0;
+  *next = now + 3000;
+  *f = (gui_op_fn)k_dl_sym(0, name, 0);
+  return *f;
+}
+static int gui_max_op(int op) {
+  static gui_op_fn f;
+  static uint64_t next;
+  gui_op_fn k = gui_op_sym("k_gui_max", &f, &next);
+  return k ? k(op) : -1;
+}
+static int gui_min_op(int op) {
+  static gui_op_fn f;
+  static uint64_t next;
+  gui_op_fn k = gui_op_sym("k_gui_min", &f, &next);
+  return k ? k(op) : -1;
+}
+/* O menu da bandeja: pop-up sem borda de redimensionar nem botao de ampliar
+ * e pequeno. A janela principal do Claude Desktop (Electron sem moldura) e
+ * pop-up para o WINE, abre logo depois do clique esquerdo no (C) da bandeja e
+ * ia para o painel do menu: sem a moldura e os botoes do WIN. */
+static int win_menu_like(const struct wwin* w) {
+  if (w->style & (0x00040000u | 0x00010000u)) return 0; /* WS_THICKFRAME, WS_MAXIMIZEBOX */
+  return w->s.w < 640 || w->s.h < 400;
 }
 static int win_placed(struct wgui* g, struct wwin* w) {
   struct wwin* m;
@@ -755,8 +799,9 @@ static void tray_menu_pos(struct wgui* g, struct wwin* main) {
   int sw = 0, sh = 0, pw = 0, ph = 0, lo, hi, x, y;
   g->req_panel = 0;
   g->canvas_panel = 0;
+  g->canvas_transp = 0;
   g->scr_dx = g->scr_dy = 0;
-  if (!g->tray_at || wnow_ms() - g->tray_at > 3000 || !win_popup(main)) return;
+  if (!g->tray_at || wnow_ms() - g->tray_at > 3000 || !win_popup(main) || !win_menu_like(main)) return;
   k_win_size(&sw, &sh);
   if (k_win_primary(&pw, &ph) != 0 || pw <= 0 || pw > sw) pw = sw;
   lo = g->tray_cx >= pw ? pw : 0;
@@ -907,6 +952,7 @@ static void canvas_update(struct wgui* g) {
       g->canvas_open = 0;
     }
     g->canvas_main = 0;
+    g->max_seen = 0;
     return;
   }
   /* Um pop-up so fica de principal enquanto nao ha janela de verdade. O
@@ -984,13 +1030,31 @@ static void surf_blend_pm(struct surf* dst, int dx, int dy, const struct surf* s
         d[0] = s[0];
         d[1] = s[1];
         d[2] = s[2];
+        d[3] = 255;
       } else if (a) {
         k = 255 - a;
         for (j = 0; j < 3; j++) {
           c = s[j] + (d[j] * k + 127) / 255;
           d[j] = (uint8_t)(c > 255 ? 255 : c);
         }
+        /* alfa tambem (so conta no painel transparente; no opaco fica 255) */
+        c = a + (d[3] * k + 127) / 255;
+        d[3] = (uint8_t)(c > 255 ? 255 : c);
       }
+    }
+  }
+}
+/* Canvas do painel transparente: composto pre-multiplicado (fundo 0), vai
+ * para o k_gui_pixels com o alfa direto, como o WIN mistura. */
+static void surf_unpremul(struct surf* s) {
+  size_t i, n = (size_t)s->w * (size_t)s->h;
+  uint8_t* p = s->px;
+  for (i = 0; i < n; i++, p += 4) {
+    unsigned a = p[3], j, c;
+    if (a == 255 || !a) continue;
+    for (j = 0; j < 3; j++) {
+      c = (p[j] * 255u + a / 2) / a;
+      p[j] = (uint8_t)(c > 255 ? 255 : c);
     }
   }
 }
@@ -999,15 +1063,19 @@ static void compose_on(struct wgui* g, struct wwin* root) {
   struct wwin* v[32];
   int n, i;
   struct surf* cv = scr_canvas(g, root);
+  int clear = !root && g->canvas_panel && g->canvas_transp;
   if (root ? !xtra_of(g, root) : !g->canvas_open) return;
   if (!cv->px) return;
   n = visible_on(g, root, v, 32);
   layout_on(g, root);
   /* Fundo cinza so se a principal nao cobre o canvas todo (o Claude e
    * outros apps ocupam a tela toda: pintar de cinza e cobrir de novo
-   * custava uma copia a mais por quadro). */
-  if (!n || v[0] != scr_main(g, root) || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < cv->w ||
-      v[0]->cy + v[0]->s.h < cv->h)
+   * custava uma copia a mais por quadro). No painel transparente (menu da
+   * bandeja) o fundo e invisivel: aparece o desktop atras. */
+  if (clear)
+    memset(cv->px, 0, (size_t)cv->w * (size_t)cv->h * 4u);
+  else if (!n || v[0] != scr_main(g, root) || v[0]->cx > 0 || v[0]->cy > 0 || v[0]->cx + v[0]->s.w < cv->w ||
+           v[0]->cy + v[0]->s.h < cv->h)
     surf_fill(cv, 0, 0, cv->w, cv->h, sys_color(15));
   for (i = 0; i < n; i++) {
     struct wwin* w = v[i];
@@ -1031,6 +1099,7 @@ static void compose_on(struct wgui* g, struct wwin* root) {
     if (w->mb) menubar_paint(g, cv, w);
   }
   menupop_paint(g, cv, root); /* menu aberto por cima de tudo */
+  if (clear) surf_unpremul(cv);
   if (!root) g->canvas_dirty = 0;
 }
 
@@ -1407,6 +1476,15 @@ static void win_show_ex(struct wwin* w, int show, int activate) {
       g->active = active_after(g, w);
     }
     canvas_update(g);
+    /* pop-up ou dialogo novo desenhado na janela do WIN minimizada (o menu da
+     * bandeja do Electron com a janela minimizada): ficava invisivel; a janela
+     * volta, como no Windows, onde o pop-up aparece de qualquer jeito. Pop-up
+     * so logo depois de um clique na bandeja: a dica "Minimize" do Chromium
+     * aparece no mesmo clique do "_" e desfazia o minimizar. */
+    if (w->visible && w != g->canvas_main && g->canvas_open && !g->canvas_panel && !xtra_of(g, w) &&
+        !scr_root(g, w) && (!win_popup(w) || (g->tray_at && wnow_ms() - g->tray_at < 3000)) &&
+        gui_min_op(-1) == 1)
+      gui_min_op(0);
   }
   win_invalidate(w->parent ? w->parent : w);
 }
@@ -1498,6 +1576,41 @@ static WINAPI BOOL ShowWindow(HANDLE h, int cmd) {
   if (!w) return 0;
   was = w->visible;
   if (wine_debug && !w->parent) wlogx("ShowWindow de topo, cmd ", (uint64_t)(uint32_t)cmd);
+  {
+    /* Minimizar e restaurar a principal (a que tem a janela do WIN): o "_" e
+     * o restaurar que o Electron sem moldura desenha no titulo chegam aqui
+     * pelo WM_SYSCOMMAND. A janela continua visivel para o programa. */
+    struct wgui* g = gui_get();
+    if (g && w == g->canvas_main && g->canvas_open && !g->canvas_panel) {
+      if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) { /* SW_SHOWMINIMIZED, MINIMIZE, SHOWMINNOACTIVE, FORCEMINIMIZE */
+        gui_min_op(1);
+        return was;
+      }
+      if ((cmd == 1 || cmd == 5 || cmd == 10) && gui_min_op(-1) == 1) {
+        /* SW_SHOWNORMAL, SW_SHOW, SW_SHOWDEFAULT na minimizada: o show() do
+         * Electron ("Open" no menu da bandeja) traz a janela de volta */
+        gui_min_op(0);
+      } else if (cmd == 9) { /* SW_RESTORE: da minimizada volta; da ampliada, tamanho normal */
+        if (gui_min_op(-1) == 1) {
+          gui_min_op(0);
+        } else if (gui_max_op(-1) == 1) {
+          gui_max_op(0);
+          w->style &= ~0x01000000u; /* WS_MAXIMIZE */
+        }
+      } else if (cmd == 3) {
+        /* so a janela do WIN amplia (o WIN manda o tamanho novo, que vira
+         * WM_SIZE SIZE_MAXIMIZED). O SetWindowPos de baixo, num pop-up
+         * principal, fechava e reabria a janela do WIN no tamanho da tela. */
+        if (gui_min_op(-1) == 1) gui_min_op(0);
+        g->max_seen = 1; /* antes do pedido: o WM_SIZE e o SetWindowPos vem logo */
+        if (gui_max_op(1) >= 0) {
+          w->style |= 0x01000000u; /* WS_MAXIMIZE */
+          win_show_ex(w, 1, 1);
+          return was;
+        }
+      }
+    }
+  }
   if (cmd == 3 && !w->parent && !(w->style & WS_CHILD)) {
     /* SW_SHOWMAXIMIZED: ocupa a area de trabalho. O form principal do
      * Lucrativo (Delphi, WindowState = wsMaximized) nao tem tamanho proprio e
@@ -1731,7 +1844,11 @@ static WINAPI BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
      * dela e o usuario, pela janela do WIN): o pedido do programa so vale
      * para as outras. O Chromium tira a moldura no WM_NCCALCSIZE e pede o
      * tamanho de fora: sobrava uma faixa vazia embaixo e a direita. */
+    /* ampliada pelo WIN (o "[]" do Electron sem moldura): o Chromium pede o
+     * tamanho de fora, maior que a janela do WIN, e o reabrir desfazia o
+     * ampliar e jogava a janela para o outro monitor */
     if (w == g->canvas_main && g->canvas_open && win_popup(w) && !g->canvas_panel &&
+        !g->max_seen && !(w->style & 0x01000000u) && gui_max_op(-1) != 1 &&
         (cx > g->canvas.w || cy > g->canvas.h || cx + 64 < g->canvas.w || cy + 64 < g->canvas.h)) {
       /* pop-up que e a principal (o GTK desenha a propria moldura) e mudou de
        * tamanho: a janela do WIN tinha aberto com o primeiro palpite do
@@ -2020,13 +2137,23 @@ static WINAPI BOOL BringWindowToTop(HANDLE h) {
 static WINAPI HANDLE GetForegroundWindow(void) { return GetActiveWindow(); }
 static WINAPI HANDLE GetDesktopWindow(void) { return (HANDLE)(uintptr_t)0x10010; }
 static WINAPI HANDLE GetShellWindow(void) { return (HANDLE)(uintptr_t)0x10014; }
+/* A principal responde pelo estado da janela do WIN (o usuario tambem
+ * amplia e minimiza por ela); o Electron decide pelo IsZoomed se o botao do
+ * titulo amplia ou restaura. As outras pelo WS_MAXIMIZE do ShowWindow. */
+static int win_is_canvas_main(struct wwin* w) {
+  struct wgui* g = w ? gui_get() : 0;
+  return g && w == g->canvas_main && g->canvas_open && !g->canvas_panel;
+}
 static WINAPI BOOL IsIconic(HANDLE h) {
-  (void)h;
-  return 0;
+  struct wwin* w = win_of(h);
+  return w && win_is_canvas_main(w) && gui_min_op(-1) == 1;
 }
 static WINAPI BOOL IsZoomed(HANDLE h) {
-  (void)h;
-  return 0;
+  struct wwin* w = win_of(h);
+  int r;
+  if (!w || w->parent) return 0;
+  if (win_is_canvas_main(w) && (r = gui_max_op(-1)) >= 0) return r == 1;
+  return (w->style & 0x01000000u) != 0; /* WS_MAXIMIZE */
 }
 static WINAPI HANDLE FindWindowExW(HANDLE parent, HANDLE after, const wchar16* cls, const wchar16* title) {
   struct wgui* g = gui_get();
@@ -2802,7 +2929,16 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
         if (ev[1] > 0 && ev[2] > 0 && (ev[1] != g->canvas.w || ev[2] != g->canvas.h)) {
           struct surf ns;
           if (surf_alloc(&ns, ev[1], ev[2], 1)) {
-            int big = ev[1] > g->canvas.w || ev[2] > g->canvas.h;
+            /* SIZE_MAXIMIZED pelo estado da janela do WIN (o Electron troca o
+             * icone de ampliar pelo de restaurar com ele); kernel sem
+             * k_gui_max: ampliada se cresceu */
+            int big = gui_max_op(-1);
+            if (big < 0) big = ev[1] > g->canvas.w || ev[2] > g->canvas.h;
+            if (big) g->max_seen = 1; /* ampliada tambem pelo botao do WIN */
+            if (g->canvas_main && !g->canvas_main->destroyed) {
+              if (big) g->canvas_main->style |= 0x01000000u; /* WS_MAXIMIZE */
+              else g->canvas_main->style &= ~0x01000000u;
+            }
             k_free(g->canvas.px);
             g->canvas = ns;
             /* a janela principal ocupa a tela toda do WIN: acompanha o tamanho */
@@ -3072,7 +3208,15 @@ intptr_t WINAPI wDefWindowProcW(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
       win_destroy(w);
       return 0;
     case WM_SYSCOMMAND:
-      if ((wp_ & 0xFFF0) == 0xF060) wsend(w, WM_CLOSE, 0, 0);
+      /* o Chromium manda os botoes do titulo desenhado por ele (Claude
+       * Desktop, DeepSeek Harness) por aqui: Minimize() = SC_MINIMIZE,
+       * Maximize() = SC_MAXIMIZE, Restore() = SC_RESTORE */
+      switch (wp_ & 0xFFF0) {
+        case 0xF060: wsend(w, WM_CLOSE, 0, 0); break;  /* SC_CLOSE */
+        case 0xF020: ShowWindow(w, 6); break;          /* SC_MINIMIZE -> SW_MINIMIZE */
+        case 0xF030: ShowWindow(w, 3); break;          /* SC_MAXIMIZE -> SW_SHOWMAXIMIZED */
+        case 0xF120: ShowWindow(w, 9); break;          /* SC_RESTORE -> SW_RESTORE */
+      }
       return 0;
     case WM_MOUSEWHEEL:
       /* como no Windows: a filha que nao trata a roda passa para a mae */
@@ -3486,15 +3630,6 @@ static WINAPI BOOL SetProcessDefaultLayout(DWORD l) {
   (void)l;
   return 1;
 }
-static WINAPI HANDLE GetSystemMenu(HANDLE h, BOOL r) {
-  (void)h;
-  (void)r;
-  return 0;
-}
-static WINAPI BOOL EnableMenuItem(HANDLE m, DWORD i, DWORD f) {
-  (void)m; (void)i; (void)f;
-  return 0;
-}
 static WINAPI BOOL FlashWindowEx(void* p) {
   (void)p;
   return 0;
@@ -3679,7 +3814,7 @@ const struct wine_sym gui_syms[] = {
     S(SystemParametersInfoW), S(LoadCursorW), S(LoadIconW), S(LoadImageW), S(DestroyIcon), S(CopyImage),
     S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursorPos), S(SetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
     S(MonitorFromWindow), S(MonitorFromPoint), S(GetMonitorInfoW), S(MessageBeep), S(SetUserObjectInformationW),
-    S(WaitForInputIdle), S(SetProcessDefaultLayout), S(GetSystemMenu), S(EnableMenuItem), S(FlashWindowEx),
+    S(WaitForInputIdle), S(SetProcessDefaultLayout), S(FlashWindowEx),
     S(IsWindowUnicode), S(SetRect), S(SetRectEmpty), S(CopyRect), S(OffsetRect), S(InflateRect), S(PtInRect),
     S(IsRectEmpty), S(EqualRect), S(IntersectRect), S(UnionRect), S(UpdateLayeredWindow),
     S(SetLayeredWindowAttributes),

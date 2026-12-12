@@ -48,5 +48,5 @@ O Claude Code do SODOS lê `D:\WINE\USERS\SODOS\.claude\CLAUDE.md`, que explica 
 - O `/exec` roda no laço do WIN, e o WIN fica parado até o comando acabar. Para programas longos ou interativos use `COMMAND`: a saída fica na janela, e um `PRTSC` mostra o resultado. A PONTE (`develop/PONTE`) continua servindo para rodar um comando longo e receber a saída.
 - O servidor HTTP atende uma conexão por vez: os pedidos vão em sequência.
 - Uma linha tem até 240 caracteres. A fila do `TECLA` guarda 4 KB (cerca de 500 teclas); o que passar disso dá erro, e é só repetir quando a fila esvaziar.
-- `TECLA` e `MOUSE` vão para quem tem o foco, igual ao teclado e ao mouse de verdade. No desktop, `{ESC}` fecha o WIN.
+- `TECLA` e `MOUSE` vão para quem tem o foco, igual ao teclado e ao mouse de verdade; de um programa numa BOX, para as janelas dela (`BOX.md`). No desktop, `{ESC}` fecha o WIN.
 - Precisa do kernel novo e do `WSL.EXE` novo (`D:\WSL.EXE`, o serviço da VM). Com o kernel antigo, a conexão para 10.0.3.2 simplesmente não abre.

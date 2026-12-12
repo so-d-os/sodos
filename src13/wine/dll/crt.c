@@ -802,9 +802,13 @@ static int tz_daylight;
 static long tz_timezone;
 static char* tz_names[2] = {"UTC", "UTC"};
 static WCDECL int* __daylight(void) { return &tz_daylight; }
-static WCDECL long* __timezone(void) { return &tz_timezone; }
+/* _timezone: UTC - hora local, em segundos (SET FUSO=-3 -> 10800) */
+static WCDECL void _tzset(void) { tz_timezone = -(long)wtz_offset_min() * 60; }
+static WCDECL long* __timezone(void) {
+  _tzset();
+  return &tz_timezone;
+}
 static WCDECL char** __tzname(void) { return tz_names; }
-static WCDECL void _tzset(void) {}
 static WCDECL int64_t _time64(int64_t* t);
 /* time do msvcrt.dll: time_t de 32 bits no x86, de 64 no x64 */
 static WCDECL intptr_t ms_time(intptr_t* t) {
@@ -813,16 +817,7 @@ static WCDECL intptr_t ms_time(intptr_t* t) {
   return v;
 }
 static WCDECL int64_t _time64(int64_t* t) {
-  int d = k_date(), h = k_time();
-  int64_t y, m, dd, days, s;
-  if (d <= 0) d = 20260101;
-  if (h < 0) h = 0;
-  y = d / 10000;
-  m = d / 100 % 100;
-  dd = d % 100;
-  y -= m <= 2;
-  days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + dd - 1 - 719468;
-  s = days * 86400 + (h / 10000) * 3600 + (h / 100 % 100) * 60 + h % 100;
+  int64_t s = wunix_now(); /* k32.c: o relogio do PC em UTC (SET FUSO) */
   if (t) *t = s;
   return s;
 }

@@ -307,6 +307,7 @@ struct wgui {
   int tray_cx, tray_cy; /* onde foi (tela do WIN) */
   /* menu da bandeja: painel sem moldura do WIN no ponto do clique */
   int canvas_panel;
+  int canvas_transp;    /* o painel e transparente (k_gui_transp): o canvas leva o alfa */
   int scr_dx, scr_dy;   /* canvas (0,0) em coordenadas de tela do programa */
   int req_panel, req_x, req_y;
   /* Janelas a mais do WIN (k_gui_win_*, kernel de 2026-12-03 em diante): cada
@@ -329,6 +330,7 @@ struct wgui {
   int warp_dx, warp_dy;  /* SetCursorPos: diferenca para o cursor do WIN (user.c) */
   volatile int max_want; /* ChangeDisplaySettings: 1 maximizar, 2 restaurar (no pump_scr) */
   unsigned char scan_down[256];
+  int max_seen; /* a janela do WIN ja foi ampliada: o pop-up principal nao a reabre mais pelo SetWindowPos */
 };
 void wgui_want_raw(void); /* user.c: o processo e um jogo (teclas apertadas/soltas de verdade) */
 

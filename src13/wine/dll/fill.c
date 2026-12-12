@@ -1693,6 +1693,16 @@ static long nt_status_of(DWORD e) {
     case 32: return (long)0xC0000043;  /* SHARING_VIOLATION */
     case 6: return (long)0xC0000008;   /* INVALID_HANDLE */
     case 38: return (long)0xC0000011;  /* END_OF_FILE */
+    case 109: return (long)0xC000014B; /* PIPE_BROKEN */
+    case 112: return (long)0xC000007F; /* DISK_FULL */
+    case 123: return (long)0xC0000033; /* OBJECT_NAME_INVALID */
+    case 145: return (long)0xC0000101; /* DIRECTORY_NOT_EMPTY */
+    case 231: return (long)0xC00000AE; /* PIPE_BUSY */
+    case 232: return (long)0xC00000B1; /* PIPE_CLOSING */
+    case 233: return (long)0xC00000B0; /* PIPE_DISCONNECTED */
+    case 234: return (long)0x80000005; /* BUFFER_OVERFLOW */
+    case 536: return (long)0xC00000B3; /* PIPE_LISTENING */
+    case 995: return (long)0xC0000120; /* CANCELLED */
   }
   return (long)0xC0000022; /* ACCESS_DENIED */
 }
@@ -1704,40 +1714,102 @@ static void nt_dos_name(wchar16* n) {
   for (i = 0; n[i + k]; i++) n[i] = n[i + k];
   n[i] = 0;
 }
-/* nome de um OBJECT_ATTRIBUTES (UNICODE_STRING em +16) */
-static int oa_name(const uint8_t* oa, wchar16* name, int cap) {
+#define NPROOT 0x4E50524F4F54ull /* wobj.u1 do handle de "\Device\NamedPipe\" */
+static int nt_prefix(const wchar16* n, const char* pre) {
+  int i;
+  for (i = 0; pre[i]; i++) {
+    wchar16 c = n[i], p = (wchar16)(unsigned char)pre[i];
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if (p >= 'A' && p <= 'Z') p += 32;
+    if (c != p) return 0;
+  }
+  return i;
+}
+/* troca os k primeiros caracteres de n por pre (cap = capacidade de n) */
+static int nt_reprefix(wchar16* n, int k, const char* pre, int cap) {
+  int len = (int)wstrlen16(n) - k, m = (int)strlen(pre), i;
+  if (len + m >= cap) return 0;
+  memmove(n + m, n + k, (size_t)(len + 1) * 2);
+  for (i = 0; i < m; i++) n[i] = (wchar16)(unsigned char)pre[i];
+  return 1;
+}
+/* nome de um OBJECT_ATTRIBUTES (RootDirectory em +8, UNICODE_STRING em +16) na
+ * forma do Win32. *pipe_end: o pipe cujo handle veio em RootDirectory com nome
+ * vazio (NtOpenFile da outra ponta de um pipe anonimo). */
+static int oa_name2(const uint8_t* oa, wchar16* name, int cap, HANDLE* pipe_end, int* nproot) {
   const uint8_t* us;
+  struct wobj* root;
+  HANDLE rh;
   DWORD n;
+  int k;
+  if (pipe_end) *pipe_end = 0;
+  if (nproot) *nproot = 0;
   if (!oa) return -1;
   us = *(const uint8_t* const*)(oa + 16);
-  if (!us) return -1;
-  n = *(const uint16_t*)us / 2;
-  if ((int)n >= cap) return -1;
-  memcpy(name, *(const wchar16* const*)(us + 8), n * 2);
+  rh = *(const HANDLE*)(oa + 8);
+  n = us ? *(const uint16_t*)us / 2 : 0;
+  if ((!us && !rh) || (int)n >= cap) return -1;
+  if (n) memcpy(name, *(const wchar16* const*)(us + 8), n * 2);
   name[n] = 0;
-  nt_dos_name(name);
-  return (int)n;
+  root = rh ? wh_get(rh, 0) : 0;
+  if (root && root->type == OBJ_PIPE && !n) {
+    if (pipe_end) *pipe_end = rh;
+    return 0;
+  }
+  if (root && root->type == OBJ_MISC && root->u1 == NPROOT) {
+    if (nproot) *nproot = 1;
+    return nt_reprefix(name, 0, "\\\\.\\pipe\\", cap) ? (int)wstrlen16(name) : -1;
+  }
+  if (root && root->type == OBJ_FILE && root->path && name[0] != '\\') { /* relativo a uma pasta aberta */
+    char pre[300];
+    if (strlen(root->path) > sizeof(pre) - 2) return -1;
+    strcpy(pre, root->path);
+    if (pre[0] && n && pre[strlen(pre) - 1] != '\\') strcat(pre, "\\");
+    return nt_reprefix(name, 0, pre, cap) ? (int)wstrlen16(name) : -1;
+  }
+  if ((k = nt_prefix(name, "\\Device\\NamedPipe")) != 0 && (!name[k] || name[k] == '\\')) {
+    if (!name[k] || !name[k + 1]) {
+      if (nproot) *nproot = 1;
+      name[0] = 0;
+      return 0;
+    }
+    return nt_reprefix(name, k + 1, "\\\\.\\pipe\\", cap) ? (int)wstrlen16(name) : -1;
+  }
+  if ((k = nt_prefix(name, "\\??\\pipe\\")) != 0)
+    return nt_reprefix(name, k, "\\\\.\\pipe\\", cap) ? (int)wstrlen16(name) : -1;
+  if ((k = nt_prefix(name, "\\??\\UNC\\")) != 0)
+    return nt_reprefix(name, k, "\\\\", cap) ? (int)wstrlen16(name) : -1;
+  if ((k = nt_prefix(name, "\\??\\")) != 0) nt_reprefix(name, k, "", cap);
+  else nt_dos_name(name);
+  return (int)wstrlen16(name);
 }
+static int oa_name(const uint8_t* oa, wchar16* name, int cap) { return oa_name2(oa, name, cap, 0, 0); }
+HANDLE wpipe_open_end(HANDLE server, DWORD flags); /* pipe.c */
 static WINAPI long NtCreateFile(HANDLE* out, DWORD access, const uint8_t* oa, struct ntiosb* io, void* alloc,
                                 DWORD attrs, DWORD share, DWORD disp, DWORD opts, void* ea, DWORD ealen) {
   static const DWORD map[6] = {2, 3, 1, 4, 5, 2};
   cfw_fn cf = LOOKF(cfw_fn, "CreateFileW");
-  const uint8_t* us;
   wchar16 name[400];
-  DWORD n, fl = 0;
-  HANDLE h;
+  DWORD fl = 0;
+  HANDLE h, pend;
+  int nproot;
   (void)alloc; (void)ea; (void)ealen;
   if (!out || !oa || !cf) return (long)0xC000000D;
-  us = *(const uint8_t* const*)(oa + 16);
-  if (!us) return (long)0xC000000D;
-  n = *(const uint16_t*)us / 2;
-  if (n >= 399) return (long)0xC0000106; /* NAME_TOO_LONG */
-  memcpy(name, *(const wchar16* const*)(us + 8), n * 2);
-  name[n] = 0;
-  nt_dos_name(name);
+  if (oa_name2(oa, name, 400, &pend, &nproot) < 0)
+    return *(const uint8_t* const*)(oa + 16) ? (long)0xC0000106 /* NAME_TOO_LONG */ : (long)0xC000000D;
   if (opts & 1) fl |= 0x02000000; /* FILE_DIRECTORY_FILE -> BACKUP_SEMANTICS */
+  /* sem FILE_NON_DIRECTORY_FILE, abrir o que ja existe aceita pasta */
+  if (!(opts & 0x40) && disp == 1) fl |= 0x02000000;
   if (opts & 0x1000) fl |= 0x04000000; /* DELETE_ON_CLOSE */
-  h = cf(name, access, share, 0, disp < 6 ? map[disp] : 3, fl | (attrs ? attrs : 0x80), 0);
+  if (!(opts & 0x30) && (pend || nt_prefix(name, "\\\\.\\pipe\\"))) fl |= 0x40000000; /* pipe sem SYNCHRONOUS_IO -> OVERLAPPED */
+  if (pend) h = wpipe_open_end(pend, fl & 0x40000000);
+  else if (nproot && !name[0]) { /* a raiz dos pipes: so serve de RootDirectory */
+    struct wobj* o = wobj_new(OBJ_MISC);
+    if (o) o->u1 = NPROOT;
+    h = o ? wh_new(o) : 0;
+    if (!h) return (long)0xC0000017;
+  } else
+    h = cf(name, access, share, 0, disp < 6 ? map[disp] : 3, fl | (attrs ? attrs : 0x80), 0);
   if (h == (HANDLE)(intptr_t)-1) {
     long st = nt_status_of(wget_lasterr());
     if (io) { io->status = (uintptr_t)(intptr_t)st; io->info = 0; }
@@ -1747,33 +1819,48 @@ static WINAPI long NtCreateFile(HANDLE* out, DWORD access, const uint8_t* oa, st
   if (io) { io->status = 0; io->info = 1; /* FILE_OPENED */ }
   return 0;
 }
-static long nt_rw(int wr, HANDLE h, HANDLE ev, struct ntiosb* io, void* buf, DWORD len, const int64_t* off) {
+#ifndef __i386__
+int wnt_pipe_rw(int wr, HANDLE h, HANDLE ev, void* ctx, struct ntiosb* io, void* buf, DWORD len, long* st); /* ntio.c */
+int wnt_pipe_listen(HANDLE h, HANDLE ev, void* ctx, struct ntiosb* io, long* st);
+#endif
+static long nt_rw(int wr, HANDLE h, HANDLE ev, void* ctx, struct ntiosb* io, void* buf, DWORD len,
+                  const int64_t* off) {
   rf_fn f = LOOKF(rf_fn, wr ? "WriteFile" : "ReadFile");
   sfp_fn sp = LOOKF(sfp_fn, "SetFilePointerEx");
   DWORD got = 0;
   long st = 0;
   if (!f) return (long)0xC0000002;
+#ifndef __i386__
+  if (wnt_pipe_rw(wr, h, ev, ctx, io, buf, len, &st)) return st; /* pipe numa porta de conclusao */
+#endif
+  if (wh_get(h, OBJ_PIPE)) off = 0;
   if (off && *off >= 0 && sp) sp(h, *off, 0, 0);
   if (off && *off == -1 && wr && sp) sp(h, 0, 0, 2); /* FILE_WRITE_TO_END_OF_FILE */
-  if (!f(h, buf, len, &got, 0)) st = nt_status_of(wget_lasterr());
-  else if (!wr && len && !got) st = (long)0xC0000011; /* END_OF_FILE */
+  if (!f(h, buf, len, &got, 0)) {
+    DWORD e = wget_lasterr();
+    st = !wr && e == 232 ? (long)0xC00000D9 /* PIPE_EMPTY */ : nt_status_of(e);
+  } else if (!wr && len && !got) st = (long)0xC0000011; /* END_OF_FILE */
   if (io) { io->status = (uintptr_t)(intptr_t)st; io->info = got; }
   if (ev) {
     typedef BOOL(WINAPI * se_fn)(HANDLE);
     se_fn se = LOOKF(se_fn, "SetEvent");
     if (se) se(ev);
   }
+  if (ctx && st == 0) { /* arquivo ligado a uma porta de conclusao */
+    struct wobj* o = wh_get(h, OBJ_FILE);
+    if (o && o->p1 && !o->skip_ok) wiocp_post((struct wobj*)o->p1, got, (uintptr_t)o->u1, ctx);
+  }
   return st;
 }
 static WINAPI long NtReadFile(HANDLE h, HANDLE ev, void* apc, void* ctx, struct ntiosb* io, void* buf, DWORD len,
                               const int64_t* off, DWORD* key) {
-  (void)apc; (void)ctx; (void)key;
-  return nt_rw(0, h, ev, io, buf, len, off);
+  (void)apc; (void)key;
+  return nt_rw(0, h, ev, ctx, io, buf, len, off);
 }
 static WINAPI long NtWriteFile(HANDLE h, HANDLE ev, void* apc, void* ctx, struct ntiosb* io, const void* buf, DWORD len,
                                const int64_t* off, DWORD* key) {
-  (void)apc; (void)ctx; (void)key;
-  return nt_rw(1, h, ev, io, (void*)buf, len, off);
+  (void)apc; (void)key;
+  return nt_rw(1, h, ev, ctx, io, (void*)buf, len, off);
 }
 /* ---------- ntdll que o Claude Code (claude.exe, Bun) importa direto ----------
  * Sem elas o stub encerrava o processo (0xC0000139) na partida. */
@@ -1822,7 +1909,51 @@ static WINAPI long NtOpenDirectoryObject(HANDLE* out, DWORD access, const void* 
 }
 static WINAPI long NtFsControlFile(HANDLE h, HANDLE ev, void* apc, void* ctx, struct ntiosb* io, DWORD code,
                                    void* in, DWORD inlen, void* out, DWORD outlen) {
-  (void)h; (void)ev; (void)apc; (void)ctx; (void)in; (void)inlen; (void)out; (void)outlen;
+  (void)apc; (void)inlen;
+#ifndef __i386__
+  long st = 0;
+  if (code == 0x110008 && wnt_pipe_listen(h, ev, ctx, io, &st)) return st; /* FSCTL_PIPE_LISTEN */
+#endif
+  if (code == 0x110004 && wh_get(h, OBJ_PIPE)) { /* FSCTL_PIPE_DISCONNECT */
+    typedef BOOL(WINAPI * dp_fn)(HANDLE);
+    dp_fn dp = LOOKF(dp_fn, "DisconnectNamedPipe");
+    if (dp) dp(h);
+    if (io) { io->status = 0; io->info = 0; }
+    return 0;
+  }
+  if (code == 0x11400C && wh_get(h, OBJ_PIPE) && out && outlen >= 16) {
+    /* FSCTL_PIPE_PEEK: estado, bytes na fila, mensagens, resto da mensagem, dados */
+    typedef BOOL(WINAPI * pk_fn)(HANDLE, void*, DWORD, DWORD*, DWORD*, DWORD*);
+    pk_fn pk = LOOKF(pk_fn, "PeekNamedPipe");
+    DWORD rd = 0, avail = 0, left = 0, *o = (DWORD*)out;
+    if (pk && pk(h, o + 4, outlen - 16, &rd, &avail, &left)) {
+      o[0] = 3; /* FILE_PIPE_CONNECTED_STATE */
+      o[1] = avail;
+      o[2] = 0;
+      o[3] = left;
+      if (io) { io->status = avail > rd ? 0x80000005u : 0; io->info = 16 + rd; }
+      return avail > rd ? (long)0x80000005 : 0;
+    }
+    {
+      long e = nt_status_of(wget_lasterr());
+      if (io) { io->status = (uintptr_t)(intptr_t)e; io->info = 0; }
+      return e;
+    }
+  }
+  if (code == 0x110018 && in) { /* FSCTL_PIPE_WAIT: ha instancia livre? {prazo, bytes, com prazo, nome} */
+    typedef BOOL(WINAPI * wn_fn)(const wchar16*, DWORD);
+    wn_fn wn = LOOKF(wn_fn, "WaitNamedPipeW");
+    const uint8_t* q = (const uint8_t*)in;
+    wchar16 nm[300];
+    DWORD k = *(const DWORD*)(q + 8) / 2;
+    long e = 0;
+    if (k > 299) k = 299;
+    memcpy(nm, q + 14, k * 2);
+    nm[k] = 0;
+    if (wn && !wn(nm, 1)) e = wget_lasterr() == 2 ? (long)0xC0000034 : (long)0xC00000B5; /* NOT_FOUND, IO_TIMEOUT */
+    if (io) { io->status = (uintptr_t)(intptr_t)e; io->info = 0; }
+    return e;
+  }
   if (wine_debug) wlogx("NtFsControlFile sem suporte, codigo ", code);
   if (io) { io->status = (uintptr_t)(intptr_t)(long)0xC0000010; io->info = 0; }
   return (long)0xC0000010; /* INVALID_DEVICE_REQUEST */
@@ -1832,24 +1963,29 @@ static WINAPI long NtCreateNamedPipeFile(HANDLE* out, DWORD access, const uint8_
                                          DWORD cmode, DWORD maxi, DWORD inq, DWORD outq, const int64_t* tmo) {
   typedef HANDLE(WINAPI * cnp_fn)(const wchar16*, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void*);
   cnp_fn cnp = LOOKF(cnp_fn, "CreateNamedPipeW");
-  wchar16 name[400], full[420];
-  int n, i, k = 0;
+  wchar16 full[420];
+  int k;
   HANDLE h;
   DWORD om = 0;
   (void)share; (void)disp; (void)tmo; (void)cmode;
-  if (!out || !cnp || (n = oa_name(oa, name, 400)) < 0) return (long)0xC000000D;
-  /* "\Device\NamedPipe\x" -> "\\.\pipe\x" */
-  {
-    static const char dev[] = "\\Device\\NamedPipe\\";
-    int m = 0;
-    while (dev[m] && name[m] == (wchar16)dev[m]) m++;
-    if (!dev[m]) k = m;
+  if (!out || !cnp || oa_name2(oa, full, 420, 0, 0) < 0) return (long)0xC000000D;
+  /* "\Device\NamedPipe\x" ja virou "\\.\pipe\x" */
+  k = nt_prefix(full, "\\\\.\\pipe\\");
+  if (!k) {
+    if (!nt_reprefix(full, 0, "\\\\.\\pipe\\", 420)) return (long)0xC0000106;
+    k = 9;
   }
-  {
-    static const char pre[] = "\\\\.\\pipe\\";
-    for (i = 0; pre[i]; i++) full[i] = (wchar16)pre[i];
-    for (; name[k] && i < 418; k++) full[i++] = name[k];
-    full[i] = 0;
+  if (!full[k]) { /* pipe anonimo (RootDirectory e nome vazio): um nome que ninguem usa */
+    static volatile uint32_t seq;
+    static const char hx[] = "0123456789abcdef";
+    uint32_t v = __sync_add_and_fetch(&seq, 1), p = wp()->pid;
+    int i;
+    for (i = 0; i < 8; i++) full[k++] = (wchar16)hx[(p >> (28 - 4 * i)) & 15];
+    full[k++] = '-';
+    full[k++] = 'n';
+    full[k++] = 't';
+    for (i = 0; i < 8; i++) full[k++] = (wchar16)hx[(v >> (28 - 4 * i)) & 15];
+    full[k] = 0;
   }
   if (access & 0x80000000u) om |= 1; /* GENERIC_READ -> PIPE_ACCESS_INBOUND */
   if (access & 0x40000000u) om |= 2;

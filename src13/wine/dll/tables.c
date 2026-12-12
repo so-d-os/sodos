@@ -47,8 +47,10 @@ static const char* const known[] = {
     "webservices", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
+extern const struct wine_sym ntio_syms[]; /* ntio.c */
 static const struct wine_sym* const tables[] = {
 #ifndef __i386__
+                                                ntio_syms, /* ntio.c: E/S assincrona pela ntdll */
                                                 wrpc_syms, wsvc_syms, /* RPC local e servicos */
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif

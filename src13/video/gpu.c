@@ -32,6 +32,7 @@ static const struct {
 /* VIDEO.CFG */
 static int cfg_off;          /* gpu=0 */
 static int cfg_estendida;    /* telas=estendida no [video] do SODOS.CFG */
+static int cfg_areas_juntas; /* areas=juntas: as duas telas trocam de area juntas */
 static char cfg_dll[16];     /* gpudrv=X.DLL: forca um driver (testes) */
 
 /* SODOS.CFG, secao [video]: uma entrada por placa= */
@@ -236,11 +237,13 @@ static int key_is(const char* line, int n, const char* key) {
 }
 
 /* Le a secao [video] do SODOS.CFG: placa=, nome=, driver=, ativo= e
- * telas= (estendida ou espelho; vale para a placa com duas telas). */
+ * telas= (estendida ou espelho; vale para a placa com duas telas) e areas=
+ * (juntas: as duas telas trocam de area; o normal e so a da direita). */
 static void cfg_parse(const char* t, int n) {
   int i = 0, in_video = 0;
   cfg_n = 0;
   cfg_estendida = 0;
+  cfg_areas_juntas = 0;
   while (i < n) {
     int j = i, k, len;
     const char* l;
@@ -264,6 +267,8 @@ static void cfg_parse(const char* t, int n) {
       copy_val(cfg_ent[cfg_n - 1].dll, (int)sizeof(cfg_ent[0].dll), l + k, len - k);
     } else if (in_video && (k = key_is(l, len, "telas=")) > 0) {
       cfg_estendida = k < len && (l[k] == 'e' || l[k] == 'E');
+    } else if (in_video && (k = key_is(l, len, "areas=")) > 0) {
+      cfg_areas_juntas = k < len && (l[k] == 'j' || l[k] == 'J');
     } else if (in_video && cfg_n > 0 && (k = key_is(l, len, "ativo=")) > 0) {
       cfg_ent[cfg_n - 1].on = !(k < len && l[k] == '0');
     }
@@ -367,6 +372,13 @@ void gpu_cfg_line(const char* line, int n) {
 int gpu_telas_cfg(void) {
   cfg_load();
   return cfg_estendida;
+}
+
+/* areas=juntas: com a tela estendida, as areas do WIN trocam nas duas telas.
+ * Sem ela (o normal), a da esquerda fica e so a da direita troca. */
+int gpu_areas_juntas(void) {
+  cfg_load();
+  return cfg_areas_juntas;
 }
 
 static void with_pci(struct gpu_mode* mm, const struct gpu_mode* m);

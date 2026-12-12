@@ -152,7 +152,8 @@ extern const struct executable_entry* find_executable(const char* name);
 extern const struct executable_entry executables[];
 extern const int executable_count;
 
-extern char history[32][128];
+#define HIST_LEN 1024 /* comando do historico (com o NUL) */
+extern char history[32][HIST_LEN];
 extern int history_count;
 
 unsigned char shell_inb(unsigned short port);
@@ -243,6 +244,8 @@ int cmd_command(int argc, char** argv);
 int cmd_prtsc(int argc, char** argv);
 int cmd_tecla(int argc, char** argv);
 int cmd_janelas(int argc, char** argv);
+int cmd_box(int argc, char** argv);      /* a BOX do WIN como espaco de trabalho */
+int cmd_area(int argc, char** argv);     /* areas de trabalho virtuais do WIN */
 int mouse_ctrl(int argc, char** argv);   /* MOUSE com argumentos */
 /* COMMAND e TECLA levam a linha crua, antes do shell separar | > <.
  * 1 = a linha era de um deles (codigo em *rc). */

@@ -373,6 +373,9 @@ def g_rede(p):             # Wi-Fi
     p.arc(32, 46, 10, 225, 315)
     p.dot(32, 48, 3)
 
+def g_ambiente(p):         # quadrado: Novo ambiente (BOX)
+    p.rect(12, 12, 52, 52, r=3)
+
 GLYPHS = {
     # conjunto da referencia
     "RELOGIO": g_relogio, "CELULAR": g_celular, "IMPRESS": g_impress,
@@ -389,6 +392,7 @@ GLYPHS = {
     "NAVEGA": g_web, "COMMAND": g_cmd, "SAIR": g_sair, "REINIC": g_reinic, "TELA": g_monitor,
     "FONTES": g_fontes, "FONTADV": g_fontadv, "DESIGN": g_design, "MENU": g_menu,
     "ABRIRCOM": g_abrircom, "TEMAS": g_temas, "REDE": g_rede,
+    "AMBIENTE": g_ambiente,
     # programas conhecidos (NOME.EXE no desktop usa NOME.ICN)
     "FIREFOX": g_web, "NETSURF": g_web, "IMAGEVW": g_imagem, "VIDEOCFG": g_monitor,
     "TOP": g_gerenc, "MC": g_pasta, "NET": g_rede, "QEMU": g_monitor,

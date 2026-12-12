@@ -3,9 +3,14 @@
 # Sem o MAKE.EXE, ou se o make falhar: use o BUILD.BAT (compila tudo).
 # CC, CFLAGS, SYSINC e SYSLIB ja vem definidos pelo make.
 
-OBJS = git.obj http.obj pack.obj sha1.obj zinf.obj
+OBJS = git.obj http.obj ssh.obj sshcrypt.obj crypto.obj pack.obj sha1.obj zinf.obj
 
 GIT.EXE: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(SYSLIB)TLS.DLL
 
 $(OBJS): git.h
+ssh.obj sshcrypt.obj: sshcrypt.h
+
+# o crypto.c do TLS (SHA-256, HMAC, X25519)
+crypto.obj: ..\c_compiler\tls\crypto.c ..\c_compiler\tls\crypto.h
+	$(CC) $(CFLAGS) -c -o $@ ..\c_compiler\tls\crypto.c

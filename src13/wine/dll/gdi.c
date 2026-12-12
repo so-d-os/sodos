@@ -147,11 +147,28 @@ struct dibsh {
   size_t size;
 };
 static struct dibsh* dib_list;
+/* Com wnokill (wglock): antes uma thread morta com a dib_lk na mao deixava a
+ * trava presa, e o wdib_pid_gone do laco do WIN girava nela para sempre. */
 static volatile int dib_lk;
-static void dib_lock(void) {
-  while (__sync_lock_test_and_set(&dib_lk, 1)) k_thread_yield();
+static struct wgone dib_gone; /* fim de processo com a trava ocupada */
+static void dib_purge_locked(uint32_t kpid) {
+  struct dibsh** pp;
+  for (pp = &dib_list; *pp;) {
+    if ((*pp)->kpid == kpid) *pp = (*pp)->next;
+    else pp = &(*pp)->next;
+  }
 }
-static void dib_unlock(void) { __sync_lock_release(&dib_lk); }
+/* os bitmaps de quem acabou saem antes de alguem andar na lista: a memoria
+ * deles ja foi solta */
+static void dib_gone_locked(void) {
+  uint32_t g;
+  while ((g = wgone_next(&dib_gone))) dib_purge_locked(g);
+}
+static void dib_lock(void) {
+  wglock(&dib_lk);
+  if (wgone_any(&dib_gone)) dib_gone_locked();
+}
+static void dib_unlock(void) { wgunlock(&dib_lk); }
 
 static int mask_shift(uint32_t m) {
   int s = 0;
@@ -271,12 +288,13 @@ static void dib_sync_down(struct wgdi* b) {
 }
 /* util.c (wine_pid_gone): a memoria dos bitmaps do processo ja vai embora */
 void wdib_pid_gone(uint32_t kpid) {
-  struct dibsh** pp;
-  dib_lock();
-  for (pp = &dib_list; *pp;) {
-    if ((*pp)->kpid == kpid) *pp = (*pp)->next;
-    else pp = &(*pp)->next;
+  if (!wgone_add(&dib_gone, kpid)) wlogx("gdi: fila de fim de processo cheia, pid ", kpid);
+  /* laco do WIN: com prazo; ocupada, o proximo dib_lock limpa */
+  if (!wglock_ms(&dib_lk, WGONE_MS)) {
+    wlogx("gdi: trava dos DIBs ocupada no fim do processo (fica para o proximo uso), pid ", kpid);
+    return;
   }
+  dib_gone_locked();
   dib_unlock();
 }
 static WINAPI BOOL GdiFlush(void) {

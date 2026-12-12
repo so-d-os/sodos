@@ -248,7 +248,7 @@ static WINAPI long NtRemoveIoCompletionEx(HANDLE port, uint8_t* info, DWORD coun
   }
   for (i = 0; i < n; i++) {
     uint8_t* e = info + 32 * i;
-    *(uint64_t*)(e + 16) = 0;                         /* status */
+    /* status (e + 16): 0, ou o do pedido feito pela ntdll (ntio.c) */
     *(uint64_t*)(e + 24) = *(DWORD*)(e + 24);          /* info: so o DWORD vale */
   }
   if (removed) *removed = n;

@@ -259,6 +259,7 @@ static int start(int argc, char** argv) {
   build_params(p, argv[0]);
   crt_set_process(p);
   wexplorer_stub();
+  wtz_reload(); /* SET FUSO (k32.c) */
   wlog("start ", p->cmdline);
   /* na janela do programa: o comando que o abriu, com os argumentos (as
    * janelas dos filhos do Claude ficavam vazias ou so com o erro, sem dizer
