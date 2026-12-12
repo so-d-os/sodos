@@ -1,7 +1,8 @@
 # WSL no SODOS (`WSL.EXE`)
 
 O "WSL2" do SODOS. Ele lê o Ubuntu do WSL2 direto do SSD do Windows e sobe
-esse mesmo Ubuntu numa máquina virtual AMD-V, usando o kernel do próprio WSL.
+esse mesmo Ubuntu numa máquina virtual (AMD-V ou Intel VT-x), usando o kernel
+do próprio WSL.
 
 ```
 WSL list                    distros e kernel achados nas partições NTFS
@@ -187,16 +188,22 @@ SSD NVMe (cru, só leitura: k_nvme_raw_read)
   `$ATTRIBUTE_LIST`, VHDX v1 e ext4 (extents, 64bit, htree lido como pasta
   linear, dados inline, links). Nada disso grava no disco do Windows.
 - **`run`** (`wsl/vmm/`): o SODOS roda em ring 0 com memória em identidade,
-  então o próprio `WSL.EXE` executa `VMRUN`. A VM é um PC ISA simples, para não
+  então o próprio `WSL.EXE` executa `VMRUN` (AMD, `vmm/vmm.c` e `svm.S`) ou
+  `VMLAUNCH` (Intel, `vmm/vmx.c` e `vmx.S`). A VM é um PC ISA simples, para não
   precisar de ACPI nem de APIC:
   - 8259 PIC, 8254 PIT (tick e calibração do TSC), 16550 em 0x3F8 (console
     `ttyS0`) e CMOS RTC;
   - PCI tipo 1 com uma ponte e um **virtio-blk moderno** (BAR0 MMIO, INTx na
     IRQ 5). O kernel do WSL não tem `VIRTIO_MMIO_CMDLINE_DEVICES`, mas tem
-    `VIRTIO_PCI`. O MMIO cai em NPF e um decodificador de `mov` trata o acesso;
-  - paginação aninhada (NPT) com páginas de 2 MB. A RAM da VM fica acima de
-    4 GB (`k_hmalloc`);
-  - FPU/AVX trocada com XSAVE dentro do CLGI e XCR0 da VM emulado (XSETBV).
+    `VIRTIO_PCI`. O MMIO cai em NPF (EPT violation no Intel) e um decodificador de `mov`
+    trata o acesso;
+  - paginação aninhada (NPT no AMD, EPT com VPID no Intel) com páginas de
+    2 MB. A RAM da VM fica acima de 4 GB (`k_hmalloc`);
+  - FPU/AVX trocada com XSAVE com as interrupções do host desligadas e XCR0 da
+    VM emulado (XSETBV);
+  - no Intel, o SODOS não tem TSS e o VMX exige um: na CPU da VM vai uma cópia
+    da GDT com um TSS de 64 bits (a original volta no fim). O VMX fica ligado
+    na CPU depois da VM, como o EFER.SVME no AMD.
   - O kernel sobe pelo protocolo de 64 bits (`boot_params`, e820) com
     `nolapic acpi=off nokaslr root=/dev/vda`.
 - **Rede** (`wsl/vmm/nat.c`): um virtio-net (00:02.0, IRQ 11) ligado a um NAT
@@ -324,8 +331,11 @@ estiver fragmentado, e conta no `SET HIMEM`. Testado com `-m 8192`.
 
 ## Requisitos e limites
 
-- CPU AMD com SVM e NPT (Intel VT-x ainda não). Se o WSL2 roda no Windows, o
-  SVM já está ligado no BIOS.
+- CPU AMD com SVM e NPT, ou Intel com VT-x, EPT e controles secundários
+  (Core de 2010 em diante). Se o WSL2 roda no Windows, a virtualização já está
+  ligada no BIOS.
+- Até 239 caracteres na linha de comando do SODOS: um `-x` comprido é cortado
+  ali (use um script na imagem).
 - O Windows num SSD **NVMe**; o SODOS usa o mesmo SSD da partição SODOSHD, ou
   o primeiro NVMe se ela não existir. **BitLocker** não é suportado.
 - Um Windows que hibernou ou usou o "Inicialização rápida" deixa o NTFS sujo.
@@ -348,7 +358,8 @@ O `make-testdisk.sh` baixa `ntfs-3g`, `ntfs-3g-dev` e `busybox-static` com
 `apt-get download` (sem root) para `~/wsltools`. Também gera
 `wsl/build/host_wsl`, que roda os comandos de leitura no Linux contra a imagem.
 
-O teste no QEMU usa KVM com SVM aninhado (`-cpu host,+svm`), o disco de teste
+O teste no QEMU usa KVM com SVM ou VMX aninhado (`-cpu host,+svm` ou
+`+vmx`, conforme o host; no Intel, `kvm_intel nested=Y`), o disco de teste
 como NVMe e um `disk.img` copiado. A saída da VM vai para
 `wsl/build/qemu-serial.log`.
 

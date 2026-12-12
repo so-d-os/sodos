@@ -1,5 +1,6 @@
-/* vmm.h - Maquina virtual AMD-V (SVM) do WSL.EXE: roda o kernel Linux do
- * WSL2 com o ext4.vhdx do Ubuntu como disco.
+/* vmm.h - Maquina virtual do WSL.EXE, AMD-V (SVM, vmm.c) ou Intel VT-x (VMX,
+ * vmx.c): roda o kernel Linux do WSL2 com o ext4.vhdx do Ubuntu (ou a imagem
+ * SODOS-Debian) como disco.
  *
  * O SODOS roda tudo em ring 0 com memoria em identidade, entao o proprio
  * programa executa VMRUN. A VM e um PC ISA bem simples, para nao precisar de
@@ -41,7 +42,7 @@ typedef struct {
   int blk2_ro;           /* -b ...r: so leitura */
 } vmm_config;
 
-/* Checa AMD-V. 0 ok; senao preenche why. */
+/* Checa AMD-V ou Intel VT-x. 0 ok; senao preenche why. */
 int vmm_check(char* why, int max);
 /* Sobe a VM e fica no console ate ela parar. Codigo: 0 desligou, 1 erro. */
 int vmm_run(const vmm_config* cfg);
@@ -59,8 +60,14 @@ struct vcpu_regs {
   uint64_t guest_xcr0;   /* +160 */
   uint64_t host_xcr0;    /* +168 */
   uint64_t use_xsave;    /* +176 */
+  /* so o VT-x (vmx.S): */
+  uint64_t launched;     /* +184: 0 = VMLAUNCH, 1 = VMRESUME */
+  uint8_t host_gdtr[16]; /* +192: sgdt do host (a saida deixa o limite em 0xFFFF) */
+  uint8_t host_idtr[16]; /* +208 */
 };
 void svm_enter(struct vcpu_regs* r);
+/* 0 = a VM rodou e saiu; 1 = VMLAUNCH/VMRESUME falhou (erro no VMCS) */
+int vmx_enter(struct vcpu_regs* r);
 
 /* Dispositivos (dev.c) */
 struct vm;

@@ -87,7 +87,7 @@ Até o build 357. Os detalhes estão nas seções de cada assunto e em `src13/do
 
 **Sistema**
 - **`WINE.DLL`**: EXEs do Windows x64 (`SET WINE=1`), com memória virtual (`kernel/vmem.c`) e espaço de endereços próprio para EXE de base fixa (`kernel/vspace.c`). Já rodam Claude Code, 7-Zip, WinRAR, Chrome, Firebird e um app Delphi.
-- **`WSL.EXE`**: sobe o Ubuntu do WSL2, lido do SSD do Windows, numa VM AMD-V (veja `src13/wsl/README.md`).
+- **`WSL.EXE`**: sobe o Ubuntu do WSL2, lido do SSD do Windows, numa VM AMD-V ou Intel VT-x (veja `src13/wsl/README.md`).
 - **`TROCA.EXE`**: troca o kernel e os DLLs do sistema a quente, sem reiniciar ([TROCA.md](src13/docs/TROCA.md)).
 - **`limpa`**: reinício leve que fecha os programas e roda de novo o fim do boot ([LIMPA.md](src13/docs/LIMPA.md)).
 - **RIT**: thread de mouse e teclado numa CPU própria ([RIT.md](src13/docs/RIT.md)).
@@ -1280,7 +1280,7 @@ Caminhos relativos a `src13/`, exceto a primeira linha:
 | `disks/` | `mount`, `dir`/`cd`/`md`/`rd`, `cat`, `fdisk`, `format`, `copy`, `move`, `disks`, `df`, `dstat` |
 | `drivers/` | DLLs carregados pelo kernel: `fat32`, `ntfs` (só leitura), `audio` (HD Audio), `virtgpu`, `amdgop`, `gputest`, `linkext`, `rec` |
 | `wine/` | `WINE.DLL`: loader e API do Windows para EXE x64 (`SET WINE=1`) |
-| `wsl/` | `WSL.EXE`: Ubuntu do WSL2 lido do SSD numa VM AMD-V |
+| `wsl/` | `WSL.EXE`: Ubuntu do WSL2 lido do SSD numa VM AMD-V/VT-x |
 | `firefox/` | Port do Firefox: camada de plataforma, patches, build e docs (o upstream vai para `vendor/`, fora do git) |
 | `qemu/` | Port do QEMU (TCG) para rodar dentro do SODOS |
 | `dart/` | Port do Dart 3.13 (e do Flutter web) |

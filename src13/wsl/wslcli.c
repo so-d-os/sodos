@@ -76,7 +76,7 @@ void wsl_usage(void) {
          "  WSL ls /caminho        lista pasta do Ubuntu\n"
          "  WSL cat /caminho       mostra arquivo\n"
          "  WSL cp /caminho DEST   copia arquivo do Ubuntu para o SODOS\n"
-         "  WSL run [opcoes]       sobe o Ubuntu numa VM (AMD-V)\n"
+         "  WSL run [opcoes]       sobe o Ubuntu numa VM (AMD-V/VT-x)\n"
          "  -d NOME                escolhe a distro (prefixo da pasta)\n"
          "  WSL exec comando...    roda no Linux da VM ao fundo (liga com SET WSL=1)\n"
          "  SET WSL=1 / SET WSL=0  VM ao fundo (console no Ctrl+F10) / desliga\n"

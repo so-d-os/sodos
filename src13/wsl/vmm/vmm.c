@@ -1,4 +1,6 @@
-/* vmm.c - Nucleo AMD-V (SVM) do WSL.EXE. Ver vmm.h.
+/* vmm.c - Nucleo AMD-V (SVM) do WSL.EXE e a parte comum aos dois nucleos
+ * (carga do Linux, CPUID, MSRs, MMIO, console). O Intel VT-x esta em vmx.c.
+ * Ver vmm.h.
  *
  * Fluxo: vmm_run aloca RAM da VM (acima de 4 GB, 2 MB alinhada), monta a
  * paginacao aninhada (NPT, paginas de 2 MB), carrega o bzImage pelo
@@ -14,6 +16,7 @@
 #include "../wslbox.h"
 #include "../sodos_api.h"
 #include "term.h"
+#include "vmmint.h"
 
 /* ---------------- VMCB ---------------- */
 #define C_INTERCEPT_CR 0x000
@@ -155,7 +158,7 @@ void vm_log(struct vm* vm, const char* fmt, ...) {
 }
 
 /* ---------------- memoria ---------------- */
-static void* halloc(uint64_t n, uint64_t align) {
+void* halloc(uint64_t n, uint64_t align) {
   void* p = k_hmalloc(n, align < 4096 ? 4096 : align);
   if (p) memset(p, 0, (size_t)n);
   return p;
@@ -202,17 +205,24 @@ static void vm_copy_in(struct vm* vm, uint64_t gpa, const void* src, uint64_t le
 
 /* ---------------- checagem ---------------- */
 static uint32_t g_svm_feat; /* CPUID 8000000A EDX */
+int g_vmx;                  /* 1 = Intel VT-x (vmx.c), 0 = AMD-V */
 
 int vmm_check(char* why, int max) {
   uint32_t r[4];
+  cpuid_(1, 0, r);
+  if (r[2] & (1u << 5)) { /* VMX: Intel VT-x */
+    g_vmx = 1;
+    return vmx_check(why, max);
+  }
+  g_vmx = 0;
   cpuid_(0x80000000u, 0, r);
   if (r[0] < 0x8000000Au) {
-    snprintf(why, (size_t)max, "CPU sem as folhas CPUID de SVM");
+    snprintf(why, (size_t)max, "a CPU nao tem AMD-V (SVM) nem Intel VT-x (VMX)");
     return -1;
   }
   cpuid_(0x80000001u, 0, r);
   if (!(r[2] & (1u << 2))) {
-    snprintf(why, (size_t)max, "a CPU nao tem AMD-V (SVM); Intel VT-x ainda nao e suportado");
+    snprintf(why, (size_t)max, "a CPU nao tem AMD-V (SVM) nem Intel VT-x (VMX)");
     return -1;
   }
   if (rdmsr_(MSR_VM_CR) & (1u << 4)) {
@@ -262,7 +272,7 @@ static void e820_add(uint8_t* bp, uint64_t addr, uint64_t size, uint32_t type) {
   bp[0x1E8] = (uint8_t)(n + 1);
 }
 
-static int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
+int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
   const uint8_t* k = c->kernel;
   uint32_t len = c->kernel_len, setup, pm_off, init_size, cl_max, hdr_end, i;
   uint16_t ver;
@@ -395,8 +405,8 @@ static void seg(struct vm* vm, uint32_t off, uint16_t sel, uint16_t attr, uint32
 }
 
 /* ---------------- CPUID ---------------- */
-static uint64_t g_host_xcr0;
-static int g_use_xsave;
+uint64_t g_host_xcr0;
+int g_use_xsave;
 
 static uint32_t xsave_size_for(uint64_t xcr0) {
   uint32_t r[4], sz = 576, i;
@@ -408,10 +418,23 @@ static uint32_t xsave_size_for(uint64_t xcr0) {
   return sz;
 }
 
-static void do_cpuid(struct vm* vm, uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+/* Tamanho no formato compactado (XSAVEC): os componentes ligados em
+ * sequencia, cada um alinhado a 64 se o CPUID.(0xD,i).ECX[1] pede. */
+static uint32_t xsave_compacted_for(uint64_t xcr0) {
+  uint32_t r[4], sz = 576, i;
+  for (i = 2; i < 64; i++) {
+    if (!(xcr0 & (1ull << i))) continue;
+    cpuid_(0xD, i, r);
+    if (r[2] & 2) sz = (sz + 63) & ~63u;
+    sz += r[0];
+  }
+  return sz;
+}
+
+/* cr4: o CR4 que a VM ve (OSXSAVE/OSPKE) */
+void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t r[4]) {
   uint32_t m[4];
   uint32_t maxstd, maxext;
-  uint64_t cr4 = V64(vm, S_CR4);
   cpuid_(0, 0, m);
   maxstd = m[0] < 0xD ? m[0] : 0xD;
   cpuid_(0x80000000u, 0, m);
@@ -442,7 +465,8 @@ static void do_cpuid(struct vm* vm, uint32_t leaf, uint32_t sub, uint32_t r[4]) 
       r[1] &= ~((1u << 2) | (1u << 4) | (1u << 11) | (1u << 14));
       r[2] &= ~((1u << 4) | (1u << 5) | (1u << 7) | (1u << 16));
       if (cr4 & (1u << 22)) r[2] |= 1u << 4; /* OSPKE */
-      r[3] &= ~((1u << 20) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31));
+      /* EDX 15: hibrido (Intel 12a geracao+): a VM tem 1 nucleo e nao tem a folha 1A */
+      r[3] &= ~((1u << 15) | (1u << 20) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31));
       if (!g_use_xsave) r[1] &= ~((1u << 5) | (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31));
     } else if (sub != 1) {
       r[0] = r[1] = r[2] = r[3] = 0;
@@ -457,8 +481,11 @@ static void do_cpuid(struct vm* vm, uint32_t leaf, uint32_t sub, uint32_t r[4]) 
       r[1] = xsave_size_for(vm->regs.guest_xcr0);
       r[2] = xsave_size_for(g_host_xcr0);
     } else if (sub == 1) {
-      r[0] &= ~(1u << 3); /* sem XSAVES */
-      r[1] = r[2] = r[3] = 0;
+      /* sem XSAVES (nem IA32_XSS); com XSAVEC o Linux usa o formato compactado
+       * e confere o tamanho dele no EBX: 0 ali desligava o XSAVE (e o AVX) da VM */
+      r[0] &= ~(1u << 3);
+      r[1] = (r[0] & 2) ? xsave_compacted_for(vm->regs.guest_xcr0) : 0;
+      r[2] = r[3] = 0;
     } else if (sub >= 64 || !(g_host_xcr0 & (1ull << sub))) {
       r[0] = r[1] = r[2] = r[3] = 0;
     }
@@ -495,22 +522,25 @@ static uint32_t g_msr_id[NMSR];
 static uint64_t g_msr_val[NMSR];
 static int g_nmsr;
 
-static uint64_t msr_read(struct vm* vm, uint32_t m) {
+/* MSRs sem efeito: a VM le o que gravou (0 se nunca gravou). TSC e o real. */
+uint64_t msr_tab_read(uint32_t m) {
   int i;
-  switch (m) {
-  case 0x10: return rdtsc_();
-  case MSR_EFER: return V64(vm, S_EFER) & ~EFER_SVME;
-  case 0x277: return V64(vm, S_GPAT);
-  }
+  if (m == 0x10) return rdtsc_();
   for (i = 0; i < g_nmsr; i++)
     if (g_msr_id[i] == m) return g_msr_val[i];
   return 0;
 }
 
-static void msr_write(struct vm* vm, uint32_t m, uint64_t v) {
-  int i;
+static uint64_t msr_read(struct vm* vm, uint32_t m) {
   switch (m) {
-  case 0x10: return;
+  case MSR_EFER: return V64(vm, S_EFER) & ~EFER_SVME;
+  case 0x277: return V64(vm, S_GPAT);
+  }
+  return msr_tab_read(m);
+}
+
+static void msr_write(struct vm* vm, uint32_t m, uint64_t v) {
+  switch (m) {
   case MSR_EFER: {
     uint64_t old = V64(vm, S_EFER);
     V64(vm, S_EFER) = (v & ~(1ull << 10)) | (old & (1ull << 10)) | EFER_SVME;
@@ -518,6 +548,12 @@ static void msr_write(struct vm* vm, uint32_t m, uint64_t v) {
   }
   case 0x277: V64(vm, S_GPAT) = v; return;
   }
+  msr_tab_write(m, v);
+}
+
+void msr_tab_write(uint32_t m, uint64_t v) {
+  int i;
+  if (m == 0x10) return;
   for (i = 0; i < g_nmsr; i++)
     if (g_msr_id[i] == m) {
       g_msr_val[i] = v;
@@ -531,8 +567,8 @@ static void msr_write(struct vm* vm, uint32_t m, uint64_t v) {
 
 /* ---------------- memoria da VM vista pela VM ---------------- */
 /* gva -> gpa pela paginacao da VM. ~0 se nao mapeado. */
-static uint64_t gva_to_gpa(struct vm* vm, uint64_t gva) {
-  uint64_t cr0 = V64(vm, S_CR0), cr3 = V64(vm, S_CR3), e = 0;
+uint64_t gva_to_gpa(struct vm* vm, uint64_t cr0, uint64_t cr3, uint64_t gva) {
+  uint64_t e = 0;
   int lv;
   if (!(cr0 & (1ull << 31))) return gva;
   e = cr3 & 0x000FFFFFFFFFF000ull;
@@ -561,8 +597,14 @@ static int fetch_insn(struct vm* vm, uint8_t* out) {
     return n;
   }
   rip = V64(vm, S_RIP) + V64(vm, S_CS + 8);
+  return fetch_guest(vm, V64(vm, S_CR0), V64(vm, S_CR3), rip, out);
+}
+
+/* le ate 15 bytes da instrucao em rip (endereco linear da VM) */
+int fetch_guest(struct vm* vm, uint64_t cr0, uint64_t cr3, uint64_t rip, uint8_t* out) {
+  int i;
   for (i = 0; i < 15; i++) {
-    uint64_t g = gva_to_gpa(vm, rip + i);
+    uint64_t g = gva_to_gpa(vm, cr0, cr3, rip + i);
     uint8_t* p = g == ~0ull ? 0 : gpa_ptr(vm, g, 1);
     if (!p) break;
     out[i] = *p;
@@ -656,7 +698,7 @@ static int decode(const uint8_t* b, int n, struct insn* d) {
 
 static uint64_t reg_get(struct vm* vm, int r) { return vm->regs.gpr[r]; }
 
-static void reg_set_sized(struct vm* vm, int r, int size, int hibyte, uint64_t v) {
+void reg_set_sized(struct vm* vm, int r, int size, int hibyte, uint64_t v) {
   uint64_t* g = &vm->regs.gpr[r];
   if (hibyte) *g = (*g & ~0xFF00ull) | ((v & 0xFF) << 8);
   else if (size == 1) *g = (*g & ~0xFFull) | (v & 0xFF);
@@ -668,18 +710,28 @@ static void reg_set_sized(struct vm* vm, int r, int size, int hibyte, uint64_t v
 static int handle_npf(struct vm* vm) {
   uint64_t gpa = V64(vm, C_EXITINFO2);
   uint8_t ib[16];
-  struct insn d;
   int n;
-  uint64_t val = 0;
   if (gpa_off(vm, gpa) != ~0ull) {
     vm_log(vm, "WSL: NPF dentro da RAM em %llx (info %llx)\n", (unsigned long long)gpa,
            (unsigned long long)V64(vm, C_EXITINFO1));
     return -1;
   }
+  memset(ib, 0, sizeof ib);
   n = fetch_insn(vm, ib);
+  n = mmio_emulate(vm, gpa, ib, n, V64(vm, S_RIP));
+  if (n < 0) return -1;
+  V64(vm, S_RIP) += (uint64_t)n;
+  return 0;
+}
+
+/* Faz o acesso a MMIO da instrucao ib (n bytes) em gpa. Devolve o tamanho da
+ * instrucao (o chamador avanca o RIP) ou -1 (ja dito no log). */
+int mmio_emulate(struct vm* vm, uint64_t gpa, const uint8_t* ib, int n, uint64_t rip) {
+  struct insn d;
+  uint64_t val = 0;
   if (n <= 0 || decode(ib, n, &d)) {
     vm_log(vm, "WSL: MMIO em %llx com instrucao que nao sei decodificar (rip %llx: %02x %02x %02x %02x)\n",
-           (unsigned long long)gpa, (unsigned long long)V64(vm, S_RIP), ib[0], ib[1], ib[2], ib[3]);
+           (unsigned long long)gpa, (unsigned long long)rip, ib[0], ib[1], ib[2], ib[3]);
     return -1;
   }
   if (d.write) {
@@ -703,8 +755,7 @@ static int handle_npf(struct vm* vm) {
     }
     reg_set_sized(vm, d.reg, d.dsize, d.hibyte, val);
   }
-  V64(vm, S_RIP) += (uint64_t)d.len;
-  return 0;
+  return d.len;
 }
 
 /* ---------------- excecoes e interrupcoes ---------------- */
@@ -744,13 +795,7 @@ static int prepare_irq(struct vm* vm) {
 }
 
 /* ---------------- laco da VM ---------------- */
-struct run_ctx {
-  struct vm* vm;
-  const vmm_config* cfg;
-  int cpu;
-};
-
-static volatile int g_wake;
+volatile int g_wake;
 
 static int vcpu_thread(void* arg) {
   struct run_ctx* rc = (struct run_ctx*)arg;
@@ -818,7 +863,7 @@ static int vcpu_thread(void* arg) {
       break;
     case EX_CPUID: {
       uint32_t r[4];
-      do_cpuid(vm, (uint32_t)vm->regs.gpr[0], (uint32_t)vm->regs.gpr[1], r);
+      do_cpuid(vm, V64(vm, S_CR4), (uint32_t)vm->regs.gpr[0], (uint32_t)vm->regs.gpr[1], r);
       vm->regs.gpr[0] = r[0];
       vm->regs.gpr[3] = r[1];
       vm->regs.gpr[1] = r[2];
@@ -906,7 +951,7 @@ static int vcpu_thread(void* arg) {
   return 0;
 }
 
-static uint64_t measure_tsc(void) {
+uint64_t measure_tsc(void) {
   unsigned t0 = k_ms(), t1;
   uint64_t a, b;
   while ((t1 = k_ms()) == t0) {
@@ -960,7 +1005,7 @@ static const char* key_seq(int ch) {
   return 0;
 }
 
-static void console_loop(struct vm* vm, const vmm_config* cfg) {
+void console_loop(struct vm* vm, const vmm_config* cfg) {
   char line[512];
   int ln = 0;
   size_t want = cfg->input_after ? strlen(cfg->input_after) : 0;
@@ -1044,8 +1089,6 @@ int vmm_run(const vmm_config* cfg) {
   char why[128];
   uint64_t entry, npt;
   uint8_t *iopm, *msrpm;
-  struct run_ctx rc;
-  int tid, ncpu;
   if (vmm_check(why, sizeof why)) {
     printf("WSL: %s\n", why);
     return 1;
@@ -1078,20 +1121,29 @@ int vmm_run(const vmm_config* cfg) {
   vm->regs.guest_xcr0 = 1;
   vm->regs.guest_fpu = halloc(16384, 4096);
   vm->regs.host_fpu = halloc(16384, 4096);
+  if (!vm->regs.guest_fpu || !vm->regs.host_fpu) {
+    printf("WSL: sem memoria para a FPU da VM\n");
+    return 1;
+  }
+  /* FPU da VM no estado inicial: FCW 0x37F, MXCSR 0x1F80 */
+  *(uint16_t*)vm->regs.guest_fpu = 0x37F;
+  *(uint32_t*)((uint8_t*)vm->regs.guest_fpu + 24) = 0x1F80;
+  if (g_vmx) {
+    vm->tsc_hz = measure_tsc();
+    if (load_linux(vm, cfg, &entry)) return 1;
+    return vmx_run(vm, cfg, entry);
+  }
   vm->vmcb = (uint8_t*)halloc(4096, 4096);
   {
     uint8_t* hs = (uint8_t*)halloc(4096, 4096);
     iopm = (uint8_t*)halloc(12288, 4096);
     msrpm = (uint8_t*)halloc(8192, 4096);
-    if (!vm->regs.guest_fpu || !vm->regs.host_fpu || !vm->vmcb || !hs || !iopm || !msrpm) {
+    if (!vm->vmcb || !hs || !iopm || !msrpm) {
       printf("WSL: sem memoria para o VMCB\n");
       return 1;
     }
     vm->regs.host_save_pa = (uint64_t)(uintptr_t)hs;
   }
-  /* FPU da VM no estado inicial: FCW 0x37F, MXCSR 0x1F80 */
-  *(uint16_t*)vm->regs.guest_fpu = 0x37F;
-  *(uint32_t*)((uint8_t*)vm->regs.guest_fpu + 24) = 0x1F80;
   vm->regs.vmcb_pa = (uint64_t)(uintptr_t)vm->vmcb;
 
   vm->tsc_hz = measure_tsc();
@@ -1152,7 +1204,14 @@ int vmm_run(const vmm_config* cfg) {
   V64(vm, S_GPAT) = 0x0007040600070406ull;
   vm->regs.gpr[4] = G_STACK;
   vm->regs.gpr[6] = G_BOOTP; /* rsi = boot_params */
+  return vmm_start(vm, cfg, vcpu_thread);
+}
 
+/* Parte comum aos dois nucleos depois do estado inicial da VM: dispositivos,
+ * thread da VM (fn) presa numa CPU do SODOS, console ate a VM parar. */
+int vmm_start(struct vm* vm, const vmm_config* cfg, int (*fn)(void*)) {
+  struct run_ctx rc;
+  int tid, ncpu;
   vm->blk2_h = -1;
   if (cfg->blk2_disk > 0 && dev_blk2_open(vm, cfg->blk2_disk, cfg->blk2_part, cfg->blk2_ro) != 0) {
     /* No servico o bash do Claude Code depende da VM: sobe sem o /dev/vdb */
@@ -1186,7 +1245,7 @@ int vmm_run(const vmm_config* cfg) {
     cfg->box->beat = k_ms();
     cfg->box->alive = 1;
   }
-  tid = k_thread_create(vcpu_thread, &rc, 1u << 20, 1u << rc.cpu);
+  tid = k_thread_create(fn, &rc, 1u << 20, 1u << rc.cpu);
   if (tid <= 0) {
     printf("WSL: nao consegui criar a thread da VM\n");
     dev_blk2_close(vm);

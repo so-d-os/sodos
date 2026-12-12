@@ -1,7 +1,7 @@
 /* main.c - WSL.EXE: o "WSL2" do SODOS.
  *
  * Le o Ubuntu do WSL2 direto do SSD do Windows (NTFS -> ext4.vhdx -> ext4),
- * so leitura, e sobe o mesmo Ubuntu numa VM AMD-V com o kernel do proprio
+ * so leitura, e sobe o mesmo Ubuntu numa VM AMD-V/VT-x com o kernel do proprio
  * WSL (C:\Program Files\WSL\tools\kernel). Ver wsl/README.md.
  *
  *   WSL list | info | ls /x | cat /x | cp /x D:\DEST

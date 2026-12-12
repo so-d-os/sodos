@@ -13,7 +13,9 @@ T=$HOME/wsltools
 mkdir -p "$B"
 export LD_LIBRARY_PATH=$T/root/lib/x86_64-linux-gnu:$T/root/usr/lib/x86_64-linux-gnu
 
-if [ ! -x "$T/root/sbin/mkntfs" ] || [ ! -f "$T/root/usr/include/ntfs-3g/volume.h" ] || [ ! -x "$T/root/usr/bin/busybox" ]; then
+MKNTFS=$T/root/sbin/mkntfs
+[ -x "$MKNTFS" ] || MKNTFS=$T/root/usr/sbin/mkntfs
+if [ ! -x "$MKNTFS" ] || [ ! -f "$T/root/usr/include/ntfs-3g/volume.h" ] || [ ! -x "$T/root/usr/bin/busybox" ]; then
   mkdir -p "$T/deb" && cd "$T/deb"
   apt-get download ntfs-3g libntfs-3g89t64 ntfs-3g-dev busybox-static
   for f in *.deb; do dpkg-deb -x "$f" "$T/root"; done
@@ -23,8 +25,10 @@ fi
 # testes do host
 gcc -O1 -g -Wall -o "$B/host_wsl" "$S/tests/host_wsl.c" "$S/wslcore.c" "$S/wslcli.c" \
   "$S/ntfs.c" "$S/vhdx.c" "$S/ext4.c"
-gcc -O1 -g -o "$B/ntfsput" -I"$T/root/usr/include" "$S/tests/ntfsput.c" \
-  "$T/root/lib/x86_64-linux-gnu/libntfs-3g.so.89"
+# a lib fica em /lib (Debian 12) ou /usr/lib (Ubuntu 26.04, usr-merge)
+NL=$T/root/lib/x86_64-linux-gnu/libntfs-3g.so.89
+[ -f "$NL" ] || NL=$T/root/usr/lib/x86_64-linux-gnu/libntfs-3g.so.89
+gcc -O1 -g -o "$B/ntfsput" -I"$T/root/usr/include" "$S/tests/ntfsput.c" "$NL" -Wl,-rpath,"$(dirname "$NL")"
 
 # rootfs minimo no estilo Ubuntu (/bin -> usr/bin, links relativos)
 R=$B/rootfs
@@ -81,7 +85,7 @@ qemu-img convert -q -f raw -O vhdx -o subformat=dynamic "$B/ext4.img" "$B/ext4.v
 KERNEL=${WSL_KERNEL:-"/mnt/c/Program Files/WSL/tools/kernel"}
 rm -f "$B/ntfs.img"
 truncate -s 256M "$B/ntfs.img"
-"$T/root/sbin/mkntfs" -q -F -Q -L Windows -p 2048 -H 255 -S 63 "$B/ntfs.img"
+"$MKNTFS" -q -F -Q -L Windows -p 2048 -H 255 -S 63 "$B/ntfs.img"
 "$B/ntfsput" "$B/ntfs.img" 'Program Files\WSL\tools\kernel' "$KERNEL"
 "$B/ntfsput" "$B/ntfs.img" 'Users\Teste\AppData\Local\wsl\{11111111-2222-3333-4444-555555555555}\ext4.vhdx' "$B/ext4.vhdx"
 "$B/ntfsput" "$B/ntfs.img" 'Users\Teste\Documents\leia.txt' "$R/etc/os-release"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# qemu-test.sh - Testa o WSL.EXE no QEMU (KVM com SVM aninhado), sem mexer no
+# qemu-test.sh - Testa o WSL.EXE no QEMU (KVM com SVM ou VMX aninhado), sem mexer no
 # disk.img: copia o disco, poe WSL.EXE em D:\ e liga wsl/build/windisk.img
 # (make-testdisk.sh) como SSD NVMe. Cada argumento vira um comando no SODOS
 # pela API (POST /exec); a serial (com a saida da VM Linux) vai para
@@ -27,8 +27,11 @@ cp --sparse=always "$S/disk.img" "$T/disk.img"
 printf 'api start\r\n' > "$T/AUTOEXEC.BAT"
 mcopy -o -i "$T/disk.img@@512" "$T/AUTOEXEC.BAT" ::/AUTOEXEC.BAT
 mcopy -o -i "$T/disk.img@@512" "$W/WSL.EXE" ::/WSL.EXE
-grep -qw svm /proc/cpuinfo || { echo "qemu-test: este host nao tem svm" >&2; exit 1; }
-setsid qemu-system-x86_64 -accel kvm -cpu host,+svm -m ${MEM:-8192} -smp ${SMP:-4} \
+# AMD: SVM aninhado; Intel: VMX aninhado (kvm_intel nested=Y)
+if grep -qw svm /proc/cpuinfo; then CPU=host,+svm
+elif grep -qw vmx /proc/cpuinfo; then CPU=host,+vmx
+else echo "qemu-test: este host nao tem svm nem vmx" >&2; exit 1; fi
+setsid qemu-system-x86_64 -accel kvm -cpu $CPU -m ${MEM:-8192} -smp ${SMP:-4} \
   -vga std -display none -serial file:"$T/serial.log" \
   -netdev user,id=n0,hostfwd=tcp::$PORT-:8797 -device ne2k_pci,netdev=n0 -boot order=c \
   -drive format=raw,file="$S/os.img",if=ide,index=0,snapshot=on \
