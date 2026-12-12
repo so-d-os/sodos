@@ -821,6 +821,8 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
 #define IWL_RX_MPDU_MFLG2_PAD     0x20u
 #define IWL_RX_MPDU_STATUS_CRC_OK 0x1u
 static int n_mpdu_drop;
+static int n_txresp;
+static uint32_t tx_last_status;
 
 static void on_mpdu(const struct pkt* p) {
   uint32_t mlen, status;
@@ -904,6 +906,19 @@ static void on_pkt(const struct pkt* p) {
     ilog_hex("[iwl] SCAN_COMPLETE status/ebs ", p->len >= 8 ? get32(p->data + 4) : 0);
   } else if (p->group == LEGACY_GROUP && p->cmd == 0xB5) {          /* SCAN_ITERATION_COMPLETE_UMAC */
     scan_iter++;
+  } else if (p->group == LEGACY_GROUP && p->cmd == TX_CMD && !(p->seq & 0x8000u)) {
+    /* Resposta TX (iwl_tx_resp v6+) da TXQ de mgmt: seq = qid<<8 | idx.
+     * Antes caia fora sem log (so notificacoes com 0x8000 eram logadas).
+     * status (agg_tx_status) no offset 40: byte baixo 0x01/0x02 = enviado
+     * com ACK; 0x8x = falha (0x82/0x83 = sem ACK apos as retentativas). */
+    n_txresp++;
+    tx_last_status = p->len >= 42u ? get16(p->data + 40) : 0xFFFFu;
+    if (n_txresp <= 8) {
+      ilog_hex("[iwl] TX resp seq ", p->seq);
+      ilog_hex("[iwl] TX resp bytes ", p->len);
+      if (p->len >= 4u) ilog_hex("[iwl] TX resp frames/bt/rts/retry ", get32(p->data));
+      ilog_hex("[iwl] TX resp status ", tx_last_status);
+    }
   } else if (n_other < 24 && (p->seq & 0x8000u)) {
     n_other++;
     ilog_hex("[iwl] notificacao (grupo<<8|cmd) ", ((uint32_t)p->group << 8) | p->cmd);
@@ -1906,6 +1921,10 @@ static int iwl_authenticate(void) {
       return auth_status;
     }
   }
+  if (!n_txresp)
+    ilog("[iwl] nenhuma resposta TX do firmware: quadro nao saiu da fila\n");
+  else
+    ilog_hex("[iwl] ultimo TX status ", tx_last_status);
   return fail("auth sem resposta do AP");
 }
 
