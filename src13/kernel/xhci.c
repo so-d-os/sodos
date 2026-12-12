@@ -531,7 +531,9 @@ static int ctrl_to(struct udev* d, uint8_t rtype, uint8_t req, uint16_t val, uin
                 (TRB_STATUS << 10) | (1u << 5) | ((len && in) ? 0u : (1u << 16)));
   d->x->db[d->slot] = 1;
   rc = xfer_wait(d->x, d->slot, 1, st, 500, 0);
-  if (rc == CC_STALL) ep_reset(d, 1, &d->ep0);
+  /* STALL ou erro de transacao (cc > 0): o EP0 fica Halted e qualquer
+   * requisicao seguinte falharia; o reset o deixa pronto para outra tentativa. */
+  if (rc > 0) ep_reset(d, 1, &d->ep0);
   return rc;
 }
 
@@ -741,11 +743,11 @@ static int tier(uint32_t route) {
 
 /* Reset da porta raiz USB 2 (a USB 3 ja vem habilitada). Devolve a velocidade
  * (1 FS, 2 LS, 3 HS, 4+ SS) ou -1. */
-static int port_reset(struct xc* x, int p) {
+static int port_reset_f(struct xc* x, int p, int force) {
   uint32_t off = 0x400 + (uint32_t)p * 0x10;
   uint32_t sc = r32(x->op, off);
   if (!(sc & PORT_CCS)) return -1;
-  if (!(sc & PORT_PED)) {
+  if (force || !(sc & PORT_PED)) {
     w32(x->op, off, (sc & PORT_KEEP) | PORT_PR);
     if (xwait(x->op, off, PORT_PRC, PORT_PRC, 500) != 0) return -1;
     xsleep(10);
@@ -754,6 +756,10 @@ static int port_reset(struct xc* x, int p) {
   w32(x->op, off, (sc & PORT_KEEP) | PORT_CHG);
   if (!(sc & PORT_PED) || !(sc & PORT_CCS)) return -1;
   return (int)((sc >> 10) & 0xFu);
+}
+
+static int port_reset(struct xc* x, int p) {
+  return port_reset_f(x, p, 0);
 }
 
 /* Intervalo do contexto em unidades de 2^n * 125 us. */
@@ -1411,6 +1417,60 @@ static int disk_try(int write, uint32_t lba, uint32_t n, volatile uint8_t* buf) 
 
 /* ---------- enumeracao ---------- */
 
+/* 1 se os total bytes de d->buf sao um descritor de configuracao com tantas
+ * interfaces quanto bNumInterfaces diz (ou alguma, se ele diz 0). */
+static int cfg_ok(const volatile uint8_t* b, int total) {
+  int k, n = 0;
+  if (total < 9 || b[0] < 9 || b[1] != 2) return 0;
+  for (k = 0; k + 1 < total;) {
+    int l = b[k];
+    if (l < 2 || k + l > total) break;
+    if (b[k + 1] == 4 && l >= 9) n++;
+    k += l;
+  }
+  return n > 0 && n >= (int)b[4];
+}
+
+/* Le o descritor de configuracao inteiro em d->buf e devolve wTotalLength
+ * (ja limitado a 1024), ou -1. O mouse sem fio 1EA7:0064 (Lenovo 83NS)
+ * respondia "certo" sem trazer interface nenhuma, e a porta ficava sem
+ * driver. Agora: buffer zerado antes de cada pedido (nada velho passa por
+ * descritor), primeiro 255 bytes como o Windows, depois 9 + o total como o
+ * Linux, e de novo com espera (firmware do receptor ainda subindo). */
+static int cfg_read(struct udev* d) {
+  static const uint16_t ask_t[4] = { 255, 9, 255, 9 };
+  static const uint16_t wait_t[4] = { 0, 0, 100, 250 };
+  int t;
+  for (t = 0; t < 4; t++) {
+    uint16_t ask = ask_t[t];
+    int rc, total;
+    if (wait_t[t]) xsleep(wait_t[t]);
+    zero(d->buf, 1024u);
+    rc = ctrl(d, 0x80, 6, 0x0200, 0, ask);
+    if (rc < 0) return -1;            /* sem resposta: o TD ainda esta no anel */
+    if (rc > 0) {
+      log_hex("[xhci] GET_DESCRIPTOR(config) cc=", (uint32_t)rc);
+      continue;
+    }
+    total = (int)d->buf[2] | ((int)d->buf[3] << 8);
+    if (d->buf[0] >= 9 && d->buf[1] == 2 && total >= 9) {
+      if (total > 1024) total = 1024;
+      if (total > ask) {
+        zero(d->buf, 1024u);
+        rc = ctrl(d, 0x80, 6, 0x0200, 0, (uint16_t)total);
+        if (rc < 0) return -1;
+      }
+      if (rc == 0 && cfg_ok(d->buf, total)) {
+        if (t) log_hex("[xhci] configuracao lida na tentativa ", (uint32_t)(t + 1));
+        return total;
+      }
+    }
+    log_hex("[xhci] descritor de configuracao estranho, pedido ", (uint32_t)ask);
+    log_bytes("[xhci]  ", d->buf, 32u, 32u);
+  }
+  return -1;
+}
+
 /* Enumera o dispositivo da porta raiz port (0-based), ou da porta hport do
  * hub parent (route ja inclui essa porta). Devolve o indice em devs[] ou -1. */
 static int enumerate(struct xc* x, int port, uint32_t route, int speed, int parent, int hport) {
@@ -1474,9 +1534,14 @@ static int enumerate(struct xc* x, int port, uint32_t route, int speed, int pare
     log_hex("[xhci] Address Device falhou, cc=", (uint32_t)-rc);
     goto fail;
   }
-  xsleep(2);
+  xsleep(10);   /* SET_ADDRESS: 2 ms pela norma; o Linux espera 10 */
 
-  if (ctrl(d, 0x80, 6, 0x0100, 0, 8) != 0) goto fail;
+  zero(d->buf, 64u);
+  rc = ctrl(d, 0x80, 6, 0x0100, 0, 8);
+  if (rc != 0) {
+    log_hex("[xhci] GET_DESCRIPTOR(dispositivo) falhou, porta ", (uint32_t)(port + 1));
+    goto fail;
+  }
   if (speed == 1 && d->buf[7] && d->buf[7] != mps0) {
     /* Full speed: o EP0 pode ter 8..64 bytes; corrige com Evaluate Context. */
     mps0 = d->buf[7];
@@ -1489,11 +1554,32 @@ static int enumerate(struct xc* x, int port, uint32_t route, int speed, int pare
       goto fail;
   }
 
-  if (ctrl(d, 0x80, 6, 0x0200, 0, 9) != 0) goto fail;
-  total = (int)d->buf[2] | ((int)d->buf[3] << 8);
-  if (total < 9) total = 9;
-  if (total > 1024) total = 1024;
-  if (ctrl(d, 0x80, 6, 0x0200, 0, (uint16_t)total) != 0) goto fail;
+  /* Descritor do dispositivo inteiro, como o Windows faz antes da
+   * configuracao (alguns receptores sem fio dependem dessa ordem). Sem ele
+   * segue: VID:PID e so para o log. */
+  zero(d->buf, 64u);
+  if (ctrl(d, 0x80, 6, 0x0100, 0, 18) == 0 && d->buf[0] >= 12 && d->buf[1] == 1) {
+    xlog("[xhci] porta ");
+    xlog_hex((uint32_t)(port + 1));
+    if (parent >= 0) {
+      xlog(" hub ");
+      xlog_hex((uint32_t)hport);
+    }
+    xlog(" vel ");
+    xlog_hex((uint32_t)speed);
+    xlog(" VID:PID ");
+    xlog_hex(((uint32_t)d->buf[8] | ((uint32_t)d->buf[9] << 8)) << 16 |
+             (uint32_t)d->buf[10] | ((uint32_t)d->buf[11] << 8));
+    xlog("\n");
+  } else {
+    log_hex("[xhci] descritor do dispositivo incompleto, porta ", (uint32_t)(port + 1));
+  }
+
+  total = cfg_read(d);
+  if (total < 0) {
+    log_hex("[xhci] descritor de configuracao ilegivel, porta ", (uint32_t)(port + 1));
+    goto fail;
+  }
   cfg = d->buf[5];
 
   for (k = 0; k + 1 < total;) {
@@ -1658,7 +1744,11 @@ static int enumerate(struct xc* x, int port, uint32_t route, int speed, int pare
       return i;
     }
   }
-  if (m_ep < 0 && k_ep < 0 && s_in < 0) xlog("[xhci] porta sem hub, mouse, teclado ou disco\n");
+  if (m_ep < 0 && k_ep < 0 && s_in < 0) {
+    xlog("[xhci] porta ");
+    xlog_hex((uint32_t)(port + 1));
+    xlog(" sem hub, mouse, teclado ou disco\n");
+  }
 other:
   d->kind = UD_OTHER;
   return i;
@@ -1694,7 +1784,19 @@ static void scan_all(void) {
       if (!(sc & PORT_CCS)) continue;
       if (cur >= 0) xsleep(100);  /* debounce: reconectado */
       speed = port_reset(x, p);
-      if (speed > 0) (void)enumerate(x, p, 0, speed, -1, 0);
+      if (speed > 0) {
+        int nd = enumerate(x, p, 0, speed, -1, 0);
+        /* Nao enumerou, ou ficou sem interface nenhuma: o dispositivo pode
+         * ter atendido antes de o firmware dele estar pronto (o receptor do
+         * mouse sem fio logo depois do HCRST). Mais uma vez, com reset. */
+        if (nd < 0 || (devs[nd].kind == UD_OTHER && !devs[nd].nifc)) {
+          log_hex("[xhci] enumerando de novo com reset, porta ", (uint32_t)(p + 1));
+          if (nd >= 0) dev_drop(nd);
+          xsleep(200);
+          speed = port_reset_f(x, p, 1);
+          if (speed > 0) (void)enumerate(x, p, 0, speed, -1, 0);
+        }
+      }
     }
   }
   for (h = 0; h < UDEV_MAX; h++)

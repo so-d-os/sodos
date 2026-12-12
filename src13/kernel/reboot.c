@@ -4,6 +4,7 @@
 #include "visual.h"
 #include "keymap.h"
 #include "hang.h"
+#include "irq.h"
 
 static inline void outb(uint16_t port, uint8_t val) {
   __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -18,29 +19,18 @@ static void reboot_delay(void) {
   for (volatile int i = 0; i < 1000000; i++) { }
 }
 
-/* O FAT grava direto no disco (sem cache sujo), entao nada a descarregar. */
-void sys_reboot(void) {
-  serial_puts("[reboot] reiniciando\n");
-  __asm__ volatile ("cli");
-
-  /* 1) 8042: comando 0xFE pulsa a linha de reset da CPU. */
-  for (int n = 0; n < 0x10000 && (inb(0x64) & 2); n++) { }
-  outb(0x64, 0xFE);
-  reboot_delay();
-
-  /* 2) Reset Control Register do chipset (PIIX/ICH/Q35): hard reset. */
-  outb(0xCF9, 0x02);
-  reboot_delay();
-  outb(0xCF9, 0x06);
-  reboot_delay();
-
-  /* 3) Triple fault: IDT vazia e qualquer excecao derruba a CPU. */
-  {
-    struct { uint16_t limit; uint64_t base; } __attribute__((packed)) idtr = { 0, 0 };
-    __asm__ volatile ("lidt %0; int3" : : "m"(idtr));
-  }
+/* Espera ms milissegundos pelo TSC (IF=0: o IRQ0 nao anda). Sem calibracao
+ * (VM), supoe 4 GHz: num processador mais lento so espera mais. */
+static void rb_wait_ms(uint32_t ms) {
+  uint64_t hz = irq_clock_hz(), t0, n;
+  uint32_t lo, hi;
+  if (!hz) hz = 4000000000ull;
+  n = hz / 1000u * ms;
+  __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+  t0 = ((uint64_t)hi << 32) | lo;
   for (;;) {
-    __asm__ volatile ("hlt");
+    __asm__ volatile ("pause; rdtsc" : "=a"(lo), "=d"(hi));
+    if ((((uint64_t)hi << 32) | lo) - t0 >= n) break;
   }
 }
 
@@ -174,6 +164,94 @@ static int po_s5(const volatile uint8_t* fadt, int* a, int* b) {
     return 0;
   }
   return -1;
+}
+
+/* --------------------------------------------------------------- reiniciar
+ * Ordem do Linux (reboot=acpi,kbd...) e do Windows: o RESET_REG da FADT
+ * primeiro. No Lenovo 83NS ele e a porta 0xB2 (SMI) com 0xFB: quem reinicia
+ * e o firmware. O 8042 (0xFE) ia primeiro e o notebook travava: num chipset
+ * Intel atual o pulso de RCIN# vira so um INIT da CPU, o firmware recomeca
+ * com o resto da maquina no meio do caminho e para. Agora ele e o ultimo.
+ * O FAT grava direto no disco (sem cache sujo), entao nada a descarregar. */
+static void rb_acpi(void) {
+  const volatile uint8_t* f = po_fadt();
+  uint32_t flen;
+  uint64_t a;
+  uint8_t space, val;
+  if (!f) {
+    serial_puts("[reboot] sem FADT\n");
+    return;
+  }
+  flen = po_rd32(f + 4);
+  if (f[8] < 2 || flen < 129 || !(po_rd32(f + 112) & (1u << 10))) {
+    serial_puts("[reboot] FADT sem RESET_REG\n");
+    return;
+  }
+  space = f[116];
+  a = po_rd64(f + 120);
+  val = f[128];
+  serial_puts("[reboot] ACPI RESET_REG espaco ");
+  serial_hex32(space);
+  serial_puts(" endereco ");
+  serial_hex32((uint32_t)a);
+  serial_puts(" valor ");
+  serial_hex32(val);
+  serial_puts("\n");
+  if (!a) return;
+  if (space == 1) {                                   /* I/O */
+    if (a <= 0xFFFFu) outb((uint16_t)a, val);
+  } else if (space == 0) {                            /* memoria */
+    if (po_mapped(a)) *(volatile uint8_t*)(uintptr_t)a = val;
+  } else if (space == 2) {                            /* PCI: barramento 0 */
+    uint32_t dev = (uint32_t)(a >> 32) & 0x1Fu, fn = (uint32_t)(a >> 16) & 7u;
+    uint32_t reg = (uint32_t)a & 0xFFu;
+    uint32_t cf8 = 0x80000000u | (dev << 11) | (fn << 8) | (reg & 0xFCu);
+    __asm__ volatile ("outl %0, %1" : : "a"(cf8), "Nd"((uint16_t)0xCF8));
+    outb((uint16_t)(0xCFC + (reg & 3u)), val);
+  } else {
+    return;
+  }
+  rb_wait_ms(100);
+}
+
+void sys_reboot(void) {
+  int n, k;
+  serial_puts("[reboot] reiniciando\n");
+  __asm__ volatile ("cli");
+
+  /* 1) ACPI: RESET_REG da FADT. */
+  rb_acpi();
+
+  /* 2) Reset Control Register do chipset (PIIX/ICH/PCH): pede o reset e
+   * depois o faz completo (FULL_RST|RST_CPU|SYS_RST = 0x0E, como o Linux;
+   * 0x06 nao desliga a alimentacao e alguns firmwares param no meio). */
+  serial_puts("[reboot] CF9\n");
+  {
+    uint8_t cf9 = (uint8_t)(inb(0xCF9) & ~0x0Eu);
+    outb(0xCF9, (uint8_t)(cf9 | 0x02));
+    rb_wait_ms(1);
+    outb(0xCF9, (uint8_t)(cf9 | 0x0E));
+    rb_wait_ms(100);
+  }
+
+  /* 3) 8042: comando 0xFE pulsa a linha de reset da CPU (duas vezes, como o
+   * Linux). */
+  serial_puts("[reboot] 8042\n");
+  for (k = 0; k < 2; k++) {
+    for (n = 0; n < 0x10000 && (inb(0x64) & 2); n++) { }
+    outb(0x64, 0xFE);
+    rb_wait_ms(100);
+  }
+
+  /* 4) Triple fault: IDT vazia e qualquer excecao derruba a CPU. */
+  serial_puts("[reboot] triple fault\n");
+  {
+    struct { uint16_t limit; uint64_t base; } __attribute__((packed)) idtr = { 0, 0 };
+    __asm__ volatile ("lidt %0; int3" : : "m"(idtr));
+  }
+  for (;;) {
+    __asm__ volatile ("hlt");
+  }
 }
 
 void sys_poweroff(void) {
