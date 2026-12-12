@@ -296,7 +296,10 @@ int pack_load(unsigned char* data, int len, char* err) {
       free(tmp);
     }
     p += used;
-    if ((i & 255) == 0 && !pack_quiet) printf("\r  indexando %d/%d", i, nobj);
+    if ((i & 255) == 0 && !pack_quiet) {
+      printf("\r  indexando %d/%d", i, nobj);
+      fflush(stdout);
+    }
   }
   /* 2) deltas; REF espera a base ter sha */
   do {
@@ -330,7 +333,10 @@ int pack_load(unsigned char* data, int len, char* err) {
       git_hash(type_name(o->rtype), b, n, o->sha);
       o->hashed = 1;
       done++;
-      if ((i & 255) == 0 && !pack_quiet) printf("\r  deltas %d/%d   ", i, nobj);
+      if ((i & 255) == 0 && !pack_quiet) {
+        printf("\r  deltas %d/%d   ", i, nobj);
+        fflush(stdout);
+      }
     }
   } while (pending && done);
   if (!pack_quiet) printf("\r  %d objetos ok          \n", nobj);

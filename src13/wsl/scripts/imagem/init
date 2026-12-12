@@ -1,0 +1,235 @@
+#!/bin/busybox sh
+# /init do INITRD.IMG do WSL do SODOS (wsl/scripts/build-initrd.sh).
+#
+# Disco com o Debian pronto: monta /dev/vda e passa para o init dele (init=
+# da linha do kernel; padrao /sbin/sodos-init).
+#
+# Disco persistente vazio ("WSL novo" no SODOS) ou instalacao pela metade:
+# instala antes, pela rede (sodos.ip= do NAT do WSL.EXE):
+#   1. mke2fs (ext4 "SODOSWSL") se o disco nao tem sistema de arquivos;
+#   2. a imagem publica do Docker Hub em /etc/sodos/imagem (rust:1-trixie:
+#      Debian 13 com gcc 14, make, git e Rust; https pelo openssl com os
+#      certificados conferidos, e o digest do manifesto vem fixo do
+#      build-initrd.sh: manifesto -> camadas pelo sha256), camada por
+#      camada, com os whiteouts do Docker;
+#   3. o resto pelo apt (deb.debian.org; o apt confere as assinaturas) e o
+#      Rust nightly com rust-src pelo rustup;
+#   4. sodos-init, sodos-agent e busybox do SODOS.
+# Cada passo deixa marca em /.sodos-instalacao: se a VM cair (ou a rede), o
+# proximo "WSL run" continua dali. sodos.imagem=REPO:TAG (sem digest) e
+# sodos.pacotes=a,b,c trocam a imagem e os pacotes (testes).
+B=/bin/busybox
+$B mkdir -p /usr/bin /usr/sbin /sbin
+$B --install -s
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+[ -f /lib/modules/virtio_blk.ko ] && insmod /lib/modules/virtio_blk.ko 2>/dev/null
+init=/sbin/sodos-init
+ip= imagem= pacotes=
+for a in $(cat /proc/cmdline); do
+  case "$a" in
+    init=*) init=${a#init=} ;;
+    sodos.ip=*) ip=${a#sodos.ip=} ;;
+    sodos.imagem=*) imagem=${a#sodos.imagem=} ;;
+    sodos.pacotes=*) pacotes=$(echo "${a#sodos.pacotes=}" | tr , " ") ;;
+  esac
+done
+n=0
+while [ ! -b /dev/vda ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+R=/root
+M=$R/.sodos-instalacao
+
+falha() {
+  echo
+  echo "instalador: $*"
+  echo "instalador: o proximo WSL run continua daqui. Shell do initrd (exit desliga):"
+  setsid -c sh </dev/console >/dev/console 2>&1
+  sync
+  poweroff -f
+}
+
+boot() {
+  umount /sys /proc
+  mount --move /dev $R/dev 2>/dev/null || umount /dev
+  exec switch_root $R "$init" "$@"
+}
+
+if mount -t ext4 -o rw /dev/vda $R 2>/dev/null; then
+  if [ ! -d $M ] && { [ -x "$R$init" ] || [ -L "$R$init" ]; }; then boot "$@"; fi
+  if [ ! -d $M ] && [ -n "$(ls -A $R | grep -v '^lost+found$')" ]; then
+    echo "initrd: /dev/vda tem arquivos mas nao tem $init; shell do initrd:"
+    exec sh
+  fi
+else
+  # sem ext4: so formata se o comeco do disco e zero (disco novo)
+  if [ -n "$(dd if=/dev/vda bs=4096 count=256 2>/dev/null | tr -d '\000' | head -c 1)" ]; then
+    echo "initrd: /dev/vda nao e ext4 e nao esta vazio; nao formato. Shell do initrd:"
+    exec sh
+  fi
+  echo "=== SODOS: disco novo ($(($(cat /sys/block/vda/size) / 2048)) MB): formatando ext4 ==="
+  /usr/local/sbin/mke2fs -q -t ext4 -L SODOSWSL -E lazy_itable_init=1,lazy_journal_init=1 /dev/vda || falha "mke2fs falhou"
+  mount -t ext4 -o rw /dev/vda $R || falha "nao montei o ext4 novo"
+fi
+
+# ---------------- instalacao ----------------
+mkdir -p $M
+echo "=== SODOS: instalando o Debian no disco (continua se parar) ==="
+[ -n "$ip" ] || falha "sem rede (o SODOS esta sem IP?)"
+ip link set lo up
+ip link set eth0 up
+ip addr add "$(echo "$ip" | cut -d, -f1)" dev eth0 2>/dev/null
+ip route add default via "$(echo "$ip" | cut -d, -f2)" 2>/dev/null
+echo "nameserver $(echo "$ip" | cut -d, -f3)" > /etc/resolv.conf
+
+# imagem: REPO:TAG@sha256:DIGEST (fixo no build) ou o sodos.imagem=
+read -r IMG < /etc/sodos/imagem
+[ -n "$imagem" ] && IMG=$imagem
+REPO=${IMG%%:*}
+REST=${IMG#*:}
+TAG=${REST%%@*}
+DIG=
+case "$REST" in *@sha256:*) DIG=${REST#*@} ;; esac
+case "$REPO" in */*) ;; *) REPO=library/$REPO ;; esac
+[ -n "$pacotes" ] || read -r pacotes < /etc/sodos/pacotes
+REG=https://registry-1.docker.io/v2/$REPO
+
+# wget com 5 tentativas (a rede do NAT pode soluçar)
+pega() {
+  t=0
+  while [ $t -lt 5 ]; do
+    wget "$@" && return 0
+    t=$((t + 1))
+    echo "instalador: download falhou, tentando de novo ($t)"
+    sleep 3
+  done
+  return 1
+}
+
+token() {
+  TOK=$(wget -q -O- "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$REPO:pull" |
+    sed 's/.*"token":"\([^"]*\)".*/\1/')
+  [ -n "$TOK" ] || falha "sem token do Docker Hub"
+}
+
+ACC="Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+
+if [ ! -f $M/camadas.ok ]; then
+  echo "--- imagem $REPO:$TAG (Docker Hub) ---"
+  token
+  T=$M/tmp
+  mkdir -p $T
+  ref=$TAG
+  [ -n "$DIG" ] && ref=$DIG
+  pega -q -O $T/a.json --header "Authorization: Bearer $TOK" --header "$ACC" "$REG/manifests/$ref" ||
+    falha "nao baixei o manifesto de $REPO"
+  if [ -n "$DIG" ]; then
+    [ "sha256:$(sha256sum $T/a.json | cut -d' ' -f1)" = "$DIG" ] || falha "o manifesto nao confere com $DIG"
+  fi
+  tr -d ' \n\r\t' < $T/a.json > $T/idx.json
+  if grep -q '"manifests":' $T/idx.json; then
+    # lista de plataformas: a linux/amd64
+    md=$(sed 's/"digest":/\n"digest":/g' $T/idx.json | grep '"architecture":"amd64"' | grep '"os":"linux"' |
+      head -1 | sed 's/^"digest":"\([^"]*\)".*/\1/')
+    [ -n "$md" ] || falha "a imagem nao tem linux/amd64"
+    pega -q -O $T/b.json --header "Authorization: Bearer $TOK" --header "$ACC" "$REG/manifests/$md" ||
+      falha "nao baixei o manifesto amd64"
+    [ "sha256:$(sha256sum $T/b.json | cut -d' ' -f1)" = "$md" ] || falha "o manifesto amd64 nao confere"
+    tr -d ' \n\r\t' < $T/b.json > $T/man.json
+  else
+    cp $T/idx.json $T/man.json
+  fi
+  cfg=$(sed 's/.*"config":{[^}]*"digest":"\([^"]*\)".*/\1/' $T/man.json)
+  sed 's/.*"layers"://' $T/man.json | sed 's/"digest":/\n"digest":/g' | grep '^"digest"' |
+    sed 's/^"digest":"\([^"]*\)".*/\1/' > $T/camadas
+  total=$(wc -l < $T/camadas)
+  [ "$total" -gt 0 ] || falha "manifesto sem camadas"
+  pega -q -O $T/cfg.json --header "Authorization: Bearer $TOK" "$REG/blobs/$cfg" || falha "sem a config da imagem"
+  [ "sha256:$(sha256sum $T/cfg.json | cut -d' ' -f1)" = "$cfg" ] || falha "a config nao confere"
+  i=0
+  while read -r d; do
+    i=$((i + 1))
+    h=${d#sha256:}
+    [ -f $M/c-$h ] && continue
+    echo "--- camada $i de $total ($h) ---"
+    token # o token vale ~5 min; uma camada grande pode levar mais
+    pega -O $T/l.tgz --header "Authorization: Bearer $TOK" "$REG/blobs/$d" || falha "nao baixei a camada $i"
+    [ "$(sha256sum $T/l.tgz | cut -d' ' -f1)" = "$h" ] || falha "a camada $i nao confere (sha256)"
+    # whiteouts do Docker: .wh.NOME apaga NOME das camadas de baixo;
+    # .wh..wh..opq esvazia a pasta. Aplica antes de extrair esta camada.
+    tar -tzf $T/l.tgz | grep '\(^\|/\)\.wh\.' > $T/wh || true
+    while read -r w; do
+      dir=$(dirname "$w")
+      base=$(basename "$w")
+      if [ "$base" = .wh..wh..opq ]; then
+        find "$R/$dir" -mindepth 1 -maxdepth 1 ! -name .sodos-instalacao ! -name lost+found -exec rm -rf {} + 2>/dev/null
+      else
+        rm -rf "$R/$dir/${base#.wh.}"
+      fi
+    done < $T/wh
+    tar -xzf $T/l.tgz -C $R || falha "erro extraindo a camada $i"
+    while read -r w; do rm -f "$R/$w"; done < $T/wh
+    rm -f $T/l.tgz
+    touch $M/c-$h
+  done < $T/camadas
+  # ambiente da imagem (ENV do Dockerfile) para os logins
+  mkdir -p $R/etc/profile.d
+  # (o PATH vai por ultimo: o /etc/profile do Debian ja trocou o PATH antes)
+  grep -o '"Env":\[[^]]*\]' $T/cfg.json | sed 's/^"Env":\[//; s/\]$//; s/","/\n/g; s/"//g' > $T/env
+  grep -v '^PATH=' $T/env | sed 's/^/export /' > $R/etc/profile.d/sodos-imagem.sh
+  grep '^PATH=' $T/env | head -1 | sed 's/^/export /' >> $R/etc/profile.d/sodos-imagem.sh
+  echo "$REPO:$TAG $(cat $T/camadas | tr '\n' ' ')" > $M/imagem
+  rm -rf $T
+  touch $M/camadas.ok
+fi
+
+# chroot com /proc, /sys, /dev e o DNS do NAT
+mkdir -p $R/proc $R/sys $R/dev $R/run $R/tmp
+mount -t proc proc $R/proc
+mount -t sysfs sys $R/sys
+mount --bind /dev $R/dev
+mkdir -p $R/dev/pts
+mount -t devpts devpts $R/dev/pts 2>/dev/null
+rm -f $R/etc/resolv.conf
+cp /etc/resolv.conf $R/etc/resolv.conf
+em() { chroot $R /usr/bin/env -i HOME=/root TERM=linux DEBIAN_FRONTEND=noninteractive \
+  PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /bin/sh -c "$1"; }
+
+if [ ! -f $M/apt.ok ] && [ -n "$pacotes" ]; then
+  echo "--- apt: $pacotes ---"
+  t=0
+  until em "apt-get update && apt-get install -y --no-install-recommends $pacotes"; do
+    t=$((t + 1))
+    [ $t -lt 3 ] || falha "o apt falhou"
+    echo "instalador: apt falhou, tentando de novo ($t)"
+    em "dpkg --configure -a" || true
+    sleep 3
+  done
+  em "apt-get clean"
+  touch $M/apt.ok
+fi
+
+if [ ! -f $M/rust.ok ] && [ -x $R/usr/local/cargo/bin/rustup ] && [ ! -f /etc/sodos/sem-nightly ]; then
+  echo "--- Rust nightly com rust-src (rustup) ---"
+  em "rustup toolchain install nightly --profile minimal -c rust-src && rustup default nightly && rustc --version" ||
+    falha "o rustup falhou"
+  touch $M/rust.ok
+fi
+
+# o que o SODOS poe na imagem
+install -m 755 /sodos/sodos-init $R/sbin/sodos-init
+mkdir -p $R/usr/local/sbin $R/usr/local/bin
+install -m 755 /sodos/sodos-agent $R/usr/local/sbin/sodos-agent
+install -m 755 /bin/busybox $R/usr/local/bin/busybox
+echo sodos-wsl > $R/etc/hostname
+printf "/dev/vda / ext4 rw 0 1\n" > $R/etc/fstab
+em "passwd -d root >/dev/null 2>&1; true"
+printf "SODOS-Debian instalada em %s: %s\n" "$(date +%Y-%m-%d)" "$(cat $M/imagem)" > $R/etc/sodos-imagem
+umount $R/dev/pts 2>/dev/null
+umount $R/dev $R/sys $R/proc
+rm -rf $M
+sync
+echo "=== SODOS: instalado ($(df -m $R | tail -1 | awk '{print $3}') MB em uso). Subindo... ==="
+boot "$@"

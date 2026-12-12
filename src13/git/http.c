@@ -211,6 +211,7 @@ static int once(const struct url* u, const char* ctype, const char* body, int bl
       if (got - shown >= 256 * 1024) {
         shown = got;
         printf("\r  recebidos %d KB", got / 1024);
+        fflush(stdout);
       }
     }
   }

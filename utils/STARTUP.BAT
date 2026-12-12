@@ -1,9 +1,7 @@
 @ECHO OFF
-REM STARTUP.BAT [WIFI] - poe de pe um SODOS sem utilitarios a partir do git.
-REM Fase 1: WGET (compila se falta), clone ou pull em D:\SOURCE\SODOS. Fase 2:
-REM o STARTUP.BAT do clone (utils), da mesma versao dos fontes: builds, arquivos
-REM e a distribuicao (release do src13/tools/mkpacote.sh: WSL.EXE, imagem
-REM Debian em D:\APPS\VM, Firefox). O BAT.EXE antigo le so 256 linhas.
+REM STARTUP.BAT [WIFI] - poe de pe um SODOS sem utilitarios a partir do git. Fase 1: WGET (compila se falta), clone ou pull em D:\SOURCE\SODOS.
+REM Fase 2: o STARTUP.BAT do clone (utils), da mesma versao dos fontes: builds, arquivos e a distribuicao (release do src13/tools/mkpacote.sh:
+REM WSL.EXE, kernel e instalador do Debian em D:\APPS\VM, Firefox). O BAT.EXE antigo le so 256 linhas de 240 caracteres.
 IF %SODOSREPO%.==. SET SODOSREPO=https://github.com/so-d-os/sodos
 IF %SODOSRAW%.==. SET SODOSRAW=https://raw.githubusercontent.com/so-d-os/sodos/main
 IF %SODOSDIST%.==. SET SODOSDIST=https://github.com/so-d-os/sodos/releases/download/distribution
@@ -157,18 +155,21 @@ COPY %SRC%\utils\STARTUP.BAT D:\STARTUP.BAT
 IF NOT EXIST D:\RODACLAUDE.BAT COPY %SRC%\utils\RODACLAUDE.BAT D:\RODACLAUDE.BAT
 IF NOT EXIST D:\RECLAUDE.BAT COPY %SRC%\utils\RECLAUDE.BAT D:\RECLAUDE.BAT
 IF NOT EXIST D:\WSLREST.BAT COPY %SRC%\utils\WSLREST.BAT D:\WSLREST.BAT
-ECHO --- 5/6 WSL: WSL.EXE e a imagem Debian (com gcc, clang, Rust, Node) em %VM%
+ECHO --- 5/6 WSL: WSL.EXE, kernel e instalador do Debian em %VM%
 ECHO Distribuicao: %SODOSDIST%
-IF EXIST %VM%\PACOTE.OK GOTO WSLBASH
-D:\WGET.EXE %SODOSDIST%/PAKWSL.BAT D:\TEMP\PAKWSL.BAT
-IF ERRORLEVEL 1 GOTO SEMPAKWSL
-CALL D:\TEMP\PAKWSL.BAT
-IF ERRORLEVEL 1 GOTO FIREFOX
-:WSLBASH
+MD D:\APPS
+MD %VM%
+D:\WGET.EXE %SODOSDIST%/WSL.EXE D:\WSL.EXE
+IF ERRORLEVEL 1 GOTO SEMWSLD
+D:\WGET.EXE %SODOSDIST%/VMLINUZ %VM%\VMLINUZ
+IF ERRORLEVEL 1 GOTO SEMWSLD
+D:\WGET.EXE %SODOSDIST%/INITRD.IMG %VM%\INITRD.IMG
+IF ERRORLEVEL 1 GOTO SEMWSLD
+IF NOT EXIST %VM%\DEBIAN.TAM IF NOT EXIST %VM%\DEBIAN.000 D:\WSL.EXE novo
 IF EXIST D:\WSL.EXE COPY D:\WSL.EXE D:\WINE\BIN\BASH.EXE
-ECHO WSL pronto: SET WSL=1 (ou no AUTOEXEC.BAT); console no Ctrl+F10
+ECHO WSL: o 1o WSL run (ou SET WSL=1) instala o Debian pela rede, ~1,5 GB
 GOTO FIREFOX
-:SEMPAKWSL
+:SEMWSLD
 ECHO AVISO: sem o WSL em %SODOSDIST% (src13/tools/mkpacote.sh)
 :FIREFOX
 ECHO --- 6/6 Firefox e Claude
@@ -196,8 +197,8 @@ IF EXIST D:\CURL.EXE ECHO   ok  CURL.EXE
 IF EXIST D:\UNTAR.EXE ECHO   ok  UNTAR.EXE
 IF EXIST D:\GIT.EXE ECHO   ok  GIT.EXE
 IF EXIST D:\MAKE.EXE ECHO   ok  MAKE.EXE
-IF EXIST %VM%\PACOTE.OK ECHO   ok  WSL.EXE e imagem Debian em %VM%
-IF NOT EXIST %VM%\PACOTE.OK ECHO   --  WSL (sem a distribuicao)
+IF EXIST %VM%\INITRD.IMG ECHO   ok  WSL.EXE e o disco do Debian em %VM% (WSL list)
+IF NOT EXIST %VM%\INITRD.IMG ECHO   --  WSL (sem a distribuicao)
 IF EXIST D:\APPS\FIREFOX\FIREFOX.EXE ECHO   ok  Firefox (D:\APPS\FIREFOX)
 IF NOT EXIST D:\APPS\FIREFOX\FIREFOX.EXE ECHO   --  Firefox (sem a distribuicao)
 IF EXIST %CLAUDEDIR%\app\Claude.exe GOTO CLAUDEOK

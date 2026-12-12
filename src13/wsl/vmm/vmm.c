@@ -1111,6 +1111,8 @@ int vmm_run(const vmm_config* cfg) {
     return 1;
   }
   vm->disk = cfg->disk;
+  vm->disk_write = cfg->disk_write;
+  vm->disk_flush = cfg->disk_flush;
   vm->disk_bytes = cfg->disk.size;
   vm->cow_max_chunks = cfg->cow_mb * 256u;
 

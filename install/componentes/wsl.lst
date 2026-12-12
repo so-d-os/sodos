@@ -7,7 +7,10 @@ copia  src13/wsl/build/WSL.EXE  D:\WSL.EXE  opcional
 # (o Claude Code usa assim, veja src13/docs/CLAUDE-SODOS.md).
 copia  src13/wsl/scripts/sodos  D:\WSL\SODOS
 
-# A imagem do Linux (src13/wsl/scripts/build-image.sh) vai a mao: sao 2 GB, e
-# o DEBIAN.IMG e o disco da VM, que muda com o uso. Copiar de novo apagaria o
-# que foi instalado nele.
-confere  D:\APPS\VM\DEBIAN.000  | sem a imagem em D:\APPS\VM o WSL e o bash do Claude nao sobem; o STARTUP.BAT baixa (release distribution) ou copie src13/wsl/build/image/* para D:\APPS\VM a mao
+# Kernel e initrd (src13/wsl/scripts/build-initrd.sh): o initrd sobe o Debian
+# do disco persistente ou o instala no primeiro WSL run.
+copia  src13/wsl/build/image/VMLINUZ     D:\APPS\VM\VMLINUZ     opcional
+copia  src13/wsl/build/image/INITRD.IMG  D:\APPS\VM\INITRD.IMG  opcional
+
+# O disco (DEBIAN.TAM e DEBIAN.000...) e da VM e muda com o uso: nao se copia.
+confere  D:\APPS\VM\DEBIAN.TAM  | sem o disco em D:\APPS\VM o WSL e o bash do Claude nao sobem: no SODOS, D:\WSL.EXE novo (o 1o WSL run instala o Debian pela rede)

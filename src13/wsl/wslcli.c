@@ -78,6 +78,7 @@ void wsl_usage(void) {
          "  WSL cp /caminho DEST   copia arquivo do Ubuntu para o SODOS\n"
          "  WSL run [opcoes]       sobe o Ubuntu numa VM (AMD-V/VT-x)\n"
          "  -d NOME                escolhe a distro (prefixo da pasta)\n"
+         "  WSL novo [GB]          disco persistente em D:\\APPS\\VM (o 1o run instala o Debian)\n"
          "  WSL exec comando...    roda no Linux da VM ao fundo (liga com SET WSL=1)\n"
          "  SET WSL=1 / SET WSL=0  VM ao fundo (console no Ctrl+F10) / desliga\n"
          "  BASH.EXE -c \"cmd\"     o WSL.EXE com esse nome: bash do Claude Code\n");

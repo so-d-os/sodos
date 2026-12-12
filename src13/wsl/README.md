@@ -11,6 +11,7 @@ WSL ls /home                lista uma pasta do Ubuntu
 WSL cat /etc/os-release     mostra um arquivo
 WSL cp /home/eu/a.txt D:\A.TXT   copia do Ubuntu para o SODOS
 WSL run                     sobe o Ubuntu (bash como root no console)
+WSL novo [GB]               disco persistente em D:\APPS\VM (o 1o run instala o Debian)
 ```
 
 Use `-d NOME` para escolher a distro (prefixo do nome da pasta, por exemplo
@@ -27,23 +28,64 @@ sequências são retiradas e só o texto passa.
 
 Num PC só com Linux (sem NTFS) o WSL usa a distro **SODOS-Debian**, em
 `D:\APPS\VM\`, a pasta da VM no disco do sistema (`SET WSLDIR` muda a pasta;
-`D:\WSL\`, a antiga, vale se só ela tem a imagem), que vira a padrão quando existe:
+`D:\WSL\`, a antiga, vale se só ela tem a imagem), que vira a padrão quando existe.
+
+### Disco persistente (o padrão do STARTUP.BAT)
 
 ```
-D:\APPS\VM\DEBIAN.000, .001...  ext4 em partes de 128 MB (Debian 13 com gcc 14,
-                       clang/lld 19, Node 20, cbindgen, nasm, cmake, mtools e
-                       Rust nightly com rust-src em /opt/rust), ou DEBIAN.IMG
-D:\APPS\VM\VMLINUZ      kernel (o do Linux que gerou a imagem)
-D:\APPS\VM\INITRD.IMG   initrd pequeno: busybox + virtio_blk, monta /dev/vda
+D:\APPS\VM\DEBIAN.TAM     "SODOS-DISCO MB PARTE_MB": tamanho do disco (WSL novo)
+D:\APPS\VM\DEBIAN.000...  o disco, em partes de 128 MB, criadas quando o Linux grava
+D:\APPS\VM\VMLINUZ        kernel (o do WSL2)
+D:\APPS\VM\INITRD.IMG     busybox, mke2fs e openssl: sobe o Debian do disco ou o instala
 ```
 
-O `utils/STARTUP.BAT` baixa o `WSL.EXE` e essas partes da release
-`distribution` do GitHub (`src13/tools/mkpacote.sh`), uns 4,6 GB, e continua de
-onde parou se o download cair.
+O `utils/STARTUP.BAT` baixa da release `distribution` só o `WSL.EXE`, o
+`VMLINUZ` e o `INITRD.IMG` (uns 22 MB) e roda `WSL novo` (disco de 16 GB;
+`WSL novo 24` para 24 GB). O Debian não vai na release: no primeiro `WSL run`
+(ou `SET WSL=1`) o initrd vê o disco vazio e instala pela rede do NAT, uns
+1,5 GB:
+
+1. formata o ext4 (`SODOSWSL`);
+2. baixa do Docker Hub a imagem pública `rust:1-trixie` (Debian 13 com gcc 14,
+   make, git, curl e Rust) camada por camada, com os whiteouts do Docker. O
+   `wget` do busybox vai pelo `openssl` do initrd, que confere o certificado
+   (o TLS interno do busybox falha com o Docker Hub: "bad MAC"); o digest do
+   manifesto fica fixo no initrd (`build-initrd.sh`) e cada camada confere
+   pelo sha256;
+3. instala o resto pelo `apt` (clang/lld, Node, cbindgen, nasm, cmake, meson,
+   mtools, gcc-multilib, python3...; o apt confere as assinaturas) e o Rust
+   nightly com `rust-src` pelo `rustup` da imagem;
+4. põe o `sodos-init`, o `sodos-agent` e o busybox, e sobe o sistema.
+
+Cada passo deixa marca em `/.sodos-instalacao`: se a rede ou a VM cair, o
+próximo `WSL run` continua dali. `/etc/sodos-imagem` diz de quando é a
+instalação e de que camadas.
+
+O que o Linux grava fica: o `WSL.EXE` grava os blocos de 2 MB alterados nas
+partes no FLUSH do virtio (o journal do ext4 pede a cada poucos segundos), a
+cada 64 MB sujos e no fim da VM. Parte que falta lê zeros, então o disco só
+ocupa no D: o que já foi gravado (o `WSL list` mostra quantas partes e quantos
+MB). Com o D: cheio, o Linux vê erro de disco. Os blocos lidos ficam em RAM
+até metade do `-w` (512 MB por padrão).
+
+Gerar o initrd e o kernel (no WSL2 deste Windows):
+`sh wsl/scripts/build-initrd.sh` (saída em `wsl/build/image`; `IMAGEM=` outra
+imagem do Docker Hub, `PACOTES=` outra lista). Para testes, `-c
+"sodos.imagem=debian:trixie sodos.pacotes=python3,iproute2"` no `WSL run`
+troca a imagem e os pacotes de uma instalação nova.
+
+### Imagem pronta (só leitura)
+
+```
+D:\APPS\VM\DEBIAN.000, .001...  ext4 em partes (sem DEBIAN.TAM), ou DEBIAN.IMG
+```
+
+A imagem do `build-image.sh` (abaixo) ou do `nova-imagem.sh`. O que a VM grava
+fica na camada em RAM e some no fim.
 
 **Partes.** O `k_fsize` do SODOS devolve `int` (arquivo < 2 GB) e o 9p grava
 o arquivo inteiro de uma vez, então a imagem pode vir em partes `DEBIAN.000`,
-`.001`... (até 64; cada uma menos a última com tamanho múltiplo de 2 MB). O
+`.001`... (até 1000; cada uma menos a última com tamanho múltiplo de 2 MB). O
 `WSL list` mostra quantas são. `/etc/sodos-imagem` na VM diz de quando é a
 imagem e o que ela tem.
 

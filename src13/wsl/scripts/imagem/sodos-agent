@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+# /usr/local/sbin/sodos-agent - comandos do SODOS pela ttyS1 (SET WSL=1).
+# Protocolo (wsl/wslbox.h no SODOS):
+#   SODOS -> Linux:  R <id> <flags> <cwdlen> <cmdlen>\n<cwd><cmd>  |  K <id>\n
+#   Linux -> SODOS:  READY\n | O <id> <len>\n<bytes> | E ... | X <id> <codigo>\n
+import os, signal, subprocess, threading, time, tty
+
+fd = os.open("/dev/ttyS1", os.O_RDWR | os.O_NOCTTY)
+tty.setraw(fd)
+wlock = threading.Lock()
+procs = {}
+buf = bytearray()
+
+def send(b):
+    with wlock:
+        v = memoryview(b)
+        while v:
+            n = os.write(fd, v)
+            v = v[n:]
+
+def read_exact(n):
+    global buf
+    while len(buf) < n:
+        d = os.read(fd, 65536)
+        if not d:
+            raise SystemExit(0)
+        buf += d
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+def read_line():
+    global buf
+    while b"\n" not in buf:
+        d = os.read(fd, 65536)
+        if not d:
+            raise SystemExit(0)
+        buf += d
+    i = buf.index(b"\n")
+    line = bytes(buf[:i])
+    del buf[:i + 1]
+    return line.decode("latin-1").strip()
+
+def pump(stream, kind, rid):
+    while True:
+        try:
+            d = os.read(stream.fileno(), 16384)
+        except OSError:
+            d = b""
+        if not d:
+            break
+        send(("%s %s %d\n" % (kind, rid, len(d))).encode() + d)
+
+# O agente nasce com "&" do sodos-init: um shell sem job control deixa o
+# SIGINT e o SIGQUIT ignorados nos processos de fundo, e os filhos herdam.
+# Sem isto o K (Ctrl+C, TerminateProcess do bash do Claude Code) nao matava
+# nada: "sleep 60" ia ate o fim.
+def child_setup():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+# K: SIGINT no grupo; quem ainda estiver vivo leva SIGTERM em 2 s e SIGKILL
+# em mais 3 s (returncode: o wait() do run() segura a trava do poll())
+def reap(p):
+    for sig, wait in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 3.0)):
+        t = 0.0
+        while t < wait and p.returncode is None:
+            time.sleep(0.1)
+            t += 0.1
+        if p.returncode is not None:
+            return
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            return
+
+def run(rid, flags, cwd, cmd):
+    env = dict(os.environ)
+    env.update(HOME="/root", LANG="C.UTF-8", TERM="dumb",
+               PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    if not cwd or not os.path.isdir(cwd):
+        cwd = "/root"
+    args = ["/bin/bash", "-l", "-c", cmd] if flags & 1 else ["/bin/bash", "-c", cmd]
+    try:
+        p = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                             preexec_fn=child_setup)
+    except Exception as e:
+        send(("E %s %d\n" % (rid, len(str(e)) + 1)).encode() + (str(e) + "\n").encode())
+        send(("X %s 127\n" % rid).encode())
+        return
+    procs[rid] = p
+    t1 = threading.Thread(target=pump, args=(p.stdout, "O", rid), daemon=True)
+    t2 = threading.Thread(target=pump, args=(p.stderr, "E", rid), daemon=True)
+    t1.start(); t2.start()
+    code = p.wait()
+    t1.join(); t2.join()
+    procs.pop(rid, None)
+    if code < 0:
+        code = 128 - code
+    send(("X %s %d\n" % (rid, code)).encode())
+
+send(b"READY\n")
+while True:
+    h = read_line().split()
+    if not h:
+        continue
+    if h[0] == "R" and len(h) == 5:
+        rid, flags, cl, ml = h[1], int(h[2]), int(h[3]), int(h[4])
+        cwd = read_exact(cl).decode("utf-8", "replace")
+        cmd = read_exact(ml).decode("utf-8", "replace")
+        threading.Thread(target=run, args=(rid, flags, cwd, cmd), daemon=True).start()
+    elif h[0] == "K" and len(h) == 2:
+        p = procs.get(h[1])
+        if p:
+            try:
+                os.killpg(p.pid, signal.SIGINT)
+            except OSError:
+                pass
+            threading.Thread(target=reap, args=(p,), daemon=True).start()

@@ -28,7 +28,11 @@ typedef struct {
   const char* cmdline;
   const uint8_t* initrd; /* initrd (0 = sem); vai para o topo da RAM da VM */
   uint32_t initrd_len;
-  wsl_io disk;           /* disco virtual (vhdx ou a imagem propria D:\WSL\DEBIAN.IMG) */
+  wsl_io disk;           /* disco virtual (vhdx ou a imagem propria D:\APPS\VM) */
+  /* disco persistente: as escritas vao para ca (ctx = disk.ctx) em vez da
+   * camada em RAM, e o FLUSH do virtio chama disk_flush. 0 = so leitura. */
+  int (*disk_write)(void* ctx, uint64_t off, const void* buf, uint32_t len);
+  int (*disk_flush)(void* ctx);
   int cpu;               /* CPU do SODOS dedicada a VM (-1 = ultima) */
   uint32_t timeout_s;    /* 0 = sem limite */
   const char* input;     /* digitado no console depois do boot (pode ser 0) */
@@ -113,6 +117,8 @@ struct vm {
   uint8_t rx[4096];
   /* disco */
   wsl_io disk;
+  int (*disk_write)(void* ctx, uint64_t off, const void* buf, uint32_t len);
+  int (*disk_flush)(void* ctx);
   uint64_t disk_bytes;
   uint32_t cow_max_chunks;
   /* segundo disco (-b): particao de outro SSD, direto pelo kernel, sem camada */

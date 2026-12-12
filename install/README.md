@@ -39,7 +39,7 @@ Ou direto, de qualquer pasta: `sh install/install.sh [-n] <disco> [componente...
 | `sodos.lst` | Programas do sistema em `D:\SODOS`, `LINKEXT.CFG` (sem sobrescrever) e os READMEs |
 | `src.lst` | Fontes para recompilar no SODOS: `D:\SRC\{MC,TOP,GIT,WIFI,CMD\XCOPY}`, `D:\DEVELOP\MAKE` e `D:\DEVELOP\CURL` |
 | `wine.lst` | `GIT.EXE` em `D:\WINE\BIN` |
-| `wsl.lst` | `D:\WSL.EXE`, o script `D:\WSL\SODOS` e um aviso se falta a imagem em `D:\APPS\VM` |
+| `wsl.lst` | `D:\WSL.EXE`, o script `D:\WSL\SODOS`, kernel e initrd em `D:\APPS\VM` e um aviso se falta o disco (`WSL novo`) |
 
 ## Formato da lista
 
@@ -63,7 +63,7 @@ executa  <script>  [argumentos]
 
 **pasta** cria a pasta vazia, se faltar.
 
-**confere** não copia nada: mostra a mensagem se o arquivo (aceita `*`) não está no disco. Serve para o que vai à mão, como a imagem de 2 GB do WSL.
+**confere** não copia nada: mostra a mensagem se o arquivo (aceita `*`) não está no disco. Serve para o que vai à mão, como o disco do WSL.
 
 **executa** roda `sh <script> <disco> [argumentos]` a partir da raiz do repositório. Serve para o que tem regra própria e não cabe numa lista, como o Firefox e o QEMU. O script recebe a imagem ou a pasta e grava com `mcopy`/`mmd`/`mdir -i "<disco>@@512"`, como os `copy-*-disk.sh`. Se falhar, conta como erro.
 
@@ -75,7 +75,7 @@ copia    src13/c_compiler/out/*.EXE      D:\   exceto=TEST.EXE
 copia    src13/content/icons             D:\SODOS\ICONS\   arvore
 copia    src13/content/LINKEXT.CFG       D:\SODOS\LINKEXT.CFG   preserva
 copia    src13/wsl/build/WSL.EXE         D:\WINE\BIN\BASH.EXE   opcional
-confere  D:\APPS\VM\DEBIAN.000  | o STARTUP.BAT baixa; ou copie src13/wsl/build/image/* para D:\APPS\VM a mão
+confere  D:\APPS\VM\DEBIAN.TAM  | no SODOS: D:\WSL.EXE novo
 executa  src13/qemu/scripts/copy-qemu-disk.sh
 ```
 

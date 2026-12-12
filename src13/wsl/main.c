@@ -25,21 +25,37 @@
 #include "wslbox.h"
 
 /* ---------- imagem propria (D:\APPS\VM\DEBIAN.000...) ---------- */
-/* A imagem e um arquivo so (DEBIAN.IMG) ou partes DEBIAN.000, DEBIAN.001...
- * (as partes ganham, se existirem). Partes porque o k_fsize do SODOS devolve
- * int (arquivo < 2 GB) e porque o 9p grava o arquivo inteiro de uma vez: a
- * VM consegue gravar uma imagem nova em pedacos (wsl/scripts/nova-imagem.sh).
- * Cada parte, menos a ultima, tem tamanho multiplo de 2 MB (IMG_CHUNK): um
- * bloco nunca fica entre duas partes. */
+/* Dois jeitos:
+ *  - imagem pronta, so leitura: um arquivo so (DEBIAN.IMG) ou partes
+ *    DEBIAN.000, DEBIAN.001... (as partes ganham, se existirem). O que a VM
+ *    grava fica na camada em RAM (-w) e some no fim. Cada parte, menos a
+ *    ultima, tem tamanho multiplo de 2 MB (IMG_CHUNK): um bloco nunca fica
+ *    entre duas partes.
+ *  - disco persistente (DEBIAN.TAM, "WSL novo"): tamanho fixo em partes de
+ *    DISCO_PARTE_MB. Parte que falta (ou o que passa do fim dela) le zeros; a
+ *    primeira escrita cria a parte e a estende ate ali. O INITRD.IMG instala o
+ *    Debian nele no primeiro boot. As escritas ficam nos blocos de 2 MB em RAM
+ *    (com um mapa das paginas de 4 KB sujas) e vao para as partes no FLUSH do
+ *    virtio (o journal do ext4 pede a cada poucos segundos), a cada
+ *    DISCO_SUJO_MAX e no fim da VM.
+ * Partes porque o k_fsize do SODOS devolve int (arquivo < 2 GB). Os blocos
+ * lidos ficam em RAM ate o teto (-w MB, metade de 1 GB por padrao); passou
+ * dele, os blocos limpos saem. */
 #define IMG_NAME "SODOS-Debian"
 #define IMG_CHUNK (2u << 20) /* le a imagem em blocos de 2 MB, guardados em RAM */
-#define IMG_PARTS 64
+#define IMG_PARTS 1000
 #define IMG_DEFDIR "D:\\APPS\\VM" /* a pasta da VM no disco do sistema */
 #define IMG_OLDDIR "D:\\WSL"
+#define DISCO_TAM "DEBIAN.TAM"
+#define DISCO_PARTE_MB 128 /* = um grupo de blocos do ext4 (4 KB) */
+#define DISCO_GB 16
+#define DISCO_SUJO_MAX (64u << 20)
 static char img_dir[96];
 
 static int dir_has_image(const char* d) {
   char p[128];
+  snprintf(p, sizeof p, "%s\\" DISCO_TAM, d);
+  if (k_fsize(p) > 0) return 1;
   snprintf(p, sizeof p, "%s\\DEBIAN.000", d);
   if (k_fsize(p) > 0) return 1;
   snprintf(p, sizeof p, "%s\\DEBIAN.IMG", d);
@@ -58,6 +74,23 @@ static void img_part_name(char* out, int max, int i) {
   img_path(out, max, f);
 }
 
+/* Disco persistente: DEBIAN.TAM = "SODOS-DISCO MB PARTE_MB". 0 se nao ha. */
+static int img_tam(uint32_t* mb, uint32_t* part_mb) {
+  char p[128], b[80];
+  int n, i = 0;
+  img_path(p, sizeof p, DISCO_TAM);
+  n = k_fsize(p);
+  if (n <= 0 || n >= (int)sizeof b || k_fload(p, b, (int)sizeof b) != n) return 0;
+  b[n] = 0;
+  while (b[i] && b[i] != ' ') i++;
+  *mb = (uint32_t)atoi(b + i);
+  while (b[i] == ' ') i++;
+  while (b[i] && b[i] != ' ') i++;
+  *part_mb = (uint32_t)atoi(b + i);
+  if (!*part_mb || *part_mb % 2 || *part_mb > 1024) *part_mb = DISCO_PARTE_MB;
+  return *mb >= 64;
+}
+
 /* 1 se a imagem esta em partes (DEBIAN.000 existe) */
 static int img_split(void) {
   char p[128];
@@ -67,7 +100,8 @@ static int img_split(void) {
 
 static int img_present(void) {
   char p[128];
-  if (img_split()) return 1;
+  uint32_t a, b;
+  if (img_tam(&a, &b) || img_split()) return 1;
   img_path(p, sizeof p, "DEBIAN.IMG");
   return k_fsize(p) > 0;
 }
@@ -92,12 +126,141 @@ typedef struct {
   char path[128];              /* DEBIAN.IMG ou DEBIAN.000 (mensagens) */
   uint64_t size;               /* total */
   uint8_t** chunk;
+  uint64_t* dirty;             /* persistente: 8 x 64 bits (paginas de 4 KB) por bloco */
   uint32_t n;
   int nparts;                  /* 1 = arquivo so */
+  int persist;                 /* disco persistente (DEBIAN.TAM) */
+  uint64_t part_bytes;         /* persistente: tamanho de cada parte */
+  uint32_t ncached, max_cached, hand;
+  uint64_t ndirty;             /* paginas sujas */
+  uint64_t written;            /* bytes gravados nas partes */
+  int werr;
   uint64_t part_off[IMG_PARTS];
-  uint32_t part_size[IMG_PARTS];
+  int64_t part_size[IMG_PARTS]; /* bytes no arquivo; -1 = a parte ainda nao existe */
 } img_file;
 static img_file g_img;
+
+static int img_part_of(const img_file* f, uint64_t off) {
+  int i;
+  if (f->persist) return (int)(off / f->part_bytes);
+  i = f->nparts - 1;
+  while (i > 0 && f->part_off[i] > off) i--;
+  return i;
+}
+
+static int chunk_dirty(const img_file* f, uint32_t c) {
+  const uint64_t* d = f->dirty ? f->dirty + (uint64_t)c * 8 : 0;
+  return d && (d[0] | d[1] | d[2] | d[3] | d[4] | d[5] | d[6] | d[7]);
+}
+
+/* Persistente: len bytes em off (dentro de uma parte) vao para o arquivo. */
+static int part_put(img_file* f, uint64_t off, const uint8_t* data, uint32_t len) {
+  int i = img_part_of(f, off), r;
+  uint32_t po = (uint32_t)(off - f->part_off[i]);
+  char p[128];
+  img_part_name(p, sizeof p, i);
+  if (f->part_size[i] < 0) {
+    if (k_fsave(p, "", 0) != 0) {
+      r = -1;
+      goto fail;
+    }
+    f->part_size[i] = 0;
+  }
+  if (po > (uint64_t)f->part_size[i]) {
+    /* o write_at pede off <= tamanho: estende com zeros ate ali */
+    if ((r = k_fwrite_at(p, (unsigned)f->part_size[i], "", 0, po)) != 0) goto fail;
+    f->part_size[i] = po;
+  }
+  if ((r = k_fwrite_at(p, po, (const char*)data, (int)len, ~0u)) != 0) goto fail;
+  if (po + len > (uint64_t)f->part_size[i]) f->part_size[i] = po + len;
+  f->written += len;
+  return 0;
+fail:
+  if (!f->werr++)
+    printf("\nWSL: erro %d gravando %s%s; o Linux ve erro de disco\n", r, p,
+           r == -2 ? " (disco D: cheio)" : r == -9 ? " (a unidade nao grava no lugar)" : "");
+  return -1;
+}
+
+/* Paginas sujas do bloco c (da primeira a ultima, de uma vez) para a parte. */
+static int chunk_flush(img_file* f, uint32_t c) {
+  uint64_t* d = f->dirty + (uint64_t)c * 8;
+  int a = -1, b = -1, k;
+  uint32_t cnt = 0;
+  for (k = 0; k < 512; k++)
+    if (d[k >> 6] & (1ull << (k & 63))) {
+      if (a < 0) a = k;
+      b = k;
+      cnt++;
+    }
+  if (a < 0) return 0;
+  if (part_put(f, (uint64_t)c * IMG_CHUNK + (uint64_t)a * 4096, f->chunk[c] + (uint32_t)a * 4096,
+               (uint32_t)(b - a + 1) * 4096))
+    return -1;
+  memset(d, 0, 64);
+  f->ndirty -= cnt;
+  return 0;
+}
+
+static int img_flush(void* ctx) {
+  img_file* f = (img_file*)ctx;
+  uint32_t c;
+  int rc = 0;
+  if (!f->persist || !f->ndirty) return 0;
+  for (c = 0; c < f->n && f->ndirty; c++)
+    if (f->chunk[c] && chunk_dirty(f, c) && chunk_flush(f, c)) rc = -1;
+  return rc;
+}
+
+/* Teto de blocos em RAM: os limpos saem (relogio); sujos vao antes ao disco. */
+static void img_evict(img_file* f) {
+  int pass;
+  for (pass = 0; pass < 2 && f->ncached >= f->max_cached; pass++) {
+    uint32_t t;
+    for (t = 0; t < f->n && f->ncached >= f->max_cached - f->max_cached / 8; t++) {
+      uint32_t c = f->hand++ % f->n;
+      if (!f->chunk[c] || chunk_dirty(f, c)) continue;
+      k_hfree(f->chunk[c]);
+      f->chunk[c] = 0;
+      f->ncached--;
+    }
+    if (f->ncached >= f->max_cached) img_flush(f);
+  }
+}
+
+/* O bloco ci em RAM (le da parte; o que falta no arquivo e zero). */
+static uint8_t* chunk_get(img_file* f, uint32_t ci) {
+  uint64_t base = (uint64_t)ci * IMG_CHUNK, poff;
+  uint32_t want = f->size - base < IMG_CHUNK ? (uint32_t)(f->size - base) : IMG_CHUNK, have;
+  char pp[128];
+  const char* path = f->path;
+  uint8_t* p;
+  int i;
+  if (f->chunk[ci]) return f->chunk[ci];
+  if (f->max_cached && f->ncached >= f->max_cached) img_evict(f);
+  i = img_part_of(f, base);
+  poff = base - f->part_off[i];
+  if (f->nparts > 1 || f->persist) {
+    img_part_name(pp, sizeof pp, i);
+    path = pp;
+  }
+  have = f->part_size[i] <= (int64_t)poff ? 0
+         : (uint64_t)f->part_size[i] - poff < want ? (uint32_t)((uint64_t)f->part_size[i] - poff) : want;
+  p = (uint8_t*)k_hmalloc(IMG_CHUNK, 4096);
+  if (!p) {
+    wsl_seterr("imagem: sem memoria (SET HIMEM) para ", path);
+    return 0;
+  }
+  if (have && k_fread(path, (unsigned)poff, (char*)p, (int)have) != (int)have) {
+    k_hfree(p);
+    wsl_seterr("imagem: erro lendo ", path);
+    return 0;
+  }
+  if (have < IMG_CHUNK) memset(p + have, 0, IMG_CHUNK - have);
+  f->chunk[ci] = p;
+  f->ncached++;
+  return p;
+}
 
 /* k_fread acha o arquivo a cada chamada: um bloco de 2 MB por vez e o bloco
  * fica (o ext4 le o mesmo lugar varias vezes no boot) */
@@ -111,34 +274,10 @@ static int img_read(void* ctx, uint64_t off, void* buf, uint32_t len) {
   while (len) {
     uint32_t ci = (uint32_t)(off / IMG_CHUNK), co = (uint32_t)(off % IMG_CHUNK);
     uint32_t k = IMG_CHUNK - co;
+    uint8_t* p;
     if (k > len) k = len;
-    if (!f->chunk[ci]) {
-      uint64_t base = (uint64_t)ci * IMG_CHUNK;
-      uint32_t want = f->size - base < IMG_CHUNK ? (uint32_t)(f->size - base) : IMG_CHUNK;
-      char pp[128];
-      const char* path = f->path;
-      uint64_t poff = base;
-      uint8_t* p;
-      if (f->nparts > 1) {
-        int i = f->nparts - 1;
-        while (i > 0 && f->part_off[i] > base) i--;
-        img_part_name(pp, sizeof pp, i);
-        path = pp;
-        poff = base - f->part_off[i];
-      }
-      p = (uint8_t*)k_hmalloc(IMG_CHUNK, 4096);
-      if (!p) {
-        wsl_seterr("imagem: sem memoria (SET HIMEM) para ", path);
-        return -1;
-      }
-      if (k_fread(path, (unsigned)poff, (char*)p, (int)want) != (int)want) {
-        k_hfree(p);
-        wsl_seterr("imagem: erro lendo ", path);
-        return -1;
-      }
-      f->chunk[ci] = p;
-    }
-    memcpy(o, f->chunk[ci] + co, k);
+    if (!(p = chunk_get(f, ci))) return -1;
+    memcpy(o, p + co, k);
     o += k;
     off += k;
     len -= k;
@@ -146,11 +285,60 @@ static int img_read(void* ctx, uint64_t off, void* buf, uint32_t len) {
   return 0;
 }
 
+/* Disco persistente: grava no bloco em RAM e marca as paginas. */
+static int img_write(void* ctx, uint64_t off, const void* buf, uint32_t len) {
+  img_file* f = (img_file*)ctx;
+  const uint8_t* s = (const uint8_t*)buf;
+  if (off + len > f->size) return -1;
+  while (len) {
+    uint32_t ci = (uint32_t)(off / IMG_CHUNK), co = (uint32_t)(off % IMG_CHUNK);
+    uint32_t k = IMG_CHUNK - co, pg;
+    uint64_t* d = f->dirty + (uint64_t)ci * 8;
+    uint8_t* p;
+    if (k > len) k = len;
+    if (!(p = chunk_get(f, ci))) return -1;
+    memcpy(p + co, s, k);
+    for (pg = co >> 12; pg <= (co + k - 1) >> 12; pg++)
+      if (!(d[pg >> 6] & (1ull << (pg & 63)))) {
+        d[pg >> 6] |= 1ull << (pg & 63);
+        f->ndirty++;
+      }
+    s += k;
+    off += k;
+    len -= k;
+  }
+  if (f->ndirty * 4096 >= DISCO_SUJO_MAX) return img_flush(f);
+  return 0;
+}
+
 /* acha as partes DEBIAN.000... ou o DEBIAN.IMG e soma o tamanho */
 static int img_scan(img_file* f) {
   int n;
+  uint32_t mb, pmb;
   f->nparts = 0;
   f->size = 0;
+  f->persist = 0;
+  if (img_tam(&mb, &pmb)) {
+    char p[128];
+    int i;
+    f->persist = 1;
+    f->part_bytes = (uint64_t)pmb << 20;
+    f->size = (uint64_t)mb << 20;
+    f->nparts = (int)((f->size + f->part_bytes - 1) / f->part_bytes);
+    if (f->nparts > IMG_PARTS) {
+      img_path(p, sizeof p, DISCO_TAM);
+      wsl_seterr("disco: partes demais em ", p);
+      return -1;
+    }
+    for (i = 0; i < f->nparts; i++) {
+      img_part_name(p, sizeof p, i);
+      n = k_fsize(p);
+      f->part_off[i] = (uint64_t)i * f->part_bytes;
+      f->part_size[i] = n < 0 ? -1 : n;
+    }
+    img_path(f->path, sizeof f->path, DISCO_TAM);
+    return 0;
+  }
   if (img_split()) {
     char p[128];
     int i;
@@ -164,7 +352,7 @@ static int img_scan(img_file* f) {
         return -1;
       }
       f->part_off[i] = f->size;
-      f->part_size[i] = (uint32_t)n;
+      f->part_size[i] = n;
       f->size += (uint64_t)(uint32_t)n;
       f->nparts = i + 1;
     }
@@ -179,22 +367,67 @@ static int img_scan(img_file* f) {
   }
   f->nparts = 1;
   f->part_off[0] = 0;
-  f->part_size[0] = (uint32_t)n;
+  f->part_size[0] = n;
   f->size = (uint64_t)(uint32_t)n;
   return 0;
 }
 
-static int img_open(wsl_io* out) {
+/* cache_mb: teto dos blocos em RAM (0 = sem teto) */
+static int img_open(wsl_io* out, uint32_t cache_mb) {
   if (img_scan(&g_img)) return -1;
   g_img.n = (uint32_t)((g_img.size + IMG_CHUNK - 1) / IMG_CHUNK);
   if (!g_img.chunk) g_img.chunk = (uint8_t**)calloc(g_img.n, sizeof(uint8_t*));
-  if (!g_img.chunk) {
+  if (g_img.persist && !g_img.dirty) g_img.dirty = (uint64_t*)calloc(g_img.n, 64);
+  if (!g_img.chunk || (g_img.persist && !g_img.dirty)) {
     wsl_seterr("imagem: sem memoria", "");
     return -1;
   }
+  g_img.max_cached = cache_mb ? (cache_mb < 64 ? 32 : cache_mb / 2) : 0;
   out->read = img_read;
   out->ctx = &g_img;
   out->size = g_img.size;
+  return 0;
+}
+
+/* WSL novo [GB]: cria o disco persistente (DEBIAN.TAM); o primeiro "WSL run"
+ * instala o Debian nele (INITRD.IMG). */
+static int cmd_novo(int argc, char** argv) {
+  char p[128], t[64];
+  unsigned tot = 0, freekb = 0;
+  uint32_t gb = argc > 2 ? (uint32_t)atoi(argv[2]) : DISCO_GB;
+  if (gb < 2 || gb > 120) {
+    printf("WSL novo [GB]: de 2 a 120 GB (padrao %d)\n", DISCO_GB);
+    return 1;
+  }
+  img_path(p, sizeof p, DISCO_TAM);
+  if (img_present()) {
+    printf("WSL: ja existe uma imagem em %s; apague-a antes (DEBIAN.TAM e DEBIAN.0*)\n", img_dir);
+    return 1;
+  }
+  if (img_dir[0] && img_dir[1] == ':') {
+    char d[96];
+    int i;
+    /* cria D:\APPS e D:\APPS\VM (cada nivel; o que ja existe falha e segue) */
+    for (i = 3; img_dir[i]; i++)
+      if (img_dir[i] == '\\') {
+        memcpy(d, img_dir, (size_t)i);
+        d[i] = 0;
+        k_mkdir(d);
+      }
+    k_mkdir(img_dir);
+    k_dfree(img_dir[0], &tot, &freekb);
+  }
+  snprintf(t, sizeof t, "SODOS-DISCO %u %u\r\n", gb * 1024u, DISCO_PARTE_MB);
+  if (k_fsave(p, t, (int)strlen(t)) != 0) {
+    printf("WSL: nao consegui gravar %s\n", p);
+    return 1;
+  }
+  printf("WSL: disco de %u GB em %s (partes de %d MB, criadas conforme o Linux grava)\n", gb, img_dir,
+         DISCO_PARTE_MB);
+  if (freekb && (uint64_t)freekb < (uint64_t)gb << 20)
+    printf("WSL: aviso: o %c: tem so %u MB livres; com o disco cheio o Linux ve erro de disco\n", img_dir[0],
+           freekb >> 10);
+  printf("WSL: o primeiro \"WSL run\" instala o Debian (INITRD.IMG; ~1,5 GB pela rede)\n");
   return 0;
 }
 
@@ -264,7 +497,14 @@ static int img_list(void) {
     printf("Imagem propria: %s\n", wsl_err);
     return 1;
   }
-  if (f.nparts > 1)
+  if (f.persist) {
+    int i, have = 0;
+    uint64_t used = 0;
+    for (i = 0; i < f.nparts; i++)
+      if (f.part_size[i] >= 0) have++, used += (uint64_t)f.part_size[i];
+    printf("Imagem propria: %s (padrao)\n  disco persistente %s: %llu MB, %d de %d partes gravadas (%llu MB)\n",
+           IMG_NAME, img_dir, (unsigned long long)(f.size >> 20), have, f.nparts, (unsigned long long)(used >> 20));
+  } else if (f.nparts > 1)
     printf("Imagem propria: %s (padrao)\n  %s e mais %d partes, %llu MB\n", IMG_NAME, f.path, f.nparts - 1,
            (unsigned long long)(f.size >> 20));
   else
@@ -280,7 +520,7 @@ static int img_list(void) {
 static int img_read_cmd(int argc, char** argv, wsl_save_fn save) {
   wsl_io io;
   ext4_fs* fs;
-  if (img_open(&io)) {
+  if (img_open(&io, 512)) {
     printf("WSL: %s\n", wsl_err);
     return 1;
   }
@@ -737,9 +977,14 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
     /* imagem propria: kernel e initrd da pasta, init /sbin/sodos-init (monta
      * o basico, rede pelo sodos.ip=, bash no ttyS0, desliga ao sair) */
     int cols = 80, rows = 25;
-    if (img_open(&cfg.disk)) {
+    if (img_open(&cfg.disk, cfg.cow_mb)) {
       printf("WSL: %s\n", wsl_err);
       return 1;
+    }
+    if (g_img.persist) {
+      /* grava nas partes (sem camada em RAM) */
+      cfg.disk_write = img_write;
+      cfg.disk_flush = img_flush;
     }
     if (kpath && kpath[0] && kpath[1] == ':') {
       int n = k_fsize(kpath);
@@ -790,7 +1035,12 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
     cfg.kernel = kbuf;
     cfg.kernel_len = (uint32_t)ksize;
     cfg.cmdline = cmdline;
-    return vmm_run(&cfg);
+    rc = vmm_run(&cfg);
+    if (g_img.persist) {
+      if (img_flush(&g_img)) printf("WSL: o disco ficou com escritas por gravar (erro acima)\n");
+      else printf("WSL: disco gravado (%llu MB nesta VM)\n", (unsigned long long)(g_img.written >> 20));
+    }
+    return rc;
   }
   if (!disk) {
     printf("WSL: sem a imagem %s\\DEBIAN.IMG e sem SSD NVMe com o Windows\n", img_dir[0] ? img_dir : IMG_DEFDIR);
@@ -980,6 +1230,7 @@ int main(int argc, char** argv) {
   secs = k_nvme_raw_sectors();
   if (secs) wsl_disk_io(&disk, nvme_rd, 0, secs);
   if (!strcmp(argv[1], "run")) return cmd_run(argc, argv, secs ? &disk : 0);
+  if (!strcmp(argv[1], "novo")) return cmd_novo(argc, argv);
   if (!strcmp(argv[1], "list")) {
     int rc = img_list();
     if (secs) rc = wsl_cli_read(argc, argv, &disk, save_local) && rc;

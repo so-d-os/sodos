@@ -5,7 +5,8 @@
 # pela API (POST /exec); a serial (com a saida da VM Linux) vai para
 # wsl/build/qemu-serial.log.
 #   sh wsl/scripts/qemu-test.sh 'D:\WSL.EXE list' 'D:\WSL.EXE run -t 60 -x "uname -a\n"'
-# WINDISK=... troca o disco NVMe; KEEP=1 deixa o QEMU de pe.
+# WINDISK=... troca o disco NVMe; KEEP=1 deixa o QEMU de pe; VMFILES=... poe
+# arquivos em D:\\APPS\\VM.
 set -e
 S=$(cd "$(dirname "$0")/../.." && pwd)
 W=$S/wsl/build
@@ -27,6 +28,11 @@ cp --sparse=always "$S/disk.img" "$T/disk.img"
 printf 'api start\r\n' > "$T/AUTOEXEC.BAT"
 mcopy -o -i "$T/disk.img@@512" "$T/AUTOEXEC.BAT" ::/AUTOEXEC.BAT
 mcopy -o -i "$T/disk.img@@512" "$W/WSL.EXE" ::/WSL.EXE
+# VMFILES="a b": arquivos para D:\APPS\VM (VMLINUZ, INITRD.IMG do build-initrd.sh)
+if [ -n "$VMFILES" ]; then
+  mmd -i "$T/disk.img@@512" ::/APPS ::/APPS/VM 2>/dev/null || true
+  for f in $VMFILES; do mcopy -o -i "$T/disk.img@@512" "$f" ::/APPS/VM/; done
+fi
 # AMD: SVM aninhado; Intel: VMX aninhado (kvm_intel nested=Y)
 if grep -qw svm /proc/cpuinfo; then CPU=host,+svm
 elif grep -qw vmx /proc/cpuinfo; then CPU=host,+vmx

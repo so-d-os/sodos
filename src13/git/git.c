@@ -823,7 +823,12 @@ static void put_file(struct co* c, const char* dosrel, const char* lng, const un
   }
   if (own) free(data);
   c->written++;
-  if ((c->written & 15) == 0) printf("\r  %d arquivos", c->written);
+  /* o stdout so desce para a tela no \n: sem o fflush o checkout (minutos
+   * no IDE) ficava com a tela parada em "gravando arquivos" */
+  if ((c->written & 15) == 0) {
+    printf("\r  %d arquivos", c->written);
+    fflush(stdout);
+  }
 }
 
 static int checkout_tree(struct co* c, const unsigned char* tsha, const char* dosrel, const char* lngrel) {

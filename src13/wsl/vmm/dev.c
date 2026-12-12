@@ -483,6 +483,7 @@ static int blk_read(struct vm* vm, uint64_t off, uint8_t* buf, uint32_t len) {
 }
 
 static int blk_write(struct vm* vm, uint64_t off, const uint8_t* buf, uint32_t len) {
+  if (vm->disk_write) return vm->disk_write(vm->disk.ctx, off, buf, len); /* disco persistente */
   while (len) {
     uint64_t ch = off >> 12;
     uint32_t in = (uint32_t)(off & 4095), take = 4096 - in;
@@ -723,8 +724,9 @@ static void vblk_process(struct vm* vm, struct vdev* v) {
           pos += sg[k].len;
         }
         break;
-      case 4: /* FLUSH: a camada esta em RAM; o -b vai ao SSD */
+      case 4: /* FLUSH: a camada esta em RAM; o -b vai ao SSD; o persistente as partes */
         if (two && !vm->blk2_ro && p_flush(vm->blk2_h) != 0) st = 1;
+        if (!two && vm->disk_flush && vm->disk_flush(vm->disk.ctx) != 0) st = 1;
         break;
       case 8: /* GET_ID */
         for (k = 0; k < n; k++)

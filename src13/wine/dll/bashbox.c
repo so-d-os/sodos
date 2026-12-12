@@ -58,6 +58,8 @@ static struct wslbox* box_get(void) {
  * a do WSL.EXE: SET WSLDIR, senao D:\APPS\VM (o STARTUP.BAT) ou a antiga D:\WSL. */
 static int dir_has_image(const char* dir) {
   char p[128];
+  snprintf(p, sizeof p, "%s\\DEBIAN.TAM", dir); /* disco persistente (WSL novo) */
+  if (k_fsize(p) > 0) return 1;
   snprintf(p, sizeof p, "%s\\DEBIAN.000", dir);
   if (k_fsize(p) > 0) return 1;
   snprintf(p, sizeof p, "%s\\DEBIAN.IMG", dir);
