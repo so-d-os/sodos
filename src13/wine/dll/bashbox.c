@@ -54,14 +54,20 @@ static struct wslbox* box_get(void) {
   return b && b->magic == WSLB_MAGIC && b->version == WSLB_VERSION ? b : 0;
 }
 
-/* a imagem SODOS-Debian (a unica com o sodos-agent) esta na pasta? */
-static int img_present(void) {
-  char dir[96], p[128];
-  if (k_getenv("WSLDIR", dir, (int)sizeof dir) <= 0) strcpy(dir, "D:\\WSL");
+/* a imagem SODOS-Debian (a unica com o sodos-agent) esta na pasta? A pasta e
+ * a do WSL.EXE: SET WSLDIR, senao D:\APPS\VM (o STARTUP.BAT) ou a antiga D:\WSL. */
+static int dir_has_image(const char* dir) {
+  char p[128];
   snprintf(p, sizeof p, "%s\\DEBIAN.000", dir);
   if (k_fsize(p) > 0) return 1;
   snprintf(p, sizeof p, "%s\\DEBIAN.IMG", dir);
   return k_fsize(p) > 0;
+}
+
+static int img_present(void) {
+  char dir[96];
+  if (k_getenv("WSLDIR", dir, (int)sizeof dir) > 0) return dir_has_image(dir);
+  return dir_has_image("D:\\APPS\\VM") || dir_has_image("D:\\WSL");
 }
 
 /* X:\a\b -> /x/a/b (a pasta atual do pedido) */
@@ -232,7 +238,7 @@ static int run(struct bjob* j) {
   if (!(b && b->alive && b->ready) && !img_present()) {
     char opt[160];
     if (k_getenv("WSLOPT", opt, (int)sizeof opt) <= 0 || !strstr(opt, "-D")) {
-      say(j, "WSL: falta a imagem SODOS-Debian (D:\\WSL\\DEBIAN.000... ou DEBIAN.IMG, VMLINUZ, INITRD.IMG;\n"
+      say(j, "WSL: falta a imagem SODOS-Debian (D:\\APPS\\VM\\DEBIAN.000... ou DEBIAN.IMG, VMLINUZ, INITRD.IMG;\n"
              "     SET WSLDIR muda a pasta). Os comandos do bash rodam pelo agente dessa imagem; a distro\n"
              "     do Windows nao tem o agente.\n");
       return 255;

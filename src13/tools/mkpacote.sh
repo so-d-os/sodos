@@ -3,7 +3,7 @@
 # para um SODOS vazio: o WSL (WSL.EXE + imagem Debian) e o Firefox do port.
 # Sao binarios que so saem do Linux (gcc, mmdebstrap, toolchain do Firefox), entao
 # o SODOS nao compila: baixa prontos de um servidor (por padrao a release
-# "pacote" do GitHub, veja SODOSPAK no STARTUP.BAT).
+# "distribution" do GitHub, veja SODOSDIST no STARTUP.BAT).
 #
 #   sh tools/mkpacote.sh [pasta-de-saida]          (padrao: ~/sodos-pacote)
 #   IMAGE=/caminho/com/DEBIAN.000 sh tools/mkpacote.sh
@@ -11,7 +11,8 @@
 #   SO=wsl sh tools/mkpacote.sh    (so o WSL; SO=firefox so o Firefox)
 #
 # Saida (tudo numa pasta plana, nomes de asset do GitHub):
-#   PAKWSL.BAT  WSL.EXE  VMLINUZ  INITRD.IMG  DEBIAN.000 ...  (partes de 64 MB)
+#   PAKWSL.BAT  WSL.EXE  VMLINUZ  INITRD.IMG  DEBIAN.000 ...  (partes de 128 MB;
+#               o SODOS grava em D:\APPS\VM, a pasta da VM no disco do sistema)
 #   PAKFF.BAT   FIREFOX.000 ...  (tar da arvore de D:\APPS\FIREFOX, partes de
 #               64 MB; o UNTAR.EXE do SODOS extrai)
 # So o que o SODOS nao compila: o resto (WGET, UNTAR, GIT, o atalho
@@ -19,19 +20,21 @@
 # Os PAK*.BAT sao gerados aqui com a lista exata das partes: o BAT do SODOS
 # nao tem FOR, entao o STARTUP.BAT baixa o PAK e faz CALL dele.
 #
-# Partes de 64 MB: o WGET guarda o arquivo inteiro na memoria antes de gravar
-# (o FS do SODOS grava arquivos inteiros). O WSL.EXE aceita partes de qualquer
-# multiplo de 2 MB, ate 64 partes.
+# Partes de 64 MB (Firefox) e 128 MB (imagem): o WGET guarda o arquivo inteiro
+# na memoria antes de gravar (o FS do SODOS grava arquivos inteiros). O WSL.EXE
+# aceita partes de qualquer multiplo de 2 MB, ate 64 partes (8 GB em 128 MB).
 #
 # Publicar (com o gh instalado e logado; confira antes o que vai):
-#   gh release create pacote ~/sodos-pacote/* -R so-d-os/sodos \
-#     --title "Pacote do STARTUP.BAT" --notes "WSL e Firefox para o SODOS"
-#   gh release upload pacote ~/sodos-pacote/* -R so-d-os/sodos --clobber
+#   gh release create distribution ~/sodos-pacote/* -R so-d-os/sodos \
+#     --title "SODOS distribution" --notes "WSL, imagem Debian e Firefox para o STARTUP.BAT"
+#   gh release upload distribution ~/sodos-pacote/* -R so-d-os/sodos --clobber
 set -e
 S=$(cd "$(dirname "$0")/.." && pwd)   # src13
 OUT=${1:-$HOME/sodos-pacote}
 SO=${SO:-wsl firefox}
 PART=64M
+PARTVM=128M
+VM='D:\\APPS\\VM'
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
@@ -46,41 +49,43 @@ pak_wsl() {
     { echo "WSL: falta VMLINUZ/INITRD.IMG em $IMG (sh wsl/scripts/build-image.sh ou IMAGE=...)"; return 1; }
   rm -f "$OUT"/DEBIAN.[0-9][0-9][0-9]
   if [ -f "$IMG/DEBIAN.000" ]; then
-    echo "WSL: juntando $IMG/DEBIAN.0* e cortando em $PART"
-    cat "$IMG"/DEBIAN.[0-9][0-9][0-9] | split -b $PART -d -a 3 - "$OUT/DEBIAN." || return 1
+    echo "WSL: juntando $IMG/DEBIAN.0* e cortando em $PARTVM"
+    cat "$IMG"/DEBIAN.[0-9][0-9][0-9] | split -b $PARTVM -d -a 3 - "$OUT/DEBIAN." || return 1
   elif [ -f "$IMG/DEBIAN.IMG" ]; then
-    echo "WSL: cortando $IMG/DEBIAN.IMG em $PART"
-    split -b $PART -d -a 3 "$IMG/DEBIAN.IMG" "$OUT/DEBIAN." || return 1
+    echo "WSL: cortando $IMG/DEBIAN.IMG em $PARTVM"
+    split -b $PARTVM -d -a 3 "$IMG/DEBIAN.IMG" "$OUT/DEBIAN." || return 1
   else
     echo "WSL: falta DEBIAN.000 ou DEBIAN.IMG em $IMG"; return 1
   fi
   n=$(ls "$OUT"/DEBIAN.[0-9][0-9][0-9] | wc -l)
-  [ "$n" -le 64 ] || { echo "WSL: $n partes (o WSL.EXE le ate 64); use PART maior"; return 1; }
+  [ "$n" -le 64 ] || { echo "WSL: $n partes (o WSL.EXE le ate 64); use PARTVM maior"; return 1; }
   cp "$EXE" "$OUT/WSL.EXE" || return 1
   cp "$IMG/VMLINUZ" "$OUT/VMLINUZ" || return 1
   cp "$IMG/INITRD.IMG" "$OUT/INITRD.IMG" || return 1
   {
     echo "@ECHO OFF"
     echo "REM PAKWSL.BAT - gerado por src13/tools/mkpacote.sh em $(date +%Y-%m-%d)."
-    echo "REM Chamado pelo STARTUP.BAT (CALL); baixa o WSL de %SODOSPAK%."
+    echo "REM Chamado pelo STARTUP.BAT (CALL); baixa o WSL de %SODOSDIST%:"
+    echo "REM WSL.EXE em D:\\ e a imagem Debian em $VM (o WSL.EXE procura la)."
     echo "REM Parte que ja existe e pulada (o k_fsave grava o arquivo inteiro"
     echo "REM ou nada): rodar de novo continua de onde parou."
-    echo "MD D:\\WSL"
-    echo "D:\\WGET.EXE %SODOSPAK%/WSL.EXE D:\\WSL.EXE"
+    echo "MD D:\\APPS"
+    echo "MD $VM"
+    echo "D:\\WGET.EXE %SODOSDIST%/WSL.EXE D:\\WSL.EXE"
     echo "IF ERRORLEVEL 1 GOTO ERRO"
     for f in VMLINUZ INITRD.IMG; do
-      echo "IF NOT EXIST D:\\WSL\\$f D:\\WGET.EXE %SODOSPAK%/$f D:\\WSL\\$f"
-      echo "IF NOT EXIST D:\\WSL\\$f GOTO ERRO"
+      echo "IF NOT EXIST $VM\\$f D:\\WGET.EXE %SODOSDIST%/$f $VM\\$f"
+      echo "IF NOT EXIST $VM\\$f GOTO ERRO"
     done
     for p in "$OUT"/DEBIAN.[0-9][0-9][0-9]; do
       b=$(basename "$p")
-      echo "IF NOT EXIST D:\\WSL\\$b ECHO WSL: $b ($(( $(stat -c %s "$p") >> 20 )) MB)"
-      echo "IF NOT EXIST D:\\WSL\\$b D:\\WGET.EXE %SODOSPAK%/$b D:\\WSL\\$b"
-      echo "IF NOT EXIST D:\\WSL\\$b D:\\WGET.EXE %SODOSPAK%/$b D:\\WSL\\$b"   # 2a tentativa
-      echo "IF NOT EXIST D:\\WSL\\$b GOTO ERRO"
+      echo "IF NOT EXIST $VM\\$b ECHO WSL: $b ($(( $(stat -c %s "$p") >> 20 )) MB)"
+      echo "IF NOT EXIST $VM\\$b D:\\WGET.EXE %SODOSDIST%/$b $VM\\$b"
+      echo "IF NOT EXIST $VM\\$b D:\\WGET.EXE %SODOSDIST%/$b $VM\\$b"   # 2a tentativa
+      echo "IF NOT EXIST $VM\\$b GOTO ERRO"
     done
-    echo "ECHO $n > D:\\WSL\\PACOTE.OK"
-    echo "ECHO WSL: pronto ($n partes da imagem em D:\\WSL)"
+    echo "ECHO $n > $VM\\PACOTE.OK"
+    echo "ECHO WSL: pronto ($n partes da imagem em $VM)"
     echo "GOTO FIM"
     echo ":ERRO"
     echo "ECHO WSL: o download parou. Rode o STARTUP de novo: continua de onde parou."
@@ -113,7 +118,7 @@ pak_firefox() {
   {
     echo "@ECHO OFF"
     echo "REM PAKFF.BAT - gerado por src13/tools/mkpacote.sh em $(date +%Y-%m-%d)."
-    echo "REM Chamado pelo STARTUP.BAT (CALL); baixa o Firefox de %SODOSPAK%,"
+    echo "REM Chamado pelo STARTUP.BAT (CALL); baixa o Firefox de %SODOSDIST%,"
     echo "REM $nf arquivos em $n partes de tar, e extrai com o UNTAR.EXE."
     echo "IF NOT EXIST D:\\UNTAR.EXE GOTO SEMUNTAR"
     echo "MD D:\\TEMP"
@@ -121,8 +126,8 @@ pak_firefox() {
     for p in "$OUT"/FIREFOX.[0-9][0-9][0-9]; do
       b=$(basename "$p")
       echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b ECHO Firefox: $b ($(( $(stat -c %s "$p") >> 20 )) MB)"
-      echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b D:\\WGET.EXE %SODOSPAK%/$b D:\\TEMP\\FIREFOX\\$b"
-      echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b D:\\WGET.EXE %SODOSPAK%/$b D:\\TEMP\\FIREFOX\\$b"   # 2a tentativa
+      echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b D:\\WGET.EXE %SODOSDIST%/$b D:\\TEMP\\FIREFOX\\$b"
+      echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b D:\\WGET.EXE %SODOSDIST%/$b D:\\TEMP\\FIREFOX\\$b"   # 2a tentativa
       echo "IF NOT EXIST D:\\TEMP\\FIREFOX\\$b GOTO ERRO"
     done
     echo "MD D:\\APPS"

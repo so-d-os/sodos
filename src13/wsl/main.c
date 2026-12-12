@@ -8,8 +8,9 @@
  *   WSL run [-m MB] [-w MB] [-i INIT] [-k KERNEL] [-c "params"] [-t s] [-x "texto"] [-v] [-D PASTA]
  *           [-b SSD:PARTICAO[r]]   (particao de outro SSD como /dev/vdb)
  *
- * Sem Windows no PC (notebook so com Linux): a imagem propria em D:\WSL
- * (SET WSLDIR muda a pasta, -D so numa VM) - DEBIAN.IMG ou DEBIAN.000,
+ * Sem Windows no PC (notebook so com Linux): a imagem propria em D:\APPS\VM
+ * (onde o utils/STARTUP.BAT poe; D:\WSL, a pasta antiga, vale se so ela tem a
+ * imagem; SET WSLDIR muda a pasta, -D so numa VM) - DEBIAN.IMG ou DEBIAN.000,
  * .001... (ext4), VMLINUZ e INITRD.IMG, feitos por wsl/scripts/build-image.sh
  * ou nova-imagem.sh - e a distro "SODOS-Debian", a padrao quando existe. -d
  * escolhe uma distro do Windows pelo nome. SET WSLOPT da opcoes ao servico. */
@@ -23,7 +24,7 @@
 #include "vmm/nat.h"
 #include "wslbox.h"
 
-/* ---------- imagem propria (D:\WSL\DEBIAN.IMG) ---------- */
+/* ---------- imagem propria (D:\APPS\VM\DEBIAN.000...) ---------- */
 /* A imagem e um arquivo so (DEBIAN.IMG) ou partes DEBIAN.000, DEBIAN.001...
  * (as partes ganham, se existirem). Partes porque o k_fsize do SODOS devolve
  * int (arquivo < 2 GB) e porque o 9p grava o arquivo inteiro de uma vez: a
@@ -33,11 +34,21 @@
 #define IMG_NAME "SODOS-Debian"
 #define IMG_CHUNK (2u << 20) /* le a imagem em blocos de 2 MB, guardados em RAM */
 #define IMG_PARTS 64
+#define IMG_DEFDIR "D:\\APPS\\VM" /* a pasta da VM no disco do sistema */
+#define IMG_OLDDIR "D:\\WSL"
 static char img_dir[96];
+
+static int dir_has_image(const char* d) {
+  char p[128];
+  snprintf(p, sizeof p, "%s\\DEBIAN.000", d);
+  if (k_fsize(p) > 0) return 1;
+  snprintf(p, sizeof p, "%s\\DEBIAN.IMG", d);
+  return k_fsize(p) > 0;
+}
 
 static void img_path(char* out, int max, const char* file) {
   if (!img_dir[0] && k_getenv("WSLDIR", img_dir, (int)sizeof img_dir) <= 0)
-    strcpy(img_dir, "D:\\WSL");
+    strcpy(img_dir, !dir_has_image(IMG_DEFDIR) && dir_has_image(IMG_OLDDIR) ? IMG_OLDDIR : IMG_DEFDIR);
   snprintf(out, (size_t)max, "%s\\%s", img_dir, file);
 }
 
@@ -782,7 +793,7 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
     return vmm_run(&cfg);
   }
   if (!disk) {
-    printf("WSL: sem a imagem %s\\DEBIAN.IMG e sem SSD NVMe com o Windows\n", img_dir[0] ? img_dir : "D:\\WSL");
+    printf("WSL: sem a imagem %s\\DEBIAN.IMG e sem SSD NVMe com o Windows\n", img_dir[0] ? img_dir : IMG_DEFDIR);
     return 1;
   }
   if (wsl_open_stack(disk, which, &st, &info)) {
@@ -794,7 +805,7 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
   if (cfg.service)
     printf("WSL: aviso: sem a imagem SODOS-Debian em %s o servico sobe esta distro, que nao tem o\n"
            "     agente de comandos: WSL exec e o BASH.EXE do Claude Code nao funcionam (so o console).\n",
-           img_dir[0] ? img_dir : "D:\\WSL");
+           img_dir[0] ? img_dir : IMG_DEFDIR);
   if (vhdx_dirty(st.vd))
     printf("WSL: aviso: o vhdx tem log pendente (o Windows nao fechou o WSL); o ext4 pode ter\n"
            "     journal por reaplicar, o Linux faz isso na camada de escrita em RAM.\n");
@@ -956,7 +967,7 @@ int main(int argc, char** argv) {
   }
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "/?")) {
     wsl_usage();
-    if (img_present()) printf("  (imagem propria %s em D:\\WSL: e a distro padrao)\n", IMG_NAME);
+    if (img_present()) printf("  (imagem propria %s em %s: e a distro padrao)\n", IMG_NAME, img_dir);
     return argc < 2;
   }
   /* sintaxe do wsl.exe do Windows: --list/-l [--verbose/-v] */
@@ -983,7 +994,7 @@ int main(int argc, char** argv) {
     return img_read_cmd(j, argv, save_local);
   }
   if (!secs) {
-    printf("WSL: sem a imagem D:\\WSL\\DEBIAN.IMG e sem SSD NVMe com o Windows\n");
+    printf("WSL: sem a imagem %s\\DEBIAN.000 (ou DEBIAN.IMG) e sem SSD NVMe com o Windows\n", IMG_DEFDIR);
     return 1;
   }
   return wsl_cli_read(argc, argv, &disk, save_local);

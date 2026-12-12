@@ -10,4 +10,4 @@ copia  src13/wsl/scripts/sodos  D:\WSL\SODOS
 # A imagem do Linux (src13/wsl/scripts/build-image.sh) vai a mao: sao 2 GB, e
 # o DEBIAN.IMG e o disco da VM, que muda com o uso. Copiar de novo apagaria o
 # que foi instalado nele.
-confere  D:\WSL\DEBIAN.IMG  | sem D:\WSL\DEBIAN.IMG o WSL e o bash do Claude nao sobem; copie src13/wsl/build/image/* para D:\WSL (2 GB, a mao)
+confere  D:\APPS\VM\DEBIAN.000  | sem a imagem em D:\APPS\VM o WSL e o bash do Claude nao sobem; o STARTUP.BAT baixa (release distribution) ou copie src13/wsl/build/image/* para D:\APPS\VM a mao

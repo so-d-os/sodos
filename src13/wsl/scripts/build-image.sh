@@ -37,10 +37,11 @@ OUT=${OUT:-$S/build/image}
 W=${WORK:-$HOME/wsltools/image-work}
 T=$HOME/wsltools
 KVER=${KVER:-$(uname -r)}
-MB=${MB:-2000}
+MB=${MB:-6144}
 PARTS=${PARTS:-1}
 [ "$PARTS" = 1 ] || [ "$MB" -lt 2048 ] || { echo "PARTS=0 pede MB < 2048 (k_fsize do SODOS e int)"; exit 1; }
-SUITE=${SUITE:-bookworm}
+# Debian 13: o gcc 14 (a libc++ 18 do Firefox pede gcc >= 13), clang 19, Node 20
+SUITE=${SUITE:-trixie}
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
 PKGS=bash,bash-completion,coreutils,procps,iproute2,iputils-ping,kmod,less,nano,ca-certificates,curl,wget,git
 PKGS=$PKGS,openssh-client,python3,file,xz-utils,unzip,util-linux,dpkg,apt,base-files,base-passwd,debianutils
@@ -48,6 +49,15 @@ PKGS=$PKGS,init-system-helpers,login,passwd,sed,grep,tar,gzip,findutils,diffutil
 PKGS=$PKGS,ncurses-bin,perl-base,mawk,dash,usrmerge,libc-bin,sysvinit-utils,mount
 # compilar o SODOS na VM (kernel, c_compiler, DLLs, WSL.EXE)
 PKGS=$PKGS,gcc,cpp,binutils,libc6-dev,make,nasm,e2fsprogs
+# FERRAMENTAS=1 (padrao): compilar na VM tambem o kernel, o c_compiler, o
+# WINE.DLL e o Firefox do SODOS (src13/firefox/docs/05-firefox-build.md):
+# g++, multilib, mtools, clang/lld/libclang, Node, cbindgen, cmake/meson/ninja
+# e o Rust nightly com rust-src em /opt/rust (rustup; /etc/profile.d/rust.sh).
+FERRAMENTAS=${FERRAMENTAS:-1}
+if [ "$FERRAMENTAS" = 1 ]; then
+  PKGS=$PKGS,g++,gcc-multilib,mtools,dosfstools,xxd,cpio,python3-venv,pkg-config,m4,bison,flex,patch
+  PKGS=$PKGS,zip,zstd,rsync,clang,lld,llvm,libclang-dev,nodejs,npm,cbindgen,cmake,meson,ninja-build
+fi
 
 mkdir -p "$OUT" "$W" "$T/debs"
 if [ ! -x "$T/mm/usr/bin/mmdebstrap" ] || { [ ! -x "$T/bb/bin/busybox" ] && [ ! -x "$T/bb/usr/bin/busybox" ]; } || [ ! -x "$T/fk/usr/bin/faked-sysv" ]; then
@@ -70,6 +80,17 @@ fi
 M=/lib/modules/$KVER
 KIMG=${KIMG:-/boot/vmlinuz-$KVER}
 [ -f "$KIMG" ] && [ -d "$M" ] || { echo "kernel $KVER nao achado ($KIMG e $M); KIMG= aponta o bzImage"; exit 1; }
+
+# 0. Rust nightly (FERRAMENTAS=1): rustup-init com RUSTUP_HOME/CARGO_HOME em
+# ~/wsltools/rust; os binarios do rustup acham a pasta pelas variaveis, entao
+# a arvore vai inteira para /opt/rust da imagem.
+if [ "$FERRAMENTAS" = 1 ] && [ ! -x "$T/rust/cargo/bin/rustc" ]; then
+  mkdir -p "$T/rust"
+  curl -sSf -o "$T/rustup-init" https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+  chmod +x "$T/rustup-init"
+  RUSTUP_HOME=$T/rust/rustup CARGO_HOME=$T/rust/cargo "$T/rustup-init" -y -q --no-modify-path \
+    --profile minimal --default-toolchain nightly -c rust-src
+fi
 
 # 1. Debian minimo (tar so desempacotado + os .deb em /sodos-debs)
 [ -n "$FRESH" ] && rm -f "$W/rootfs.tar"
@@ -344,7 +365,7 @@ cp "$KIMG" "$OUT/VMLINUZ"
 rm -f "$OUT/DEBIAN.IMG"
 cp "$BB" "$OUT/../busybox.tmp"
 unshare -r sh -e -c '
-W=$1; M=$2; KVER=$3; OUT=$4; MB=$5
+W=$1; M=$2; KVER=$3; OUT=$4; MB=$5; T=$6; SUITE=$7
 rm -rf "$W/root"; mkdir -p "$W/root"
 tar -xf "$W/rootfs.tar" -C "$W/root" --no-same-owner --exclude="./dev/*" 2>/dev/null || true
 install -m 755 "$W/sodos-init" "$W/root/sbin/sodos-init"
@@ -352,6 +373,12 @@ install -m 755 "$W/sodos-setup" "$W/root/sbin/sodos-setup"
 install -D -m 755 "$W/sodos-agent" "$W/root/usr/local/sbin/sodos-agent"
 install -D -m 755 "$4/../busybox.tmp" "$W/root/usr/local/bin/busybox"
 echo sodos-wsl > "$W/root/etc/hostname"
+if [ -x "$T/rust/cargo/bin/rustc" ]; then
+  mkdir -p "$W/root/opt" && cp -a "$T/rust" "$W/root/opt/rust"
+  mkdir -p "$W/root/etc/profile.d"
+  printf "export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo\nexport PATH=/opt/rust/cargo/bin:\$PATH\n" > "$W/root/etc/profile.d/rust.sh"
+fi
+printf "SODOS-Debian (%s) gerada em %s por src13/wsl/scripts/build-image.sh\n" "$SUITE" "$(date +%Y-%m-%d)" > "$W/root/etc/sodos-imagem"
 printf "/dev/vda / ext4 rw 0 1\n" > "$W/root/etc/fstab"
 mkdir -p "$W/root/lib/modules/$KVER"
 for f in kernel/drivers/block/virtio_blk.ko kernel/drivers/net/virtio_net.ko kernel/drivers/net/net_failover.ko \
@@ -364,16 +391,32 @@ done
 cp "$M/modules.order" "$M/modules.builtin" "$M/modules.builtin.modinfo" "$W/root/lib/modules/$KVER/" 2>/dev/null || true
 /sbin/depmod -b "$W/root" "$KVER"
 /usr/sbin/mke2fs -q -t ext4 -L SODOSWSL -d "$W/root" "$OUT/DEBIAN.IMG" "${MB}M"
-' sh "$W" "$M" "$KVER" "$OUT" "$MB"
+' sh "$W" "$M" "$KVER" "$OUT" "$MB" "$T" "$SUITE"
 rm -f "$OUT/../busybox.tmp"
 
 # 4. primeiro boot no QEMU: dpkg de verdade (root na VM)
-timeout 900 qemu-system-x86_64 -accel kvm -cpu host -m 2048 -nographic -no-reboot \
+timeout 3600 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 4096 -nographic -no-reboot \
   -kernel "$OUT/VMLINUZ" -initrd "$OUT/INITRD.IMG" \
   -append "console=ttyS0 root=/dev/vda rw init=/sbin/sodos-setup panic=-1" \
   -drive file="$OUT/DEBIAN.IMG",format=raw,if=virtio > "$W/setup.log" 2>&1 < /dev/null || true
 grep -a "sodos-setup\|SODOS-SETUP-OK\|Kernel panic\|initrd:" "$W/setup.log" | tail -8
 grep -aq SODOS-SETUP-OK "$W/setup.log" || { echo "build-image: o primeiro boot falhou (ver $W/setup.log)"; exit 1; }
+# Encolhe para o usado + FREE_MB (padrao 1024): o livre do ext4 so vira
+# download, e o que a VM grava vai para a camada em RAM (-w do WSL.EXE).
+FREE_MB=${FREE_MB:-1024}
+if [ "$FREE_MB" -gt 0 ]; then
+  PATH=$PATH:/sbin:/usr/sbin
+  e2fsck -fy "$OUT/DEBIAN.IMG" >/dev/null 2>&1 || true
+  resize2fs -M "$OUT/DEBIAN.IMG" >/dev/null 2>&1
+  bs=$(dumpe2fs -h "$OUT/DEBIAN.IMG" 2>/dev/null | awk '/^Block size:/{print $3}')
+  bc=$(dumpe2fs -h "$OUT/DEBIAN.IMG" 2>/dev/null | awk '/^Block count:/{print $3}')
+  mb=$(( (bc * bs >> 20) + FREE_MB ))
+  mb=$(( (mb + 1) / 2 * 2 )) # multiplo de 2 MB (IMG_CHUNK do WSL.EXE)
+  resize2fs "$OUT/DEBIAN.IMG" "${mb}M" >/dev/null 2>&1
+  truncate -s "${mb}M" "$OUT/DEBIAN.IMG"
+  e2fsck -fn "$OUT/DEBIAN.IMG" >/dev/null 2>&1 || { echo "build-image: o ext4 nao passou no e2fsck depois de encolher"; exit 1; }
+  echo "build-image: imagem com $mb MB ($FREE_MB MB livres)"
+fi
 if [ "$PARTS" = 1 ]; then
   rm -f "$OUT"/DEBIAN.[0-9][0-9][0-9]
   split -b 128M -d -a 3 "$OUT/DEBIAN.IMG" "$OUT/DEBIAN."

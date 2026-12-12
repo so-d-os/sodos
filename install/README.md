@@ -39,7 +39,7 @@ Ou direto, de qualquer pasta: `sh install/install.sh [-n] <disco> [componente...
 | `sodos.lst` | Programas do sistema em `D:\SODOS`, `LINKEXT.CFG` (sem sobrescrever) e os READMEs |
 | `src.lst` | Fontes para recompilar no SODOS: `D:\SRC\{MC,TOP,GIT,WIFI,CMD\XCOPY}`, `D:\DEVELOP\MAKE` e `D:\DEVELOP\CURL` |
 | `wine.lst` | `GIT.EXE` em `D:\WINE\BIN` |
-| `wsl.lst` | `D:\WSL.EXE`, o script `D:\WSL\SODOS` e um aviso se falta a imagem `D:\WSL\DEBIAN.IMG` |
+| `wsl.lst` | `D:\WSL.EXE`, o script `D:\WSL\SODOS` e um aviso se falta a imagem em `D:\APPS\VM` |
 
 ## Formato da lista
 
@@ -75,7 +75,7 @@ copia    src13/c_compiler/out/*.EXE      D:\   exceto=TEST.EXE
 copia    src13/content/icons             D:\SODOS\ICONS\   arvore
 copia    src13/content/LINKEXT.CFG       D:\SODOS\LINKEXT.CFG   preserva
 copia    src13/wsl/build/WSL.EXE         D:\WINE\BIN\BASH.EXE   opcional
-confere  D:\WSL\DEBIAN.IMG  | copie src13/wsl/build/image/* para D:\WSL a mão
+confere  D:\APPS\VM\DEBIAN.000  | o STARTUP.BAT baixa; ou copie src13/wsl/build/image/* para D:\APPS\VM a mão
 executa  src13/qemu/scripts/copy-qemu-disk.sh
 ```
 

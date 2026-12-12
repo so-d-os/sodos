@@ -1,18 +1,15 @@
 @ECHO OFF
-REM STARTUP.BAT [WIFI] - poe de pe um SODOS sem utilitarios a partir do git:
-REM D:\SOURCE\SODOS (git pull se ja e um clone; senao git clone). Dele saem
-REM os builds (WGET, UNTAR, CURL, GIT, MAKE, FFLAUNCH) e os arquivos de
-REM install/componentes. De fora so vem o que o SODOS nao compila: WSL e
-REM Firefox (pacote do src13/tools/mkpacote.sh) e o instalador do Claude.
-REM Precisa do BAT.EXE e do kit do CC; o BAT.EXE antigo le so 256 linhas.
+REM STARTUP.BAT [WIFI] - poe de pe um SODOS sem utilitarios a partir do git.
+REM Fase 1: WGET (compila se falta), clone ou pull em D:\SOURCE\SODOS. Fase 2:
+REM o STARTUP.BAT do clone (utils), da mesma versao dos fontes: builds, arquivos
+REM e a distribuicao (release do src13/tools/mkpacote.sh: WSL.EXE, imagem
+REM Debian em D:\APPS\VM, Firefox). O BAT.EXE antigo le so 256 linhas.
 IF %SODOSREPO%.==. SET SODOSREPO=https://github.com/so-d-os/sodos
 IF %SODOSRAW%.==. SET SODOSRAW=https://raw.githubusercontent.com/so-d-os/sodos/main
-IF %SODOSPAK%.==. SET SODOSPAK=https://github.com/so-d-os/sodos/releases/download/pacote
+IF %SODOSDIST%.==. SET SODOSDIST=https://github.com/so-d-os/sodos/releases/download/distribution
 SET SRC=D:\SOURCE\SODOS
+SET VM=D:\APPS\VM
 SET CLAUDEDIR=D:\WINE\APPS\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc
-ECHO === STARTUP do SODOS ===
-ECHO Repositorio: %SODOSREPO% em %SRC%
-ECHO Pacote: %SODOSPAK%
 IF NOT EXIST D:\CC.EXE GOTO SEMCC
 IF NOT EXIST D:\LIBC.DLL GOTO SEMCC
 IF NOT EXIST D:\TLS.DLL GOTO SEMCC
@@ -21,9 +18,11 @@ IF NOT EXIST D:\KERNEL.IMP GOTO SEMCC
 IF NOT EXIST D:\STDIO.H GOTO SEMCC
 IF NOT EXIST D:\SO.H GOTO SEMCC
 IF NOT EXIST D:\TLS.H GOTO SEMCC
+IF %1.==FASE2. GOTO FASE2
+ECHO === STARTUP do SODOS ===
+ECHO Repositorio: %SODOSREPO% em %SRC%
 MD D:\TEMP
 MD D:\SOURCE
-REM tls.h e dirall.h novos so para o GIT (o include todo nao casa com um kit velho)
 SET GINC=D:\TEMP\GITINC
 MD %GINC%
 IF %1.==WIFI. GOTO WIFI
@@ -34,15 +33,15 @@ ECHO --- Wi-Fi: NET WIFI START
 NET WIFI START
 NET DHCP
 :PASSO1
-ECHO --- 1/6 WGET e CURL
+ECHO --- 1/6 WGET (e CURL) para baixar
+IF NOT EXIST D:\WGET.EXE IF EXIST %SRC%\src13\c_compiler\examples\wget.c D:\CC.EXE -I D:\ -L D:\ -o D:\WGET.EXE %SRC%\src13\c_compiler\examples\wget.c D:\TLS.DLL
 IF NOT EXIST D:\WGET.EXE IF EXIST D:\WGET.C D:\CC.EXE -I D:\ -L D:\ -o D:\WGET.EXE D:\WGET.C D:\TLS.DLL
-IF NOT EXIST D:\CURL.EXE IF EXIST D:\DEVELOP\CURL\CURL.C D:\CC.EXE -I D:\ -L D:\ -o D:\CURL.EXE D:\DEVELOP\CURL\CURL.C D:\TLS.DLL
+IF NOT EXIST D:\WGET.EXE IF NOT EXIST D:\CURL.EXE IF EXIST D:\DEVELOP\CURL\CURL.C D:\CC.EXE -I D:\ -L D:\ -o D:\CURL.EXE D:\DEVELOP\CURL\CURL.C D:\TLS.DLL
 SET TEMBAIXA=0
 IF EXIST D:\CURL.EXE SET BAIXA=D:\CURL.EXE -s -L -o
 IF EXIST D:\WGET.EXE SET BAIXA=D:\WGET.EXE -O
 IF EXIST D:\CURL.EXE SET TEMBAIXA=1
 IF EXIST D:\WGET.EXE SET TEMBAIXA=1
-REM ---- 3. o repositorio: pull no clone que existe, clone se nao existe
 ECHO --- 2/6 repositorio git em %SRC%
 SET BOOT=0
 IF NOT EXIST D:\GIT.EXE GOTO GITBOOT
@@ -55,7 +54,6 @@ IF ERRORLEVEL 1 GOTO CLONEFALHA
 GOTO REPOOK
 :PULL
 ECHO git pull em %SRC%
-REM de dentro da pasta: o GIT.EXE ate 1.0.20, com "pull pasta", nao punha o .git em dia
 CD %SRC%
 D:\GIT.EXE pull
 IF ERRORLEVEL 1 ECHO AVISO: o git pull falhou; segue com o que ja esta em %SRC%
@@ -64,7 +62,6 @@ GOTO REPOOK
 IF %BOOT%==1 GOTO SEMREPO
 ECHO O clone falhou: NET DHCP e um GIT.EXE novo dos fontes de %SODOSRAW%
 NET DHCP
-REM ---- 3a. sem GIT.EXE (ou o velho falhou): um GIT dos fontes de SODOSRAW
 :GITBOOT
 IF %TEMBAIXA%==0 GOTO SEMBAIXAR
 SET BOOT=1
@@ -111,6 +108,12 @@ CD \
 GOTO REPO
 :REPOOK
 CD \
+IF NOT EXIST %SRC%\utils\STARTUP.BAT GOTO SEMREPO
+ECHO --- o resto vem do STARTUP.BAT do repositorio (%SRC%\utils)
+CALL %SRC%\utils\STARTUP.BAT FASE2
+GOTO FIM
+:FASE2
+SET GINC=D:\TEMP\GITINC
 IF NOT EXIST %SRC%\src13\git\git.c GOTO SEMREPO
 ECHO --- 3/6 compilando com os fontes de %SRC%
 CD %SRC%\src13\c_compiler\examples
@@ -124,7 +127,6 @@ IF ERRORLEVEL 1 ECHO AVISO: o CURL nao compilou
 CD %SRC%\src13\utils
 D:\CC.EXE -I D:\ -L D:\ -o D:\FFLAUNCH.EXE fflaunch.c
 IF ERRORLEVEL 1 ECHO AVISO: o FFLAUNCH (atalho do Firefox) nao compilou
-REM GIT com o TLS junto: o TLS.DLL de 8/12 nao tem o tls_random do ssh.c
 COPY %SRC%\src13\c_compiler\include\tls.h %GINC%\tls.h
 COPY %SRC%\src13\c_compiler\include\dirall.h %GINC%\dirall.h
 CD %SRC%\src13\c_compiler\tls
@@ -151,16 +153,14 @@ MD D:\WINE\USERS
 MD D:\WINE\USERS\SODOS
 MD D:\WINE\USERS\SODOS\.claude
 COPY %SRC%\src13\docs\CLAUDE-SODOS.md D:\WINE\USERS\SODOS\.claude\CLAUDE.md
-REM o proximo STARTUP e o do repositorio (o BAT.EXE ja leu este inteiro)
 COPY %SRC%\utils\STARTUP.BAT D:\STARTUP.BAT
 IF NOT EXIST D:\RODACLAUDE.BAT COPY %SRC%\utils\RODACLAUDE.BAT D:\RODACLAUDE.BAT
 IF NOT EXIST D:\RECLAUDE.BAT COPY %SRC%\utils\RECLAUDE.BAT D:\RECLAUDE.BAT
 IF NOT EXIST D:\WSLREST.BAT COPY %SRC%\utils\WSLREST.BAT D:\WSLREST.BAT
-ECHO --- 5/6 WSL
-IF EXIST D:\WSL\PACOTE.OK GOTO WSLBASH
-IF EXIST D:\WSL.EXE IF EXIST D:\WSL\DEBIAN.000 GOTO WSLBASH
-IF EXIST D:\WSL.EXE IF EXIST D:\WSL\DEBIAN.IMG GOTO WSLBASH
-D:\WGET.EXE %SODOSPAK%/PAKWSL.BAT D:\TEMP\PAKWSL.BAT
+ECHO --- 5/6 WSL: WSL.EXE e a imagem Debian (com gcc, clang, Rust, Node) em %VM%
+ECHO Distribuicao: %SODOSDIST%
+IF EXIST %VM%\PACOTE.OK GOTO WSLBASH
+D:\WGET.EXE %SODOSDIST%/PAKWSL.BAT D:\TEMP\PAKWSL.BAT
 IF ERRORLEVEL 1 GOTO SEMPAKWSL
 CALL D:\TEMP\PAKWSL.BAT
 IF ERRORLEVEL 1 GOTO FIREFOX
@@ -169,7 +169,7 @@ IF EXIST D:\WSL.EXE COPY D:\WSL.EXE D:\WINE\BIN\BASH.EXE
 ECHO WSL pronto: SET WSL=1 (ou no AUTOEXEC.BAT); console no Ctrl+F10
 GOTO FIREFOX
 :SEMPAKWSL
-ECHO AVISO: sem o pacote do WSL em %SODOSPAK% (src13/tools/mkpacote.sh)
+ECHO AVISO: sem o WSL em %SODOSDIST% (src13/tools/mkpacote.sh)
 :FIREFOX
 ECHO --- 6/6 Firefox e Claude
 MD D:\USER
@@ -178,7 +178,7 @@ MD D:\USER\DEFAULT\DESKTOP
 IF EXIST D:\FFLAUNCH.EXE COPY D:\FFLAUNCH.EXE D:\USER\DEFAULT\DESKTOP\FIREFOX.EXE
 IF EXIST D:\APPS\FIREFOX\FIREFOX.EXE GOTO RESUMO
 IF NOT EXIST D:\UNTAR.EXE GOTO SEMUNTAR
-D:\WGET.EXE %SODOSPAK%/PAKFF.BAT D:\TEMP\PAKFF.BAT
+D:\WGET.EXE %SODOSDIST%/PAKFF.BAT D:\TEMP\PAKFF.BAT
 IF ERRORLEVEL 1 GOTO SEMPAKFF
 CALL D:\TEMP\PAKFF.BAT
 GOTO RESUMO
@@ -186,7 +186,7 @@ GOTO RESUMO
 ECHO AVISO: sem D:\UNTAR.EXE o Firefox nao e extraido
 GOTO RESUMO
 :SEMPAKFF
-ECHO AVISO: sem o pacote do Firefox em %SODOSPAK% (src13/tools/mkpacote.sh)
+ECHO AVISO: sem o Firefox em %SODOSDIST% (src13/tools/mkpacote.sh)
 :RESUMO
 ECHO
 ECHO === Resumo ===
@@ -196,10 +196,10 @@ IF EXIST D:\CURL.EXE ECHO   ok  CURL.EXE
 IF EXIST D:\UNTAR.EXE ECHO   ok  UNTAR.EXE
 IF EXIST D:\GIT.EXE ECHO   ok  GIT.EXE
 IF EXIST D:\MAKE.EXE ECHO   ok  MAKE.EXE
-IF EXIST D:\WSL.EXE ECHO   ok  WSL.EXE
-IF NOT EXIST D:\WSL.EXE ECHO   --  WSL (sem pacote)
+IF EXIST %VM%\PACOTE.OK ECHO   ok  WSL.EXE e imagem Debian em %VM%
+IF NOT EXIST %VM%\PACOTE.OK ECHO   --  WSL (sem a distribuicao)
 IF EXIST D:\APPS\FIREFOX\FIREFOX.EXE ECHO   ok  Firefox (D:\APPS\FIREFOX)
-IF NOT EXIST D:\APPS\FIREFOX\FIREFOX.EXE ECHO   --  Firefox (sem pacote)
+IF NOT EXIST D:\APPS\FIREFOX\FIREFOX.EXE ECHO   --  Firefox (sem a distribuicao)
 IF EXIST %CLAUDEDIR%\app\Claude.exe GOTO CLAUDEOK
 IF NOT EXIST D:\SODOS\DRV\WINE.DLL GOTO SEMWINE
 ECHO Claude: baixando o instalador oficial

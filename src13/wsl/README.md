@@ -25,14 +25,20 @@ sequências são retiradas e só o texto passa.
 ## Imagem própria (PC sem Windows)
 
 Num PC só com Linux (sem NTFS) o WSL usa a distro **SODOS-Debian**, em
-`D:\WSL\` (`SET WSLDIR` muda a pasta), que vira a padrão quando existe:
+`D:\APPS\VM\`, a pasta da VM no disco do sistema (`SET WSLDIR` muda a pasta;
+`D:\WSL\`, a antiga, vale se só ela tem a imagem), que vira a padrão quando existe:
 
 ```
-D:\WSL\DEBIAN.IMG   ext4 com Debian 12 mínimo (bash, git, curl, python3, ...)
-  ou DEBIAN.000, DEBIAN.001...   a mesma imagem em partes (ganham do .IMG)
-D:\WSL\VMLINUZ      kernel (o do Linux que gerou a imagem)
-D:\WSL\INITRD.IMG   initrd pequeno: busybox + virtio_blk, monta /dev/vda
+D:\APPS\VM\DEBIAN.000, .001...  ext4 em partes de 128 MB (Debian 13 com gcc 14,
+                       clang/lld 19, Node 20, cbindgen, nasm, cmake, mtools e
+                       Rust nightly com rust-src em /opt/rust), ou DEBIAN.IMG
+D:\APPS\VM\VMLINUZ      kernel (o do Linux que gerou a imagem)
+D:\APPS\VM\INITRD.IMG   initrd pequeno: busybox + virtio_blk, monta /dev/vda
 ```
+
+O `utils/STARTUP.BAT` baixa o `WSL.EXE` e essas partes da release
+`distribution` do GitHub (`src13/tools/mkpacote.sh`), uns 4,6 GB, e continua de
+onde parou se o download cair.
 
 **Partes.** O `k_fsize` do SODOS devolve `int` (arquivo < 2 GB) e o 9p grava
 o arquivo inteiro de uma vez, então a imagem pode vir em partes `DEBIAN.000`,
@@ -113,7 +119,7 @@ pedidos pela segunda serial (ttyS1, `vmm/chan.c`) ao
 devolve stdout, stderr e o código. Ainda sem o D:/Z: dentro do Linux: o
 comando roda em `/mnt/<unidade>/...` (a pasta atual do SODOS).
 
-**Só a imagem SODOS-Debian tem o agente.** Sem `D:\WSL\DEBIAN.000` (ou
+**Só a imagem SODOS-Debian tem o agente.** Sem `D:\APPS\VM\DEBIAN.000` (ou
 `DEBIAN.IMG`), `VMLINUZ` e `INITRD.IMG`, o `SET WSL=1` sobe a distro do
 Windows (NTFS) só como console: o agente nunca diz READY. O `WSL exec` e o
 `BASH.EXE` agora dizem isso na hora (antes esperavam 120 s cada um). Num PC
@@ -229,7 +235,7 @@ SSD NVMe (cru, só leitura: k_nvme_raw_read)
 | `-a "texto"` | | espera este texto na saída antes do `-x` |
 | `-v` | | mostra portas/MMIO sem dispositivo e o total de saídas |
 | `-n` | | sem rede (sem a placa virtio-net) |
-| `-D PASTA` | `SET WSLDIR` ou `D:\WSL` | pasta da imagem própria só nesta VM |
+| `-D PASTA` | `SET WSLDIR` ou `D:\APPS\VM` | pasta da imagem própria só nesta VM |
 | `-b SSD:PART[r]` | | partição de outro SSD como `/dev/vdb`, gravando direto (veja abaixo); `r` no fim = só leitura |
 
 ### Disco de verdade para a VM (`-b`)
