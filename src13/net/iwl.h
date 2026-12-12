@@ -19,8 +19,17 @@ int iwl_up(void);
 /* Etapa 2: MCC/PHY/MAC/LINK + SCAN_REQ UMAC multi-canal (WIFI.CFG+UNII-1). */
 int iwl_scan(void);
 /* Como net wifi start no Realtek: WIFI.CFG → scan → match SSID/BSSID →
- * PMK → LINK ACTIVE → auth/assoc. DHCP/IP ainda depende de TXQ de dados. */
+ * PMK → LINK ACTIVE → auth/assoc → WPA2 (CCMP por software) → net_attach
+ * → DHCP. 0 = conectado e com IP. */
 int iwl_start(const char* cfg_path);
+/* 1 enquanto o link Intel esta entregue a pilha de rede. */
+int iwl_linked(void);
+/* Deauth, solta a pilha e para o firmware. */
+void iwl_stop(void);
+/* Estado e contadores na tela; grava o log. */
+void iwl_status(void);
+/* Falha de ARP/DNS/TCP da pilha (net_note) para o IWL.LOG. */
+void iwl_note(const char* what, uint32_t v);
 /* Comando "net wifi intel": chama iwl_start (fluxo WIFI.CFG completo). */
 int iwl_cmd(void);
 /* MAC lido da placa (valido depois de iwl_up). */

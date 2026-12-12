@@ -119,20 +119,34 @@
 #define IWL_ALIVE_STATUS_OK      0xCAFEu
 #define STATION_TYPE_PEER        0
 #define STATION_TYPE_AUX         3
-#define SESSION_PROTECT_CONF_ASSOC 1
+/* enum iwl_mvm_session_prot_conf_id (fw/api/time-event.h): ASSOC = 0.
+ * Build 469 mandava 1 (GO_CLIENT_ASSOC, "not used") num MAC BSS_STA e o
+ * firmware assertava 0x2000340D com data1 = 1 (conf_id), data2 = 5 (tipo). */
+#define SESSION_PROTECT_CONF_ASSOC 0
+#define RLC_CONFIG_CMD           0x08    /* DATA_PATH, ver 2 neste firmware */
+#define MCAST_FILTER_CMD         0xD0    /* legado, ver 1 */
+#define IWL_TID_NON_QOS          0u      /* dados sem QoS: fila propria, tid 0 */
 /* AX210+ TX_CMD flags (iwl_tx_cmd_flags) — NAO os TX_CMD_FLG_* legados. */
 #define IWL_TX_FLAGS_CMD_RATE    (1u << 0)
 #define IWL_TX_FLAGS_ENCRYPT_DIS (1u << 1)
 #define IWL_TX_FLAGS_HIGH_PRI    (1u << 2)
-/* rate_n_flags V2 (rs.h): OFDM 6M + antena A/B. */
+/* offload_assist do TX_CMD gen3: tamanho do cabecalho MAC em palavras de
+ * 16 bits nos bits 8..12 (iwl_mvm_tx_csum poe isso em TODO quadro). */
+#define IWL_TX_OFFLD_MH_SIZE_POS 8u
+/* rate_n_flags V2 (rs.h): tipo de modulacao nos bits 8..10 (CCK = 0,
+ * OFDM legado = 1), indice 0..7 = 6..54 Mbps (ou 0..3 = 1..11 no CCK),
+ * antena A = bit 14, B = bit 15. */
 #define RATE_MCS_ANT_POS         14u
 #define RATE_MCS_MOD_TYPE_POS    8u
 #define RATE_MCS_MOD_TYPE_OFDM   (1u << RATE_MCS_MOD_TYPE_POS)
 #define IWL_TX_CMD_LIFE_INFINITE 0xFFFFFFFFu
-/* AX210 min_txq_size: mesma fila 128 do CMDQ; TID mgmt vira IWL_MGMT_TID. */
-#define MGMT_TXQ_N               128u
-#define MGMT_TXQ_TFD_SZ          256u
-#define MGMT_TXQ_BUF_SZ          512u
+/* Filas de TX: mgmt 128 TFDs (min_txq_size do AX210), dados 256
+ * (IWL_DEFAULT_QUEUE_SIZE). Tabela de byte-count: 1024 x le16 no AX210. */
+#define TXQ_MGMT_N               128u
+#define TXQ_DATA_N               256u
+#define TXQ_TFD_SZ               256u
+#define TXQ_BUF_SZ               2048u
+#define TXQ_BC_SZ                4096u
 
 #define IWL_VID 0x8086u
 #define BAR_LEN 0x4000u
@@ -145,7 +159,7 @@
 
 /* ---------- log ---------- */
 
-#define LOG_MAX 16384
+#define LOG_MAX 131072
 static char logb[LOG_MAX];
 static int logn;
 static const char* last_err = "";
@@ -633,13 +647,32 @@ static uint8_t* iml_dma;
 static uint8_t* cmd_tfd;     /* CMDQ_N x 256 */
 static uint8_t* cmd_buf;     /* CMDQ_N x CMD_BUF */
 static uint32_t cmd_wp;      /* write_ptr (mod 65536) */
-/* Fila de mgmt (SCD_QUEUE_CONFIG): TFD + byte-count gen3 + buffers TX_CMD. */
-static uint8_t* mgmt_tfd;
-static uint8_t* mgmt_bc;     /* MGMT_TXQ_N x le16 */
-static uint8_t* mgmt_buf;    /* MGMT_TXQ_N x MGMT_TXQ_BUF_SZ */
-static uint32_t mgmt_qid;    /* 0 = ainda nao alocada */
-static uint32_t mgmt_wp;
-static uint32_t mgmt_sta_id;
+/* Filas de TX (SCD_QUEUE_CONFIG): TFD + byte-count gen3 + buffers TX_CMD.
+ * mgmt = TID 15 (auth/assoc); dados = TID 0 (dados sem QoS e EAPOL). */
+struct txq {
+  uint8_t* tfd;        /* n x TXQ_TFD_SZ */
+  uint8_t* bc;         /* tabela de byte-count (le16 por TFD) */
+  uint8_t* buf;        /* n x TXQ_BUF_SZ */
+  uint32_t n;          /* TFDs (potencia de 2) */
+  uint32_t qid;        /* 0 = ainda nao alocada */
+  uint32_t wp;         /* write_ptr (mod 65536) */
+  uint32_t sent, done; /* enfileirados e respondidos pelo firmware */
+  uint32_t ok, fail;   /* respostas com ACK e sem */
+  uint32_t fail_run, ok_run;
+  uint32_t full;       /* envios recusados por fila cheia */
+  uint32_t last_status;
+  uint32_t stuck_at;   /* desde quando a fila esta cheia (ms; 0 = nao esta) */
+  uint8_t tid;
+};
+static struct txq txq_mgmt, txq_data;
+static void txq_reset(struct txq* q) {
+  q->qid = 0;
+  q->wp = 0;
+  q->sent = q->done = q->ok = q->fail = 0;
+  q->fail_run = q->ok_run = q->full = 0;
+  q->last_status = 0;
+  q->stuck_at = 0;
+}
 static uint8_t* rx_free;     /* RXQ_N x iwl_rx_transfer_desc (16) */
 static uint8_t* rx_used;     /* RXQ_N x iwl_rx_completion_desc (32) */
 static uint8_t* rb_stts;     /* __le16 closed_rb_num */
@@ -669,9 +702,8 @@ static int rings_alloc(void) {
   bzero(rb_stts, 64);
   bzero(prph_info, 4096);
   cmd_wp = 0;
-  mgmt_qid = 0;
-  mgmt_wp = 0;
-  mgmt_sta_id = 0;
+  txq_reset(&txq_mgmt);
+  txq_reset(&txq_data);
   /* RX livre: rbid = indice + 1 (0 e invalido); deixa 8 de folga para o
    * ponteiro de escrita (multiplo de 8) nao dar a volta. */
   for (i = 0; i < RXQ_N; i++) {
@@ -767,18 +799,32 @@ static uint32_t alive_status;
 
 /* ---------- scan: redes ouvidas ---------- */
 
-#define MAX_BSS 32
+#define MAX_BSS 64
 struct bss { uint8_t bssid[6]; char ssid[33]; int ch; int rssi; uint16_t cap; int rsn;
-             uint16_t bi; uint8_t dtim; };
+             uint16_t bi; uint8_t dtim;
+             uint16_t brates;            /* taxas basicas (rate_bit) */
+             char cc[2]; };              /* Country IE (0 = sem) */
 static struct bss bss_list[MAX_BSS];
 static int n_bss;
 static int scan_done, scan_iter, n_mpdu, n_other;
 static int auth_seen, auth_status;
+static int auth_rx_n;                    /* quadros de auth do AP para nos */
 static int assoc_seen;
 static uint16_t assoc_status, assoc_aid;
+static int deauth_seen;
+static uint32_t deauth_reason;
+
+/* Taxa em unidades de 500 kb/s -> bit: 0..3 = CCK 1/2/5.5/11, 4..11 = OFDM
+ * 6/9/12/18/24/36/48/54. 0 = nao e taxa (seletor de BSS membership). */
+static uint16_t rate_bit(uint32_t r) {
+  static const uint8_t tab[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+  int i;
+  for (i = 0; i < 12; i++) if (tab[i] == r) return (uint16_t)(1u << i);
+  return 0;
+}
 
 /* pad: MFLG2_PAD = 2 B apos o MAC hdr (24) antes do body do beacon/probe. */
-static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
+static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad, int ch_rx) {
   const uint8_t* ie;
   uint32_t left, body, fixed;
   struct bss b;
@@ -799,14 +845,24 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
       b.ssid[ie[1]] = 0;
     } else if (ie[0] == 3 && ie[1] >= 1) {
       b.ch = ie[2];
+    } else if (ie[0] == 61 && ie[1] >= 1) {  /* HT Operation: canal primario */
+      if (!b.ch) b.ch = ie[2];
     } else if (ie[0] == 48) {
       b.rsn = 1;
     } else if (ie[0] == 5 && ie[1] >= 2) {   /* TIM: count, period */
       b.dtim = ie[3];
+    } else if (ie[0] == 1 || ie[0] == 50) {  /* taxas; bit 7 = basica */
+      for (i = 0; i < ie[1]; i++)
+        if (ie[2 + i] & 0x80u) b.brates |= rate_bit(ie[2 + i] & 0x7Fu);
+    } else if (ie[0] == 7 && ie[1] >= 2) {   /* Country: "BR" + ambiente */
+      b.cc[0] = (char)ie[2];
+      b.cc[1] = (char)ie[3];
     }
     left -= (uint32_t)ie[1] + 2u;
     ie += ie[1] + 2;
   }
+  /* beacon de 5 GHz sem DS nem HT Operation: canal em que o radio ouviu */
+  if (!b.ch) b.ch = ch_rx;
   for (i = 0; i < n_bss; i++) {
     int k, same = 1;
     for (k = 0; k < 6; k++) if (bss_list[i].bssid[k] != b.bssid[k]) same = 0;
@@ -818,19 +874,236 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
   if (n_bss < MAX_BSS) bss_list[n_bss++] = b;
 }
 
+/* ---------- conexao: estado que o RX usa (auth/assoc, WPA2, dados) ---------- */
+
+static uint8_t ap_bssid[6];
+static uint16_t ap_bi;                   /* beacon interval (TU) do AP */
+static uint8_t ap_dtim;                  /* DTIM period do AP (TIM IE) */
+static uint16_t ap_cap;                  /* capability do beacon do AP */
+static uint16_t ap_brates;               /* taxas basicas do AP (rate_bit) */
+static char ap_cc[3];                    /* pais do Country IE do AP ("" = sem) */
+static struct wpa_sm iwl_sm;
+/* 0 = parado; 1 = auth/assoc; 2 = associado, handshake WPA2; 3 = no ar */
+static int conn_stage;
+static int keys_ready;                   /* PTK instalada: dados cifrados (CCMP) */
+static int eapol_hold;                   /* segura o EAPOL ate os comandos pos-assoc */
+static uint8_t eapol_held[600];
+static int eapol_held_len, eapol_held_clear;
+static int link_dead;                    /* o AP desconectou ou o firmware parou */
+static uint32_t link_reason;
+static uint16_t tx_seq;                  /* sequencia 802.11 (mgmt e dados sem QoS) */
+static uint32_t rx_last_sc[17];          /* ultimo seq-ctl por TID (16 = sem QoS) */
+static uint64_t rx_pn_uni[17], rx_pn_grp;  /* menor PN CCMP ainda aceito (anti-replay) */
+static uint32_t rx_trim;                 /* bytes que sobram depois do MIC */
+static int rx_trim_ok;
+static uint32_t n_ap_bcn;                /* beacons do nosso AP */
+static uint32_t ap_heard_ms;             /* ultimo quadro do AP (net_ms) */
+static uint32_t rx_data_n, rx_ucast, rx_eapol, rx_bad, rx_nokey, rx_dup, rx_replay;
+static uint32_t rx_eth, rx_eth_drop, rx_unsup, rx_clear;
+static uint32_t tx_data_n, tx_data_fail;
+static uint32_t data_rate_idx = 4;       /* OFDM: 0 = 6M ... 4 = 24M ... 7 = 54M */
+static uint32_t n_txresp, tx_last_status;
+static int sp_started;                   /* SESSION_PROTECTION_NOTIF start=1 */
+static uint32_t chub_mcc;                /* MCC_CHUB_UPDATE: pais que o firmware achou */
+static uint32_t chub_src;                /* ... e a fonte (iwl_mcc_source) */
+static int n_mpdu_drop;
+
+/* Ethernet ja decifrada esperando a pilha (net_link.rx). */
+#define ETHQ_N   64u
+#define ETH_MAX  1600u
+static uint8_t* ethq;                    /* ETHQ_N x ETH_MAX */
+static uint16_t ethq_len[ETHQ_N];
+static uint32_t ethq_h, ethq_t;          /* contadores livres; indice = & (N-1) */
+static uint8_t rxf[2400];
+static const uint8_t llc_snap[6] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00 };
+
+static int tx_eapol(const uint8_t* body, int n, int clear);
+
+static int mac_eq(const uint8_t* a, const uint8_t* b) {
+  int i;
+  for (i = 0; i < 6; i++) if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+/* p = LLC/SNAP (6) + ethertype (2) + dados; vira Ethernet II na fila. */
+static void ethq_push(const uint8_t* da, const uint8_t* sa, const uint8_t* p, int plen) {
+  uint32_t slot = ethq_h & (ETHQ_N - 1u);
+  uint8_t* e;
+  int k, n = 14 + plen - 8;
+  if (!ethq || plen < 8 || n > (int)ETH_MAX || ethq_h - ethq_t >= ETHQ_N) {
+    rx_eth_drop++;
+    return;
+  }
+  e = ethq + slot * ETH_MAX;
+  for (k = 0; k < 6; k++) {
+    e[k] = da[k];
+    e[6 + k] = sa[k];
+  }
+  e[12] = p[6];
+  e[13] = p[7];
+  bcopy(e + 14, p + 8, (uint32_t)(plen - 8));
+  ethq_len[slot] = (uint16_t)n;
+  ethq_h++;
+  rx_eth++;
+}
+
+/* EAPOL-Key do AP (sem 802.11 nem LLC): handshake de 4 vias e de grupo. */
+static void eapol_in(const uint8_t* e, int n, int clear) {
+  static uint8_t out[600];
+  uint32_t info = n >= 7 ? (((uint32_t)e[5] << 8) | e[6]) : 0;
+  int r;
+  if (eapol_hold) {
+    /* Linux so responde depois do MAC marcado "associado" no firmware;
+     * guarda a msg 1/4 que chegou no meio dos comandos pos-assoc. */
+    if (n > 0 && n <= (int)sizeof eapol_held) {
+      bcopy(eapol_held, e, (uint32_t)n);
+      eapol_held_len = n;
+      eapol_held_clear = clear;
+    }
+    return;
+  }
+  r = wpa_eapol_rx(&iwl_sm, e, n, out, (int)sizeof out);
+  rx_eapol++;
+  ilog_hex("[iwl] EAPOL do AP: info ", info);
+  ilog_hex("[iwl] EAPOL do AP: bytes ", (uint32_t)n);
+  if (r < 0) {
+    ilog("[iwl] EAPOL recusado (MIC errado = senha errada, ou replay)\n");
+    return;
+  }
+  if (info & 0x0100u) rx_pn_grp = 0;      /* msg 3/4 ou de grupo: GTK novo */
+  if (r > 0) {
+    /* a resposta sai como o pedido chegou: em claro no handshake de 4
+     * vias (e numa msg 3/4 repetida), cifrada na troca da chave de grupo */
+    int rc = tx_eapol(out, r, clear);
+    ilog(rc == 0 ? "[iwl] EAPOL respondido\n" : "[iwl] EAPOL: a resposta NAO saiu (fila de TX)\n");
+  }
+  if (iwl_sm.state >= WPA_PTK_DONE && !keys_ready) {
+    keys_ready = 1;                       /* a msg 4/4 ja saiu em claro */
+    ilog("[iwl] WPA2: chaves instaladas\n");
+  }
+}
+
+/* Quadro de dados (modelo: rx_frame do wifi.c). f = cabecalho 802.11;
+ * mlen = bytes do MPDU, com os 2 de pad depois do cabecalho quando pad;
+ * crc = bytes de MIC/CRC que o descritor diz que sobraram no fim. Sem
+ * chave no firmware os dados chegam cifrados: CCMP aqui, como no swcrypto
+ * do Linux. EAPOL vai para o handshake; o resto vira Ethernet na fila. */
+static void rx_data_frame(const uint8_t* f, uint32_t mlen, int pad, uint32_t crc, uint32_t status) {
+  uint32_t hl, body, blen, tid = 16u;
+  const uint8_t* p;
+  int plen, group;
+  if (conn_stage < 1 || mlen < 24u) return;
+  if ((f[1] & 3u) != 2u || !mac_eq(f + 10, ap_bssid)) return;   /* FromDS, do nosso AP */
+  group = f[4] & 1;
+  if (!group && !mac_eq(f + 4, mac)) return;
+  ap_heard_ms = net_ms();
+  if (f[0] & 0x40u) return;                                     /* Null: sem dados */
+  if (mac_eq(f + 16, mac)) return;                              /* nosso broadcast voltando */
+  hl = 24;
+  if (f[0] & 0x80u) {
+    hl += 2;
+    if (f[1] & 0x80u) hl += 4;
+    tid = f[24] & 0x0Fu;
+  }
+  body = hl + (pad ? 2u : 0u);
+  if (mlen <= body) return;
+  /* fragmento ou A-MSDU: so com QoS/HT, que a associacao nao pede */
+  if ((f[1] & 0x04u) || (f[22] & 0x0Fu) || ((f[0] & 0x80u) && (f[24] & 0x80u))) {
+    rx_unsup++;
+    return;
+  }
+  blen = mlen - body;
+  if (hl + blen > sizeof rxf) return;
+  if (!group) {
+    uint32_t sc = get16(f + 22);
+    if ((f[1] & 0x08u) && rx_last_sc[tid] == sc) {              /* Retry repetido */
+      rx_dup++;
+      return;
+    }
+    rx_last_sc[tid] = sc;
+    rx_ucast++;
+  }
+  rx_data_n++;
+  if (rx_data_n <= 4u) {
+    ilog_hex("[iwl] dados do AP: fc ", (uint32_t)f[0] | ((uint32_t)f[1] << 8));
+    ilog_hex("[iwl] dados do AP: bytes | pad<<16 | sobra<<24 ", blen | ((uint32_t)pad << 16) | (crc << 24));
+  }
+  bcopy(rxf, f, hl);
+  bcopy(rxf + hl, f + body, blen);
+  if (rxf[1] & 0x40u) {
+    static const uint8_t more[4] = { 0, 4, 8, 12 };
+    const uint8_t* key = group ? iwl_sm.gtk : iwl_sm.ptk + 32;
+    uint64_t pn = 0;
+    uint64_t* last = group ? &rx_pn_grp : &rx_pn_uni[tid];
+    uint32_t cand[6];
+    int nc = 0, t, ok = 0;
+    if (!keys_ready || (group && !iwl_sm.gtk_len)) {
+      rx_nokey++;
+      return;
+    }
+    /* Quantos bytes sobram depois do MIC: primeiro o que o descritor diz
+     * (como o Linux), depois o que ja funcionou; enquanto nenhum quadro
+     * decifrou, tenta tambem 0/4/8/12 e guarda o que der certo. */
+    cand[nc++] = crc;
+    if (rx_trim_ok && rx_trim != crc) cand[nc++] = rx_trim;
+    if (!rx_trim_ok)
+      for (t = 0; t < 4; t++) if (more[t] != crc) cand[nc++] = more[t];
+    plen = 0;
+    for (t = 0; t < nc && !ok; t++) {
+      uint32_t trim = cand[t];
+      if (blen < 16u + 8u + trim) continue;
+      if (t > 0) bcopy(rxf + hl, f + body, blen);               /* o decrypt estraga rxf */
+      plen = (int)(blen - 16u - trim);
+      if (wpa_ccmp_decrypt(key, rxf, (int)hl, plen, &pn) == 0) {
+        ok = 1;
+        if (!rx_trim_ok || trim != rx_trim) {
+          ilog_hex("[iwl] CCMP rx ok; bytes de sobra no fim ", trim);
+          ilog_hex("[iwl] CCMP rx ok; o descritor dizia ", crc);
+        }
+        rx_trim = trim;
+        rx_trim_ok = 1;
+      }
+    }
+    if (!ok) {
+      rx_bad++;
+      if (rx_bad <= 4u) {
+        ilog_hex("[iwl] CCMP rx: MIC errado, bytes ", blen);
+        ilog_hex("[iwl] CCMP rx: status do MPDU ", status);
+        ilog_hex("[iwl] CCMP rx: fc/grupo ", (uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)group << 16));
+      }
+      return;
+    }
+    if (pn < *last) {                     /* *last = menor PN ainda aceito */
+      rx_replay++;
+      return;
+    }
+    *last = pn + 1u;
+    p = rxf + hl + 8;
+  } else {
+    p = rxf + hl;
+    plen = (int)blen;
+  }
+  if (plen < 8 || p[0] != 0xAA || p[1] != 0xAA || p[2] != 0x03) return;
+  if (p[6] == 0x88 && p[7] == 0x8E) {
+    eapol_in(p + 8, plen - 8, (rxf[1] & 0x40u) ? 0 : 1);
+    return;
+  }
+  if (!(rxf[1] & 0x40u)) {                                      /* dado em claro numa rede WPA2 */
+    rx_clear++;
+    return;
+  }
+  ethq_push(rxf + 4, rxf + 16, p, plen);
+}
+
 /* AX203 (= familia AX210): iwl_rx_mpdu_desc com uniao v3 = 64 B.
  * Linux: frame comeca apos o descritor; nao usar (len - mlen) — padding
  * no fim deslocava o FC e o porte via 2 MPDU sem achar beacon. */
 #define IWL_RX_MPDU_DESC_SIZE_V3  64u
 #define IWL_RX_MPDU_MFLG2_PAD     0x20u
 #define IWL_RX_MPDU_STATUS_CRC_OK 0x1u
-static int n_mpdu_drop;
-static int n_txresp;
-static uint32_t tx_last_status;
-static int sp_started;                   /* SESSION_PROTECTION_NOTIF start=1 */
 
 static void on_mpdu(const struct pkt* p) {
-  uint32_t mlen, status;
+  uint32_t mlen, status, crc, flen, body, sub;
   const uint8_t* f;
   int rssi = 0, pad = 0;
   n_mpdu++;
@@ -839,7 +1112,7 @@ static void on_mpdu(const struct pkt* p) {
     return;
   }
   mlen = get16(p->data);
-  if (!mlen || mlen + IWL_RX_MPDU_DESC_SIZE_V3 > p->len) {
+  if (mlen < 24u || mlen + IWL_RX_MPDU_DESC_SIZE_V3 > p->len) {
     n_mpdu_drop++;
     if (n_mpdu <= 4) {
       ilog_hex("[iwl] MPDU drop mlen ", mlen);
@@ -853,6 +1126,9 @@ static void on_mpdu(const struct pkt* p) {
     return;
   }
   pad = (p->data[3] & IWL_RX_MPDU_MFLG2_PAD) ? 1 : 0;
+  /* mac_flags1 bits 4..7: MIC/CRC que sobrou no fim do MPDU, em palavras
+   * de 2 B (iwl_mvm_create_skb do Linux tira esses bytes do tamanho). */
+  crc = ((uint32_t)(p->data[2] >> 4) & 0xFu) * 2u;
   f = p->data + IWL_RX_MPDU_DESC_SIZE_V3;
   /* v3: energy_a/b em +40/+41 — magnitude em dB (Linux: sem sinal) */
   {
@@ -864,26 +1140,95 @@ static void on_mpdu(const struct pkt* p) {
     ilog_hex("[iwl] MPDU mlen ", mlen);
     ilog_hex("[iwl] MPDU fc ", (uint32_t)f[0] | ((uint32_t)f[1] << 8));
     ilog_hex("[iwl] MPDU status ", status);
-    ilog_hex("[iwl] MPDU pad ", (uint32_t)pad);
+    ilog_hex("[iwl] MPDU flags1/2 (pad = 0x2000) ", (uint32_t)p->data[2] | ((uint32_t)p->data[3] << 8));
   }
-  if ((f[0] & 0xFCu) == 0x80u || (f[0] & 0xFCu) == 0x50u)
-    bss_add(f, mlen, rssi, pad);
-  /* Auth seq2 / Assoc resp durante connect */
-  if ((f[0] & 0xFCu) == 0xB0u && mlen >= 30) { /* auth */
-    int j, to_us = 1;
-    for (j = 0; j < 6; j++) if (f[4 + j] != mac[j]) to_us = 0;
-    if (to_us && get16(f + 26) == 2) {
+  if ((f[0] & 0x0Cu) == 0x08u) {                 /* dados */
+    rx_data_frame(f, mlen, pad, crc, status);
+    return;
+  }
+  if ((f[0] & 0x0Cu) != 0x00u) return;           /* controle */
+  flen = mlen > crc + 24u ? mlen - crc : mlen;
+  body = 24u + (pad ? 2u : 0u);
+  sub = f[0] & 0xFCu;
+  if (mac_eq(f + 10, ap_bssid)) ap_heard_ms = net_ms();
+  if (sub == 0x80u || sub == 0x50u) {            /* beacon / probe response */
+    bss_add(f, flen, rssi, pad, p->data[42]);
+    if (sub == 0x80u && mac_eq(f + 16, ap_bssid)) n_ap_bcn++;
+  } else if (sub == 0xB0u && flen >= body + 6u && mac_eq(f + 4, mac) && mac_eq(f + 10, ap_bssid)) {
+    /* auth: algoritmo(2), numero da transacao(2), status(2) */
+    uint32_t seq = get16(f + body + 2), st = get16(f + body + 4);
+    auth_rx_n++;
+    if (auth_rx_n <= 4) {
+      ilog_hex("[iwl] auth do AP: transacao ", seq);
+      ilog_hex("[iwl] auth do AP: status ", st);
+    }
+    if (seq == 2u) {
       auth_seen = 1;
-      auth_status = (int)get16(f + 28);
+      auth_status = (int)st;
+    }
+  } else if ((sub == 0x10u || sub == 0x30u) && flen >= body + 6u && mac_eq(f + 4, mac) &&
+             mac_eq(f + 10, ap_bssid)) {
+    /* (re)assoc response: capability(2), status(2), AID(2) */
+    assoc_seen = 1;
+    assoc_status = (uint16_t)get16(f + body + 2);
+    assoc_aid = (uint16_t)(get16(f + body + 4) & 0x3FFFu);
+  } else if ((sub == 0xC0u || sub == 0xA0u) && flen >= body + 2u && mac_eq(f + 10, ap_bssid) &&
+             (mac_eq(f + 4, mac) || (f[4] & 1u))) {
+    uint32_t why = get16(f + body);
+    deauth_seen = 1;
+    deauth_reason = why;
+    if (conn_stage >= 1) {
+      ilog(sub == 0xC0u ? "[iwl] deauth do AP, motivo " : "[iwl] disassoc do AP, motivo ");
+      ilog_hex("", why);
+    }
+    if (conn_stage >= 2 && !link_dead) {
+      link_dead = 1;
+      link_reason = why | (sub == 0xC0u ? 0x10000u : 0x20000u);
     }
   }
-  if ((f[0] & 0xFCu) == 0x10u && mlen >= 30) { /* assoc resp */
-    int j, to_us = 1;
-    for (j = 0; j < 6; j++) if (f[4 + j] != mac[j]) to_us = 0;
-    if (to_us) {
-      assoc_seen = 1;
-      assoc_status = (uint16_t)get16(f + 26);
-      assoc_aid = (uint16_t)get16(f + 28) & 0x3FFFu;
+}
+
+/* Resposta de TX (iwl_mvm_tx_resp v6/v7) de uma fila de dados/mgmt:
+ * seq = qid<<8 | indice do TFD. status (agg_tx_status) no offset 40: byte
+ * baixo 0x01/0x02 = saiu e o AP confirmou (ACK); 0x8x = falhou (0x82/0x83
+ * = sem ACK depois das retentativas). */
+static void on_tx_resp(const struct pkt* p) {
+  uint32_t st = p->len >= 42u ? get16(p->data + 40) : 0xFFFFu;
+  /* tx_queue (le16 no offset 36) e o numero inteiro da fila; no seq so
+   * cabem 5 bits dele */
+  uint32_t qid = p->len >= 38u ? get16(p->data + 36) : ((p->seq >> 8) & 0x1Fu);
+  struct txq* q = (txq_data.qid && qid == txq_data.qid) ? &txq_data : &txq_mgmt;
+  int ok = (st & 0xFFu) == 0x01u || (st & 0xFFu) == 0x02u;
+  n_txresp++;
+  tx_last_status = st;
+  if (q->done < q->sent) q->done++;
+  q->last_status = st;
+  q->stuck_at = 0;
+  if (ok) {
+    q->ok++;
+    q->fail_run = 0;
+    q->ok_run++;
+  } else {
+    q->fail++;
+    q->fail_run++;
+    q->ok_run = 0;
+  }
+  if (q == &txq_data) {
+    /* Sem TLC a taxa e fixa (do host): cai para a mais baixa quando o AP
+     * para de confirmar e volta para 24M depois de uma boa sequencia. */
+    if (!ok && q->fail_run == 8u && data_rate_idx != 0) {
+      data_rate_idx = 0;
+      ilog("[iwl] TX: 8 falhas seguidas, dados na taxa mais baixa\n");
+    } else if (ok && q->ok_run == 512u && data_rate_idx == 0) {
+      data_rate_idx = 4;
+    }
+  }
+  if (n_txresp <= 12u || (!ok && q->fail <= 16u)) {
+    ilog_hex("[iwl] TX resp seq ", p->seq);
+    ilog_hex("[iwl] TX resp status ", st);
+    if (p->len >= 8u) {
+      ilog_hex("[iwl] TX resp frames/bt/rts/retry ", get32(p->data));
+      ilog_hex("[iwl] TX resp taxa inicial ", get32(p->data + 4));
     }
   }
 }
@@ -918,34 +1263,35 @@ static void on_pkt(const struct pkt* p) {
     ilog_hex("[iwl] SESSION_PROTECTION notif start ", start);
     if (start) sp_started = 1;
   } else if (p->group == LEGACY_GROUP && p->cmd == TX_CMD && !(p->seq & 0x8000u)) {
-    /* Resposta TX (iwl_tx_resp v6+) da TXQ de mgmt: seq = qid<<8 | idx.
-     * Antes caia fora sem log (so notificacoes com 0x8000 eram logadas).
-     * status (agg_tx_status) no offset 40: byte baixo 0x01/0x02 = enviado
-     * com ACK; 0x8x = falha (0x82/0x83 = sem ACK apos as retentativas). */
-    n_txresp++;
-    tx_last_status = p->len >= 42u ? get16(p->data + 40) : 0xFFFFu;
-    if (n_txresp <= 8) {
-      ilog_hex("[iwl] TX resp seq ", p->seq);
-      ilog_hex("[iwl] TX resp bytes ", p->len);
-      if (p->len >= 4u) ilog_hex("[iwl] TX resp frames/bt/rts/retry ", get32(p->data));
-      ilog_hex("[iwl] TX resp status ", tx_last_status);
-    }
+    on_tx_resp(p);
+  } else if ((p->group == LEGACY_GROUP || p->group == 1) && p->cmd == 0xC9) {
+    /* MCC_CHUB_UPDATE_CMD: o firmware deduziu o pais pelos beacons */
+    /* iwl_mcc_chub_notif: mcc (le16), source_id, reservado */
+    chub_mcc = p->len >= 2u ? get16(p->data) : 0;
+    chub_src = p->len >= 3u ? p->data[2] : 0;
+    ilog_hex("[iwl] MCC_CHUB_UPDATE (pais que o firmware achou | fonte << 16) ", p->len >= 4u ? get32(p->data) : chub_mcc);
   } else if (n_other < 24 && (p->seq & 0x8000u)) {
     n_other++;
     ilog_hex("[iwl] notificacao (grupo<<8|cmd) ", ((uint32_t)p->group << 8) | p->cmd);
   }
 }
 
-/* Le o que chegou no RX. want_seq >= 0: para e devolve 1 ao achar a resposta
- * com esse numero de sequencia (copiada para resp). */
+/* Le o que chegou no RX. want_seq >= 0: devolve 1 ao achar a resposta com
+ * esse numero de sequencia (copiada para resp). -1: so esvazia. -2: modo
+ * da pilha de rede — para de consumir quando a fila de Ethernet enche, e o
+ * resto fica no anel da placa para a proxima chamada. */
 static uint8_t resp[2048];
 static uint32_t resp_len;
+static int in_rx;
 static int rx_poll(int want_seq) {
   uint32_t closed = get16(rb_stts) & 0x0FFFu & (RXQ_N - 1u);
   int found = 0;
+  if (in_rx) return 0;
+  in_rx = 1;
   while (rx_read != closed) {
     const uint8_t* cd = rx_used + rx_read * 32u;
     uint32_t rbid = get16(cd + 4), off = 0;
+    if (want_seq == -2 && ethq_h - ethq_t >= ETHQ_N / 2u) break;
     if (rbid >= 1 && rbid <= RXQ_N) {
       const uint8_t* b = rb[rbid - 1u];
       while (off + 8 <= RB_SIZE) {
@@ -980,6 +1326,7 @@ static int rx_poll(int want_seq) {
     }
     rx_read = (rx_read + 1u) & (RXQ_N - 1u);
   }
+  in_rx = 0;
   rx_kick();
   return found;
 }
@@ -1091,8 +1438,8 @@ const uint8_t* iwl_mac(void) { return mac; }
 
 int iwl_up(void) {
   uint32_t t0, spins = 0, z = 0;
-  logn = 0;
-  logb[0] = 0;
+  /* o log comeca em iwl_start: uma nova tentativa (firmware reiniciado)
+   * continua no mesmo arquivo */
   phy_ctxt_alive = 0;
   ilog("[iwl] Intel Wi-Fi: etapa 1 (firmware e NVM)\n");
   if (pci_up() != 0) return -1;
@@ -1229,7 +1576,9 @@ int iwl_up(void) {
 #define MAC_CFG_FILTER_ACCEPT_BEACON            (1u << 3)
 #define LINK_CONTEXT_MODIFY_ACTIVE              (1u << 0)
 #define LINK_CONTEXT_MODIFY_RATES_INFO          (1u << 1)
+#define LINK_CONTEXT_MODIFY_PROTECT_FLAGS       (1u << 2)
 #define LINK_CONTEXT_MODIFY_QOS_PARAMS          (1u << 3)
+#define LINK_CONTEXT_MODIFY_BEACON_TIMING       (1u << 4)
 #define IWL_PHY_CONTEXT_CMD_VER  4u      /* CMD_VERSIONS deste IWLSOHR.BIN */
 #define IWL_MAC_CONFIG_CMD_VER   2u
 #define IWL_LINK_CONFIG_CMD_VER  2u
@@ -1258,18 +1607,41 @@ static uint8_t scmd[2048];
 static uint8_t scan_ch = 52;             /* default = WIFI.CFG atual (5 GHz DFS) */
 static uint8_t scan_band = PHY_BAND_5;
 static uint8_t scan_ch_src;              /* 0=def 1=WIFI.CFG 2=IWLCH.TXT */
-static uint8_t scan_chs[12];             /* multi-canal UMAC */
+static uint8_t scan_chs[40];             /* multi-canal UMAC */
 static int scan_nch;
 static struct wifi_cfg iwl_nets[WIFI_CFG_MAX];
 static int iwl_nets_n;
 static struct wifi_cfg iwl_cfg;          /* rede escolhida (como cfg no Realtek) */
-static uint8_t ap_bssid[6];
-static uint16_t ap_bi;                   /* beacon interval (TU) do AP */
-static uint8_t ap_dtim;                  /* DTIM period do AP (TIM IE) */
 static int iwl_matched = -1;
 static uint8_t iwl_pmk[32];
-#define IWL_AUX_STA_ID           1u
 #define IWL_AP_STA_ID            0u
+/* Regulatorio: pais pedido ao firmware ("00" = nenhum) e o que ele devolveu
+ * para cada canal (NVM_CHANNEL_*: bit 0 valido, bit 3 ativo, bit 4
+ * radar/DFS). */
+#define MCC_SOURCE_BIOS          2u
+#define MCC_SOURCE_GET_CURRENT   0x10u
+static char mcc_want[3] = "00";
+static uint32_t reg_flags[128];
+static uint32_t reg_n;
+static int mcc_zz_sent;                  /* o MCC "ZZ" entrou nesta tentativa */
+
+/* Passos que o Linux faz mas que nao sao indispensaveis para trocar
+ * quadros. Se um deles derrubar o firmware, iwl_start sobe a placa de novo
+ * e segue sem ele, no mesmo boot e no mesmo log. */
+#define OPT_RLC         (1u << 0)
+#define OPT_SESSION     (1u << 1)
+#define OPT_SESSION2    (1u << 2)
+#define OPT_DATA_TXQ    (1u << 3)
+#define OPT_STA_ASSOC   (1u << 4)
+#define OPT_MAC_ASSOC   (1u << 5)
+#define OPT_MCAST       (1u << 6)
+#define OPT_TX_HOST     (1u << 7)
+#define OPT_WIDE_SCAN   (1u << 8)
+#define OPT_MCC_ZZ      (1u << 9)
+#define OPT_MCC_CC      (1u << 10)
+#define OPT_MCC_CHUB    (1u << 11)
+static uint32_t opt_skip;                /* passos desligados */
+static uint32_t opt_hit;                 /* o que derrubou o firmware nesta tentativa */
 
 static uint32_t valid_tx_ant(void) {
   uint32_t a = (fw_phy_cfg >> 16) & 0xFu;
@@ -1398,6 +1770,11 @@ static int match_wifi_cfg(void) {
       for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
       ap_bi = bss_list[k].bi;
       ap_dtim = bss_list[k].dtim;
+      ap_cap = bss_list[k].cap;
+      ap_brates = bss_list[k].brates;
+      ap_cc[0] = bss_list[k].cc[0];
+      ap_cc[1] = bss_list[k].cc[1];
+      ap_cc[2] = 0;
       if (bss_list[k].ch > 0) {
         scan_ch = (uint8_t)bss_list[k].ch;
         scan_band = band_of_channel(scan_ch);
@@ -1414,6 +1791,11 @@ static int match_wifi_cfg(void) {
       for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
       ap_bi = bss_list[k].bi;
       ap_dtim = bss_list[k].dtim;
+      ap_cap = bss_list[k].cap;
+      ap_brates = bss_list[k].brates;
+      ap_cc[0] = bss_list[k].cc[0];
+      ap_cc[1] = bss_list[k].cc[1];
+      ap_cc[2] = 0;
       if (!iwl_cfg.has_bssid) {
         for (j = 0; j < 6; j++) iwl_cfg.bssid[j] = ap_bssid[j];
         iwl_cfg.has_bssid = 1;
@@ -1436,22 +1818,78 @@ static uint32_t phy_lmac_id(void) {
   return IWL_LMAC_24G_INDEX;
 }
 
-/* LAR ligado no NVM: iwl_mvm_init_mcc manda MCC_UPDATE antes do PHY.
- * Build 435: PHY falhou igual em ch 52 e 36 sem MCC. Dominio "00" (world). */
-static int update_mcc(void) {
+/* MCC_UPDATE_CMD (iwl_mcc_update_cmd, 28 B): mcc = alpha2[0] << 8 |
+ * alpha2[1], source_id, 1 reservado, key, 20 reservados. Resposta v4 (capa
+ * MCC_UPDATE_11AX): status, mcc, cap, time, geo_info, source_id + 3
+ * reservados, n_channels em 16, flags de cada canal em 20. */
+static int mcc_send(const char* cc, uint32_t src) {
   uint8_t b[28];
+  uint32_t n, i;
   bzero(b, sizeof b);
-  put16(b + 0, 0x3030u);                 /* mcc = '0''0' */
-  b[2] = (uint8_t)MCC_SOURCE_DEFAULT;
-  ilog("[iwl] MCC_UPDATE world (LAR)\n");
+  put16(b + 0, ((uint32_t)(uint8_t)cc[0] << 8) | (uint8_t)cc[1]);
+  b[2] = (uint8_t)src;
+  ilog("[iwl] MCC_UPDATE (LAR) pais ");
+  ilog(cc);
+  ilog_hex(", fonte ", src);
   if (send_cmd(LEGACY_GROUP, MCC_UPDATE_CMD, 0, b, sizeof b, 1000) != 0) {
     dump_state();
     return fail("MCC_UPDATE sem resposta");
   }
-  if (resp_len >= 4) ilog_hex("[iwl] MCC status ", get32(resp));
-  if (resp_len >= 6) ilog_hex("[iwl] MCC aplicado ", (uint32_t)get16(resp + 4));
-  if (resp_len >= 16) ilog_hex("[iwl] MCC n_channels ", get32(resp + 12));
+  if (resp_len >= 4) ilog_hex("[iwl] MCC status (0 = novo, 1 = igual, 4 = pais recusado) ", get32(resp));
+  if (resp_len >= 6) {
+    char s[3];
+    s[0] = (char)resp[5];
+    s[1] = (char)resp[4];
+    s[2] = 0;
+    if (s[0] < 0x20 || s[0] > 0x7E || s[1] < 0x20 || s[1] > 0x7E) s[0] = s[1] = '?';
+    ilog("[iwl] MCC em vigor: ");
+    ilog(s);
+    ilog("\n");
+  }
+  if (resp_len >= 20) {
+    n = get32(resp + 16);
+    ilog_hex("[iwl] MCC fonte em vigor ", resp[12]);
+    ilog_hex("[iwl] MCC n_channels ", n);
+    if (n && n <= 128u && resp_len >= 20u + n * 4u) {
+      for (i = 0; i < n; i++) reg_flags[i] = get32(resp + 20u + i * 4u);
+      reg_n = n;
+    }
+  }
   return 0;
+}
+
+/* LAR ligado no NVM: como iwl_mvm_init_mcc, antes do PHY. Primeiro o
+ * dominio em vigor ("ZZ", fonte GET_CURRENT). Ate o build 469 ia "00" com
+ * fonte DEFAULT e o firmware respondia status 4 (pais recusado): o LAR
+ * nunca recebia um MCC valido. Depois, se pedido, o pais do AP (como o do
+ * ACPI no Linux, fonte BIOS). */
+static int update_mcc(void) {
+  reg_n = 0;
+  if (opt_skip & OPT_MCC_ZZ) {
+    if (mcc_send("00", MCC_SOURCE_DEFAULT) != 0) return -1;
+  } else {
+    if (mcc_send("ZZ", MCC_SOURCE_GET_CURRENT) != 0) {
+      opt_hit |= OPT_MCC_ZZ;
+      return -1;
+    }
+    mcc_zz_sent = 1;
+  }
+  if (mcc_want[0] != '0' && !(opt_skip & OPT_MCC_CC)) {
+    if (mcc_send(mcc_want, MCC_SOURCE_BIOS) != 0) {
+      opt_hit |= OPT_MCC_CC;
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Indice do canal na lista do NVM (iwl_uhb_nvm_channels): 1..14, depois
+ * 36..144 e 149..181 de 4 em 4. -1 = fora da lista. */
+static int reg_index(int ch) {
+  if (ch >= 1 && ch <= 14) return ch - 1;
+  if (ch >= 36 && ch <= 144 && !(ch & 3)) return 14 + (ch - 36) / 4;
+  if (ch >= 149 && ch <= 181 && !((ch - 149) & 3)) return 42 + (ch - 149) / 4;
+  return -1;
 }
 
 /* PHY_CONTEXT_CMD ver 4 + channel_info UHB (CHANNEL_CONFIG_API_S_VER_2).
@@ -1523,15 +1961,34 @@ static int add_mac_ctxt(void) {
  * bi/dtim) e so muda modify_mask/active. Build 451 mandava o ACTIVE com
  * taxas/QoS/bi zerados → UMAC 0x2010303E. */
 static void link_fill(uint8_t* b, uint32_t mask, uint32_t active) {
-  static const uint8_t qos[5][8] = {
-    { 15, 0, 0xFF, 0x03, 7, 0x01, 0, 0 },    /* BK fifo0 */
-    { 15, 0, 0xFF, 0x03, 3, 0x02, 0, 0 },    /* BE fifo1 */
-    { 7, 0, 15, 0, 2, 0x04, 0xC0, 0x0B },    /* VI fifo2 */
-    { 3, 0, 7, 0, 2, 0x08, 0xE0, 0x05 },     /* VO fifo3 */
-    { 15, 0, 0xFF, 0x03, 2, 0x10, 0, 0 },    /* MGMT fifo4 */
+  /* iwl_ac_qos por AC do firmware (BK, BE, VI, VO): cw_min, cw_max, aifsn,
+   * fifos_mask, edca_txop. fifos_mask = BIT(fifo) com os FIFOs do TX novo
+   * (enum iwl_gen2_tx_fifo: CMD 0, BK 1, BE 2, VI 3, VO 4), como
+   * iwl_mvm_set_fw_qos_params + iwl_mvm_ac_to_gen2_tx_fifo. Ate o build
+   * 469 iam os FIFOs do TX antigo (BK no FIFO 0, que e o de comandos) e
+   * uma quinta entrada que o Linux deixa zerada numa estacao. */
+  static const uint8_t qos[4][8] = {
+    { 15, 0, 0xFF, 0x03, 7, 0x02, 0, 0 },    /* BK: fifo 1 */
+    { 15, 0, 0xFF, 0x03, 3, 0x04, 0, 0 },    /* BE: fifo 2 */
+    { 7, 0, 15, 0, 2, 0x08, 0xC0, 0x0B },    /* VI: fifo 3 */
+    { 3, 0, 7, 0, 2, 0x10, 0xE0, 0x05 },     /* VO: fifo 4 */
   };
   uint32_t bi = ap_bi ? ap_bi : 100u, dtim = ap_dtim ? ap_dtim : 1u;
+  uint32_t cck = ap_brates & 0x0Fu, ofdm = (ap_brates >> 4) & 0xFFu, lo;
   int i;
+  /* iwl_mvm_ack_rates: as taxas basicas do AP mais as obrigatorias abaixo
+   * da menor delas; e nessas que o firmware responde ACK/CTS. Com 0xFF
+   * (tudo basico) o ACK de um quadro a 54 Mbps saia a 54 Mbps e o AP
+   * esperava 24. */
+  for (lo = 0; lo < 8 && !(ofdm & (1u << lo)); lo++) { }
+  if (lo > 4) ofdm |= 1u << 4;           /* 24 Mbps */
+  if (lo > 2) ofdm |= 1u << 2;           /* 12 Mbps */
+  ofdm |= 1u;                            /* 6 Mbps */
+  for (lo = 0; lo < 4 && !(cck & (1u << lo)); lo++) { }
+  if (lo > 3) cck |= 1u << 3;            /* 11 Mbps */
+  if (lo > 2) cck |= 1u << 2;            /* 5.5 Mbps */
+  if (lo > 1) cck |= 1u << 1;            /* 2 Mbps */
+  cck |= 1u;                             /* 1 Mbps */
   bzero(b, IWL_LINK_CONFIG_SIZE);
   put32(b + 0, FW_CTXT_ACTION_MODIFY);
   put32(b + 4, 0);                       /* link_id */
@@ -1540,11 +1997,16 @@ static void link_fill(uint8_t* b, uint32_t mask, uint32_t active) {
   for (i = 0; i < 6; i++) b[16 + i] = mac[i];
   put32(b + 24, mask);
   put32(b + 28, active);
-  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);  /* cck */
-  put32(b + 40, 0xFFu);                  /* ofdm */
-  put32(b + 44, 1);                      /* short preamble (bool MLD) */
-  put32(b + 48, 1);                      /* short slot (bool MLD) */
-  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
+  put32(b + 36, cck);                    /* cck_rates */
+  put32(b + 40, ofdm);                   /* ofdm_rates */
+  if (scan_band == PHY_BAND_24) {
+    put32(b + 44, (ap_cap & 0x0020u) ? 1u : 0u);   /* short preamble */
+    put32(b + 48, (ap_cap & 0x0400u) ? 1u : 0u);   /* short slot */
+  } else {
+    put32(b + 44, 1);                    /* short preamble (bool MLD) */
+    put32(b + 48, 1);                    /* short slot (bool MLD) */
+  }
+  for (i = 0; i < 4; i++) bcopy(b + 60 + i * 8, qos[i], 8);
   put32(b + 136, bi);                    /* bi (TU) */
   put32(b + 140, bi * dtim);             /* dtim_interval (TU) */
   b[166] = 0;                            /* spec_link_id */
@@ -1581,38 +2043,43 @@ static int add_link_ctxt(void) {
   return 0;
 }
 
+/* Uma linha por rede: BSSID, canal, sinal, W = WPA2 (w = privacidade sem
+ * RSN), SSID. s precisa de 96 bytes. */
+static void bss_line(const struct bss* x, char* s) {
+  static const char hx[] = "0123456789ABCDEF";
+  int p = 0, j;
+  const char* pre = "  ";
+  while (*pre) s[p++] = *pre++;
+  for (j = 0; j < 6; j++) {
+    s[p++] = hx[x->bssid[j] >> 4];
+    s[p++] = hx[x->bssid[j] & 15u];
+    s[p++] = j == 5 ? ' ' : ':';
+  }
+  s[p++] = 'c'; s[p++] = 'h';
+  if (x->ch >= 100) s[p++] = (char)('0' + x->ch / 100);
+  if (x->ch >= 10) s[p++] = (char)('0' + (x->ch / 10) % 10);
+  s[p++] = (char)('0' + x->ch % 10);
+  s[p++] = ' ';
+  if (x->rssi < 0) {
+    int r = -x->rssi;
+    s[p++] = '-';
+    if (r >= 100) s[p++] = (char)('0' + r / 100);
+    if (r >= 10) s[p++] = (char)('0' + (r / 10) % 10);
+    s[p++] = (char)('0' + r % 10);
+    s[p++] = 'd'; s[p++] = 'B'; s[p++] = 'm'; s[p++] = ' ';
+  }
+  s[p++] = x->rsn ? 'W' : (x->cap & 0x10u ? 'w' : '-');
+  s[p++] = ' ';
+  for (j = 0; x->ssid[j] && p < 92; j++) s[p++] = x->ssid[j];
+  s[p++] = '\n';
+  s[p] = 0;
+}
+
 static void log_bss_list(void) {
+  char s[96];
   int k;
   for (k = 0; k < n_bss; k++) {
-    static const char hx[] = "0123456789ABCDEF";
-    char s[96];
-    int p = 0, j;
-    const struct bss* x = &bss_list[k];
-    const char* pre = "  ";
-    while (*pre) s[p++] = *pre++;
-    for (j = 0; j < 6; j++) {
-      s[p++] = hx[x->bssid[j] >> 4];
-      s[p++] = hx[x->bssid[j] & 15u];
-      s[p++] = j == 5 ? ' ' : ':';
-    }
-    s[p++] = 'c'; s[p++] = 'h';
-    if (x->ch >= 100) s[p++] = (char)('0' + x->ch / 100);
-    if (x->ch >= 10) s[p++] = (char)('0' + (x->ch / 10) % 10);
-    s[p++] = (char)('0' + x->ch % 10);
-    s[p++] = ' ';
-    if (x->rssi < 0) {
-      int r = -x->rssi;
-      s[p++] = '-';
-      if (r >= 100) s[p++] = (char)('0' + r / 100);
-      if (r >= 10) s[p++] = (char)('0' + (r / 10) % 10);
-      s[p++] = (char)('0' + r % 10);
-      s[p++] = 'd'; s[p++] = 'B'; s[p++] = 'm'; s[p++] = ' ';
-    }
-    s[p++] = x->rsn ? 'W' : (x->cap & 0x10u ? 'w' : '-');
-    s[p++] = ' ';
-    for (j = 0; x->ssid[j] && p < 92; j++) s[p++] = x->ssid[j];
-    s[p++] = '\n';
-    s[p] = 0;
+    bss_line(&bss_list[k], s);
     ilog(s);
   }
 }
@@ -1652,15 +2119,14 @@ static int radio_up_for_scan(void) {
   return 0;
 }
 
-int iwl_scan(void) {
+/* Pedido de scan UMAC v17 passivo nos canais de scan_chs; espera o fim.
+ * keep = 1 soma o resultado a lista de redes que ja existe. */
+static int scan_run(int keep) {
   uint8_t* chans;
   uint8_t* tail;
   uint32_t t0, spins = 0, scan_len, wait_ms;
   uint16_t gen_flags;
   int i;
-  ilog("[iwl] etapa 2: radio e scan passivo multi-canal\n");
-  load_scan_channels();
-  if (radio_up_for_scan() != 0) return -1;
 
   scan_len = IWL_SCAN_REQ_V17_SIZE;
   if (scan_len > sizeof scmd) return fail("SCAN_REQ grande demais");
@@ -1699,7 +2165,7 @@ int iwl_scan(void) {
   tail = scmd + IWL_SCAN_V17_PERIODIC;
   tail[2] = 1;
 
-  n_bss = 0;
+  if (!keep) n_bss = 0;
   scan_done = scan_iter = n_mpdu = n_mpdu_drop = n_other = 0;
   ilog("[iwl] scan: layout UMAC v17 multi-canal\n");
   ilog_hex("[iwl] SCAN_REQ ver ", IWL_SCAN_REQ_CMD_VER);
@@ -1729,19 +2195,207 @@ int iwl_scan(void) {
   ilog_hex("[iwl] scan: redes ", (uint32_t)n_bss);
   log_bss_list();
   if (!scan_done) return fail("o scan nao terminou");
+  return 0;
+}
+
+int iwl_scan(void) {
+  ilog("[iwl] etapa 2: radio e scan passivo multi-canal\n");
+  load_scan_channels();
+  if (radio_up_for_scan() != 0) return -1;
+  if (scan_run(0) != 0) return -1;
   ilog("[iwl] etapa 2 ok: scan feito\n");
   return 0;
 }
 
-/* LINK ACTIVE apos achar a rede (data-path / assoc).
- * Build 450: layout legado (id_color/modify_mask nos offsets errados) →
- * UMAC 0x20103309 data2=2 no MODIFY ACTIVE. Usar o mesmo layout MLD do bind. */
+/* O firmware marcou o canal como valido no dominio regulatorio? Sem a
+ * tabela (resposta do MCC diferente do esperado), so os canais de sempre. */
+static int reg_ok(int ch) {
+  int i = reg_index(ch);
+  if (!reg_n) return (ch >= 1 && ch <= 11) || (ch >= 36 && ch <= 64) || (ch >= 149 && ch <= 161);
+  return i >= 0 && (uint32_t)i < reg_n && (reg_flags[i] & 1u);
+}
+
+/* Segundo scan, so quando nenhuma rede do WIFI.CFG apareceu no primeiro
+ * (o AP pode ter mudado de canal): 2.4 GHz e o resto do 5 GHz, nos canais
+ * que o firmware da como validos. */
+static int scan_wide(void) {
+  static const uint8_t more[] = { 1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13,
+                                  149, 153, 157, 161, 165,
+                                  100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144 };
+  uint8_t done[sizeof scan_chs];
+  int ndone = scan_nch, i, k;
+  for (i = 0; i < ndone; i++) done[i] = scan_chs[i];
+  scan_nch = 0;
+  for (i = 0; i < (int)sizeof more; i++) {
+    int seen = 0;
+    for (k = 0; k < ndone; k++) if (done[k] == more[i]) seen = 1;
+    if (!seen && reg_ok(more[i])) scan_add_ch(more[i]);
+  }
+  if (!scan_nch) return 0;
+  ilog_hex("[iwl] scan amplo (2.4 GHz e o resto do 5 GHz): canais ", (uint32_t)scan_nch);
+  return scan_run(1);
+}
+
+/* ---------- etapa 3: conexao (auth, assoc, WPA2, dados) ----------
+ *
+ * Ordem do Linux (mld-mac80211.c, mld-sta.c, time-event.c, tx.c):
+ *   PHY_CONTEXT no canal do AP -> RLC_CONFIG -> LINK ativo -> STA do AP ->
+ *   fila de mgmt -> SESSION_PROTECTION -> auth -> assoc -> STA com o AID ->
+ *   MAC associado -> filtro de multicast -> fila de dados -> handshake
+ *   WPA2 -> dados.
+ * As chaves ficam aqui (CCMP por software, wpa.c): o firmware nao recebe
+ * chave nenhuma e todo TX leva IWL_TX_FLAGS_ENCRYPT_DIS, como o swcrypto
+ * do iwlwifi. A associacao e 802.11a/g simples (sem HT nem QoS): dados
+ * sem QoS, na fila do TID 0. */
+
+enum { FS_NONE = 0, FS_SETUP, FS_AUTH, FS_ASSOC, FS_WPA };
+static int fail_stage;                   /* onde a tentativa parou */
+static int rlc_sent;                     /* o RLC_CONFIG entrou nesta tentativa */
+static uint32_t sp_until;                /* net_ms em que a protecao de sessao acaba */
+static int tx_style;                     /* 0 = taxa dada pelo host; 1 = pelo firmware */
+static int pmk_done;
+static uint8_t txf[2400];
+
+#define IWL_TXQ_CMD_HDR          4u      /* cabecalho curto: cmd, grupo, seq */
+#define IWL_TX_CMD_GEN3_SIZE     28u     /* iwl_tx_cmd_gen3 ate o cabecalho 802.11 */
+
+static int fw_dead(void) {
+  return (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) != 0;
+}
+
+/* Processa o RX ate ms; para quando *flag deixa de ser 0. 1 = flag,
+ * 0 = tempo esgotado, -1 = o firmware parou. */
+static int wait_rx(const int* flag, uint32_t ms) {
+  uint32_t t0 = net_ms(), spins = 0;
+  for (;;) {
+    rx_poll(-1);
+    if (flag && *flag) return 1;
+    if (fw_dead()) return -1;
+    if (late(t0, &spins, ms)) return 0;
+  }
+}
+
+static void conn_reset(void) {
+  int i;
+  conn_stage = 0;
+  keys_ready = 0;
+  eapol_hold = 0;
+  eapol_held_len = 0;
+  link_dead = 0;
+  link_reason = 0;
+  deauth_seen = 0;
+  deauth_reason = 0;
+  auth_seen = auth_status = auth_rx_n = 0;
+  assoc_seen = 0;
+  assoc_status = assoc_aid = 0;
+  tx_seq = 0;
+  for (i = 0; i < 17; i++) {
+    rx_last_sc[i] = 0xFFFFFFFFu;
+    rx_pn_uni[i] = 0;
+  }
+  rx_pn_grp = 0;
+  rx_trim = 0;
+  rx_trim_ok = 0;
+  n_ap_bcn = 0;
+  rx_data_n = rx_ucast = rx_eapol = rx_bad = rx_nokey = rx_dup = rx_replay = 0;
+  rx_eth = rx_eth_drop = rx_unsup = rx_clear = 0;
+  tx_data_n = tx_data_fail = 0;
+  data_rate_idx = 4;
+  n_txresp = 0;
+  tx_last_status = 0;
+  sp_started = 0;
+  sp_until = 0;
+  chub_mcc = 0;
+  chub_src = 0;
+  rlc_sent = 0;
+  tx_style = 0;
+  ethq_h = ethq_t = 0;
+  in_rx = 0;
+}
+
+static void txq_log(const struct txq* q, const char* nome) {
+  if (!q->qid) return;
+  ilog("[iwl]   fila de ");
+  ilog(nome);
+  ilog(":\n");
+  ilog_hex("[iwl]     enviados ", q->sent);
+  ilog_hex("[iwl]     respondidos pelo firmware ", q->done);
+  ilog_hex("[iwl]     com ACK ", q->ok);
+  ilog_hex("[iwl]     sem ACK / falha ", q->fail);
+  ilog_hex("[iwl]     recusados (fila cheia) ", q->full);
+  ilog_hex("[iwl]     ultimo status ", q->last_status);
+}
+
+static void log_counters(const char* tag) {
+  ilog("[iwl] contadores (");
+  ilog(tag);
+  ilog(")\n");
+  ilog_hex("[iwl]   MPDUs recebidos ", (uint32_t)n_mpdu);
+  ilog_hex("[iwl]   beacons do AP ", n_ap_bcn);
+  ilog_hex("[iwl]   rx dados do AP ", rx_data_n);
+  ilog_hex("[iwl]   rx so para nos ", rx_ucast);
+  ilog_hex("[iwl]   rx EAPOL ", rx_eapol);
+  ilog_hex("[iwl]   rx que nao decifrou (MIC) ", rx_bad);
+  ilog_hex("[iwl]   rx cifrado antes das chaves ", rx_nokey);
+  ilog_hex("[iwl]   rx repetido ", rx_dup);
+  ilog_hex("[iwl]   rx replay ", rx_replay);
+  ilog_hex("[iwl]   rx em claro descartado ", rx_clear);
+  ilog_hex("[iwl]   rx fragmento ou A-MSDU ", rx_unsup);
+  ilog_hex("[iwl]   rx entregue como Ethernet ", rx_eth);
+  ilog_hex("[iwl]   rx Ethernet perdido (fila cheia) ", rx_eth_drop);
+  ilog_hex("[iwl]   tx pedidos pela pilha ", tx_data_n);
+  ilog_hex("[iwl]   tx recusados ", tx_data_fail);
+  txq_log(&txq_mgmt, "mgmt");
+  txq_log(&txq_data, "dados");
+}
+
+/* Comando de um passo opcional. 0 = feito; 1 = pulado; -1 = o firmware nao
+ * aceitou (o passo fica marcado para a proxima tentativa). */
+static int opt_cmd(uint32_t bit, const char* nome, uint8_t group, uint8_t cmd, uint8_t ver,
+                   const void* data, uint32_t len) {
+  ilog("[iwl] ");
+  ilog(nome);
+  if (opt_skip & bit) {
+    ilog(": pulado (derrubou o firmware numa tentativa anterior)\n");
+    return 1;
+  }
+  ilog("\n");
+  if (send_cmd(group, cmd, ver, data, len, 500) == 0) return 0;
+  dump_state();
+  opt_hit |= bit;
+  ilog("[iwl] ");
+  ilog(nome);
+  ilog(": o firmware nao aceitou; a proxima tentativa segue sem este passo\n");
+  last_err = "um passo opcional derrubou o firmware";
+  return -1;
+}
+
+/* RLC_CONFIG_CMD (DATA_PATH 0x08, ver 2): cadeias de RX do contexto PHY.
+ * O Linux manda depois de todo PHY_CONTEXT ADD/MODIFY (iwl_mvm_phy_send_rlc);
+ * na ver 4 do PHY_CONTEXT o rxchain_info de la e reservado, entao sem isto
+ * o canal de operacao fica sem as cadeias de RX configuradas.
+ * iwl_rlc_config_cmd: phy_id, rlc { rx_chain_info, reservado }, sad (16 B),
+ * flags + 3. rx_chain_info = antenas validas << 1 | ociosas << 10 | MIMO << 12. */
+static int rlc_config(void) {
+  uint8_t b[32];
+  uint32_t rxa = valid_rx_ant(), cnt = (rxa == 3u) ? 2u : 1u;
+  uint32_t info = (rxa << 1) | (cnt << 10) | (cnt << 12);
+  bzero(b, sizeof b);
+  put32(b + 0, 0);                       /* phy_id */
+  put32(b + 4, info);
+  ilog_hex("[iwl] RLC rx_chain_info ", info);
+  return opt_cmd(OPT_RLC, "RLC_CONFIG (cadeias de RX no canal)", DATA_PATH_GROUP, RLC_CONFIG_CMD, 2,
+                 b, sizeof b);
+}
+
+/* LINK ativo no canal do AP. Linux __iwl_mvm_mld_assign_vif_chanctx:
+ * ACTIVE | RATES_INFO com o comando inteiro preenchido (link_fill). */
 static int link_activate(void) {
   uint8_t b[IWL_LINK_CONFIG_SIZE];
-  /* Igual Linux __iwl_mvm_mld_assign_vif_chanctx: ACTIVE | RATES_INFO,
-   * com o comando inteiro preenchido (link_fill). */
   link_fill(b, LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO, 1);
-  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE|RATES (comando completo)\n");
+  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE|RATES\n");
+  ilog_hex("[iwl] LINK_CONFIG taxas cck ", get32(b + 36));
+  ilog_hex("[iwl] LINK_CONFIG taxas ofdm ", get32(b + 40));
   ilog_hex("[iwl] LINK_CONFIG bi ", get32(b + 136));
   ilog_hex("[iwl] LINK_CONFIG dtim_interval ", get32(b + 140));
   if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
@@ -1752,344 +2406,951 @@ static int link_activate(void) {
   return 0;
 }
 
-static int session_protect(void) {
+/* SESSION_PROTECTION_CMD ver 2 (iwl_mvm_session_prot_cmd, 24 B): id do
+ * link, acao, conf_id, duracao em TU, repeticoes, intervalo. Mantem o
+ * radio no canal do AP para auth e assoc. Linux (iwl_mvm_protect_assoc):
+ * 900 ms, sem esperar a notificacao. */
+static int session_protect(uint32_t bit) {
   uint8_t b[24];
+  int rc;
   bzero(b, sizeof b);
-  put32(b + 0, 0); /* link_id 0 (SESSION_PROTECTION ver2) */
+  put32(b + 0, 0);                       /* fw_link_id */
   put32(b + 4, FW_CTXT_ACTION_ADD);
   put32(b + 8, SESSION_PROTECT_CONF_ASSOC);
-  put32(b + 12, 1000 * 1000 / 1024); /* ~1 s em TU: cobre as tentativas de auth */
+  put32(b + 12, 900u * 1000u / 1024u);   /* 900 ms em TU */
   sp_started = 0;
-  ilog("[iwl] SESSION_PROTECTION ASSOC\n");
-  if (send_cmd(MAC_CONF_GROUP, SESSION_PROTECTION_CMD, 2, b, sizeof b, 500) != 0) {
-    dump_state();
-    return fail("SESSION_PROTECTION sem resposta");
-  }
-  /* Linux espera SESSION_PROTECTION_NOTIF (grupo 3, 0xFB) com start=1
-   * antes do TX: so ai o radio esta no canal do AP. */
-  {
-    uint32_t t0 = net_ms(), spins = 0;
-    while (!sp_started && !late(t0, &spins, 500)) rx_poll(-1);
-  }
-  if (!sp_started) ilog("[iwl] SESSION_PROTECTION: sem notificacao de inicio (seguindo)\n");
+  rc = opt_cmd(bit, "SESSION_PROTECTION (assoc, 900 ms)", MAC_CONF_GROUP, SESSION_PROTECTION_CMD,
+               2, b, sizeof b);
+  if (rc < 0) return -1;
+  if (rc == 0) sp_until = net_ms() + 900u;
   return 0;
 }
 
-static int add_aux_sta(void) {
-  uint8_t b[16];
-  bzero(b, sizeof b);
-  put32(b + 0, IWL_AUX_STA_ID);
-  put32(b + 4, 0); /* lmac */
-  bcopy(b + 8, mac, 6);
-  ilog("[iwl] AUX_STA\n");
-  if (send_cmd(MAC_CONF_GROUP, AUX_STA_CMD, 1, b, sizeof b, 500) != 0) {
-    dump_state();
-    return fail("AUX_STA sem resposta");
-  }
-  return 0;
+/* Renova a protecao quando faltam menos de need_ms (o Linux faz o mesmo
+ * em cada mgd_prepare_tx). */
+static int session_ensure(uint32_t need_ms) {
+  if (opt_skip & OPT_SESSION) return 0;
+  if (sp_until && (int32_t)(sp_until - net_ms()) >= (int32_t)need_ms) return 0;
+  return session_protect(OPT_SESSION2);
 }
 
-static int add_ap_sta(void) {
-  /* Build 453: 128 B → UMAC 0x201002FD data2=0x60 data3=0x80 (size check).
-   * FW espera exatamente 96 B neste STA_CONFIG ver 1 (MAC_CONF). */
-  uint8_t b[0x60];
-  bzero(b, sizeof b);
+/* STA_CONFIG_CMD (iwl_mvm_sta_cfg_cmd, 96 B): o AP como peer do link 0.
+ * Estacao 802.11a/g simples: so enderecos, tipo e, depois do assoc, o AID. */
+static void sta_fill(uint8_t* b, uint32_t aid) {
+  bzero(b, 0x60);
   put32(b + 0, IWL_AP_STA_ID);
-  put32(b + 4, 0); /* link_id */
-  bcopy(b + 8, ap_bssid, 6);
-  bcopy(b + 16, ap_bssid, 6);
+  put32(b + 4, 0);                       /* link_id */
+  bcopy(b + 8, ap_bssid, 6);             /* peer_mld_address */
+  bcopy(b + 16, ap_bssid, 6);            /* peer_link_address */
   put32(b + 24, STATION_TYPE_PEER);
-  ilog("[iwl] STA_CONFIG AP peer\n");
-  ilog_hex("[iwl] STA_CONFIG bytes ", (uint32_t)sizeof b);
-  if (send_cmd(MAC_CONF_GROUP, STA_CONFIG_CMD, 1, b, sizeof b, 500) != 0) {
-    dump_state();
-    return fail("STA_CONFIG sem resposta");
-  }
-  return 0;
+  put32(b + 28, aid);                    /* assoc_id */
 }
 
-/* TX_CMD AX210+ / VER_10 (iwl_tx_cmd / iwl_tx_cmd_gen3):
- *   le16 len | le16 flags | le32 offload_assist | dram_sec_info(8) |
- *   le32 rate_n_flags | u8 reserved[8] | ieee80211_hdr[]
- * Fixo = 28 B. Build 456: gen3 no HCMD (fila 0) ainda 0x201002FF —
- * Linux so manda TX_CMD numa TXQ (SCD_QUEUE_CONFIG); sta_id fica no
- * sta_mask da fila. */
-#define IWL_TX_CMD_VER           10u
-#define IWL_TX_CMD_GEN3_SIZE     28u
+/* MAC_CONFIG MODIFY: o MAC passa a "associado" (client.is_assoc no offset
+ * 36, assoc_id no 40), como iwl_mvm_mld_mac_ctxt_cmd_sta depois do assoc. */
+static int mac_assoc(uint32_t aid) {
+  uint8_t b[IWL_MAC_CONFIG_SIZE];
+  int i;
+  bzero(b, sizeof b);
+  put32(b + 0, 0);
+  put32(b + 4, FW_CTXT_ACTION_MODIFY);
+  put32(b + 8, FW_MAC_TYPE_BSS_STA);
+  for (i = 0; i < 6; i++) b[12 + i] = mac[i];
+  put32(b + 20, MAC_CFG_FILTER_ACCEPT_GRP | MAC_CFG_FILTER_ACCEPT_BEACON |
+                MAC_CFG_FILTER_ACCEPT_CONTROL_AND_MGMT);
+  b[36] = 1;                             /* client.is_assoc */
+  put16(b + 40, aid);                    /* client.assoc_id */
+  return opt_cmd(OPT_MAC_ASSOC, "MAC_CONFIG MODIFY (associado)", MAC_CONF_GROUP, MAC_CONFIG_CMD,
+                 (uint8_t)IWL_MAC_CONFIG_CMD_VER, b, sizeof b);
+}
 
-/* SCD_QUEUE_CONFIG ADD (DATA_PATH ver 3) → iwl_tx_queue_cfg_rsp. */
-static int alloc_mgmt_txq(uint8_t sta_id) {
+/* MCAST_FILTER_CMD (iwl_mcast_filter_cmd): filter_own, port_id, count,
+ * pass_all, bssid[6], 2 reservados. pass_all: todo multicast/broadcast do
+ * BSS sobe (ARP, DHCP). */
+static int mcast_all(void) {
+  uint8_t b[12];
+  bzero(b, sizeof b);
+  b[3] = 1;                              /* pass_all (filter_own fica 0, como no Linux) */
+  bcopy(b + 4, ap_bssid, 6);
+  return opt_cmd(OPT_MCAST, "MCAST_FILTER (todo multicast sobe)", LEGACY_GROUP, MCAST_FILTER_CMD, 0,
+                 b, sizeof b);
+}
+
+/* ---------- filas de TX ---------- */
+
+/* SCD_QUEUE_CONFIG ADD (DATA_PATH 0x17, ver 3 = iwl_scd_queue_cfg_cmd):
+ * operation, sta_mask, tid + 3 reservados, flags, cb_size (log2(n) - 3),
+ * bc_dram_addr, tfdq_dram_addr. Resposta iwl_tx_queue_cfg_rsp:
+ * queue_number, flags, write_pointer, reservado (le16 cada). */
+static int txq_alloc(struct txq* q, uint32_t n, uint8_t tid, const char* nome) {
   uint8_t cmd[36];
-  uint32_t cb, n;
-  if (mgmt_qid) return 0;
-  if (!mgmt_tfd) {
-    mgmt_tfd = dma_alloc(MGMT_TXQ_N * MGMT_TXQ_TFD_SZ, 4096);
-    mgmt_bc = dma_alloc(MGMT_TXQ_N * 2u, 256);
-    mgmt_buf = dma_alloc(MGMT_TXQ_N * MGMT_TXQ_BUF_SZ, 4096);
-    if (!mgmt_tfd || !mgmt_bc || !mgmt_buf) return fail("TXQ sem memoria");
+  if (q->qid) return 0;
+  if (!q->tfd) {
+    uint8_t* tfd = dma_alloc(n * TXQ_TFD_SZ, 4096);
+    uint8_t* bc = dma_alloc(TXQ_BC_SZ, 4096);
+    uint8_t* buf = dma_alloc(n * TXQ_BUF_SZ, 4096);
+    if (!tfd || !bc || !buf) return fail("sem memoria para a fila de TX");
+    q->tfd = tfd;
+    q->bc = bc;
+    q->buf = buf;
+    q->n = n;
   }
-  bzero(mgmt_tfd, MGMT_TXQ_N * MGMT_TXQ_TFD_SZ);
-  bzero(mgmt_bc, MGMT_TXQ_N * 2u);
+  bzero(q->tfd, q->n * TXQ_TFD_SZ);
+  bzero(q->bc, TXQ_BC_SZ);
   bzero(cmd, sizeof cmd);
   put32(cmd + 0, IWL_SCD_QUEUE_ADD);
-  put32(cmd + 4, 1u << sta_id);          /* sta_mask */
-  cmd[8] = (uint8_t)IWL_MGMT_TID;        /* tid 15; reserved[3]=0 */
-  put32(cmd + 12, 0);                    /* flags: ENABLE nao vale no ver3 */
-  cb = log2u(MGMT_TXQ_N);
-  if (cb < 3u) return fail("TXQ cb_size");
-  put32(cmd + 16, cb - 3u);              /* TFD_QUEUE_CB_SIZE */
-  put64(cmd + 20, pa(mgmt_bc));
-  put64(cmd + 28, pa(mgmt_tfd));
-  ilog("[iwl] SCD_QUEUE_CONFIG ADD mgmt\n");
-  ilog_hex("[iwl] TXQ sta_mask ", 1u << sta_id);
-  ilog_hex("[iwl] TXQ tid ", IWL_MGMT_TID);
-  ilog_hex("[iwl] TXQ n_tfd ", MGMT_TXQ_N);
-  ilog_hex("[iwl] TXQ cb_size ", cb - 3u);
+  put32(cmd + 4, 1u << IWL_AP_STA_ID);   /* sta_mask */
+  cmd[8] = tid;
+  put32(cmd + 12, 0);                    /* flags */
+  put32(cmd + 16, log2u(q->n) - 3u);     /* TFD_QUEUE_CB_SIZE */
+  put64(cmd + 20, pa(q->bc));
+  put64(cmd + 28, pa(q->tfd));
+  q->tid = tid;
+  ilog("[iwl] SCD_QUEUE_CONFIG ADD: fila de ");
+  ilog(nome);
+  ilog("\n");
   if (send_cmd(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD, (uint8_t)IWL_SCD_QUEUE_CFG_VER,
                cmd, (uint32_t)sizeof cmd, 1000) != 0) {
     dump_state();
     return fail("SCD_QUEUE_CONFIG sem resposta");
   }
-  if (resp_len < 6u) return fail("SCD_QUEUE_CONFIG rsp curta");
-  mgmt_qid = get16(resp + 0);
-  mgmt_wp = get16(resp + 4);
-  mgmt_sta_id = sta_id;
-  if (!mgmt_qid) return fail("SCD_QUEUE_CONFIG qid 0");
-  ilog_hex("[iwl] TXQ id ", mgmt_qid);
-  ilog_hex("[iwl] TXQ wr_ptr ", mgmt_wp);
-  ilog_hex("[iwl] TXQ rsp flags ", get16(resp + 2));
-  n = resp_len;
-  ilog_hex("[iwl] TXQ rsp bytes ", n);
+  if (resp_len < 6u) return fail("SCD_QUEUE_CONFIG: resposta curta");
+  ilog_hex("[iwl] TXQ id ", get16(resp + 0));
+  ilog_hex("[iwl] TXQ flags da resposta ", get16(resp + 2));
+  ilog_hex("[iwl] TXQ write_ptr ", get16(resp + 4));
+  if (!get16(resp + 0)) return fail("SCD_QUEUE_CONFIG devolveu a fila 0");
+  q->wp = get16(resp + 4);
+  q->sent = q->done = q->ok = q->fail = 0;
+  q->qid = get16(resp + 0);
   return 0;
 }
 
-/* Enfileira TX_CMD gen3 na TXQ de mgmt (nao HCMD). Sem wait de resposta —
- * auth/assoc olham o RX do AP.
- * Linux iwl_device_tx_cmd: cabecalho CURTO 4 B (nao wide 8 B do HCMD) +
- * gen3; IWL_FIRST_TB_SIZE 20 = 4 + dram_info. Build 458: wide deslocava
- * len/flags/rate → enqueue ok, nada no ar. */
-#define IWL_TXQ_CMD_HDR          4u
-static int tx_mgmt(const uint8_t* frame, uint32_t flen, uint8_t sta_id) {
-  uint32_t slot, n, filled, chunks, bc, rate;
-  uint16_t flg, seq;
+/* Ha lugar na fila? Colhe as respostas de TX pendentes quando ela enche
+ * (fora do RX: de dentro dele nao se le a placa de novo). */
+static int txq_room(struct txq* q) {
+  uint32_t now;
+  if (!q->qid || !q->tfd) return 0;
+  if (q->sent - q->done < q->n - 8u) return 1;
+  if (!in_rx) rx_poll(-2);
+  if (q->sent - q->done < q->n - 8u) return 1;
+  now = net_ms();
+  q->full++;
+  if (!q->stuck_at) {
+    q->stuck_at = now | 1u;
+  } else if (now - q->stuck_at > 3000u) {
+    ilog_hex("[iwl] TX: 3 s sem resposta do firmware; contagem zerada na fila ", q->qid);
+    q->done = q->sent;
+    q->stuck_at = 0;
+    return 1;
+  }
+  return 0;
+}
+
+/* Um quadro 802.11 (cabecalho de 24 B) na fila: cabecalho curto de 4 B
+ * (cmd, grupo 0, seq = fila << 8 | indice) + iwl_tx_cmd_gen3 de 28 B
+ * (len, flags, offload_assist, dram_info, rate_n_flags, 8 reservados) +
+ * o quadro, tudo num TB so. Tabela de byte-count do AX210: bytes do quadro
+ * (nos 14 bits baixos) | pedacos de 64 B do TFD a buscar - 1 (aqui 0).
+ * offload_assist leva o tamanho do cabecalho MAC em palavras de 16 bits:
+ * com 0 (builds ate 469) o firmware nao sabia onde o cabecalho acabava. */
+static int txq_send(struct txq* q, const uint8_t* frame, uint32_t flen, uint32_t rate, int important) {
+  uint32_t slot, flags, rnf;
   uint8_t* b;
   uint8_t* tfd;
-  if (alloc_mgmt_txq(sta_id) != 0) return -1;
-  if (flen + IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE > MGMT_TXQ_BUF_SZ)
-    return fail("TX_CMD frame grande");
-  slot = mgmt_wp & (MGMT_TXQ_N - 1u);
-  b = mgmt_buf + slot * MGMT_TXQ_BUF_SZ;
-  tfd = mgmt_tfd + slot * MGMT_TXQ_TFD_SZ;
-  bzero(b, MGMT_TXQ_BUF_SZ);
-  /* short hdr: cmd | group_id=0 | sequence (qid<<8 | idx) */
+  if (!q->qid || !q->tfd) return -1;
+  if (flen < 24u || flen + IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE > TXQ_BUF_SZ) return -1;
+  if (q->sent - q->done >= q->n - 4u) {
+    q->full++;
+    return -1;
+  }
+  if (tx_style == 0) {
+    flags = IWL_TX_FLAGS_CMD_RATE | IWL_TX_FLAGS_ENCRYPT_DIS;
+    rnf = rate;
+  } else {
+    flags = IWL_TX_FLAGS_ENCRYPT_DIS | (important ? IWL_TX_FLAGS_HIGH_PRI : 0u);
+    rnf = 0;
+  }
+  slot = q->wp & (q->n - 1u);
+  b = q->buf + slot * TXQ_BUF_SZ;
+  tfd = q->tfd + slot * TXQ_TFD_SZ;
+  bzero(b, IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE);
   b[0] = TX_CMD;
   b[1] = 0;
-  seq = (uint16_t)(((mgmt_qid & 0x1Fu) << 8) | (slot & 0xFFu));
-  put16(b + 2, seq);
-  {
-    uint32_t ants = valid_tx_ant();
-    uint32_t ant = (ants & 1u) ? 1u : 2u;
-    rate = (ant << RATE_MCS_ANT_POS) | RATE_MCS_MOD_TYPE_OFDM | 0u;
-    flg = (uint16_t)(IWL_TX_FLAGS_CMD_RATE | IWL_TX_FLAGS_ENCRYPT_DIS |
-                     IWL_TX_FLAGS_HIGH_PRI);
-    put16(b + IWL_TXQ_CMD_HDR + 0, (uint16_t)flen);
-    put16(b + IWL_TXQ_CMD_HDR + 2, flg);
-    put32(b + IWL_TXQ_CMD_HDR + 16, rate);
-    ilog_hex("[iwl] TX_CMD flags ", (uint32_t)flg);
-    ilog_hex("[iwl] TX_CMD rate ", rate);
-  }
+  put16(b + 2, ((q->qid & 0x1Fu) << 8) | (slot & 0xFFu));
+  put16(b + IWL_TXQ_CMD_HDR + 0, flen);
+  put16(b + IWL_TXQ_CMD_HDR + 2, flags);
+  put32(b + IWL_TXQ_CMD_HDR + 4, (24u / 2u) << IWL_TX_OFFLD_MH_SIZE_POS);
+  put32(b + IWL_TXQ_CMD_HDR + 16, rnf);
   bcopy(b + IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE, frame, flen);
-  n = IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE + flen;
-  bzero(tfd, MGMT_TXQ_TFD_SZ);
-  put16(tfd, 1);                 /* num_tbs */
-  put16(tfd + 2, (uint16_t)n);   /* tb_len */
+  bzero(tfd, TXQ_TFD_SZ);
+  put16(tfd, 1);                         /* num_tbs */
+  put16(tfd + 2, IWL_TXQ_CMD_HDR + IWL_TX_CMD_GEN3_SIZE + flen);
   put64(tfd + 4, pa(b));
-  /* gen3 bc_tbl: len | (num_fetch_chunks << 14); len = bytes do 802.11 */
-  filled = 2u + 1u * 10u;        /* num_tbs + 1x iwl_tfh_tb */
-  chunks = ((filled + 63u) / 64u) - 1u;
-  bc = (flen & 0x3FFFu) | (chunks << 14);
-  put16(mgmt_bc + slot * 2u, (uint16_t)bc);
+  put16(q->bc + slot * 2u, flen & 0x3FFFu);
   __asm__ volatile ("mfence" ::: "memory");
-  mgmt_wp = (mgmt_wp + 1u) & 0xFFFFu;
-  w32(HBUS_TARG_WRPTR, mgmt_wp | (mgmt_qid << 16));
-  ilog_hex("[iwl] TX_CMD hdr ", IWL_TXQ_CMD_HDR);
-  ilog_hex("[iwl] TX_CMD gen3 hdr ", IWL_TX_CMD_GEN3_SIZE);
-  ilog_hex("[iwl] TX_CMD mgmt bytes ", n);
-  ilog_hex("[iwl] TXQ enqueue id ", mgmt_qid);
-  ilog_hex("[iwl] TXQ enqueue wr ", mgmt_wp);
-  ilog_hex("[iwl] TXQ bc ", bc);
-  if (r32(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
-    dump_state();
-    return fail("TXQ TX_CMD matou o FW");
+  q->wp = (q->wp + 1u) & 0xFFFFu;
+  q->sent++;
+  w32(HBUS_TARG_WRPTR, q->wp | (q->qid << 16));
+  if (q->sent <= 4u) {
+    ilog_hex("[iwl] TX: fila ", q->qid);
+    ilog_hex("[iwl] TX: fc ", (uint32_t)frame[0] | ((uint32_t)frame[1] << 8));
+    ilog_hex("[iwl] TX: bytes ", flen);
+    ilog_hex("[iwl] TX: flags ", flags);
+    ilog_hex("[iwl] TX: rate_n_flags ", rnf);
+    ilog_hex("[iwl] TX: write_ptr ", q->wp);
   }
   return 0;
 }
 
+/* ---------- quadros ---------- */
+
+static uint32_t tx_ant_bit(void) {
+  return ((valid_tx_ant() & 1u) ? 1u : 2u) << RATE_MCS_ANT_POS;
+}
+/* A taxa mais baixa do BSS e CCK (2.4 GHz com 802.11b)? */
+static int low_is_cck(void) {
+  return scan_band == PHY_BAND_24 && ((ap_brates & 0x000Fu) || !(ap_brates & 0x0FF0u));
+}
+/* auth, assoc e EAPOL: 6 Mbps OFDM (indice 0) ou 1 Mbps CCK (tipo 0). */
+static uint32_t rate_low(void) {
+  return tx_ant_bit() | (low_is_cck() ? 0u : RATE_MCS_MOD_TYPE_OFDM);
+}
+/* dados: 24 Mbps OFDM (obrigatoria em todo AP OFDM); on_tx_resp baixa
+ * para a taxa minima quando o AP para de confirmar. */
+static uint32_t rate_data(void) {
+  if (!data_rate_idx) return rate_low();
+  return tx_ant_bit() | RATE_MCS_MOD_TYPE_OFDM | data_rate_idx;
+}
+/* Duration: SIFS + ACK na taxa de resposta (us). */
+static uint32_t dur_low(void) {
+  return low_is_cck() ? 314u : 60u;
+}
+
+static void mgmt_hdr(uint8_t* f, uint8_t fc0) {
+  int k;
+  bzero(f, 24);
+  f[0] = fc0;
+  put16(f + 2, dur_low());
+  for (k = 0; k < 6; k++) {
+    f[4 + k] = ap_bssid[k];
+    f[10 + k] = mac[k];
+    f[16 + k] = ap_bssid[k];
+  }
+  put16(f + 22, (uint32_t)tx_seq << 4);
+  tx_seq = (uint16_t)((tx_seq + 1u) & 0xFFFu);
+}
+
+/* Dados para o AP (ToDS). payload ja comeca com o LLC/SNAP. Cifra com o TK
+ * depois do handshake; clear = em claro mesmo com chave (respostas do
+ * handshake). low = taxa minima e prioridade (EAPOL). */
+static int tx_data(const uint8_t* da, const uint8_t* payload, int len, int clear, int low) {
+  const int hl = 24;
+  struct txq* q = txq_data.qid ? &txq_data : &txq_mgmt;
+  int k, n;
+  if (len < 0 || hl + 8 + len + 8 > (int)sizeof txf) return -1;
+  if (!txq_room(q)) return -1;
+  bzero(txf, (uint32_t)hl);
+  txf[0] = 0x08;
+  txf[1] = 0x01;
+  put16(txf + 2, (low || !data_rate_idx) ? dur_low() : 44u);
+  for (k = 0; k < 6; k++) {
+    txf[4 + k] = ap_bssid[k];
+    txf[10 + k] = mac[k];
+    txf[16 + k] = da[k];
+  }
+  put16(txf + 22, (uint32_t)tx_seq << 4);
+  tx_seq = (uint16_t)((tx_seq + 1u) & 0xFFFu);
+  if (clear || !keys_ready) {
+    bcopy(txf + hl, payload, (uint32_t)len);
+    n = hl + len;
+  } else {
+    bcopy(txf + hl + 8, payload, (uint32_t)len);
+    wpa_ccmp_encrypt(iwl_sm.ptk + 32, iwl_sm.tx_pn++, 0, txf, hl, len);
+    n = hl + 8 + len + 8;
+  }
+  return txq_send(q, txf, (uint32_t)n, low ? rate_low() : rate_data(), low);
+}
+
+static int tx_eapol(const uint8_t* body, int n, int clear) {
+  static uint8_t eb[600];
+  int k;
+  if (n < 0 || n + 8 > (int)sizeof eb) return -1;
+  for (k = 0; k < 6; k++) eb[k] = llc_snap[k];
+  eb[6] = 0x88;
+  eb[7] = 0x8E;
+  bcopy(eb + 8, body, (uint32_t)n);
+  return tx_data(ap_bssid, eb, n + 8, clear, 1);
+}
+
+/* ---------- auth e assoc ---------- */
+
+/* Open System: algoritmo 0, transacao 1, status 0. (Ate o build 469 os
+ * dois ultimos campos iam trocados: transacao 0 e status 1.) Duas rodadas:
+ * a taxa dada pelo host (como o Linux manda quadro sem estacao) e depois a
+ * escolhida pelo firmware (como manda mgmt para uma estacao).
+ * 0 = aceito; >0 = status de recusa do AP; -1 = sem resposta. */
 static int iwl_authenticate(void) {
   uint8_t f[30];
-  uint32_t t0, spins = 0;
-  int tries, k;
-  auth_seen = auth_status = 0;
-  bzero(f, sizeof f);
-  f[0] = 0xB0;
-  for (k = 0; k < 6; k++) {
-    f[4 + k] = ap_bssid[k];
-    f[10 + k] = mac[k];
-    f[16 + k] = ap_bssid[k];
-  }
-  f[26] = 0; f[27] = 0; /* open system */
-  f[28] = 1; f[29] = 0; /* seq 1 */
-  for (tries = 0; tries < 6; tries++) {
-    ilog_hex("[iwl] auth tentativa ", (uint32_t)tries + 1u);
-    f[22] = (uint8_t)(tries << 4);
-    /* Build 459: AUX TXQ enqueue ok sem auth RX. Auth dirigido ao AP
-     * usa a TXQ do peer (Linux), nao AUX. */
-    if (tx_mgmt(f, sizeof f, (uint8_t)IWL_AP_STA_ID) != 0) return -1;
-    t0 = net_ms();
-    spins = 0;
-    /* 6 x 150 ms cabem na SESSION_PROTECTION de ~1 s */
-    while (!auth_seen && !late(t0, &spins, 150)) rx_poll(-1);
-    if (auth_seen) {
-      ilog_hex("[iwl] auth status ", (uint32_t)auth_status);
-      return auth_status;
+  uint32_t okr[2] = { 0, 0 };
+  int round, tries, r;
+  auth_seen = 0;
+  auth_status = 0;
+  auth_rx_n = 0;
+  for (round = (opt_skip & OPT_TX_HOST) ? 1 : 0; round < 2 && !auth_seen; round++) {
+    uint32_t sent0 = txq_mgmt.sent, done0 = txq_mgmt.done, ok0 = txq_mgmt.ok;
+    tx_style = round;
+    ilog(round == 0 ? "[iwl] auth: TX com a taxa dada pelo host (flags 0x3)\n"
+                    : "[iwl] auth: TX com a taxa escolhida pelo firmware (flags 0x6)\n");
+    if (session_ensure(round == 0 ? 400u : 600u) != 0) return -1;
+    for (tries = 0; tries < 3 && !auth_seen; tries++) {
+      mgmt_hdr(f, 0xB0);
+      f[24] = 0; f[25] = 0;              /* algoritmo: open system */
+      f[26] = 1; f[27] = 0;              /* numero da transacao */
+      f[28] = 0; f[29] = 0;              /* status */
+      if (!txq_room(&txq_mgmt) || txq_send(&txq_mgmt, f, (uint32_t)sizeof f, rate_low(), 1) != 0) {
+        ilog("[iwl] auth: a fila de mgmt nao aceitou o quadro\n");
+        break;
+      }
+      r = wait_rx(&auth_seen, 180);
+      if (r < 0) {
+        dump_state();
+        if (round == 0) opt_hit |= OPT_TX_HOST;
+        return fail("o firmware parou ao transmitir o auth");
+      }
     }
+    okr[round] = txq_mgmt.ok - ok0;
+    ilog_hex("[iwl] auth: quadros enviados nesta rodada ", txq_mgmt.sent - sent0);
+    ilog_hex("[iwl] auth: respostas de TX do firmware ", txq_mgmt.done - done0);
+    ilog_hex("[iwl] auth: com ACK do AP ", okr[round]);
+    ilog_hex("[iwl] auth: ultimo status de TX ", txq_mgmt.last_status);
   }
-  if (!n_txresp)
-    ilog("[iwl] nenhuma resposta TX do firmware: quadro nao saiu da fila\n");
-  else
-    ilog_hex("[iwl] ultimo TX status ", tx_last_status);
-  return fail("auth sem resposta do AP");
+  /* fica o jeito de transmitir que o AP confirmou */
+  if (okr[0]) tx_style = 0;
+  else if (okr[1]) tx_style = 1;
+  ilog_hex("[iwl] auth: quadros de auth vindos do AP ", (uint32_t)auth_rx_n);
+  ilog_hex("[iwl] auth: beacons do AP no canal ", n_ap_bcn);
+  if (!auth_seen) {
+    if (!txq_mgmt.done)
+      ilog("[iwl] auth: nenhuma resposta de TX: o firmware nao transmitiu (canal passivo sem beacon, sessao ou link)\n");
+    else if (!txq_mgmt.ok) {
+      /* iwl_tx_status: 0x82/0x83 = esgotou as retentativas sem ACK; o
+       * resto (0x84 underrun, 0x86 rfkill, 0x87 tempo de vida, 0x8B
+       * estacao invalida, 0x8E fifo esvaziada, 0x90 descartado) = o quadro
+       * nem foi ao ar */
+      uint32_t st = txq_mgmt.last_status & 0xFFu;
+      if (st == 0x82u || st == 0x83u)
+        ilog("[iwl] auth: o firmware transmitiu, mas o AP nao confirmou (sem ACK)\n");
+      else
+        ilog("[iwl] auth: o firmware NAO pos o quadro no ar (ver o status de TX acima)\n");
+    } else
+      ilog("[iwl] auth: o AP confirmou o quadro (ACK), mas a resposta nao chegou no RX\n");
+    return fail("auth sem resposta do AP");
+  }
+  ilog_hex("[iwl] auth: status do AP ", (uint32_t)auth_status);
+  return auth_status;
 }
 
-static int iwl_associate(uint32_t* aid_out) {
-  uint8_t f[128];
-  uint32_t t0, spins = 0;
-  int n = 0, k, tries;
-  assoc_seen = 0;
-  assoc_status = 0;
-  assoc_aid = 0;
-  bzero(f, sizeof f);
-  f[0] = 0x00; /* assoc req */
-  for (k = 0; k < 6; k++) {
-    f[4 + k] = ap_bssid[k];
-    f[10 + k] = mac[k];
-    f[16 + k] = ap_bssid[k];
-  }
-  n = 24;
-  put16(f + n, 0x0411); n += 2; /* cap ESS+privacy+short */
-  put16(f + n, 10); n += 2;     /* listen interval */
-  f[n++] = 0;                   /* SSID IE */
+/* Pedido de associacao como o do mac80211 para um AP 802.11a/g: capability,
+ * listen interval, SSID, taxas, [Power Capability + Supported Channels
+ * quando o AP anuncia Spectrum Management (802.11h, canais DFS)], RSN.
+ * plain = sem a parte 802.11h. Devolve o tamanho. */
+static int assoc_build(uint8_t* f, int plain) {
+  static const uint8_t r5[8] = { 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C };
+  static const uint8_t r24[8] = { 0x02, 0x04, 0x0B, 0x16, 0x0C, 0x12, 0x18, 0x24 };
+  static const uint8_t x24[4] = { 0x30, 0x48, 0x60, 0x6C };
+  int g = scan_band == PHY_BAND_24;
+  int spec = !plain && (ap_cap & 0x0100u);
+  uint32_t cap = 0x0011u;                /* ESS + Privacy */
+  int n = 24, k;
+  mgmt_hdr(f, 0x00);
+  if (g) cap |= 0x0420u;                 /* short preamble + short slot */
+  if (spec) cap |= 0x0100u;              /* spectrum management */
+  put16(f + n, cap);
+  n += 2;
+  put16(f + n, 10);                      /* listen interval */
+  n += 2;
+  f[n++] = 0;                            /* SSID */
   f[n++] = (uint8_t)iwl_cfg.ssid_len;
   for (k = 0; k < iwl_cfg.ssid_len; k++) f[n++] = (uint8_t)iwl_cfg.ssid[k];
-  f[n++] = 1; f[n++] = 8;       /* rates */
-  f[n++] = 0x8c; f[n++] = 0x12; f[n++] = 0x98; f[n++] = 0x24;
-  f[n++] = 0xb0; f[n++] = 0x48; f[n++] = 0x60; f[n++] = 0x6c;
-  for (k = 0; k < (int)sizeof wpa_rsn_ie; k++) f[n++] = wpa_rsn_ie[k];
-  for (tries = 0; tries < 6; tries++) {
-    ilog_hex("[iwl] assoc tentativa ", (uint32_t)tries + 1u);
-    f[22] = (uint8_t)(tries << 4);
-    if (tx_mgmt(f, (uint32_t)n, (uint8_t)IWL_AP_STA_ID) != 0) return -1;
-    t0 = net_ms();
-    spins = 0;
-    while (!assoc_seen && !late(t0, &spins, 800)) rx_poll(-1);
-    if (assoc_seen) {
-      ilog_hex("[iwl] assoc status ", (uint32_t)assoc_status);
-      ilog_hex("[iwl] assoc AID ", (uint32_t)assoc_aid);
-      if (assoc_status != 0) return (int)assoc_status;
-      *aid_out = assoc_aid;
-      return 0;
-    }
+  f[n++] = 1;                            /* Supported Rates */
+  f[n++] = 8;
+  for (k = 0; k < 8; k++) f[n++] = g ? r24[k] : r5[k];
+  if (g) {
+    f[n++] = 50;                         /* Extended Supported Rates */
+    f[n++] = 4;
+    for (k = 0; k < 4; k++) f[n++] = x24[k];
   }
-  return fail("assoc sem resposta do AP");
+  if (spec) {
+    int at, ch;
+    f[n++] = 33;                         /* Power Capability: min 0, max 20 dBm */
+    f[n++] = 2;
+    f[n++] = 0;
+    f[n++] = 20;
+    f[n++] = 36;                         /* Supported Channels: (canal, 1) */
+    at = n++;
+    if (g) {
+      for (ch = 1; ch <= 13; ch++)
+        if (reg_ok(ch)) {
+          f[n++] = (uint8_t)ch;
+          f[n++] = 1;
+        }
+    } else {
+      for (ch = 36; ch <= 165; ch += (ch == 64 ? 36 : (ch == 144 ? 5 : 4)))
+        if (reg_ok(ch)) {
+          f[n++] = (uint8_t)ch;
+          f[n++] = 1;
+        }
+    }
+    if (n == at + 1) n = at - 1;         /* nenhum canal: sem o elemento */
+    else f[at] = (uint8_t)(n - at - 1);
+  }
+  for (k = 0; k < (int)sizeof wpa_rsn_ie; k++) f[n++] = wpa_rsn_ie[k];
+  return n;
 }
 
-/* Etapas pos-scan: igual Realtek chip_up apos beacons — PMK, auth, assoc. */
+/* 0 = associado (AID em assoc_aid); -1 = falhou. */
+static int iwl_associate(void) {
+  static uint8_t f[320];
+  int plain, tries, n, r;
+  for (plain = 0; plain < 2; plain++) {
+    if (plain && !(ap_cap & 0x0100u)) break;   /* o pedido simples seria igual */
+    n = assoc_build(f, plain);
+    assoc_seen = 0;
+    assoc_status = 0;
+    assoc_aid = 0;
+    ilog(plain ? "[iwl] assoc: pedido simples (sem a parte 802.11h)\n" : "[iwl] assoc: pedido\n");
+    ilog_hex("[iwl] assoc: capability ", get16(f + 24));
+    ilog_hex("[iwl] assoc: bytes ", (uint32_t)n);
+    for (tries = 0; tries < 3 && !assoc_seen; tries++) {
+      if (tries) mgmt_hdr(f, 0x00);      /* numero de sequencia novo */
+      if (!txq_room(&txq_mgmt) || txq_send(&txq_mgmt, f, (uint32_t)n, rate_low(), 1) != 0) {
+        ilog("[iwl] assoc: a fila de mgmt nao aceitou o quadro\n");
+        break;
+      }
+      r = wait_rx(&assoc_seen, 300);
+      if (r < 0) {
+        dump_state();
+        return fail("o firmware parou ao transmitir o assoc");
+      }
+    }
+    if (!assoc_seen) {
+      ilog_hex("[iwl] assoc: ultimo status de TX ", txq_mgmt.last_status);
+      return fail("assoc sem resposta do AP");
+    }
+    ilog_hex("[iwl] assoc: status ", (uint32_t)assoc_status);
+    ilog_hex("[iwl] assoc: AID ", (uint32_t)assoc_aid);
+    if (assoc_status == 0) return 0;
+    if (session_ensure(450) != 0) return -1;
+  }
+  return fail("o AP recusou a associacao (status no log)");
+}
+
+/* Do canal do AP ate as chaves WPA2 instaladas. 0 = pronto para dados. */
 static int iwl_connect(void) {
-  uint32_t aid = 0;
-  int rc;
-  ilog("[iwl] etapa 3: connect WIFI.CFG\n");
+  uint8_t b[0x60];
+  uint32_t t0, spins;
+  int rc, ri, dead = 0;
+
+  fail_stage = FS_SETUP;
+  ilog("[iwl] etapa 3: conexao com a rede do WIFI.CFG\n");
   if (iwl_matched < 0) return fail("nenhuma rede do WIFI.CFG no ar");
-  ilog("[iwl] usando rede ");
+  ilog("[iwl] rede ");
   ilog(iwl_cfg.ssid);
   ilog("\n");
-  wpa_pmk(iwl_cfg.psk, (const uint8_t*)iwl_cfg.ssid, iwl_cfg.ssid_len, iwl_pmk);
-  ilog("[iwl] PMK calculada\n");
+  ilog_mac("[iwl] BSSID ", ap_bssid);
+  ilog_hex("[iwl] canal ", (uint32_t)scan_ch);
+  ilog_hex("[iwl] capability do AP ", (uint32_t)ap_cap);
+  ilog_hex("[iwl] taxas basicas do AP (bits 0..3 = 1/2/5.5/11, 4..11 = 6..54) ", (uint32_t)ap_brates);
+  ilog_hex("[iwl] beacon interval ", (uint32_t)ap_bi);
+  ilog_hex("[iwl] DTIM ", (uint32_t)ap_dtim);
+  if (ap_cc[0] >= 'A' && ap_cc[0] <= 'Z' && ap_cc[1] >= 'A' && ap_cc[1] <= 'Z') {
+    ilog("[iwl] pais no beacon do AP: ");
+    ilog(ap_cc);
+    ilog("\n");
+  }
+  ri = reg_index(scan_ch);
+  if (reg_n && ri >= 0 && (uint32_t)ri < reg_n)
+    ilog_hex("[iwl] regulatorio do canal (1 valido, 8 ativo, 0x10 radar) ", reg_flags[ri]);
+  if (!pmk_done) {
+    wpa_pmk(iwl_cfg.psk, (const uint8_t*)iwl_cfg.ssid, iwl_cfg.ssid_len, iwl_pmk);
+    pmk_done = 1;
+    ilog("[iwl] PMK calculada\n");
+  }
+  conn_stage = 1;
 
-  /* Reaponta PHY ao canal do AP (scan pode ter ficado noutro). */
+  /* PHY no canal do AP (o scan deixou no primeiro canal da lista) */
   if (add_phy_ctxt() != 0) return -1;
-  /* Builds 451/452: LINK ACTIVE (0x2010303E) e SESSION_PROTECTION
-   * (0x20003439) assertavam e foram pulados; build 468 provou que sem eles
-   * o TX_CMD nem sai da fila (nenhuma resposta TX). Ordem do Linux:
-   * link ACTIVE (chanctx) → STA do AP → session protection → auth. */
+  rc = rlc_config();
+  if (rc < 0) return -1;
+  rlc_sent = rc == 0;
   if (link_activate() != 0) return -1;
-  if (add_aux_sta() != 0) return -1;
-  if (add_ap_sta() != 0) return -1;
-  if (session_protect() != 0) return -1;
+  n_ap_bcn = 0;
+  sta_fill(b, 0);
+  ilog("[iwl] STA_CONFIG: o AP como peer\n");
+  if (send_cmd(MAC_CONF_GROUP, STA_CONFIG_CMD, 1, b, sizeof b, 500) != 0) {
+    dump_state();
+    return fail("STA_CONFIG sem resposta");
+  }
+  if (txq_alloc(&txq_mgmt, TXQ_MGMT_N, (uint8_t)IWL_MGMT_TID, "mgmt (tid 15)") != 0) return -1;
+  if (session_protect(OPT_SESSION) != 0) return -1;
 
-  ilog("[iwl] autenticando...\n");
+  /* Canal passivo ou DFS (todo o 5 GHz no dominio mundial): o firmware so
+   * transmite depois de ouvir um beacon no canal. Espera o do AP. */
+  t0 = net_ms();
+  spins = 0;
+  while (!n_ap_bcn && !late(t0, &spins, 350)) {
+    rx_poll(-1);
+    if (fw_dead()) {
+      dead = 1;
+      break;
+    }
+  }
+  if (dead || fw_dead()) {
+    dump_state();
+    if (!(opt_skip & OPT_SESSION)) opt_hit |= OPT_SESSION;
+    else if (rlc_sent) opt_hit |= OPT_RLC;
+    return fail("o firmware parou depois de ativar o link");
+  }
+  ilog_hex("[iwl] beacons do AP no canal de operacao ", n_ap_bcn);
+  ilog_hex("[iwl] espera pelo beacon, ms ", net_ms() - t0);
+  if (!n_ap_bcn)
+    ilog("[iwl] aviso: nenhum beacon do AP no canal de operacao (RX parado ou o AP mudou de canal)\n");
+
+  fail_stage = FS_AUTH;
+  puts_k("  autenticando...\n");
   rc = iwl_authenticate();
   if (rc < 0) return -1;
   if (rc > 0) {
-    ilog_hex("[iwl] AP recusou auth status ", (uint32_t)rc);
-    return fail("AP recusou autenticacao");
+    fail_stage = FS_ASSOC;
+    return fail("o AP recusou a autenticacao (status no log)");
   }
   ilog("[iwl] autenticado\n");
 
-  ilog("[iwl] associando...\n");
-  rc = iwl_associate(&aid);
-  if (rc != 0) return rc < 0 ? -1 : fail("AP recusou associacao");
-  ilog_hex("[iwl] associado AID ", aid);
+  fail_stage = FS_ASSOC;
+  puts_k("  associando...\n");
+  /* o AP manda o EAPOL 1/4 logo atras da resposta do assoc: o handshake
+   * ja fica armado, e a mensagem espera os comandos de pos-associacao */
+  wpa_sm_init(&iwl_sm, iwl_pmk, ap_bssid, mac);
+  eapol_hold = 1;
+  eapol_held_len = 0;
+  if (session_ensure(450) != 0) return -1;
+  if (iwl_associate() != 0) return -1;
+  ilog("[iwl] associado\n");
+  /* um deauth antigo (sessao anterior deste MAC no AP) nao conta daqui em diante */
+  deauth_seen = 0;
+  deauth_reason = 0;
 
-  /* WPA/EAPOL + DHCP: falta TXQ de dados + net_link (proximo porte). */
-  ilog("[iwl] WPA2/DHCP: TX de dados ainda nao ligado neste porte\n");
-  ilog("[iwl] etapa 3 parcial: auth+assoc OK; IP fica para TXQ+net_attach\n");
+  /* Como o Linux depois do assoc: a estacao ganha o AID, o MAC vira
+   * "associado" e o multicast e liberado; os dados saem pela fila do TID 0. */
+  sta_fill(b, assoc_aid);
+  if (opt_cmd(OPT_STA_ASSOC, "STA_CONFIG com o AID", MAC_CONF_GROUP, STA_CONFIG_CMD, 1,
+              b, sizeof b) < 0) return -1;
+  if (mac_assoc(assoc_aid) < 0) return -1;
+  if (mcast_all() < 0) return -1;
+  if (opt_skip & OPT_DATA_TXQ) {
+    ilog("[iwl] fila de dados: pulada; os dados vao pela fila de mgmt\n");
+  } else if (txq_alloc(&txq_data, TXQ_DATA_N, (uint8_t)IWL_TID_NON_QOS, "dados (tid 0)") != 0) {
+    if (fw_dead()) {
+      opt_hit |= OPT_DATA_TXQ;
+      return -1;
+    }
+    ilog("[iwl] sem fila de dados; os dados vao pela fila de mgmt\n");
+  }
+
+  fail_stage = FS_WPA;
+  puts_k("  handshake WPA2...\n");
+  conn_stage = 2;
+  eapol_hold = 0;
+  if (eapol_held_len) {
+    int n = eapol_held_len;
+    eapol_held_len = 0;
+    ilog("[iwl] EAPOL 1/4 chegou durante os comandos; respondendo agora\n");
+    eapol_in(eapol_held, n, eapol_held_clear);
+  }
+  t0 = net_ms();
+  spins = 0;
+  while (!keys_ready) {
+    rx_poll(-1);
+    if (fw_dead()) {
+      dump_state();
+      return fail("o firmware parou no handshake WPA2");
+    }
+    if (deauth_seen) break;
+    if (late(t0, &spins, 6000)) break;
+  }
+  if (!keys_ready) {
+    log_counters("handshake");
+    ilog_hex("[iwl] WPA2: estado do handshake ", (uint32_t)iwl_sm.state);
+    if (deauth_seen) {
+      ilog_hex("[iwl] WPA2: o AP desconectou, motivo ", deauth_reason);
+      return fail("o AP desconectou no handshake WPA2 (senha errada?)");
+    }
+    if (!rx_eapol) return fail("o AP nao mandou o EAPOL 1/4");
+    return fail("o handshake WPA2 nao terminou (senha errada?)");
+  }
+  ilog_hex("[iwl] WPA2 ok em ms ", net_ms() - t0);
+  ilog_hex("[iwl] WPA2: bytes da chave de grupo ", (uint32_t)iwl_sm.gtk_len);
+  log_counters("conectado");
+  ilog("[iwl] etapa 3 ok: associado e com as chaves\n");
   return 0;
 }
 
-static void iwl_finish_log(int rc) {
-  puts_k(logb);
-  if (file_save("D:\\NET\\IWL.LOG", logb, logn) == 0)
-    puts_k("log gravado em D:\\NET\\IWL.LOG\n");
-  if (rc != 0) {
-    puts_k("Intel Wi-Fi: falhou: ");
-    puts_k(last_err);
+/* ---------- link para a pilha de rede (net.c) ---------- */
+
+static int iwl_link_tx(const uint8_t* fr, int len) {
+  static uint8_t lb[1600];
+  int k;
+  if (conn_stage < 3 || link_dead || len < 14 || len - 14 + 8 > (int)sizeof lb) return -1;
+  for (k = 0; k < 6; k++) lb[k] = llc_snap[k];
+  lb[6] = fr[12];
+  lb[7] = fr[13];
+  bcopy(lb + 8, fr + 14, (uint32_t)(len - 14));
+  tx_data_n++;
+  if (tx_data(fr, lb, len - 14 + 8, 0, 0) == 0) return 0;
+  tx_data_fail++;
+  return -1;
+}
+
+static int iwl_link_rx(uint8_t* out, int cap) {
+  uint32_t slot;
+  int n;
+  if (conn_stage < 3) return 0;
+  if (ethq_h == ethq_t) rx_poll(-2);
+  if (ethq_h == ethq_t) return 0;
+  slot = ethq_t & (ETHQ_N - 1u);
+  n = ethq_len[slot];
+  ethq_t++;
+  if (n <= 0 || n > cap) return 0;
+  bcopy(out, ethq + slot * ETH_MAX, (uint32_t)n);
+  return n;
+}
+
+/* Roda a cada net_poll, fora das esperas da pilha: o firmware parou ou o
+ * AP desconectou -> solta a pilha (net wifi start conecta de novo). Sem
+ * tela aqui: pode estar no meio do desktop. */
+static void iwl_tick(void) {
+  if (conn_stage < 3) return;
+  if (!link_dead && fw_dead()) {
+    link_dead = 1;
+    link_reason = 0x30000u;
+  }
+  if (!link_dead) return;
+  ilog_hex("[iwl] a conexao caiu (0x1.... deauth, 0x2.... disassoc, 0x30000 firmware) ", link_reason);
+  if (link_reason == 0x30000u) dump_state();
+  log_counters("queda");
+  conn_stage = 0;
+  keys_ready = 0;
+  net_attach(0);
+}
+
+static const struct net_link iwl_link = { "WiFi Intel", mac, iwl_link_tx, iwl_link_rx, iwl_tick };
+
+int iwl_linked(void) { return conn_stage >= 3; }
+
+static void puts_u(uint32_t v) {
+  char b[12];
+  int i = 11;
+  b[11] = 0;
+  do {
+    b[--i] = (char)('0' + v % 10u);
+    v /= 10u;
+  } while (v);
+  puts_k(b + i);
+}
+static void puts_ip(uint32_t ip) {
+  int i;
+  for (i = 3; i >= 0; i--) {
+    puts_u((ip >> (i * 8)) & 0xFFu);
+    if (i) puts_k(".");
+  }
+}
+static void puts_mac(const uint8_t* m) {
+  static const char hx[] = "0123456789ABCDEF";
+  char b[18];
+  int i;
+  for (i = 0; i < 6; i++) {
+    b[i * 3] = hx[m[i] >> 4];
+    b[i * 3 + 1] = hx[m[i] & 15u];
+    b[i * 3 + 2] = i == 5 ? 0 : ':';
+  }
+  puts_k(b);
+}
+
+static void log_save(void) {
+  file_save("D:\\NET\\IWL.LOG", logb, logn);
+}
+
+/* Falha de ARP/DNS/TCP da pilha com o link Intel ligado (net_note). */
+void iwl_note(const char* what, uint32_t v) {
+  static uint32_t n;
+  if (++n > 200u) return;
+  ilog("[net] ");
+  ilog(what);
+  ilog_hex(" ", v);
+  ilog_hex("[net]   rx Ethernet ", rx_eth);
+  ilog_hex("[net]   rx que nao decifrou ", rx_bad);
+  ilog_hex("[net]   tx com ACK ", txq_data.ok);
+  ilog_hex("[net]   tx sem ACK ", txq_data.fail);
+}
+
+void iwl_status(void) {
+  puts_k("WiFi Intel: ");
+  if (conn_stage >= 3) {
+    puts_k("conectado a \"");
+    puts_k(iwl_cfg.ssid);
+    puts_k("\", canal ");
+    puts_u(scan_ch);
     puts_k("\n");
+  } else if (link_dead) {
+    puts_k(link_reason == 0x30000u ? "a conexao caiu (o firmware parou); use: net wifi start\n"
+                                   : "a conexao caiu (o AP desconectou); use: net wifi start\n");
+  } else {
+    puts_k("parado (use: net wifi start)\n");
+  }
+  if (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) {
+    puts_k("  MAC ");
+    puts_mac(mac);
+    puts_k("\n");
+  }
+  if (conn_stage >= 3) {
+    puts_k("  recebidos ");
+    puts_u(rx_eth);
+    puts_k(" (sem decifrar ");
+    puts_u(rx_bad);
+    puts_k("), enviados ");
+    puts_u(txq_data.sent);
+    puts_k(" (com ACK ");
+    puts_u(txq_data.ok);
+    puts_k(", sem ACK ");
+    puts_u(txq_data.fail);
+    puts_k(")\n");
+    log_counters("status");
+    log_save();
   }
 }
 
-/* net wifi start / intel: WIFI.CFG → scan multi → match → PMK → auth/assoc. */
+/* Desliga: avisa o AP (deauth), solta a pilha e para o firmware. */
+void iwl_stop(void) {
+  if (conn_stage >= 3) {
+    if (!link_dead && !fw_dead() && txq_mgmt.qid && txq_room(&txq_mgmt)) {
+      uint8_t f[26];
+      mgmt_hdr(f, 0xC0);
+      f[24] = 3;                         /* motivo 3: a estacao esta saindo */
+      f[25] = 0;
+      txq_send(&txq_mgmt, f, (uint32_t)sizeof f, rate_low(), 1);
+      wait_rx(0, 60);
+    }
+    net_attach(0);
+  }
+  conn_stage = 0;
+  keys_ready = 0;
+  link_dead = 0;
+  if (mmio) {
+    w32(CSR_INT_MASK, 0);
+    stop_master();
+    sw_reset(0);
+  }
+  puts_k("WiFi Intel desligado.\n");
+}
+
+/* Redes do scan na tela (o log tem a mesma lista). */
+static void show_bss_list(void) {
+  char s[96];
+  int k;
+  puts_k("  ");
+  puts_u((uint32_t)n_bss);
+  puts_k(" rede(s) no ar:\n");
+  for (k = 0; k < n_bss && k < 24; k++) {
+    bss_line(&bss_list[k], s);
+    puts_k("  ");
+    puts_k(s);
+  }
+  if (n_bss > 24) puts_k("    ... (lista completa no log)\n");
+}
+
+/* net wifi start / intel: WIFI.CFG -> firmware -> scan -> rede do CFG ->
+ * auth/assoc -> WPA2 -> pilha de rede -> DHCP. Ate 8 tentativas no mesmo
+ * boot quando um passo opcional derruba o firmware ou o auth nao sai. */
 int iwl_start(const char* cfg_path) {
-  int rc, wt;
+  int rc = -1, attempt, var_mcc = 0, reached, none, listed = 0;
   (void)cfg_path;
+  if (conn_stage >= 3) net_attach(0);
+  conn_stage = 0;
   logn = 0;
   logb[0] = 0;
   last_err = "";
-  puts_k("WiFi Intel: lendo WIFI.CFG e subindo a placa (como net wifi start)\n");
+  opt_skip = 0;
+  pmk_done = 0;
+  mcc_want[0] = '0';
+  mcc_want[1] = '0';
+  mcc_want[2] = 0;
+  puts_k("WiFi Intel: WIFI.CFG, firmware, scan e conexao\n");
   rc = wpa_selftest();
   if (rc) {
     puts_k("  autoteste WPA2 falhou\n");
     return -1;
   }
-  rc = iwl_up();
-  if (rc != 0) { iwl_finish_log(rc); return rc; }
-  rc = iwl_scan();
-  if (rc != 0) { iwl_finish_log(rc); return rc; }
-  wt = match_wifi_cfg();
-  if (wt < 0) {
-    ilog("[iwl] nenhuma rede do WIFI.CFG no ar\n");
-    puts_k("  nenhuma rede do WIFI.CFG apareceu no scan multi-canal\n");
-    iwl_finish_log(fail("WIFI.CFG sem match"));
+  if (!ethq) ethq = dma_alloc(ETHQ_N * ETH_MAX, 4096);
+  if (!ethq) {
+    puts_k("  sem memoria para a fila de recepcao\n");
     return -1;
   }
-  puts_k("  usando a rede \"");
-  puts_k(iwl_cfg.ssid);
-  puts_k("\" (psk do WIFI.CFG)\n");
-  rc = iwl_connect();
-  iwl_finish_log(rc);
-  if (rc == 0) {
-    puts_k("  Intel: auth/assoc ok; DHCP/IP exige TXQ de dados (proximo passo)\n");
+  for (attempt = 1; attempt <= 8; attempt++) {
+    conn_reset();
+    opt_hit = 0;
+    fail_stage = FS_NONE;
+    reached = 0;
+    none = 0;
+    mcc_zz_sent = 0;
+    iwl_matched = -1;
+    ilog_hex("[iwl] ===== tentativa ", (uint32_t)attempt);
+    ilog_hex("[iwl] passos opcionais desligados (bits) ", opt_skip);
+    if (attempt > 1) {
+      puts_k("  tentativa ");
+      puts_u((uint32_t)attempt);
+      puts_k(" (firmware reiniciado)...\n");
+    }
+    rc = iwl_up();
+    if (rc == 0) {
+      puts_k("  firmware no ar, MAC ");
+      puts_mac(mac);
+      puts_k("\n");
+      rc = iwl_scan();
+    }
+    /* O firmware deduziu o pais pelos beacons do scan (MCC_CHUB_UPDATE): o
+     * Linux responde aplicando esse pais (iwl_mvm_rx_chub_update_mcc). */
+    if (rc == 0 && nvm_lar && chub_mcc && !(opt_skip & OPT_MCC_CHUB)) {
+      char cc[3];
+      cc[0] = (char)(chub_mcc >> 8);
+      cc[1] = (char)(chub_mcc & 0xFFu);
+      cc[2] = 0;
+      if (cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' && mcc_send(cc, chub_src) != 0) {
+        opt_hit |= OPT_MCC_CHUB;
+        rc = -1;
+      }
+    }
+    if (rc == 0 && match_wifi_cfg() < 0 && !(opt_skip & OPT_WIDE_SCAN)) {
+      puts_k("  rede do WIFI.CFG fora dos canais de sempre: scan amplo...\n");
+      if (scan_wide() != 0) {
+        opt_hit |= OPT_WIDE_SCAN;
+        rc = -1;
+      } else {
+        match_wifi_cfg();
+      }
+    }
+    if (rc == 0 && !listed) {
+      listed = 1;
+      show_bss_list();
+    }
+    if (rc == 0 && iwl_matched < 0) {
+      puts_k("  ");
+      puts_u((uint32_t)n_bss);
+      puts_k(" rede(s) no ar, nenhuma do WIFI.CFG\n");
+      rc = fail("nenhuma rede do WIFI.CFG no ar");
+      none = 1;
+    } else if (rc == 0) {
+      puts_k("  rede \"");
+      puts_k(iwl_cfg.ssid);
+      puts_k("\", canal ");
+      puts_u(scan_ch);
+      puts_k("\n");
+      reached = 1;
+      rc = iwl_connect();
+    }
+    if (rc == 0) break;
+    /* Vale tentar de novo neste boot? Ate o connect, a unica diferenca
+     * para o build 469 (que chegava la) e o MCC "ZZ": se a tentativa parou
+     * depois dele e antes do connect (scan falhou, ou a rede do WIFI.CFG
+     * nao apareceu), a proxima volta ao MCC antigo. */
+    if (!opt_hit && !reached && mcc_zz_sent && (!none || iwl_nets_n > 0)) {
+      ilog("[iwl] parou antes do connect: nova tentativa com o MCC \"00\" do build 469\n");
+      opt_hit |= OPT_MCC_ZZ;
+    }
+    if (opt_hit) {
+      opt_skip |= opt_hit;
+      continue;
+    }
+    if (fail_stage == FS_AUTH && !fw_dead()) {
+      if (rlc_sent && !n_ap_bcn && !(opt_skip & OPT_RLC)) {
+        ilog("[iwl] sem beacons no canal de operacao: nova tentativa sem o RLC_CONFIG\n");
+        opt_skip |= OPT_RLC;
+        continue;
+      }
+      if (!var_mcc && nvm_lar && ap_cc[0] >= 'A' && ap_cc[0] <= 'Z' && ap_cc[1] >= 'A' && ap_cc[1] <= 'Z') {
+        ilog("[iwl] nova tentativa com o pais do beacon do AP no MCC_UPDATE\n");
+        var_mcc = 1;
+        mcc_want[0] = ap_cc[0];
+        mcc_want[1] = ap_cc[1];
+        continue;
+      }
+      if (nvm_lar && !(opt_skip & OPT_MCC_ZZ)) {
+        ilog("[iwl] nova tentativa com o regulatorio do build 469 (MCC \"00\", sem pais)\n");
+        opt_skip |= OPT_MCC_ZZ | OPT_MCC_CC | OPT_MCC_CHUB;
+        continue;
+      }
+    }
+    break;
   }
-  return rc;
+  if (rc != 0) {
+    conn_stage = 0;
+    log_save();
+    puts_k("WiFi Intel: nao conectou: ");
+    puts_k(last_err);
+    puts_k("\n  log em D:\\NET\\IWL.LOG\n");
+    return rc;
+  }
+  conn_stage = 3;
+  net_attach(&iwl_link);
+  ilog("[iwl] link entregue a pilha de rede\n");
+  puts_k("  WPA2 ok, link no ar\n");
+  log_save();
+  if (iwl_cfg.dhcp) {
+    uint32_t ip, mask, gw, dns;
+    int d;
+    puts_k("  DHCP...\n");
+    d = net_dhcp();
+    ilog_hex("[iwl] DHCP resultado (0 = ok) ", (uint32_t)d);
+    if (d != 0) {
+      log_counters("DHCP sem resposta");
+      log_save();
+      puts_k("  o DHCP nao respondeu (a conexao Wi-Fi continua; tente: net dhcp)\n");
+      puts_k("  log em D:\\NET\\IWL.LOG\n");
+      return -1;
+    }
+    net_get_addr(&ip, &mask, &gw, &dns);
+    puts_k("  conectado: ip ");
+    puts_ip(ip);
+    puts_k("  gateway ");
+    puts_ip(gw);
+    puts_k("  dns ");
+    puts_ip(dns);
+    puts_k("\n");
+    ilog_hex("[iwl] DHCP ip ", ip);
+    ilog_hex("[iwl] DHCP gateway ", gw);
+    ilog_hex("[iwl] DHCP dns ", dns);
+    if (gw) {
+      int k, okc = 0;
+      for (k = 0; k < 3; k++) {
+        uint32_t rtt = 0;
+        uint8_t ttl = 0;
+        int pr = net_ping(gw, (uint16_t)(k + 1), 32, 1000, &rtt, &ttl);
+        ilog_hex("[iwl] ping no gateway: resultado (0 = ok) ", (uint32_t)pr);
+        if (pr == 0) {
+          okc++;
+          ilog_hex("[iwl] ping no gateway: ms ", rtt);
+        }
+      }
+      puts_k("  ping no gateway: ");
+      puts_u((uint32_t)okc);
+      puts_k(" de 3\n");
+    }
+  } else {
+    puts_k("  ip fixo no WIFI.CFG: sem DHCP\n");
+  }
+  log_counters("fim");
+  log_save();
+  puts_k("  log em D:\\NET\\IWL.LOG\n");
+  return 0;
 }
 
 int iwl_cmd(void) {

@@ -1405,6 +1405,10 @@ void wifi_note(const char* what, uint32_t v) {
   uint32_t a, b, c;
   int n;
   const char* t;
+  if (iwl_linked()) {
+    iwl_note(what, v);
+    return;
+  }
   rtw_log(connected ? "[net] " : "[net] (AP desconectou) ");
   rtw_log(what);
   rtw_log_hex(v);
@@ -1504,6 +1508,10 @@ int wifi_start(const char* path) {
   }
   /* Sem Realtek: caminho Intel (AX203) — mesmo WIFI.CFG que o RTL. */
   if (!rtw_present() && iwl_present()) {
+    if (kernel_boot_again() && iwl_linked()) {
+      puts_k("NET WIFI START: o Wi-Fi Intel ja esta conectado (reinicio leve), fica como esta.\n");
+      return 0;
+    }
     return iwl_start(path);
   }
   w_state = W_OFF;
@@ -1585,8 +1593,13 @@ int wifi_scan(const char* arg) {
   /* Intel: net wifi scan redireciona ao fluxo WIFI.CFG completo (start).
    * Scan-only puro fica em iwl_scan via desenvolvimento; no uso diario
    * Valmor usa start/intel como o Realtek usa start. */
-  if (!rtw_present() && iwl_present())
+  if (!rtw_present() && iwl_present()) {
+    if (iwl_linked()) {
+      puts_k("WiFi Intel ja conectado: use net wifi stop antes de procurar redes.\n");
+      return -1;
+    }
     return iwl_start(0);
+  }
 
   /* QEMU: WIFI.SIM no lugar da placa (a RTL8852BE nao existe la) */
   if (!rtw_present() && sim_carrega()) {
@@ -1671,6 +1684,10 @@ int wifi_scan(const char* arg) {
 }
 
 void wifi_stop(void) {
+  if (!rtw_present() && iwl_present()) {
+    iwl_stop();
+    return;
+  }
   if (connected || w_state != W_OFF) net_attach(0);
   w_state = W_OFF;
   connected = 0;
@@ -1681,6 +1698,10 @@ void wifi_stop(void) {
 }
 
 void wifi_status(void) {
+  if (!rtw_present() && iwl_present()) {
+    iwl_status();
+    goto rede;
+  }
   puts_k("WiFi: ");
   puts_k(stage_name[stage]);
   puts_k("\n");
@@ -1723,6 +1744,7 @@ void wifi_status(void) {
       puts_k("\n");
     }
   }
+rede:
   {
     uint32_t ip, mask, gw, dns;
     const char* l = net_link_name();
