@@ -561,6 +561,7 @@ With `SET LINKEXT=1` the kernel loads `LINKEXT.DLL` (from `PATHSODOS\DRV`, `D:\S
 | `HTTPD.EXE` | Shows the server routes; the kernel already starts the service at boot |
 | `HTTPS.EXE` | GET over TLS (`HTTPS example.com /`) |
 | `WGET.EXE` | Downloads a file over HTTP or HTTPS (`WGET http://example.com/a.txt`) |
+| `UNTAR.EXE` | Extracts a `.tar` or the parts `.000`, `.001`... (`UNTAR D:\APPS\FIREFOX D:\TEMP\FIREFOX.000`) |
 | `BAT.EXE` | Batch file (`BAT DEMO.BAT` or just `DEMO.BAT`) |
 | `MC.EXE` | Two-panel file manager in the style of Linux mc (sources in `src13/mc`). Arrows/Tab move, Enter enters a directory or runs `.EXE`/`.BAT`, Insert marks; F2 drive, F3 view (UTF-8 and hex), F4 edit, F5 copy, F6 move/rename, F7 make directory, F8 delete (directories with everything inside), F9 menu, F10 quit. Text mode only (outside `win`) |
 | `GIT.EXE` | Minimal git (sources in `src13/git`): `git clone https://github.com/owner/project [dir]` fetches only the latest commit over HTTPS; `git pull`, `git status`, `git log`, `git add -u` / `-A` / file, `git diff [--cached]`, `git commit [-a] -m msg` and `git push` (needs `git config --global user.name/user.email` and a token: `git config --global token ...` or `SET GIT_TOKEN=...`). Long names become 8.3 (`README~1.MD`); the list is in `_GIT\NAMES.TXT`. No merge: `pull` refuses when there are unpushed commits and the server moved on |
@@ -570,7 +571,7 @@ With `SET LINKEXT=1` the kernel loads `LINKEXT.DLL` (from `PATHSODOS\DRV`, `D:\S
 
 `D:\SODOS\` holds `FONTADV.EXE` and `FONTS\` with four TTFs. `IMAGEVW.C` also goes to the root, as an example. The MC sources go to `D:\SRC\MC` with a `BUILD.BAT` that builds them with the system's own `CC.EXE`. The git sources go to `D:\SRC\GIT`, also with a `BUILD.BAT`.
 
-`WGET` stores at most 4 MB and follows up to 5 redirects. With no output name, the file is 8.3 taken from the URL path (`INDEX.HTM` for `/`). `BAT` understands `REM`, `#`, `::`, `@`, `ECHO ON`/`OFF`, `SET N=value`, `%N%`, `%1` through `%9`, `%*`, `GOTO :label`, `IF [NOT] EXIST`, `IF [NOT] ERRORLEVEL n`, `IF [NOT] a==b`, `CALL` and `EXIT`. Anything else runs as a prompt line. Inside the OS: `CC WGET.C TLS.DLL` and `CC BAT.C`.
+`WGET` stores up to 512 MB (`-m MB` raises it to 1536; the file goes through memory) and follows up to 5 redirects with URLs up to 2 KB. `UNTAR` extracts a `.tar` (or the parts `.000`, `.001`...) into a folder. A D: without tools comes back with `utils/STARTUP.BAT`: it keeps the repository in `D:\SOURCE\SODOS` (`git pull` if it is already a clone, `git clone` if not, building a GIT.EXE first when there is none) and from it compiles WGET, CURL, UNTAR, GIT and MAKE and copies the files of `install/componentes` (WSL and Firefox come from the pack made by `src13/tools/mkpacote.sh`; Claude Desktop from the official installer). With no output name, the file is 8.3 taken from the URL path (`INDEX.HTM` for `/`). `BAT` understands `REM`, `#`, `::`, `@`, `ECHO ON`/`OFF`, `SET N=value`, `%N%`, `%1` through `%9`, `%*`, `GOTO :label`, `IF [NOT] EXIST`, `IF [NOT] ERRORLEVEL n`, `IF [NOT] a==b`, `CALL` and `EXIT`. Anything else runs as a prompt line. Inside the OS: `CC WGET.C TLS.DLL` and `CC BAT.C`.
 
 The `CALC`, `MATHX.DLL`, `USEMATH`, `DYNLOAD` and `VMAIN` examples are not shipped built; compile them inside the OS from the copied sources.
 

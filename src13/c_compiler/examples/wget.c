@@ -3,7 +3,11 @@
  *   WGET http://exemplo.com/leia.txt
  *   WGET https://exemplo.com/a.bin D:A.BIN
  *   WGET -O SAIDA.TXT http://exemplo.com/a
- * Grava no maximo 4 MB. Segue ate 5 redirecionamentos. */
+ *   WGET -m 1024 https://exemplo.com/grande.bin D:\TEMP\GRANDE.BIN
+ * Segue ate 5 redirecionamentos (URLs de ate 2 KB: as do GitHub Releases).
+ * O arquivo passa pela memoria (o FS grava arquivos inteiros): ate 512 MB,
+ * ou -m MB. Com Content-Length a memoria e reservada de uma vez e o corpo e
+ * gravado do proprio buffer, sem copia. */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,8 +15,11 @@
 #include <so.h>
 #include <tls.h>
 
-#define URL_MAX 512
-#define BODY_MAX (4 * 1024 * 1024)
+#define URL_MAX 2048
+#define BODY_DEF (512 * 1024 * 1024)
+#define BODY_TOP (1536 * 1024 * 1024)
+
+static int BODY_MAX = BODY_DEF; /* -m MB */
 
 static int ci_start(const char* s, const char* p) {
   while (*p) {
@@ -85,7 +92,7 @@ static int dechunk(const char* b, int n, char* dst, int* out_len) {
     }
     if (p + size + 2 > n) return 0;
     if (total + size > BODY_MAX) return -1;
-    if (dst) memcpy(dst + total, b + p, (size_t)size);
+    if (dst) memmove(dst + total, b + p, (size_t)size); /* dst <= b: no lugar */
     total += size;
     p += size;
     if (b[p] == '\r') p++;
@@ -233,11 +240,17 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
   while (!done) {
     int n;
     if (cap - len < 4096) {
-      int nc = cap ? cap * 2 : 8192;
+      long long want = cap ? (long long)cap * 2 : 65536;
+      int nc;
       char* nb;
-      if (nc > BODY_MAX + 65536) nc = BODY_MAX + 65536;
+      /* Content-Length: tudo de uma vez (sem o pico de 2x do realloc). A
+       * folga de 8 KB deixa o laco chegar ao fim sem pedir mais. */
+      if (hdr_end >= 0 && clen >= 0 && !chunked && (long long)hdr_end + clen + 8192 > cap)
+        want = (long long)hdr_end + clen + 8192;
+      if (want > (long long)BODY_MAX + 65536) want = (long long)BODY_MAX + 65536;
+      nc = (int)want;
       if (nc - len < 2) {
-        snprintf(err, 160, "resposta grande demais (max %d bytes)", BODY_MAX);
+        snprintf(err, 160, "resposta grande demais (max %d bytes; use -m MB)", BODY_MAX);
         c_close(u->tls);
         free(buf);
         return -1;
@@ -275,7 +288,7 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
           chunked = 1;
         header(buf, hdr_end, "Location", location, URL_MAX);
         if (clen > BODY_MAX) {
-          snprintf(err, 160, "arquivo de %d bytes passa de %d", clen, BODY_MAX);
+          snprintf(err, 160, "arquivo de %d bytes passa de %d (use -m MB)", clen, BODY_MAX);
           c_close(u->tls);
           free(buf);
           return -1;
@@ -289,9 +302,12 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
       int dl = 0;
       if (clen >= 0 && body_n >= clen) done = 1;
       if (chunked && dechunk(buf + hdr_end, body_n, 0, &dl) != 0) done = 1;
-      if (body_n - shown >= 16384) {
+      if (body_n - shown >= (body_n < (1 << 20) ? 16384 : (4 << 20))) {
         shown = body_n;
-        printf("  %d bytes\n", body_n);
+        if (clen > 0)
+          printf("  %d KB de %d KB (%d%%)\n", body_n >> 10, clen >> 10, (int)((long long)body_n * 100 / clen));
+        else
+          printf("  %d KB\n", body_n >> 10);
       }
     }
   }
@@ -308,7 +324,6 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
   {
     int body_n = len - hdr_end;
     int out_len = body_n;
-    char* data;
     if (body_n < 0) body_n = 0;
     if (chunked) {
       int dc = dechunk(buf + hdr_end, body_n, 0, &out_len);
@@ -330,19 +345,14 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
       }
       out_len = clen;
     }
-    data = (char*)malloc((size_t)out_len + 1);
-    if (!data) {
-      free(buf);
-      snprintf(err, 160, "sem memoria para %d bytes", out_len);
-      return -1;
-    }
-    if (chunked) dechunk(buf + hdr_end, body_n, data, &out_len);
-    else if (out_len > 0) memcpy(data, buf + hdr_end, (size_t)out_len);
-    data[out_len] = 0;
-    *body = data;
+    /* o corpo vai para o comeco do proprio buffer: sem um segundo bloco do
+     * tamanho do arquivo (um pacote de 128 MB nao cabe duas vezes) */
+    if (chunked) dechunk(buf + hdr_end, body_n, buf, &out_len);
+    else if (out_len > 0) memmove(buf, buf + hdr_end, (size_t)out_len);
+    buf[out_len] = 0;
+    *body = buf;
     *blen = out_len;
   }
-  free(buf);
   return 0;
 }
 
@@ -385,11 +395,12 @@ static void name_from_path(const char* path, char* out, int max) {
 }
 
 static void usage(void) {
-  printf("WGET url [arquivo]\n");
+  printf("WGET [-m MB] url [arquivo]\n");
   printf("  WGET http://exemplo.com/leia.txt\n");
   printf("  WGET https://exemplo.com/a.bin D:A.BIN\n");
   printf("  WGET -O SAIDA.TXT http://exemplo.com/a\n");
-  printf("HTTP e HTTPS. Ate 4 MB. Ate 5 redirecionamentos.\n");
+  printf("  WGET -m 1024 https://exemplo.com/grande.bin D:\\TEMP\\G.BIN\n");
+  printf("HTTP e HTTPS. Ate 512 MB (ou -m MB, ate 1536). Ate 5 redirecionamentos.\n");
 }
 
 int main(int argc, char** argv) {
@@ -403,6 +414,14 @@ int main(int argc, char** argv) {
   int blen = 0, status = 0, hop;
   unsigned t0;
 
+  if (argc >= 3 && argv[1][0] == '-' && argv[1][1] == 'm' && argv[1][2] == 0) {
+    long long mb = atoi(argv[2]);
+    if (mb < 1) mb = 1;
+    if (mb * 1024 * 1024 > BODY_TOP) mb = BODY_TOP / (1024 * 1024);
+    BODY_MAX = (int)(mb * 1024 * 1024);
+    argv += 2;
+    argc -= 2;
+  }
   if (argc < 2) {
     usage();
     return 1;

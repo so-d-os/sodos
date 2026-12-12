@@ -99,6 +99,11 @@
  *           ssh-ed25519, chacha20-poly1305 ou aes-ctr + hmac-sha2-256; as
  *           chaves dos servidores no known_hosts ao lado da chave (a do
  *           github.com ja vem no GIT.EXE). Push por SSH nao usa o token.
+ *   1.0.21  "git pull pasta" de fora dela (o STARTUP.BAT roda assim, de D:\)
+ *           gravava o STATE.TXT e os arquivos, mas nao o .git padrao: o
+ *           refs\heads\<ramo> ficava no commit velho e todo comando depois
+ *           avisava "foi para ... por outro git". O fim do comando poe em dia
+ *           o repositorio que o comando gravou, nao o da pasta atual.
  *
  * Repositorio no formato padrao, em .git:
  *   HEAD, config, refs\heads\<ramo>, refs\remotes\origin\<ramo>, logs\HEAD
@@ -120,7 +125,7 @@
  * O que e so do git do SODOS (estado, lista de nomes, o que vai no
  * commit) fica em .git\sodos. Repositorios antigos (_GIT) sao migrados
  * sozinhos no primeiro comando. */
-#define GIT_SODOS_VER "1.0.20"
+#define GIT_SODOS_VER "1.0.21"
 #define GITDIR ".git\\sodos"
 #define OLDDIR "_GIT"
 #define PATHMAX 260
@@ -129,6 +134,8 @@ static char err[320];
 /* 1 depois de gravar STATE.TXT, NAMES.TXT ou INDEX.TXT: so ai o .git padrao
  * e posto em dia (sync_dotgit). Consulta nao escreve no .git. */
 static int st_dirty;
+/* o repositorio que o comando gravou (git pull pasta: nao e o da pasta atual) */
+static char st_root[PATHMAX];
 /* adopt_dotgit sem mensagem: comandos de maquina (rev-parse, config...) */
 static int adopt_quiet;
 static void adopt_dotgit(const char* root);
@@ -645,6 +652,7 @@ static int list_save(const char* root, const char* file, struct list* l) {
   r = k_fsave(path, s.p ? s.p : "", s.len);
   free(s.p);
   st_dirty = 1;
+  snprintf(st_root, sizeof(st_root), "%s", root);
   return r;
 }
 
@@ -931,6 +939,7 @@ static int state_write(const char* root, const struct remote* r, const unsigned 
   sprintf(text, "url=%s\nref=%s\ncommit=%s\nremote=%s\n", r->url, r->ref, hex, bhex);
   sprintf(path, "%s\\%s\\STATE.TXT", root, GITDIR);
   st_dirty = 1;
+  snprintf(st_root, sizeof(st_root), "%s", root);
   return k_fsave(path, text, (int)strlen(text));
 }
 
@@ -5986,8 +5995,12 @@ int main(int argc, char** argv) {
    * Antes era depois de qualquer um: o rev-parse/config que o Claude
    * Desktop chama sem parar regravava os refs e desfazia o que outro git
    * (o da VM) tinha acabado de fazer. No clone a pasta atual nao e o
-   * repositorio (ja foi feito no proprio clone). */
-  if (st_dirty && !(argc > 1 && strcmp(argv[1], "clone") == 0) && find_root(0, root) == 0) sync_dotgit(root);
+   * repositorio (ja foi feito no proprio clone). O repositorio e o que o
+   * comando gravou: "git pull pasta" roda de fora dela. */
+  if (st_dirty && !(argc > 1 && strcmp(argv[1], "clone") == 0)) {
+    if (st_root[0]) sync_dotgit(st_root);
+    else if (find_root(0, root) == 0) sync_dotgit(root);
+  }
   return rc;
 }
 
