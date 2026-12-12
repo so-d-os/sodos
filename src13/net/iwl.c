@@ -768,7 +768,8 @@ static uint32_t alive_status;
 /* ---------- scan: redes ouvidas ---------- */
 
 #define MAX_BSS 32
-struct bss { uint8_t bssid[6]; char ssid[33]; int ch; int rssi; uint16_t cap; int rsn; };
+struct bss { uint8_t bssid[6]; char ssid[33]; int ch; int rssi; uint16_t cap; int rsn;
+             uint16_t bi; uint8_t dtim; };
 static struct bss bss_list[MAX_BSS];
 static int n_bss;
 static int scan_done, scan_iter, n_mpdu, n_other;
@@ -787,6 +788,7 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
   if (n < fixed) return;
   bzero(&b, sizeof b);
   for (i = 0; i < 6; i++) b.bssid[i] = f[16 + i];
+  b.bi = (uint16_t)get16(f + body + 8);
   b.cap = (uint16_t)get16(f + body + 10);
   b.rssi = rssi;
   ie = f + fixed;
@@ -799,6 +801,8 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
       b.ch = ie[2];
     } else if (ie[0] == 48) {
       b.rsn = 1;
+    } else if (ie[0] == 5 && ie[1] >= 2) {   /* TIM: count, period */
+      b.dtim = ie[3];
     }
     left -= (uint32_t)ie[1] + 2u;
     ie += ie[1] + 2;
@@ -823,6 +827,7 @@ static void bss_add(const uint8_t* f, uint32_t n, int rssi, int pad) {
 static int n_mpdu_drop;
 static int n_txresp;
 static uint32_t tx_last_status;
+static int sp_started;                   /* SESSION_PROTECTION_NOTIF start=1 */
 
 static void on_mpdu(const struct pkt* p) {
   uint32_t mlen, status;
@@ -906,6 +911,12 @@ static void on_pkt(const struct pkt* p) {
     ilog_hex("[iwl] SCAN_COMPLETE status/ebs ", p->len >= 8 ? get32(p->data + 4) : 0);
   } else if (p->group == LEGACY_GROUP && p->cmd == 0xB5) {          /* SCAN_ITERATION_COMPLETE_UMAC */
     scan_iter++;
+  } else if (p->group == MAC_CONF_GROUP && p->cmd == 0xFB) {
+    /* SESSION_PROTECTION_NOTIF: mac_link_id, status, start, conf_id */
+    uint32_t st = p->len >= 8u ? get32(p->data + 4) : 0, start = p->len >= 12u ? get32(p->data + 8) : 0;
+    ilog_hex("[iwl] SESSION_PROTECTION notif status ", st);
+    ilog_hex("[iwl] SESSION_PROTECTION notif start ", start);
+    if (start) sp_started = 1;
   } else if (p->group == LEGACY_GROUP && p->cmd == TX_CMD && !(p->seq & 0x8000u)) {
     /* Resposta TX (iwl_tx_resp v6+) da TXQ de mgmt: seq = qid<<8 | idx.
      * Antes caia fora sem log (so notificacoes com 0x8000 eram logadas).
@@ -1253,6 +1264,8 @@ static struct wifi_cfg iwl_nets[WIFI_CFG_MAX];
 static int iwl_nets_n;
 static struct wifi_cfg iwl_cfg;          /* rede escolhida (como cfg no Realtek) */
 static uint8_t ap_bssid[6];
+static uint16_t ap_bi;                   /* beacon interval (TU) do AP */
+static uint8_t ap_dtim;                  /* DTIM period do AP (TIM IE) */
 static int iwl_matched = -1;
 static uint8_t iwl_pmk[32];
 #define IWL_AUX_STA_ID           1u
@@ -1383,6 +1396,8 @@ static int match_wifi_cfg(void) {
       iwl_matched = i;
       iwl_cfg = iwl_nets[i];
       for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
+      ap_bi = bss_list[k].bi;
+      ap_dtim = bss_list[k].dtim;
       if (bss_list[k].ch > 0) {
         scan_ch = (uint8_t)bss_list[k].ch;
         scan_band = band_of_channel(scan_ch);
@@ -1397,6 +1412,8 @@ static int match_wifi_cfg(void) {
       iwl_matched = i;
       iwl_cfg = iwl_nets[i];
       for (j = 0; j < 6; j++) ap_bssid[j] = bss_list[k].bssid[j];
+      ap_bi = bss_list[k].bi;
+      ap_dtim = bss_list[k].dtim;
       if (!iwl_cfg.has_bssid) {
         for (j = 0; j < 6; j++) iwl_cfg.bssid[j] = ap_bssid[j];
         iwl_cfg.has_bssid = 1;
@@ -1501,9 +1518,11 @@ static int add_mac_ctxt(void) {
  * Build 437: MODIFY active+phy no mesmo passo → 0x2010330F.
  * Build 438: bind OK; ACTIVE → UMAC 0x2010303E / cmd_header 0xA0309 /
  * data2=1. Scan minimo: para no bind (sem ACTIVE). */
-static int add_link_ctxt(void) {
-  uint8_t b[IWL_LINK_CONFIG_SIZE];
-  int i;
+/* LINK_CONFIG MODIFY completo (iwl_link_config_cmd v2, 208 B). Linux
+ * iwl_mvm_link_changed preenche SEMPRE todos os campos (phy, taxas, QoS,
+ * bi/dtim) e so muda modify_mask/active. Build 451 mandava o ACTIVE com
+ * taxas/QoS/bi zerados → UMAC 0x2010303E. */
+static void link_fill(uint8_t* b, uint32_t mask, uint32_t active) {
   static const uint8_t qos[5][8] = {
     { 15, 0, 0xFF, 0x03, 7, 0x01, 0, 0 },    /* BK fifo0 */
     { 15, 0, 0xFF, 0x03, 3, 0x02, 0, 0 },    /* BE fifo1 */
@@ -1511,6 +1530,29 @@ static int add_link_ctxt(void) {
     { 3, 0, 7, 0, 2, 0x08, 0xE0, 0x05 },     /* VO fifo3 */
     { 15, 0, 0xFF, 0x03, 2, 0x10, 0, 0 },    /* MGMT fifo4 */
   };
+  uint32_t bi = ap_bi ? ap_bi : 100u, dtim = ap_dtim ? ap_dtim : 1u;
+  int i;
+  bzero(b, IWL_LINK_CONFIG_SIZE);
+  put32(b + 0, FW_CTXT_ACTION_MODIFY);
+  put32(b + 4, 0);                       /* link_id */
+  put32(b + 8, 0);                       /* mac_id */
+  put32(b + 12, 0);                      /* phy_id = PHY_CONTEXT 0 */
+  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
+  put32(b + 24, mask);
+  put32(b + 28, active);
+  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);  /* cck */
+  put32(b + 40, 0xFFu);                  /* ofdm */
+  put32(b + 44, 1);                      /* short preamble (bool MLD) */
+  put32(b + 48, 1);                      /* short slot (bool MLD) */
+  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
+  put32(b + 136, bi);                    /* bi (TU) */
+  put32(b + 140, bi * dtim);             /* dtim_interval (TU) */
+  b[166] = 0;                            /* spec_link_id */
+}
+
+static int add_link_ctxt(void) {
+  uint8_t b[IWL_LINK_CONFIG_SIZE];
+  int i;
 
   bzero(b, sizeof b);
   put32(b + 0, FW_CTXT_ACTION_ADD);
@@ -1526,20 +1568,7 @@ static int add_link_ctxt(void) {
   }
 
   /* Bind PHY 0 com o link ainda inativo (rates/qos). Sem ACTIVE. */
-  bzero(b, sizeof b);
-  put32(b + 0, FW_CTXT_ACTION_MODIFY);
-  put32(b + 4, 0);                       /* link_id */
-  put32(b + 8, 0);                       /* mac_id */
-  put32(b + 12, 0);                      /* phy_id = PHY_CONTEXT 0 */
-  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
-  put32(b + 24, LINK_CONTEXT_MODIFY_RATES_INFO | LINK_CONTEXT_MODIFY_QOS_PARAMS);
-  put32(b + 28, 0);                      /* active = 0 */
-  put32(b + 36, (scan_band == PHY_BAND_24) ? 0x0Fu : 0);  /* cck */
-  put32(b + 40, 0xFFu);                  /* ofdm */
-  put32(b + 44, 1);                      /* short preamble (bool MLD) */
-  put32(b + 48, 1);                      /* short slot (bool MLD) */
-  for (i = 0; i < 5; i++) bcopy(b + 60 + i * 8, qos[i], 8);
-  b[166] = 0;                            /* spec_link_id */
+  link_fill(b, LINK_CONTEXT_MODIFY_RATES_INFO | LINK_CONTEXT_MODIFY_QOS_PARAMS, 0);
   ilog("[iwl] LINK_CONFIG MODIFY bind phy (inativo, sem ACTIVE)\n");
   ilog_hex("[iwl] LINK_CONFIG phy ", 0);
   ilog_hex("[iwl] LINK_CONFIG ver ", IWL_LINK_CONFIG_CMD_VER);
@@ -1709,17 +1738,12 @@ int iwl_scan(void) {
  * UMAC 0x20103309 data2=2 no MODIFY ACTIVE. Usar o mesmo layout MLD do bind. */
 static int link_activate(void) {
   uint8_t b[IWL_LINK_CONFIG_SIZE];
-  int i;
-  bzero(b, sizeof b);
-  put32(b + 0, FW_CTXT_ACTION_MODIFY);
-  put32(b + 4, 0);                       /* link_id */
-  put32(b + 8, 0);                       /* mac_id */
-  put32(b + 12, 0);                      /* phy_id */
-  for (i = 0; i < 6; i++) b[16 + i] = mac[i];
-  put32(b + 24, LINK_CONTEXT_MODIFY_ACTIVE);
-  put32(b + 28, 1);                      /* active = 1 */
-  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE (MLD layout)\n");
-  ilog_hex("[iwl] LINK_CONFIG active ", 1);
+  /* Igual Linux __iwl_mvm_mld_assign_vif_chanctx: ACTIVE | RATES_INFO,
+   * com o comando inteiro preenchido (link_fill). */
+  link_fill(b, LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO, 1);
+  ilog("[iwl] LINK_CONFIG MODIFY ACTIVE|RATES (comando completo)\n");
+  ilog_hex("[iwl] LINK_CONFIG bi ", get32(b + 136));
+  ilog_hex("[iwl] LINK_CONFIG dtim_interval ", get32(b + 140));
   if (send_cmd(MAC_CONF_GROUP, LINK_CONFIG_CMD, (uint8_t)IWL_LINK_CONFIG_CMD_VER,
                b, sizeof b, 500) != 0) {
     dump_state();
@@ -1734,12 +1758,20 @@ static int session_protect(void) {
   put32(b + 0, 0); /* link_id 0 (SESSION_PROTECTION ver2) */
   put32(b + 4, FW_CTXT_ACTION_ADD);
   put32(b + 8, SESSION_PROTECT_CONF_ASSOC);
-  put32(b + 12, 300 * 1000 / 1024); /* ~300 ms em TU */
+  put32(b + 12, 1000 * 1000 / 1024); /* ~1 s em TU: cobre as tentativas de auth */
+  sp_started = 0;
   ilog("[iwl] SESSION_PROTECTION ASSOC\n");
   if (send_cmd(MAC_CONF_GROUP, SESSION_PROTECTION_CMD, 2, b, sizeof b, 500) != 0) {
-    ilog("[iwl] SESSION_PROTECTION falhou (seguindo)\n");
-    return -1;
+    dump_state();
+    return fail("SESSION_PROTECTION sem resposta");
   }
+  /* Linux espera SESSION_PROTECTION_NOTIF (grupo 3, 0xFB) com start=1
+   * antes do TX: so ai o radio esta no canal do AP. */
+  {
+    uint32_t t0 = net_ms(), spins = 0;
+    while (!sp_started && !late(t0, &spins, 500)) rx_poll(-1);
+  }
+  if (!sp_started) ilog("[iwl] SESSION_PROTECTION: sem notificacao de inicio (seguindo)\n");
   return 0;
 }
 
@@ -1915,7 +1947,8 @@ static int iwl_authenticate(void) {
     if (tx_mgmt(f, sizeof f, (uint8_t)IWL_AP_STA_ID) != 0) return -1;
     t0 = net_ms();
     spins = 0;
-    while (!auth_seen && !late(t0, &spins, 500)) rx_poll(-1);
+    /* 6 x 150 ms cabem na SESSION_PROTECTION de ~1 s */
+    while (!auth_seen && !late(t0, &spins, 150)) rx_poll(-1);
     if (auth_seen) {
       ilog_hex("[iwl] auth status ", (uint32_t)auth_status);
       return auth_status;
@@ -1984,13 +2017,14 @@ static int iwl_connect(void) {
 
   /* Reaponta PHY ao canal do AP (scan pode ter ficado noutro). */
   if (add_phy_ctxt() != 0) return -1;
-  /* Build 451: LINK ACTIVE → 0x2010303E. Build 452: SESSION_PROTECTION
-   * → 0x20003439 (cmd_header 0x305) e matou o FW; o “AUX_STA falhou” foi
-   * residual. Auth via AUX_STA + TX_CMD sem ACTIVE/SESSION_PROTECT. */
-  ilog("[iwl] LINK ACTIVE adiado (0x2010303E)\n");
-  ilog("[iwl] SESSION_PROTECTION adiado (452: 0x20003439); AUX_STA direto\n");
+  /* Builds 451/452: LINK ACTIVE (0x2010303E) e SESSION_PROTECTION
+   * (0x20003439) assertavam e foram pulados; build 468 provou que sem eles
+   * o TX_CMD nem sai da fila (nenhuma resposta TX). Ordem do Linux:
+   * link ACTIVE (chanctx) → STA do AP → session protection → auth. */
+  if (link_activate() != 0) return -1;
   if (add_aux_sta() != 0) return -1;
   if (add_ap_sta() != 0) return -1;
+  if (session_protect() != 0) return -1;
 
   ilog("[iwl] autenticando...\n");
   rc = iwl_authenticate();
