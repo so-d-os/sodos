@@ -325,6 +325,14 @@ static int start_ap(int cpu) {
 
 void smp_ipi_ack(void) { lapic_wr(0xB0, 0); }
 
+/* ESR do LAPIC desta CPU (escreve antes: o valor so atualiza assim) e o
+ * vetor ilegal (bits 5/6). 0xFFFFFFFF sem LAPIC ligado (como o smp_cpu_self). */
+uint32_t smp_lapic_esr(void) {
+  if (!ap_online || !lapic_base) return 0xFFFFFFFFu;
+  lapic_wr(0x280, 0);
+  return lapic_rd(0x280);
+}
+
 /* Mesmo CR4 (OSXSAVE, FSGSBASE...) e XCR0 da BSP: as threads usam SSE/AVX e
  * rdfsbase/wrfsbase em qualquer CPU. */
 static void ap_cpu_setup(void) {

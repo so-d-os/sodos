@@ -201,7 +201,22 @@ static void crash_build(void) {
   ldec(fault_pid());
   ls("  exe da unidade ");
   lc(mod_exe_drive() ? mod_exe_drive() : '-');
-  ls(":\r\n");
+  ls(":  cpu ");
+  {
+    /* pelo LAPIC (o GS pode estar no meio de uma troca); ESR: erros de
+     * entrega do LAPIC desta CPU (bit 6 = recebeu vetor ilegal) */
+    int cpu = smp_cpu_self();
+    uint32_t esr = smp_lapic_esr();
+    if (cpu < 0) ls("?");
+    else ldec((uint64_t)cpu);
+    ls("  esr ");
+    if (esr == 0xFFFFFFFFu) ls("-");
+    else {
+      ls("0x");
+      lhex(esr, 2);
+    }
+  }
+  ls("\r\n");
   if (crash_prog) ls("falta no codigo do programa: so ele foi encerrado, o sistema seguiu\r\n");
   if (!crash_prog && prog_in_abort) {
     ls("FALTA DENTRO DO isr_prog_abort (encerrando so o programa). A falta original:\r\n  vetor ");
@@ -482,8 +497,10 @@ static int prog_abort_ok(const isr_frame_t* f) {
   if (v != 0 && v != 3 && v != 4 && v != 5 && v != 6 && v != 13 && v != 14 && v != 16 && v != 17 && v != 19)
     RECUSA("vetor fora da lista");
   if (!(f->eflags & 0x200u)) RECUSA("IF desligado");  /* cli: pode estar segurando algo */
-  if (troca_texto(f->eip)) RECUSA("RIP no kernel trocado");
+  /* troca_texto inclui a imagem do boot: o teste dela vem antes, senao toda
+   * falta no kernel saia como "kernel trocado" (CRASH.LOG de 12/12/2026) */
   if (f->eip >= KERNEL_LOAD && f->eip < (uint64_t)(uintptr_t)__bss_start) RECUSA("RIP no kernel");
+  if (troca_texto(f->eip)) RECUSA("RIP no kernel trocado");
   if (!prog_owns(f->eip, pid) && !pe_owns(f->eip, pid) && !prog_null_jump(f))
     RECUSA("RIP fora dos modulos do programa");
   /* isr_prog_abort roda logo abaixo do frame */
@@ -645,8 +662,73 @@ static void prof_hit(uint64_t rip) {
                                 ((uint64_t)(kt_cpu_index() & 0xFF) << 56);
 }
 
+/* ---------- vetor 0 sem divisao ----------
+ * O #DE e falta: o RIP do quadro aponta para o div/idiv que dividiu. CRASH.LOG
+ * de 12/12/2026 (Claude Setup recem-aberto no WINE, VM do WSL na CPU 7): vetor
+ * 0 com o RIP num "pop %r12" logo depois de um pushf no bkl_take, e o valor do
+ * pushf no topo da pilha. Foi uma interrupcao que entrou pelo vetor 0, nao uma
+ * divisao; virava tela azul. Agora: se no RIP nao ha divisao, registra (CPU,
+ * RIP, ESR do LAPIC) e segue. Na duvida (RIP sem mapa, prefixos demais,
+ * opcode de divisao) e #DE de verdade, o caminho de sempre.
+ * Divisao: F6/F7 com reg 6 (div) ou 7 (idiv) no ModRM; D4 (aam, codigo de 32
+ * bits). Prefixos: 66 67 F0 F2 F3, segmento, REX 40..4F (no codigo de 32 bits
+ * sao inc/dec: contar como prefixo so faz achar divisao a mais, o lado seguro). */
+static int rip_divides(uint64_t rip) {
+  volatile const uint8_t* p;
+  int i;
+  if (!mapped(rip) || !mapped(rip + 15u)) return 1;
+  p = (volatile const uint8_t*)(uintptr_t)rip;
+  for (i = 0; i < 14; i++) {
+    uint8_t b = p[i];
+    if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x26 || b == 0x2E ||
+        b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 || (b >= 0x40 && b <= 0x4F))
+      continue;
+    if (b == 0xD4) return 1;
+    if (b == 0xF6 || b == 0xF7) {
+      uint8_t reg = (uint8_t)((p[i + 1] >> 3) & 7u);
+      return reg == 6 || reg == 7;
+    }
+    return 0;
+  }
+  return 1;
+}
+
+static volatile uint32_t vec0_falsos;
+static int vec0_falso(const isr_frame_t* f) {
+  uint32_t n, esr;
+  int cpu;
+  if (f->int_no != 0 || rip_divides(f->eip)) return 0;
+  n = __atomic_add_fetch(&vec0_falsos, 1u, __ATOMIC_RELAXED);
+  esr = smp_lapic_esr();
+  /* Os 16 primeiros com tudo; depois 1 a cada 1024 (uma rajada nao afoga o log). */
+  if (n <= 16u || (n & 1023u) == 0) {
+    cpu = smp_cpu_self();
+    serial_puts("[exc] vetor 0 sem divisao no RIP (interrupcao no vetor 0?), segue: n=");
+    serial_hex32(n);
+    serial_puts(" cpu=");
+    serial_hex32((uint32_t)cpu);
+    serial_puts(" pid=");
+    serial_hex32(fault_pid());
+    serial_puts(" rip=0x");
+    serial_hex32((uint32_t)(f->eip >> 32));
+    serial_hex32((uint32_t)f->eip);
+    serial_puts(" rflags=0x");
+    serial_hex32((uint32_t)f->eflags);
+    serial_puts(" esr=0x");
+    serial_hex32(esr);
+    serial_puts("\n");
+  }
+  /* Sem syslog aqui: a trava dele nao desliga interrupcoes e quem foi
+   * interrompido pode estar com ela. O serial desliga (ser_irq_save). */
+  return 1;
+}
+
 isr_ret_t isr_dispatch(isr_frame_t* f) {
   __asm__ volatile ("cli");
+
+  /* Vetor 0 que nao veio de uma divisao: antes de tudo (o fault_target
+   * entregaria um SIGFPE/EXCEPTION_INT_DIVIDE_BY_ZERO falso ao programa). */
+  if (f->int_no == 0 && vec0_falso(f)) return isr_ret0;
 
   /* IPI do SMP (vetor 0xF1): so confirma no LAPIC e volta. */
   if (f->int_no == 0xF1) {
@@ -773,7 +855,9 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
   /* Excecao 0..31: log, panic e halt */
   uint64_t cr2;
   __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-  serial_puts("[exc] vector=0x");
+  serial_puts("[exc] cpu=");
+  serial_hex32((uint32_t)smp_cpu_self());
+  serial_puts(" vector=0x");
   serial_hex32((uint32_t)f->int_no);
   serial_puts(" err=0x");
   serial_hex32((uint32_t)f->err_code);

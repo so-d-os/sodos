@@ -43,5 +43,7 @@ void smp_timer_start(void);
 
 /* Confirma o IPI no LAPIC (chamado pelo isr_dispatch). */
 void smp_ipi_ack(void);
+/* ESR do LAPIC desta CPU (erros de entrega, vetor ilegal); 0xFFFFFFFF sem LAPIC. */
+uint32_t smp_lapic_esr(void);
 
 #endif
