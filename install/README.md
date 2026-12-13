@@ -74,7 +74,7 @@ copia    src13/docs/CLAUDE-SODOS.md      D:\WINE\USERS\SODOS\.claude\CLAUDE.md
 copia    src13/c_compiler/out/*.EXE      D:\   exceto=TEST.EXE
 copia    src13/content/icons             D:\SODOS\ICONS\   arvore
 copia    src13/content/LINKEXT.CFG       D:\SODOS\LINKEXT.CFG   preserva
-copia    src13/wsl/build/WSL.EXE         D:\WINE\BIN\BASH.EXE   opcional
+copia    src13/wine/build/bash/BASH.EXE  D:\WINE\BIN\BASH.EXE   opcional
 confere  D:\APPS\VM\DEBIAN.TAM  | no SODOS: D:\WSL.EXE novo
 executa  src13/qemu/scripts/copy-qemu-disk.sh
 ```

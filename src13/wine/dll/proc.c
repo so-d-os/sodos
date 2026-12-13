@@ -816,6 +816,50 @@ void wspawn_pid_gone(uint32_t kpid) {
  * ele desiste ao subir. bash do Claude Code: o agente do WSL mata o comando.
  * Devolve 1 se o pedido foi feito (ou o processo ja tinha saido). */
 int wbash_terminate_obj(struct wobj* o, DWORD code); /* bashbox.c */
+static int is_bash_name(const char* path);
+/* O bash do Claude Code quando e um programa do Windows (busybox-w32): cada
+ * comando externo, pipe e subshell e um processo filho dele. O Claude Code
+ * encerra so o bash.exe (tempo esgotado, Esc); no Windows ele derruba a
+ * arvore com o taskkill, que aqui nao existe. Sem isto o "sleep 60" filho
+ * seguia vivo com o pipe da saida aberto e o Claude Code esperava ate o fim.
+ * Chamada com a trava dos registros. */
+static int rec_is_bash(const struct spawnrec* r) {
+  char tmp[300];
+  const char* c = line_shown(r->cmdline);
+  int i = 0, q = 0;
+  if (!c) return 0;
+  while (*c == ' ') c++;
+  if (*c == '"') q = 1, c++;
+  while (*c && i < (int)sizeof(tmp) - 1 && (q ? *c != '"' : *c != ' ')) tmp[i++] = *c++;
+  tmp[i] = 0;
+  return is_bash_name(tmp);
+}
+static void kill_tree_locked(struct wproc* parent, DWORD code, int depth) {
+  int i;
+  if (!parent || depth > 16) return;
+  for (i = 0; i < SPAWN_MAX; i++) {
+    struct wproc* c;
+    if (!spawns[i].used || spawns[i].parent != parent) continue;
+    c = spawns[i].child;
+    if (!c) { /* ainda nao subiu: desiste ao subir */
+      spawns[i].parent = 0;
+      if (spawns[i].obj) {
+        spawns[i].obj->exit_code = code;
+        spawns[i].obj->exited = 1;
+        wsignal_obj(spawns[i].obj);
+      }
+      spawn_orphan(&spawns[i]);
+      continue;
+    }
+    kill_tree_locked(c, code, depth + 1);
+    if (!c->exiting && !c->exit_req) {
+      c->exit_code = (int)code;
+      c->no_detach = 1;
+      __sync_lock_test_and_set(&c->exit_req, 1);
+      k_futex_wake(&c->exit_req, -1);
+    }
+  }
+}
 int wproc_terminate(struct wobj* o, DWORD code) {
   struct spawnrec* r = 0;
   int i, done = 0;
@@ -836,6 +880,9 @@ int wproc_terminate(struct wobj* o, DWORD code) {
       __sync_lock_test_and_set(&c->exit_req, 1);
       k_futex_wake(&c->exit_req, -1);
     }
+    /* depois do pedido ao bash: ele nao pode seguir para o proximo comando
+     * quando o filho que ele esperava morre */
+    if (rec_is_bash(r)) kill_tree_locked(c, code, 0);
     done = 1;
   } else if (r) { /* ainda nao subiu: sem registro, o filho sai sozinho */
     r->parent = 0;
@@ -1088,7 +1135,7 @@ static int bash_route(const char* line, DWORD* err, const char* dir, const HANDL
   char* argv[256];
   char path[300];
   int argc;
-  if (!wbash_wanted()) return 0;
+  static char ver_wine[] = "--version=wine";
   c = (char*)k_malloc((unsigned)strlen(line) + 1);
   if (!c) return 0;
   strcpy(c, line);
@@ -1099,7 +1146,20 @@ static int bash_route(const char* line, DWORD* err, const char* dir, const HANDL
   }
   argv[argc] = 0;
   wpath(argv[0], path, (int)sizeof(path));
-  if (!is_bash_name(path) || !is_sodos_exe(path)) {
+  if (!is_bash_name(path)) {
+    k_free(c);
+    return 0;
+  }
+  if (!is_sodos_exe(path)) {
+    /* bash.exe do Windows (busybox-w32): roda como qualquer EXE, sem a VM do
+     * WSL. So o "--version" e respondido aqui: o Claude Code confere o shell
+     * assim, com 1 s de prazo, e o ash do busybox nao tem essa opcao. */
+    if (argc != 2 || strcmp(argv[1], "--version") != 0) {
+      k_free(c);
+      return 0;
+    }
+    argv[1] = ver_wine;
+  } else if (!wbash_wanted()) {
     k_free(c);
     return 0;
   }

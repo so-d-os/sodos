@@ -1,20 +1,23 @@
 # Você está rodando dentro do SODOS
 
-Este Claude Code roda no SODOS (um sistema próprio, parecido com o DOS, com o desktop WIN) através do WINE. A ferramenta Bash não roda no SODOS: ela roda numa VM Linux (o WSL do SODOS). Na VM, as unidades do SODOS aparecem como `/d`, `/z`, `/u`... (`D:\X\Y` = `/d/X/Y`). As ferramentas Read, Write e Edit usam os caminhos do Windows (`D:\...`) direto.
+Este Claude Code roda no SODOS (um sistema próprio, parecido com o DOS, com o desktop WIN) através do WINE. A ferramenta Bash roda no próprio SODOS: o `bash.exe` é um programa do Windows (busybox-w32) que o WINE executa, e ele vê as unidades do SODOS direto (`D:\X\Y`, `D:/X/Y` ou `/d/X/Y`). As ferramentas Read, Write e Edit usam os caminhos do Windows (`D:\...`).
+
+Num SODOS com a instalação antiga o `bash.exe` ainda é o `WSL.EXE`, e a ferramenta Bash roda numa VM Linux (o WSL do SODOS), que monta as unidades em `/d`, `/z`, `/u`... A segunda linha de `bash --version` diz qual dos dois está instalado. O que este arquivo diz vale para os dois, salvo onde ele separa "bash do Windows" e "bash da VM".
 
 Este arquivo vem do repositório do SODOS (`src13/docs/CLAUDE-SODOS.md`) e o `make send` o sobrescreve a cada instalação. Para mudar o texto, mude no repositório.
 
-O que segue precisa do SODOS build 49 ou mais novo (o comando `ver` mostra o build) e do serviço do WSL ligado (`SET WSL=1`). Se `sh /d/WSL/SODOS ver` não responder, avise o usuário em vez de tentar outro caminho.
+O que segue precisa do SODOS build 49 ou mais novo (o comando `ver` mostra o build). Com o bash da VM precisa também do serviço do WSL ligado (`SET WSL=1`). Se `sh /d/WSL/SODOS ver` não responder, avise o usuário em vez de tentar outro caminho.
 
 ## As ferramentas aqui
 
-- **Bash**: é o `D:\WINE\BIN\BASH.EXE` (o `WSL.EXE` com outro nome), que passa o comando ao Linux do WSL. O primeiro comando depois do boot espera o Linux subir. Os caminhos do Windows no comando (`D:\X`) viram `/d/X`.
+- **Bash** (do Windows): é o `D:\WINE\BIN\BASH.EXE`, o busybox-w32: o `ash` com `ls`, `cat`, `grep`, `sed`, `awk`, `find`, `sort`, `tar`, `wget` e outros num EXE só. Não é o bash do GNU: não tem arrays, `[[ ]]` com regex nem `shopt`. Cada comando externo, pipe ou subshell é um processo do WINE, então prefira poucos comandos por chamada. Ele roda direto os programas do SODOS (`/d/GIT.EXE status`, `/d/CC.EXE ...`). Não há `gcc`, `make` nem `python3` nele: o que é do Linux vai pela VM, com `/d/WSL.EXE exec "comando"` (precisa da imagem do Debian em `D:\APPS\VM`).
+- **Bash** (da VM, instalação antiga): o `BASH.EXE` é o `WSL.EXE` com outro nome e passa o comando ao Linux do WSL. O primeiro comando depois do boot espera o Linux subir. Os caminhos do Windows no comando (`D:\X`) viram `/d/X`.
 - **PowerShell**: não existe no SODOS. Fica desligado (`CLAUDE_CODE_USE_POWERSHELL_TOOL=0`).
 - **Read, Write, Edit**: caminhos do Windows (`D:\SOURCE\SODOS\src13\...`).
 - **Glob e Grep**: rodam o ripgrep embutido no `claude.exe`. A primeira busca depois do boot pode estourar os 20 s, enquanto o `claude.exe` carrega. Repita; as seguintes levam menos de 1 s. Busque numa pasta ou num arquivo (`D:\SOURCE\SODOS\src13\video`), não no `D:\` inteiro.
 - Se o Bash responder "No suitable shell found" ou o Glob estourar sempre, falta `CLAUDE_CODE_SHELL` no `RODACLAUDE.BAT` ou o `WINE.DLL` é antigo. Avise o usuário e continue com Read, que funciona sempre.
-- Se o Bash responder "falta a imagem SODOS-Debian", a pasta `D:\WSL` não tem `DEBIAN.000`... `VMLINUZ` e `INITRD.IMG`: sem eles o `SET WSL=1` sobe a distro do Windows, que não tem o agente de comandos. Não há outro caminho para o Bash; avise o usuário (a imagem sai de `wsl/scripts/build-image.sh`).
-- Vários Bash, Grep e git podem rodar juntos: o `WINE.DLL` atende o `bash.exe` numa thread (`wine/dll/bashbox.c`), sem prender os outros `CreateProcess`. Um "ENOTSUP ... uv_spawn" indica um `WINE.DLL` antigo.
+- Se o Bash responder "falta a imagem SODOS-Debian" (bash da VM), a pasta `D:\APPS\VM` não tem `DEBIAN.000`... `VMLINUZ` e `INITRD.IMG`: sem eles o `SET WSL=1` sobe a distro do Windows, que não tem o agente de comandos. Avise o usuário: a saída é instalar o bash do Windows (`src13/wine/scripts/build-bash.sh`) ou a imagem (`wsl/scripts/build-initrd.sh`).
+- Vários Bash, Grep e git podem rodar juntos. Um "ENOTSUP ... uv_spawn" indica um `WINE.DLL` antigo.
 
 ## O código do SODOS
 
@@ -33,28 +36,29 @@ Neste PC o repositório fica em `D:\SOURCE\SODOS` (clone do `GIT.EXE`; no Bash, 
 
 ## Mudar e testar o sistema
 
-Compile no Bash: o Linux tem gcc, nasm, make e python3. O disco do SODOS no Linux é mais lento que um disco do Linux, então um make do kernel leva alguns minutos; rode com `timeout` longo.
+Compile no Linux da VM: ele tem gcc, nasm, make e python3. Com o bash da VM, os comandos da tabela vão direto no Bash. Com o bash do Windows, mande cada um pela VM: `/d/WSL.EXE exec "cd /d/SOURCE/SODOS/src13 && make kernel_multiboot.elf"`. O disco do SODOS no Linux é mais lento que um disco do Linux, então um make do kernel leva alguns minutos; rode com `timeout` longo.
 
 | O que mudou | Compilar (em `/d/SOURCE/SODOS/src13`) | Pôr no ar |
 |---|---|---|
 | kernel | `make kernel_multiboot.elf` | `TROCA KERNEL` (seção abaixo), ou copiar para `D:\BOOT\KERNEL.ELF` e reiniciar |
 | WINE.DLL | `make -C wine build/WINE.DLL` | copiar para `D:\SODOS\DRV\WINE.DLL` e `TROCA WINE` |
 | programa de `utils/` | `make -C c_compiler out/NOME.EXE` | copiar o `.EXE` para `D:\` e abrir com `command` |
-| WSL.EXE/BASH.EXE | `sh wsl/scripts/build-wsl.sh` | peça ao usuário: troca o bash deste Claude |
+| WSL.EXE | `sh wsl/scripts/build-wsl.sh` | peça ao usuário: troca a VM do Linux |
+| BASH.EXE (busybox-w32) | `sh wine/scripts/build-bash.sh` | peça ao usuário: troca o bash deste Claude |
 
 Antes de trocar um arquivo do sistema, guarde o antigo ao lado (`KERNEL.ELF` → `KERNEL.OLD`). Um programa pequeno também compila direto no SODOS, com o `cc` (fim deste arquivo).
 
 ## Rodar comandos do SODOS a partir do Bash
 
-O Linux não executa programas do SODOS. Para rodar uma linha do prompt do SODOS e ver a saída:
+O bash do Windows roda os `.EXE` do SODOS direto, mas não os comandos internos do prompt (`dir`, `ver`, `prtsc`, `janelas`, `command`...), e o Linux da VM não executa programas do SODOS. Nos dois, para rodar uma linha do prompt do SODOS e ver a saída:
 
 ```sh
 sh /d/WSL/SODOS <linha do prompt do SODOS>
 ```
 
-O script manda a linha para a API do SODOS (10.0.3.2:8797) e devolve a saída, até 32 KB. Os caminhos `/d/x/y` viram `D:\x\y`; opções como `/w` não são alteradas. Escreva os caminhos como `/d/...`: no `sh`, um `D:\x` sem aspas perde a barra. `|`, `>` e `<` vão para o shell do SODOS. A linha tem no máximo 240 caracteres, e os pedidos são atendidos um por vez.
+Na VM o script manda a linha para a API do SODOS (10.0.3.2:8797) e devolve a saída, até 32 KB; no bash do Windows ele grava a linha num `.BAT` temporário e roda o `D:\BAT.EXE`. Os caminhos `/d/x/y` viram `D:\x\y`; opções como `/w` não são alteradas. Escreva os caminhos como `/d/...`: no `sh`, um `D:\x` sem aspas perde a barra. `|`, `>` e `<` vão para o shell do SODOS. A linha tem no máximo 240 caracteres, e os pedidos são atendidos um por vez.
 
-Cuidado: a linha roda dentro do laço do WIN, e o desktop fica parado até ela terminar. Use para comandos rápidos (`dir`, `type`, `copy`, `cc` de um arquivo, os comandos abaixo). Programas longos ou interativos devem ir por `command`.
+Cuidado: pela API (bash da VM) a linha roda dentro do laço do WIN, e o desktop fica parado até ela terminar. Use para comandos rápidos (`dir`, `type`, `copy`, `cc` de um arquivo, os comandos abaixo). Programas longos ou interativos devem ir por `command`.
 
 ## Comandar a tela, o teclado e o mouse
 
@@ -128,6 +132,6 @@ O número do build (`ver`, `TROCA`, `\LOG\BOOT.LOG`) é sequencial e fica em `sr
 
 - Fora de uma BOX, `tecla` e `mouse` vão para a janela que tem o foco. Antes de digitar, confira com `janelas` ou clique na janela certa.
 - No desktop, sem janela com foco, `{ESC}` fecha o WIN inteiro. `{CTRL+ALT+DEL}` leva o sistema para a tela 1 (Ctrl+F1); na tela 1 reinicia o computador. Não mande essas teclas sem necessidade.
-- A pasta atual do `sodos` é a do SODOS, não a do Linux: use caminhos completos ou mande antes `sh /d/WSL/SODOS cd /d/PASTA`. Ela é a do desktop do WIN: o `command` aberto depois começa nela. Cada Command e cada programa do WIN tem a sua pasta, e o `cd` de um não muda a dos outros.
+- A pasta atual do `sodos` é a do SODOS, não a do bash: use caminhos completos ou mande antes `sh /d/WSL/SODOS cd /d/PASTA`. Ela é a do desktop do WIN: o `command` aberto depois começa nela. Cada Command e cada programa do WIN tem a sua pasta, e o `cd` de um não muda a dos outros.
 - O SODOS aceita nomes longos (VFAT LFN, em FAT16 e FAT32): os programas recebem até 31 caracteres, e um nome mais longo chega como o apelido 8.3 (`NOME~1.EXT`). Não é preciso encolher nomes para 8.3. O texto dos programas é em CP850. Para compilar: `sh /d/WSL/SODOS cc -I /d/ -L /d/ -o /d/PASTA/PROG.EXE /d/PASTA/PROG.C`.
 - Mais detalhes no repositório do SODOS: `src13/docs/CONTROLE.md` sobre a BOX, `src13/docs/BOX.md`, e sobre as áreas, `src13/docs/AREAS.md`.

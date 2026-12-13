@@ -422,6 +422,8 @@ static WCDECL int ms_vfprintf(void* f, const char* fmt, msva ap) { return __stdi
 static WCDECL int ms_vsnprintf(char* b, size_t n, const char* fmt, msva ap) {
   return __stdio_common_vsprintf(0, b, n, fmt, 0, ap);
 }
+/* _vscprintf: so o tamanho (busybox-w32: o bash do Claude Code pelo WINE) */
+static WCDECL int ms_vscprintf(const char* fmt, msva ap) { return __stdio_common_vsprintf(2, 0, 0, fmt, 0, ap); }
 static WCDECL int ms_vsprintf(char* b, const char* fmt, msva ap) {
   return __stdio_common_vsprintf(2, b, (size_t)-1 / 2, fmt, 0, ap);
 }
@@ -840,6 +842,29 @@ void crt_set_process(struct wproc* p) {
   crt_fmode = 0;
   crt_commode = 0;
 }
+/* Os dados do WINE.DLL sao um so para todos os processos: com varios
+ * programas ao mesmo tempo, as variaveis acima sao as do ultimo que comecou.
+ * Quem importa a variavel (e nao a funcao __p_*) e escreve nela precisa da
+ * sua: o busybox-w32 (o bash do Claude Code) faz __argv[0] = "cat" antes de
+ * rodar um applet, e isso caia no argv de outro bash que estava subindo, que
+ * entao rodava "cat --fs ..." em vez do shell. Para um processo com wproc,
+ * o import vai para os campos dele (tables.c chama antes das tabelas). */
+void* crt_proc_data(const char* name) {
+  struct wproc* p;
+  if (name[0] != '_') return 0;
+  p = wp();
+  if (!p) return 0;
+  if (!strcmp(name, "__argv")) return &p->argv;
+  if (!strcmp(name, "__argc")) return &p->argc;
+  if (!strcmp(name, "__wargv")) return &p->wargv;
+  if (!strcmp(name, "_environ") || !strcmp(name, "__initenv")) return &p->environ;
+  if (!strcmp(name, "_wenviron") || !strcmp(name, "__winitenv")) return &p->wenviron;
+  if (!strcmp(name, "_acmdln")) return &p->cmdline;
+  if (!strcmp(name, "_wcmdln")) return &p->wcmdline;
+  if (!strcmp(name, "_fmode")) return &p->fmode;
+  if (!strcmp(name, "_commode")) return &p->commode;
+  return 0;
+}
 /* msvcrt antigo (CRT do MinGW i686) */
 static int crt_mb_cur_max = 1;
 static WCDECL char** __p__acmdln(void) { return &crt_acmdln_v; }
@@ -894,9 +919,24 @@ static WCDECL char* ms_setlocale(int cat, const char* loc) {
   (void)loc;
   return c;
 }
+/* textos do msvcrt para os erros que os programas de linha de comando
+ * mostram (o bash do Claude Code e o busybox-w32: "ls: x: No such file...") */
 static WCDECL char* ms_strerror(int e) {
   static char b[] = "erro";
-  (void)e;
+  static const struct {
+    int e;
+    const char* s;
+  } t[] = {{1, "Operation not permitted"}, {2, "No such file or directory"}, {4, "Interrupted function call"},
+           {5, "Input/output error"}, {7, "Arg list too long"}, {8, "Exec format error"}, {9, "Bad file descriptor"},
+           {10, "No child processes"}, {12, "Not enough space"}, {13, "Permission denied"}, {17, "File exists"},
+           {18, "Improper link"}, {20, "Not a directory"}, {21, "Is a directory"}, {22, "Invalid argument"},
+           {24, "Too many open files"}, {27, "File too large"}, {28, "No space left on device"},
+           {29, "Invalid seek"}, {30, "Read-only file system"}, {32, "Broken pipe"}, {34, "Result too large"},
+           {36, "Resource deadlock avoided"}, {38, "Filename too long"}, {40, "Function not implemented"},
+           {41, "Directory not empty"}};
+  unsigned i;
+  for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+    if (t[i].e == e) return (char*)t[i].s;
   return b;
 }
 static WCDECL int _XcptFilter(unsigned long code, void* ep) {
@@ -926,7 +966,7 @@ const struct wine_sym crt_syms[] = {
     {"strtof", (void*)ms_strtof}, {"_memicmp", (void*)ms_memicmp}, {"_strlwr", (void*)ms_strlwr},
     {"_resetstkoflw", (void*)ms_resetstkoflw},
     M(printf), M(fprintf), M(sprintf), {"_snprintf", (void*)ms_snprintf}, M(snprintf), M(vprintf),
-    M(vfprintf), {"_vsnprintf", (void*)ms_vsnprintf}, M(vsnprintf), M(vsprintf), M(fwrite), M(fputs),
+    M(vfprintf), {"_vsnprintf", (void*)ms_vsnprintf}, M(vsnprintf), M(vsprintf), {"_vscprintf", (void*)ms_vscprintf}, M(fwrite), M(fputs),
     M(puts), M(fputc), {"putc", (void*)ms_fputc}, M(putchar), M(fflush), M(fgetc), {"getc", (void*)ms_fgetc},
     M(getchar), M(fgets), M(setvbuf), {"_fileno", (void*)ms_fileno}, {"_isatty", (void*)ms_isatty},
     {"_setmode", (void*)ms_setmode}, {"_write", (void*)ms_write},

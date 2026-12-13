@@ -1,6 +1,7 @@
 #!/bin/sh
-# sodos - roda uma linha no prompt do SODOS a partir da VM Linux do WSL, pela
-# API HTTP do proprio SODOS (o NAT do WSL.EXE leva 10.0.3.2 ao SODOS).
+# sodos - roda uma linha no prompt do SODOS a partir do bash do Claude Code.
+# Na VM Linux do WSL vai pela API HTTP do proprio SODOS (o NAT do WSL.EXE leva
+# 10.0.3.2 ao SODOS); no bash do Windows (busybox-w32), pelo BAT.EXE.
 # No disco: D:\WSL\SODOS. Na VM:  sh /d/WSL/SODOS LINHA...
 #
 #   sh /d/WSL/SODOS ver
@@ -18,6 +19,27 @@
 # Para programas longos ou interativos use COMMAND (abre um Command).
 # SODOS_API=ip:porta troca o destino; SODOS_T=segundos, a espera (120).
 [ $# -gt 0 ] || { sed -n '2,19p' "$0"; exit 2; }
+# Bash do Windows (busybox-w32 pelo WINE, sem a VM): nao ha python3 nem o NAT.
+# A linha vai num .BAT que o BAT.EXE do SODOS roda (k_shell), com a saida de
+# volta pelo WINE. /d/x/y vira D:\x\y como abaixo; -r manda sem trocar.
+if ! command -v python3 >/dev/null 2>&1; then
+  if [ "$1" = -r ]; then
+    shift
+    L="$*"
+  else
+    L=$(printf '%s' "$*" | sed -e ':a' -e 's#\(^\|[ =]\)\(/mnt\)\{0,1\}/\([a-zA-Z]\)/\([^ ]*\)/#\1/\3/\4\\#' -e 'ta' \
+      -e 's#\(^\|[ =]\)\(/mnt\)\{0,1\}/\([a-zA-Z]\)/#\1\3:\\#g')
+  fi
+  T=${TEMP:-D:/WINE/TEMP}
+  mkdir -p "$T" 2>/dev/null
+  F=$(mktemp "$T/sodos.XXXXXX") || exit 1
+  mv "$F" "$F.bat" && F=$F.bat
+  printf '@ECHO OFF\r\n%s\r\n' "$L" > "$F"
+  D:/BAT.EXE "$(printf '%s' "$F" | sed -e 's#^/\([a-zA-Z]\)/#\1:/#' -e 's#/#\\#g')"
+  rc=$?
+  rm -f "$F"
+  exit $rc
+fi
 exec python3 -I -c '
 import os, re, sys, urllib.parse, urllib.request
 a = sys.argv[1:]

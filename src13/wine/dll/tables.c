@@ -94,8 +94,11 @@ int builtin_known(const char* n) {
   return 0;
 }
 
+void* crt_proc_data(const char* name); /* crt.c: __argv, _environ... por processo */
 void* builtin_lookup(const char* name) {
   int t;
+  void* pd = crt_proc_data(name);
+  if (pd) return pd;
   for (t = 0; tables[t]; t++) {
     const struct wine_sym* s;
     for (s = tables[t]; s->name; s++)

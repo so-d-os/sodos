@@ -172,7 +172,9 @@ GOTO FIREFOX
 :SEMWSLD
 ECHO AVISO: sem o WSL em %SODOSDIST% (src13/tools/mkpacote.sh)
 :FIREFOX
-ECHO --- 6/6 Firefox e Claude
+ECHO --- 6/6 Firefox e Claude (o bash dele: BASH.EXE do Windows pelo WINE; sem ele na distribuicao fica o da VM, WSL.EXE)
+D:\WGET.EXE %SODOSDIST%/BASH.EXE D:\TEMP\BASHW.EXE
+IF NOT ERRORLEVEL 1 COPY D:\TEMP\BASHW.EXE D:\WINE\BIN\BASH.EXE
 MD D:\USER
 MD D:\USER\DEFAULT
 MD D:\USER\DEFAULT\DESKTOP

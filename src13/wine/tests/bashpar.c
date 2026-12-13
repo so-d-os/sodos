@@ -10,7 +10,9 @@
  * 2. bash -c "echo rapido" tem de voltar antes dele (< 3 s);
  * 3. bash -c "sleep 60" + TerminateProcess(h, 9): sai em poucos segundos com 9;
  * 4. o primeiro termina com "lento" no pipe e codigo 0.
- * Resultado tambem em D:\BASHPAR.TXT. Precisa do SET WSL=1 com a imagem.
+ * Resultado tambem em D:\BASHPAR.TXT. Com o bash da VM (o WSL.EXE com o nome
+ * BASH.EXE) precisa do SET WSL=1 com a imagem; com o busybox-w32
+ * (wine/docs/09-bash.md), so do desktop (WIN) aberto.
  */
 #include <windows.h>
 #include <stdio.h>

@@ -157,6 +157,29 @@ static struct ucrt_state* us(void) {
     s->fd[i].text = 1;
   }
   s->rand_seed = 1;
+  /* fds 3+ que o pai passou pelo lpReserved2 do CreateProcess (spawn_w num
+   * pai daqui, ou o libuv): int n; marcas[n]; HANDLE[n]. O proc.c ja tirou os
+   * que nao tem objeto neste processo. Um shell (busybox-w32) abre o pipe no
+   * pai e faz o _dup2 no filho: sem isto o filho nao achava o fd. */
+  if (p->res2) {
+    uint32_t len;
+    int cnt = 0;
+    memcpy(&len, p->res2, 4);
+    if (len >= 4) memcpy(&cnt, p->res2 + 4, 4);
+    if (cnt > UFD_MAX) cnt = UFD_MAX;
+    if (cnt > 3 && len >= 4 + (uint32_t)cnt * (1 + (uint32_t)sizeof(HANDLE)))
+      for (i = 3; i < cnt; i++) {
+        uint8_t fl = p->res2[8 + i];
+        HANDLE h;
+        memcpy(&h, p->res2 + 8 + cnt + i * sizeof(HANDLE), sizeof(h));
+        if (!(fl & 1) || !h || h == (HANDLE)-1) continue;
+        s->fd[i].used = 1;
+        s->fd[i].h = h;
+        s->fd[i].text = (fl & 0x80) != 0;
+        s->fd[i].append = (fl & 0x20) != 0;
+        s->fd[i].is_pipe = (fl & 0x08) != 0;
+      }
+  }
   if (!__sync_bool_compare_and_swap(&p->ucrt, 0, s)) {
     k_free(s);
     s = (struct ucrt_state*)p->ucrt;
@@ -278,6 +301,15 @@ static HANDLE fd_handle(int fd) {
 
 static int raw_write(int fd, HANDLE h, const char* p, unsigned n) {
   DWORD got = 0;
+  /* TerminateProcess de fora (proc.c wproc_terminate): a tarefa principal so
+   * ve o pedido no proximo giro (ate 20 ms) e as threads seguem ate la. Um
+   * shell cujo filho acabou de ser morto junto iria ao comando seguinte e
+   * escreveria no pipe do pai ("sleep 60; echo x" morto mostrava o x). */
+  {
+    struct wproc* pr = wp();
+    volatile int z = 0;
+    while (pr && pr->exit_req && pr->no_detach) k_futex_wait(&z, 0, 50);
+  }
   if (!h && fd >= 1 && fd <= 2) {
     wcon_write(p, n);
     return (int)n;
@@ -554,6 +586,12 @@ static WCDECL int u_wsopen_s(int* fd, const wchar16* path, int flags, int share,
   return u_wsopen_dispatch(path, flags, share, pm, fd, 1);
 }
 static WCDECL int u_wcreat(const wchar16* path, int pm) { return open_common(path, O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0, pm); }
+static WCDECL int u_creat(const char* path, int pm) {
+  wchar16* w = to16(path);
+  int r = w ? open_common(w, O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0, pm) : -1;
+  k_free(w);
+  return r;
+}
 static WCDECL int u_open_osfhandle(intptr_t h, int flags) { return fd_new((HANDLE)h, flags); }
 static WCDECL intptr_t u_get_osfhandle(int fd) {
   HANDLE h;
@@ -863,6 +901,9 @@ static WCDECL int u_fputc(int c, void* f) {
   char ch = (char)c;
   return u_fwrite(&ch, 1, 1, f) == 1 ? (c & 0xFF) : -1;
 }
+/* putchar pelo fd 1 de verdade (o do crt.c so escreve no console: num shell
+ * com a saida num arquivo ou pipe o "\n" do date e do find sumia) */
+static WCDECL int u_putchar(int c) { return u_fputc(c, iob_of(1)); }
 static WCDECL int u_fputs(const char* s, void* f) {
   size_t n = strlen(s);
   return u_fwrite(s, 1, n, f) == n ? 0 : -1;
@@ -1154,6 +1195,10 @@ static WCDECL unsigned short u_ungetwc(unsigned short c, void* f) {
   return 0xFFFF;
 }
 static WCDECL int u_getc_nolock(void* f) { return u_fgetc(f); }
+/* getc() do MinGW/msvcrt e uma macro: com _cnt em 0 (o FILE daqui nao usa o
+ * buffer do programa) cada caractere vem por aqui */
+static WCDECL int u_filbuf(void* f) { return u_fgetc(f); }
+static WCDECL int u_flsbuf(int c, void* f) { return u_fputc(c, f); } /* o mesmo no putc() */
 static WCDECL int u_fflush_nolock(void* f) { return u_fflush(f); }
 static WCDECL void u_lock_file(void* f) { (void)f; }
 static WCDECL int u_fileno(void* f) {
@@ -1637,6 +1682,33 @@ static WCDECL int u_access(const char* p, int mode) {
   int r = u_waccess(w, mode);
   k_free(w);
   return r;
+}
+/* _mktemp: troca os X do fim por um nome que ainda nao existe (o mktemp e o
+ * sed -i do busybox-w32). Como no msvcrt: uma letra e o resto digitos. */
+static WCDECL char* u_mktemp(char* t) {
+  static volatile unsigned seq;
+  size_t n = t ? strlen(t) : 0, x = 0, i;
+  unsigned v, tries;
+  while (x < n && t[n - 1 - x] == 'X') x++;
+  if (x < 1) {
+    set_errno(U_EINVAL);
+    return 0;
+  }
+  for (tries = 0; tries < 26 * 40; tries++) {
+    v = (unsigned)wnow_ms() * 31u + __sync_add_and_fetch(&seq, 1) * 7919u + (unsigned)wp()->pid;
+    t[n - x] = (char)('a' + (tries + v) % 26);
+    for (i = 1; i < x; i++) {
+      t[n - x + i] = (char)('0' + v % 10);
+      v /= 10;
+    }
+    if (u_access(t, 0) != 0) {
+      set_errno(0);
+      return t;
+    }
+  }
+  t[0] = 0;
+  set_errno(U_EEXIST);
+  return 0;
 }
 static WCDECL int u_waccess_s(const wchar16* p, int mode) { return u_waccess(p, mode) ? get_errno() : 0; }
 static WCDECL int u_wchmod(const wchar16* p, int mode) {
@@ -2177,21 +2249,73 @@ static intptr_t spawn_w(int mode, const wchar16* path, const wchar16* const* arg
   uint8_t si[104];
   HANDLE pi[3];
   wchar16 *cmd, *env;
+  uint8_t* res2 = 0;
   BOOL ok;
   DWORD code = 0;
   if (!cp || !path || !argv) {
     set_errno(U_EINVAL);
     return -1;
   }
-  cmd = build_cmdline(argv);
+  if (search & 2) { /* _spawnv*: os argumentos como vieram, so com espacos */
+    size_t cap = 1, n = 0;
+    int i;
+    for (i = 0; argv[i]; i++) cap += wstrlen16(argv[i]) + 1;
+    cmd = (wchar16*)k_malloc((unsigned)cap * 2);
+    for (i = 0; cmd && argv[i]; i++) {
+      const wchar16* a = argv[i];
+      if (i) cmd[n++] = ' ';
+      while (*a) cmd[n++] = *a++;
+    }
+    if (cmd) cmd[n] = 0;
+    search &= 1;
+  } else {
+    cmd = build_cmdline(argv);
+  }
   env = build_env(envp);
   memset(si, 0, sizeof(si));
   *(DWORD*)si = sizeof(si);
+  /* O filho herda os descritores como estao agora, como no CRT de verdade:
+   * 0, 1 e 2 pelo hStd* (um _dup2 em cima deles: os pipes e os
+   * redirecionamentos de um shell; 0 = o console) e os outros pelo
+   * lpReserved2 (int n; marcas[n]; HANDLE[n]), que o us() do filho le. O
+   * busybox-w32, o bash do Claude Code, depende disso. */
+  {
+    struct ucrt_state* st = us();
+    int cnt = 0, i;
+    if (st) {
+      /* tambem os que este processo recebeu do pai dele (std_handle): sem
+       * isto o neto de um shell com a saida num arquivo escrevia no console */
+      HANDLE h0 = fd_handle(0), h1 = fd_handle(1), h2 = fd_handle(2);
+      if (h0 || h1 || h2) {
+        *(DWORD*)(si + 60) = 0x100; /* STARTF_USESTDHANDLES */
+        *(HANDLE*)(si + 80) = h0;
+        *(HANDLE*)(si + 88) = h1;
+        *(HANDLE*)(si + 96) = h2;
+      }
+      for (i = 3; i < 256; i++)
+        if (st->fd[i].used) cnt = i + 1;
+    }
+    if (cnt > 3) res2 = (uint8_t*)k_malloc(4 + (unsigned)cnt * (1 + (unsigned)sizeof(HANDLE)));
+    if (res2) {
+      memcpy(res2, &cnt, 4);
+      for (i = 0; i < cnt; i++) {
+        struct ufd* d = &st->fd[i];
+        HANDLE h = i >= 3 && d->used ? d->h : (HANDLE)-1;
+        res2[4 + i] = i >= 3 && d->used
+                          ? (uint8_t)(1 | (d->is_pipe ? 0x08 : 0) | (d->append ? 0x20 : 0) | (d->text ? 0x80 : 0))
+                          : 0;
+        memcpy(res2 + 4 + cnt + i * sizeof(HANDLE), &h, sizeof(h));
+      }
+      *(uint16_t*)(si + 66) = (uint16_t)(4 + cnt * (1 + (int)sizeof(HANDLE)));
+      *(uint8_t**)(si + 72) = res2;
+    }
+  }
   memset(pi, 0, sizeof(pi));
   ok = cp(search ? 0 : path, cmd, 0, 0, 1, env ? 0x400u : 0, env, 0, si, pi);
   if (!ok && search) ok = cp(path, cmd, 0, 0, 1, env ? 0x400u : 0, env, 0, si, pi);
   k_free(cmd);
   k_free(env);
+  if (res2) k_free(res2);
   if (!ok) {
     set_errno(U_ENOENT);
     return -1;
@@ -2239,6 +2363,47 @@ static WCDECL intptr_t u_spawnvp(int m, const char* p, const char* const* a) {
   for (i = 0; wa[i]; i++) k_free(wa[i]);
   k_free(wpth);
   return r;
+}
+/* _spawnv/_spawnve/_spawnvpe/_execve com char (msvcrt): o busybox-w32 cria
+ * todos os filhos por aqui */
+static intptr_t spawn_a(int m, const char* p, const char* const* a, const char* const* e, int search) {
+  wchar16* wpth = to16(p);
+  wchar16* wa[256];
+  wchar16** we = 0;
+  int i, ne = 0;
+  intptr_t r;
+  for (i = 0; a && a[i] && i < 255; i++) wa[i] = to16(a[i]);
+  wa[i] = 0;
+  if (e) {
+    while (e[ne]) ne++;
+    we = (wchar16**)k_malloc((unsigned)(ne + 1) * sizeof(*we));
+    if (we) {
+      for (i = 0; i < ne; i++) we[i] = to16(e[i]);
+      we[ne] = 0;
+    }
+  }
+  /* O CRT de verdade nao poe aspas nos argumentos do _spawnv*: junta com
+   * espacos, e quem chama e que poe (o busybox-w32 poe, quote_arg). Com as
+   * aspas daqui por cima, o `sh -c "echo x"` de dentro de um pipe chegava ao
+   * filho como uma palavra so ("echo x: not found"). */
+  r = spawn_w(m, wpth, (const wchar16* const*)wa, (const wchar16* const*)we, search | 2);
+  for (i = 0; wa[i]; i++) k_free(wa[i]);
+  if (we) {
+    for (i = 0; i < ne; i++) k_free(we[i]);
+    k_free(we);
+  }
+  k_free(wpth);
+  return r;
+}
+static WCDECL intptr_t u_spawnv(int m, const char* p, const char* const* a) { return spawn_a(m, p, a, 0, 0); }
+static WCDECL intptr_t u_spawnve(int m, const char* p, const char* const* a, const char* const* e) {
+  return spawn_a(m, p, a, e, 0);
+}
+static WCDECL intptr_t u_spawnvpe(int m, const char* p, const char* const* a, const char* const* e) {
+  return spawn_a(m, p, a, e, 1);
+}
+static WCDECL intptr_t u_execve(const char* p, const char* const* a, const char* const* e) {
+  return spawn_a(2, p, a, e, 0);
 }
 static WCDECL intptr_t u_cwait(int* status, intptr_t h, int action) {
   CACHE(wt, "WaitForSingleObject", wait_fn);
@@ -3671,8 +3836,8 @@ const struct wine_sym ucrt_syms[] = {
     /* stdio: arquivos (substituem os do crt.c) */
     S(fopen), N("_wfopen", u_wfopen), {"fopen_s", (void*)u_fopen_s}, {"_wfopen_s", (void*)u_wfopen_s}, N("_fdopen", u_fdopen),
     N("_wfdopen", u_wfdopen), S(fclose), N("_fcloseall", u_fcloseall), S(fwrite), S(fread), S(fputc),
-    N("putc", u_fputc), N("_fputc_nolock", u_fputc), N("_putc_nolock", u_fputc), S(fputs), S(fflush),
-    N("_fflush_nolock", u_fflush_nolock), S(fgetc), N("getc", u_fgetc), N("_getc_nolock", u_getc_nolock),
+    N("putc", u_fputc), N("putchar", u_putchar), N("_creat", u_creat), N("_mktemp", u_mktemp), N("_fputc_nolock", u_fputc), N("_putc_nolock", u_fputc), S(fputs), S(fflush),
+    N("_fflush_nolock", u_fflush_nolock), S(fgetc), N("getc", u_fgetc), N("_filbuf", u_filbuf), N("_flsbuf", u_flsbuf), N("_getc_nolock", u_getc_nolock),
     N("_fgetc_nolock", u_getc_nolock), S(fgets), S(ungetc), N("_ungetc_nolock", u_ungetc), S(fseek), S(ftell),
     N("_fseeki64", u_fseeki64), N("_ftelli64", u_ftelli64), N("_fseek_nolock", u_fseek), N("_ftell_nolock", u_ftell),
     N("_fseeki64_nolock", u_fseeki64), N("_ftelli64_nolock", u_ftelli64), S(rewind), S(fgetpos), S(fsetpos),
@@ -3707,7 +3872,8 @@ const struct wine_sym ucrt_syms[] = {
     N("_wgetenv", u_wgetenv), N("_putenv", u_putenv), N("_wputenv", u_wputenv), N("_putenv_s", u_putenv_s),
     N("getenv_s", u_getenv_s), N("_wgetenv_s", u_wgetenv_s), N("_dupenv_s", u_dupenv_s), N("_wdupenv_s", u_wdupenv_s),
     N("_wputenv_s", u_wputenv_s), N("_wspawnv", u_wspawnv), N("_wspawnve", u_wspawnve), N("_wspawnvp", u_wspawnvp),
-    N("_wspawnvpe", u_wspawnvpe), N("_spawnvp", u_spawnvp), N("_wexecv", u_wexecv), N("_wexecve", u_wexecve),
+    N("_wspawnvpe", u_wspawnvpe), N("_spawnvp", u_spawnvp), N("_spawnv", u_spawnv), N("_spawnve", u_spawnve), N("_spawnvpe", u_spawnvpe),
+    N("_execve", u_execve), N("_wexecv", u_wexecv), N("_wexecve", u_wexecve),
     N("_cwait", u_cwait), N("system", u_system), N("_wsystem", u_wsystem), N("_getpid", u_getpid),
     N("__sys_errlist", u_sys_errlist), N("__sys_nerr", u_sys_nerr), N("__doserrno", u_doserrno),
     N("__p__pgmptr", u_p_pgmptr), N("_get_errno", u_get_errno), N("_set_errno", u_set_errno),

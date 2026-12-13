@@ -168,6 +168,13 @@ Windows (NTFS) só como console: o agente nunca diz READY. O `WSL exec` e o
 `BASH.EXE` agora dizem isso na hora (antes esperavam 120 s cada um). Num PC
 com Windows a imagem também precisa estar na pasta: ela não sai do NTFS.
 
+**O bash do Claude Code sem a VM**: o `D:\WINE\BIN\BASH.EXE` pode ser o
+busybox-w32, um programa do Windows que o WINE.DLL roda no próprio SODOS e que
+enxerga o `D:` direto (`wine/docs/09-bash.md`). Com ele, o que vem abaixo só
+vale para o `D:/WSL.EXE exec "..."`, que continua sendo o caminho para o gcc,
+o make e o python3 do Linux. `COPY D:\WSL.EXE D:\WINE\BIN\BASH.EXE` volta ao
+bash da VM.
+
 **O bash do Claude Code no WINE.DLL** (`wine/dll/bashbox.c`): quando um
 programa do Windows abre o `bash.exe` (o WSL.EXE com esse nome) e o serviço
 está ligado ou pedido (`SET WSL=1`), o WINE.DLL não roda o `BASH.EXE`: uma
