@@ -30,7 +30,7 @@ mcopy -o -i "$T/disk.img@@512" "$T/AUTOEXEC.BAT" ::/AUTOEXEC.BAT
 mcopy -o -i "$T/disk.img@@512" "$W/WSL.EXE" ::/WSL.EXE
 # VMFILES="a b": arquivos para D:\APPS\VM (VMLINUZ, INITRD.IMG do build-initrd.sh)
 if [ -n "$VMFILES" ]; then
-  mmd -i "$T/disk.img@@512" ::/APPS ::/APPS/VM 2>/dev/null || true
+  mmd -D s -i "$T/disk.img@@512" ::/APPS ::/APPS/VM </dev/null 2>/dev/null || true
   for f in $VMFILES; do mcopy -o -i "$T/disk.img@@512" "$f" ::/APPS/VM/; done
 fi
 # AMD: SVM aninhado; Intel: VMX aninhado (kvm_intel nested=Y)

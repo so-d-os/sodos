@@ -464,7 +464,19 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
     if (sub == 0) {
       r[1] &= ~((1u << 2) | (1u << 4) | (1u << 11) | (1u << 14));
       r[2] &= ~((1u << 4) | (1u << 5) | (1u << 7) | (1u << 16));
-      if (cr4 & (1u << 22)) r[2] |= 1u << 4; /* OSPKE */
+      /* So o que o XCR0 do host tem (o SODOS liga x87|SSE|AVX): PKU sem o
+       * PKRU no XSAVE deixava o Linux preso no frame de sinal (WARN em
+       * get_xsave_addr_user e copy_fpstate_to_sigframe repetindo: soft lockup
+       * do init no i7-13620H; o QEMU aninhado nao mostra PKU). */
+      if (!(g_host_xcr0 & (1ull << 9))) r[2] &= ~(1u << 3); /* PKU */
+      if ((g_host_xcr0 & 0xE0) != 0xE0) {                    /* AVX-512 */
+        r[1] &= ~((1u << 16) | (1u << 17) | (1u << 21) | (1u << 26) | (1u << 27) | (1u << 28) |
+                  (1u << 30) | (1u << 31));
+        r[2] &= ~((1u << 1) | (1u << 6) | (1u << 11) | (1u << 12) | (1u << 14));
+        r[3] &= ~((1u << 2) | (1u << 3) | (1u << 8) | (1u << 23));
+      }
+      if ((g_host_xcr0 & 0x60000) != 0x60000) r[3] &= ~((1u << 22) | (1u << 24) | (1u << 25)); /* AMX */
+      if ((r[2] & (1u << 3)) && (cr4 & (1u << 22))) r[2] |= 1u << 4; /* OSPKE */
       /* EDX 15: hibrido (Intel 12a geracao+): a VM tem 1 nucleo e nao tem a folha 1A */
       r[3] &= ~((1u << 15) | (1u << 20) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31));
       if (!g_use_xsave) r[1] &= ~((1u << 5) | (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31));

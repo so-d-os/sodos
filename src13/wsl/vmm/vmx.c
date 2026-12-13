@@ -27,6 +27,7 @@
  *   - MSRs de syscall e KernelGSBase passam direto para a VM (o SODOS nao
  *     usa syscall/swapgs); os do host voltam no fim. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "vmm.h"
 #include "vmmint.h"
@@ -587,6 +588,21 @@ static int pick_controls(char* why, int max) {
   return 0;
 }
 
+/* Batimento da VM desta CPU no ambiente (WSLVMX<cpu> = k_ms): sobrevive ao
+ * processo, como o VMXON. 0 apaga. */
+static void vmx_beat(int cpu, unsigned ms) {
+  char n[16], v[16];
+  snprintf(n, sizeof n, "WSLVMX%d", cpu);
+  snprintf(v, sizeof v, "%u", ms);
+  k_setenv(n, ms ? v : "");
+}
+static int vmx_beat_alive(int cpu) {
+  char n[16], v[16];
+  snprintf(n, sizeof n, "WSLVMX%d", cpu);
+  if (k_getenv(n, v, (int)sizeof v) <= 0 || !v[0]) return 0;
+  return k_ms() - (unsigned)strtoul(v, 0, 10) < 5000u;
+}
+
 /* Liga o VMX nesta CPU e carrega o VMCS da VM. 0 ok. */
 static int vmx_cpu_on(struct vm* vm, char* why, int max) {
   uint64_t fc = rdmsr_(MSR_FEATURE_CONTROL), cr4, cr0;
@@ -612,6 +628,16 @@ static int vmx_cpu_on(struct vm* vm, char* why, int max) {
       snprintf(why, (size_t)max, "VMXON falhou");
       return -1;
     }
+  }
+  /* Outra VM viva nesta CPU (o servico do SET WSL=1 e um WSL run, as duas na
+   * ultima CPU): o SODOS troca de thread entre o VMPTRLD e a entrada, e uma
+   * gravava o estado dela no VMCS da outra (double fault no Linux com o RSP
+   * do host; no i7-13620H travou o sistema). O fim normal faz VMCLEAR e a CPU
+   * fica sem VMCS corrente; com um VMCS corrente, o batimento diz se a VM
+   * dona ainda roda ou se morreu sem VMCLEAR (encerrada no TOP). */
+  if (was_on && vmptrst_() != ~0ull && vmx_beat_alive(k_thread_cpu())) {
+    snprintf(why, (size_t)max, "outra VM roda nesta CPU (WSL restart, ou Ctrl+] nela)");
+    return -1;
   }
   if (host_tss_install()) {
     snprintf(why, (size_t)max, "sem memoria para a GDT do host");
@@ -816,7 +842,7 @@ static int vmx_thread(void* arg) {
   unsigned t0 = k_ms();
   uint64_t nexits = 0, vmcs_pa = (uint64_t)(uintptr_t)X.vmcs;
   uint32_t nr[64];
-  unsigned td = k_ms();
+  unsigned td = k_ms(), tb = 0;
   char why[96];
   memset(nr, 0, sizeof nr);
   if (vmx_cpu_on(vm, why, sizeof why)) {
@@ -833,6 +859,7 @@ static int vmx_thread(void* arg) {
       break;
     }
     if (vmptrst_() != vmcs_pa) vmptrld_(vmcs_pa); /* outro WSL.EXE usou esta CPU */
+    if (k_ms() - tb >= 1000u) vmx_beat(cpu, tb = k_ms() | 1u); /* viva (vmx_cpu_on de outra VM) */
     if (rc->cfg->timeout_s && k_ms() - t0 > rc->cfg->timeout_s * 1000u) {
       stop(vm, 0, "tempo limite (%llu s)", rc->cfg->timeout_s, 0, 0);
       break;
@@ -985,6 +1012,7 @@ static int vmx_thread(void* arg) {
     }
   }
   vmx_cpu_off();
+  vmx_beat(cpu, 0);
   if (vm->verbose) vm_log(vm, "WSL: %llu saidas da VM\n", (unsigned long long)nexits);
   return 0;
 }
