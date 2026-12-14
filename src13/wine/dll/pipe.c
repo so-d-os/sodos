@@ -65,6 +65,8 @@ struct pend {
   int sync; /* leitura sincrona esperando: sem IOCP nem evento */
   struct wproc* owner; /* o buffer e o OVERLAPPED sao memoria deste processo */
   uint32_t kpid;       /* pid do SODOS do dono (wpipe_pid_gone) */
+  struct wobj* evo;    /* evento do OVERLAPPED, achado no processo do dono
+                        * (com referencia); ver ev_grab */
 };
 #define PIPE_MAX 256
 struct pinst {
@@ -93,23 +95,71 @@ struct done_ev {
   struct overlapped* ov;
   uint32_t status;
   DWORD bytes;
+  struct wobj* evo; /* evento ja achado (referencia passa para o deliver) */
+  int local;        /* o OVERLAPPED e deste processo: o hEvent vale aqui */
 };
 #define MAX_DONE 8
 struct done_list {
   struct done_ev e[MAX_DONE];
   int n;
 };
-static void defer(struct done_list* d, struct wobj* o, struct overlapped* ov, uint32_t st, DWORD n) {
+
+/* O hEvent do OVERLAPPED e um handle do processo que pediu a operacao, e os
+ * handles sao por processo (wh_raw usa wp()). Quem conclui uma leitura
+ * pendente e quase sempre o OUTRO processo (o que escreveu), entao o evento
+ * tem de ser achado quando a leitura fica pendente, no processo do dono. Antes
+ * o SetEvent procurava o handle na tabela de quem escreveu: o libuv do Claude
+ * Desktop (stdout do filho lido com o bit 0 no hEvent e o evento esperado por
+ * RegisterWaitForSingleObject) nunca via a resposta do "initialize" do Claude
+ * Code e matava o claude.exe; a aba Code caia numa sessao da nuvem.
+ * Com a trava global na mao. */
+static struct wobj* ev_grab(struct overlapped* ov) {
+  uintptr_t evh = ov ? (uintptr_t)ov->event & ~(uintptr_t)1 : 0;
+  struct wobj* e;
+  if (!evh) return 0;
+  e = wh_get((HANDLE)evh, OBJ_EVENT);
+  if (e) e->refs++;
+  return e;
+}
+/* solta a referencia do ev_grab sem sinalizar (com a trava global na mao;
+ * o wobj_unref pega a trava, que nao e recursiva). Evento nao tem fechamento
+ * proprio: e o fim do wobj_unref. */
+static void ev_put_locked(struct wobj* e) {
+  if (!e || --e->refs > 0) return;
+  if (e->q) k_free(e->q);
+  k_free(e);
+}
+static void defer_ev(struct done_list* d, struct wobj* o, struct overlapped* ov, uint32_t st, DWORD n,
+                     struct wobj* evo, int local) {
   if (d->n < MAX_DONE) {
     d->e[d->n].o = o;
     d->e[d->n].ov = ov;
     d->e[d->n].status = st;
     d->e[d->n].bytes = n;
+    d->e[d->n].evo = evo;
+    d->e[d->n].local = local;
     d->n++;
-  }
+  } else
+    ev_put_locked(evo);
   /* o OVERLAPPED ja fica com o resultado (quem olha o Internal ve agora) */
   ov->internal_high = n;
   ov->internal = st;
+}
+/* concluida na hora, pelo proprio processo que pediu */
+static void defer(struct done_list* d, struct wobj* o, struct overlapped* ov, uint32_t st, DWORD n) {
+  defer_ev(d, o, ov, st, n, 0, 1);
+}
+/* conclui a pendencia r (de qualquer processo); a referencia do evento vai junto */
+static void defer_p(struct done_list* d, struct wobj* o, struct pend* r, uint32_t st, DWORD n) {
+  struct wobj* e = r->evo;
+  r->evo = 0;
+  defer_ev(d, o, r->ov, st, n, e, r->owner == wp());
+}
+/* pendencia desfeita sem conclusao (dono saindo): so solta o evento */
+static void pend_drop_locked(struct pend* r) {
+  r->used = 0;
+  ev_put_locked(r->evo);
+  r->evo = 0;
 }
 static void deliver(struct done_list* d) {
   int i;
@@ -126,7 +176,13 @@ static void deliver(struct done_list* d) {
     if (wine_debug >= 2 && e->o && !nopost) { /* para onde foi a conclusao */
       wlogx(e->o->p1 ? "pipe: conclusao na porta " : "pipe: conclusao SEM porta, objeto ", e->o->p1 ? (uint64_t)(uintptr_t)e->o->p1 : (uint64_t)(uintptr_t)e->o);
     }
-    if (evh & ~(uintptr_t)1) {
+    if (e->evo) { /* evento achado no processo do dono (ev_grab) */
+      wlock();
+      e->evo->signaled = 1;
+      wunlock();
+      wsignal_obj(e->evo);
+      wobj_unref(e->evo);
+    } else if ((evh & ~(uintptr_t)1) && e->local) {
       typedef BOOL(WINAPI * se_fn)(HANDLE);
       static se_fn se;
       if (!se) se = (se_fn)builtin_lookup("SetEvent");
@@ -233,10 +289,10 @@ static void serve_read(struct pinst* pi, int x, struct done_list* d) {
     st = take(pi, x, r->buf, r->len, &got);
     r->used = 0;
     plog(x ? "entregue (cliente)" : "entregue (servidor)", pi, got);
-    defer(d, r->sync ? 0 : pi->obj[x], r->ov, st, got);
+    defer_p(d, r->sync ? 0 : pi->obj[x], r, st, got);
   } else if (!pi->open[x ^ 1] && (x == 0 ? pi->ever_client : 1)) {
     r->used = 0;
-    defer(d, r->sync ? 0 : pi->obj[x], r->ov, ST_BROKEN, 0);
+    defer_p(d, r->sync ? 0 : pi->obj[x], r, ST_BROKEN, 0);
   }
 }
 
@@ -368,7 +424,7 @@ HANDLE wpipe_open(const wchar16* name, DWORD flags) {
     pi->msg_read[1] = 0;
     if (pi->conn.used) {
       pi->conn.used = 0;
-      defer(&d, pi->obj[0], pi->conn.ov, 0, 0);
+      defer_p(&d, pi->obj[0], &pi->conn, 0, 0);
     }
   }
   wunlock();
@@ -516,6 +572,8 @@ static WINAPI BOOL ConnectNamedPipe(HANDLE h, struct overlapped* ov) {
     pi->conn.used = 1;
     pi->conn.owner = wp();
     pi->conn.kpid = wp()->kpid;
+    ev_put_locked(pi->conn.evo);
+    pi->conn.evo = ev_grab(ov);
     wunlock();
     wset_lasterr(ERROR_IO_PENDING);
     return 0;
@@ -556,7 +614,7 @@ static WINAPI BOOL DisconnectNamedPipe(HANDLE h) {
   free_queue(pi, 1);
   if (pi->rd[1].used) {
     pi->rd[1].used = 0;
-    defer(&d, pi->rd[1].sync ? 0 : pi->obj[1], pi->rd[1].ov, ST_BROKEN, 0);
+    defer_p(&d, pi->rd[1].sync ? 0 : pi->obj[1], &pi->rd[1], ST_BROKEN, 0);
   }
   wunlock();
   deliver(&d);
@@ -705,6 +763,8 @@ int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ovp) {
       pi->rd[x].used = 1;
       pi->rd[x].owner = wp();
       pi->rd[x].kpid = wp()->kpid;
+      ev_put_locked(pi->rd[x].evo);
+      pi->rd[x].evo = ev_grab(ov);
       ov->internal = ST_PENDING;
       ov->internal_high = 0;
       wunlock();
@@ -798,8 +858,8 @@ void wpipe_proc_exit(void) {
     struct pinst* pi = pipes[i];
     if (!pi || !pi->used) continue;
     for (x = 0; x < 2; x++)
-      if (pi->rd[x].used && pi->rd[x].owner == me) pi->rd[x].used = 0;
-    if (pi->conn.used && pi->conn.owner == me) pi->conn.used = 0;
+      if (pi->rd[x].used && pi->rd[x].owner == me) pend_drop_locked(&pi->rd[x]);
+    if (pi->conn.used && pi->conn.owner == me) pend_drop_locked(&pi->conn);
   }
   wunlock();
 }
@@ -824,11 +884,11 @@ void wpipe_pid_gone(uint32_t kpid) {
     if (!pi || !pi->used) continue;
     for (x = 0; x < 2; x++)
       if (pi->rd[x].used && pi->rd[x].kpid == kpid) {
-        pi->rd[x].used = 0;
+        pend_drop_locked(&pi->rd[x]);
         n++;
       }
     if (pi->conn.used && pi->conn.kpid == kpid) {
-      pi->conn.used = 0;
+      pend_drop_locked(&pi->conn);
       n++;
     }
   }
@@ -853,10 +913,13 @@ void wpipe_close(struct wobj* o) {
     pi->connected = 0;
   }
   if (pi->rd[x].used) { /* o proprio lado fechou */
-    pi->rd[x].used = 0;
-    if (pi->rd[x].sync) defer(&d, 0, pi->rd[x].ov, ST_BROKEN, 0); /* quem espera acorda */
+    if (pi->rd[x].sync) {
+      pi->rd[x].used = 0;
+      defer_p(&d, 0, &pi->rd[x], ST_BROKEN, 0); /* quem espera acorda */
+    } else
+      pend_drop_locked(&pi->rd[x]);
   }
-  if (pi->conn.used && x == 0) pi->conn.used = 0;
+  if (pi->conn.used && x == 0) pend_drop_locked(&pi->conn);
   serve_read(pi, y, &d);                    /* o outro lado: ERROR_BROKEN_PIPE */
   slot = slot_of(pi);
   if (slot >= 0) inst_release_if_done(pi, slot);
@@ -873,12 +936,12 @@ int wpipe_cancel(struct wobj* o, void* ovp) {
   wlock();
   if (pi->rd[x].used && (!ov || pi->rd[x].ov == ov)) {
     pi->rd[x].used = 0;
-    defer(&d, pi->rd[x].sync ? 0 : o, pi->rd[x].ov, ST_CANCEL, 0);
+    defer_p(&d, pi->rd[x].sync ? 0 : o, &pi->rd[x], ST_CANCEL, 0);
     n++;
   }
   if (x == 0 && pi->conn.used && (!ov || pi->conn.ov == ov)) {
     pi->conn.used = 0;
-    defer(&d, o, pi->conn.ov, ST_CANCEL, 0);
+    defer_p(&d, o, &pi->conn, ST_CANCEL, 0);
     n++;
   }
   wunlock();

@@ -116,7 +116,7 @@ $(B)/wowk64.o: $(B)/wowk64.c | $(B)
 $(B)/wow32bin.o: dll/wow32bin.S $(B32)/WINE32.BIN | $(B)
 	gcc -m64 -c -DWINE32_BIN='"$(B32)/WINE32.BIN"' $< -o $@
 
-TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE TZTEST
+TESTS = HELLOW MSGBOXW WRT KUSER EXPLTEST VMTEST MAPTEST DWTEST FETCH SPAWNTEST PIPETEST GITTEST ARGV0TEST BASHPAR SODOSPAR FSTEST BIGWRITE TZTEST CCHOST
 TEST_EXE = $(patsubst %,$(B)/tests/%.EXE,$(TESTS))
 
 all: $(B)/WINE.DLL tests sysdll
@@ -256,6 +256,10 @@ $(B)/tests/SPAWNTEST.EXE: tests/spawntest.c | $(B)/tests
 $(B)/tests/PIPETEST.EXE: tests/pipetest.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
 	rm -f $(B)/tests/PIPETEST.pdb
+
+$(B)/tests/CCHOST.EXE: tests/cchost.c | $(B)/tests
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
+	rm -f $(B)/tests/CCHOST.pdb
 
 $(B)/tests/ARGV0TEST.EXE: tests/argv0test.c | $(B)/tests
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $< -o $@
