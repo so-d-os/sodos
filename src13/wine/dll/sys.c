@@ -29,7 +29,7 @@ static WINAPI long BCryptGenRandom(void* alg, uint8_t* buf, DWORD n, DWORD fl) {
 /* ucrt rand_s (api-ms-win-crt-utility): 0..UINT_MAX do gerador do kernel */
 static WCDECL int rand_s(unsigned int* out) {
   if (!out) return 22; /* EINVAL */
-  k_random(out, (int)sizeof(*out));
+  k_random((unsigned char*)out, (int)sizeof(*out));
   return 0;
 }
 

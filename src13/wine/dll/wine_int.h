@@ -251,7 +251,7 @@ struct wproc {
   int tls_next;
   uint8_t tls_used[TLS_SLOTS];  /* TlsAlloc */
   volatile uint32_t tls_gen[TLS_SLOTS]; /* muda no TlsAlloc/TlsFree: zera o indice em todas as threads */
-  void (WINAPI* atexit_fn[WATEXIT_MAX])(void);
+  void (WCDECL* atexit_fn[WATEXIT_MAX])(void); /* atexit/_onexit do CRT: cdecl */
   int natexit;
   int commode, fmode;
   int exiting;
