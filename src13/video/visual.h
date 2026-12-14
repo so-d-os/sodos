@@ -96,6 +96,7 @@ void gui_thread_leave(int save);
 /* Varias janelas por programa (k_gui_win_*): enter devolve -2 se a janela g
  * nao e de quem chama. */
 int gui_win_id(void);
+int gui_foco_meu(void);
 int gui_win_open(const char* title);
 int gui_win_open_ex(const char* title, int cw, int ch, int estilo);
 int gui_win_estilo(int g, int estilo);

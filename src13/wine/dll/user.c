@@ -1478,6 +1478,15 @@ static void win_show_ex(struct wwin* w, int show, int activate) {
       w->xhost = o && o != w ? scr_root(g, o) : g->cur_root;
       if (activate && !(w->exstyle & WS_EX_NOACTIVATE)) g->active = w;
       wsend(w, WM_SIZE, 0, ((intptr_t)w->h << 16) | (w->w & 0xFFFF));
+      /* Janela de programa que aparece ativa: WM_NCACTIVATE e WM_SETFOCUS,
+       * como no Windows. O winit (WordCraft, egui) so se acha com foco com
+       * os dois; sem eles o cursor de texto nunca acendia. Fora: pop-ups,
+       * dialogos e janela que ja tem um filho com o foco. */
+      if (g->active == w && w->proc && w->cls && w->cls->kind == CK_APP && !win_popup(w) &&
+          !win_is_dialog(w) && !w->focus) {
+        wsend(w, 0x0086, 1, 0); /* WM_NCACTIVATE */
+        wsend(w, WM_SETFOCUS, 0, 0);
+      }
     } else if (g->active == w) {
       g->active = active_after(g, w);
     }
@@ -2854,8 +2863,49 @@ static void ole_drop_msg(struct wwin* w, uint8_t* h, intptr_t lp) {
   wheap_free(h);
 }
 
+/* Foco do WIN: quando o usuario troca de janela no WIN, o programa nao recebe
+ * evento nenhum. A cada 100 ms pergunta ao kernel (k_gui_foco, build 499) se
+ * a janela da frente e dele e, na troca, manda WM_KILLFOCUS/WM_NCACTIVATE(0)
+ * ou WM_NCACTIVATE(1)/WM_SETFOCUS a janela ativa, como o Windows. So para as
+ * janelas que o win_show_ex ja ativa assim (CK_APP de topo, nao pop-up nem
+ * dialogo, sem filho com o foco): o winit do WordCraft apaga o cursor de
+ * texto. Kernel sem k_gui_foco: nada muda. */
+static void foco_poll(struct wgui* g) {
+  typedef int (*foco_fn)(void);
+  static foco_fn ff;
+  static uint64_t ff_try;
+  uint64_t now = wnow_ms();
+  struct wwin* a;
+  int on, was;
+  if (!g->canvas_open || now - g->foco_at < 100) return;
+  g->foco_at = now;
+  if (!ff) {
+    if (ff_try && now - ff_try < 3000) return;
+    ff_try = now;
+    ff = (foco_fn)k_dl_sym(0, "k_gui_foco", 0);
+    if (!ff) return;
+  }
+  on = ff() ? 1 : 2;
+  was = g->foco_win;
+  if (on == was) return;
+  g->foco_win = on;
+  if (!was) return; /* primeira leitura: o win_show_ex ja mandou o WM_SETFOCUS */
+  a = g->active;
+  if (!a || a->destroyed || a->parent || !a->proc || !a->cls || a->cls->kind != CK_APP || win_popup(a) ||
+      win_is_dialog(a) || a->focus)
+    return;
+  if (on == 1) {
+    q_push(g, a, 0x0086, 1, 0, 0); /* WM_NCACTIVATE */
+    q_push(g, a, WM_SETFOCUS, 0, 0, 0);
+  } else {
+    q_push(g, a, WM_KILLFOCUS, 0, 0, 0);
+    q_push(g, a, 0x0086, 0, 0, 0);
+  }
+}
+
 static void pump_scr(struct wgui* g, struct wwin* root, int id) {
   int ev[4], n;
+  if (!root) foco_poll(g);
   if (!root && g->raw_want && !g->raw_on && g->canvas_open) {
     g->raw_on = 1;
     k_gui_raw(1);
@@ -3002,6 +3052,11 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
            * ev[1] (bit 0). Sem ele o Shift+Enter chegava como Enter puro e o
            * Claude enviava a mensagem em vez de quebrar a linha. */
           int sh = (ev[3] == 13 || ev[3] == 9 || ev[3] == 8) && (ev[1] & 1);
+          /* Acentuados (vk 0): VK_PACKET antes do WM_CHAR, como o SendInput
+           * com KEYEVENTF_UNICODE do Windows. O winit (WordCraft) descarta o
+           * WM_CHAR sem WM_KEYDOWN antes, achando que e do IME: a, e, c com
+           * acento nao entravam. */
+          if (!vk && ch >= 0x80) vk = 0xE7;
           if (sh) q_push(g, f, WM_KEYDOWN, 0x10, 1, 0);
           if (vk) q_push(g, f, WM_KEYDOWN, (uintptr_t)vk, 1, 0);
           if (ch) q_push(g, f, WM_CHAR, (uintptr_t)ch, 1, 0);

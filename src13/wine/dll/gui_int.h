@@ -333,6 +333,8 @@ struct wgui {
   volatile int max_want; /* ChangeDisplaySettings: 1 maximizar, 2 restaurar (no pump_scr) */
   unsigned char scan_down[256];
   int max_seen; /* a janela do WIN ja foi ampliada: o pop-up principal nao a reabre mais pelo SetWindowPos */
+  int foco_win;      /* k_gui_foco: 0 sem leitura, 1 a frente do WIN e nossa, 2 nao e (user.c foco_poll) */
+  uint64_t foco_at;  /* ultima leitura (a cada 100 ms) */
 };
 void wgui_want_raw(void); /* user.c: o processo e um jogo (teclas apertadas/soltas de verdade) */
 

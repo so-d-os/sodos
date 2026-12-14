@@ -1306,6 +1306,8 @@ static void k_gui_pixels(int x, int y, int w, int h, const void* rgba, int strid
  * de sempre seguem na principal. Kernels de 2026-12-03 em diante; os
  * programas procuram com k_dl_sym(0, "k_gui_win_open", 0). */
 static int k_gui_win_id(void) { return gui_win_id(); }
+/* 1 se a janela da frente do WIN e do programa (build 499): k_dl_sym(0, "k_gui_foco", 0) */
+static int k_gui_foco(void) { return gui_foco_meu(); }
 static int k_gui_win_open(const char* title) {
   return kt_in_thread() ? -1 : gui_win_open(title);
 }
@@ -2325,6 +2327,7 @@ static const struct kexp table[] = {
   EXP(k_gui_dock),
   EXP(k_gui_open_pct),
   EXP(k_gui_win_id),
+  EXP(k_gui_foco),
   EXP(k_gui_win_open),
   EXP(k_gui_win_close),
   EXP(k_gui_win_open_ex),

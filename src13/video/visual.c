@@ -9571,6 +9571,16 @@ int gui_win_id(void) {
   return g >= 0 && g < GUI_MAX && gwins[g].open ? g : -1;
 }
 
+/* 1 se a janela da frente do WIN (gui_focus) e de quem chama: a principal ou
+ * uma a mais, do mesmo pid. O WINE.DLL pergunta para mandar WM_KILLFOCUS e
+ * WM_SETFOCUS quando o usuario troca de janela no WIN (o winit do WordCraft
+ * apaga o cursor de texto sem o foco). */
+int gui_foco_meu(void) {
+  int me = gui_win_id();
+  if (me < 0 || gui_focus < 0 || gui_focus >= GUI_MAX || !gwins[gui_focus].open) return 0;
+  return gwins[gui_focus].pid == gwins[me].pid;
+}
+
 /* Abre mais uma janela para a tarefa (so o mundo). Devolve o numero dela. */
 int gui_win_open(const char* title) {
   int g0, save, rc, g;
