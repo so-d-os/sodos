@@ -45,7 +45,9 @@ pgrep -f "[q]emu-system.*$V/disk.img" >/dev/null && { echo "pare a VM antes (vm.
 cp --sparse=always "$S/disk.img" "$V/disk.img"
 cp "$S/os.img" "$V/os.img"
 I="$V/disk.img@@512"
-mmd -i "$I" ::/WINE ::/WINE/APPS 2>/dev/null || true
-mcopy -s -i "$I" "$X/$PKG" ::/WINE/APPS/
+# -D s e </dev/null: o mtools pergunta (no teclado) quando a pasta ja existe e o
+# script ficava parado ali
+mmd -D s -i "$I" ::/WINE ::/WINE/APPS 2>/dev/null </dev/null || true
+mcopy -s -D o -i "$I" "$X/$PKG" ::/WINE/APPS/ </dev/null
 rm -f "$V/wine.md5"
 echo "pronto: $V/disk.img com D:\\WINE\\APPS\\$PKG"

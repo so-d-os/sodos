@@ -28,4 +28,4 @@ SET WINE_ARGS2=--disable-gpu-rasterization --ipc-connection-timeout=300
 SET WINE_ARGS3=
 REM Diagnostico de lentidao: tire o REM da linha abaixo (grava D:\LOG\PROF*.BIN)
 REM SMP PROF ON
-WIN D:\WINE\APPS\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\Claude.exe
+WIN D:\WINE\APPS\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\app\Claude.exe

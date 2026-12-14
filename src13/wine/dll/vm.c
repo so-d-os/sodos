@@ -397,6 +397,8 @@ static WINAPI void* VirtualAllocEx(HANDLE proc, void* addr, size_t n, DWORD type
   return wVirtualAlloc(addr, n, type, prot);
 }
 
+static void prot_drop(uintptr_t lo, uintptr_t hi);
+
 static WINAPI BOOL VirtualFree(void* addr, size_t n, DWORD type) {
   struct wproc* p = wp();
   struct vmreg* r;
@@ -447,6 +449,7 @@ static WINAPI BOOL VirtualFree(void* addr, size_t n, DWORD type) {
     return 0;
   }
   reg_unlink(r);
+  prot_drop((uintptr_t)r->base, (uintptr_t)r->base + r->size);
   if (r->kind == VM_PRIVATE) {
     old = p->spare;
     p->spare = r;
@@ -461,27 +464,50 @@ static WINAPI BOOL VirtualFree(void* addr, size_t n, DWORD type) {
 /* Protecao pedida em RAM de identidade (imagem, arena baixa): a pagina
  * continua gravavel de fato, mas o VirtualQuery responde o que o programa
  * pediu. O Chromium confere (base::ProtectedMemory: CHECK de que a secao
- * ficou PAGE_READONLY). Ultima entrada que cobre o endereco vale. */
-#define PROT_MAX 512
+ * ficou PAGE_READONLY). Ultima entrada que cobre o endereco vale.
+ *
+ * A tabela e uma so para todos os processos do WINE (o WINE.DLL e um so), por
+ * isso cada entrada leva o pid do dono. Sem isso um renderer do Claude
+ * 19.9903 carregou o claude.exe na mesma base de um processo que ja tinha
+ * saido, herdou dele uma pagina do .data como PAGE_READONLY e o V8, ao
+ * congelar as flags, achou a pagina ja so-leitura: CHECK (int3, 0x80000003).
+ * VirtualFree e a saida do processo tiram as entradas dele. */
+#define PROT_MAX 2048
 static struct {
   uintptr_t lo, hi;
-  DWORD prot;
+  DWORD prot, pid;
 } prot_tab[PROT_MAX];
 static int prot_n;
 static int prot_find(uintptr_t a, uintptr_t* lo, uintptr_t* hi) {
+  DWORD pid = wp()->pid;
   int i;
   for (i = prot_n - 1; i >= 0; i--)
-    if (a >= prot_tab[i].lo && a < prot_tab[i].hi) {
+    if (prot_tab[i].pid == pid && a >= prot_tab[i].lo && a < prot_tab[i].hi) {
       if (lo) *lo = prot_tab[i].lo;
       if (hi) *hi = prot_tab[i].hi;
       return i;
     }
   return -1;
 }
+/* com wlock: tira as entradas deste processo dentro de [lo, hi) */
+static void prot_drop(uintptr_t lo, uintptr_t hi) {
+  DWORD pid = wp()->pid;
+  int i, j = 0;
+  for (i = 0; i < prot_n; i++)
+    if (!(prot_tab[i].pid == pid && prot_tab[i].lo >= lo && prot_tab[i].hi <= hi)) prot_tab[j++] = prot_tab[i];
+  prot_n = j;
+}
+/* fim do processo (main.c): a memoria dele volta para o kernel */
+void vm_prot_proc_exit(void) {
+  wlock();
+  prot_drop(0, ~(uintptr_t)0);
+  wunlock();
+}
 static void prot_set(uintptr_t lo, uintptr_t hi, DWORD prot) {
+  DWORD pid = wp()->pid;
   int i;
   for (i = 0; i < prot_n; i++) /* mesmo intervalo: troca */
-    if (prot_tab[i].lo == lo && prot_tab[i].hi == hi) {
+    if (prot_tab[i].pid == pid && prot_tab[i].lo == lo && prot_tab[i].hi == hi) {
       prot_tab[i].prot = prot;
       return;
     }
@@ -492,6 +518,7 @@ static void prot_set(uintptr_t lo, uintptr_t hi, DWORD prot) {
   prot_tab[prot_n].lo = lo;
   prot_tab[prot_n].hi = hi;
   prot_tab[prot_n].prot = prot;
+  prot_tab[prot_n].pid = pid;
   prot_n++;
 }
 

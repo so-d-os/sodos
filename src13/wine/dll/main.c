@@ -317,6 +317,10 @@ static int start(int argc, char** argv) {
     wimg_cache_proc(-1);
   }
   if (!is_child) wprof_save(1);
+  {
+    void vm_prot_proc_exit(void); /* vm.c: VirtualProtect lembrado deste pid */
+    vm_prot_proc_exit();
+  }
   wtrack_proc_exit(p); /* registro de esperas: as threads deste processo saem */
   wcon_flush();
   wgui_proc_exit();

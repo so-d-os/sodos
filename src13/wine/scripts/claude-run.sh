@@ -18,7 +18,11 @@ export PORT=${PORT:-8803}
 V=$VMDIR
 T=${1:-240}
 OUT=$S/wine/build/claude-run
-APP='D:\WINE\APPS\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\Claude.exe'
+# o pacote mais novo em D:\WINE\APPS do disco da VM (o claude-vmdisk.sh grava
+# a versao do .msix baixado; APP=... escolhe outro)
+PKG=$(mdir -b -i "$V/disk.img@@512" ::/WINE/APPS 2>/dev/null </dev/null |
+  sed -n 's|.*/\(Claude_[^/]*_x64__pzs8sxrjxfjjc\)/*$|\1|p' | sort -V | tail -1)
+APP=${APP:-"D:\\WINE\\APPS\\${PKG:-Claude_5.11492.5.0_x64__pzs8sxrjxfjjc}\\app\\Claude.exe"}
 # processos separados (--single-process da CHECK na partida do Electron 45, docs/05 F1)
 ARGS=${CLAUDE_ARGS:---no-sandbox --disable-gpu --disable-software-rasterizer --use-gl=disabled --disable-3d-apis --disable-webgl --disable-webgpu --disable-accelerated-2d-canvas --disable-gpu-rasterization --ipc-connection-timeout=300 --enable-logging=stderr --v=0}
 mkdir -p "$OUT"
@@ -77,6 +81,13 @@ done
 cmd "SET WINE_ARGS=$A1" >/dev/null
 cmd "SET WINE_ARGS2=$A2" >/dev/null
 cmd "SET WINE_ARGS3=$A3" >/dev/null
+# EXTRA_SET="A=1|B=x;y": mais SET antes de abrir, separados por | (o ambiente
+# do RODACLAUDE.BAT do PC: CLAUDE_CODE_SHELL, WINEENV...)
+if [ -n "$EXTRA_SET" ]; then
+  printf '%s\n' "$EXTRA_SET" | tr '|' '\n' | while IFS= read -r l; do
+    [ -n "$l" ] && cmd "SET $l" >/dev/null
+  done
+fi
 
 N=$(wc -l < "$V/serial.log")
 # pelo WIN (tarefa propria): o laco do WIN fica livre para abrir os processos filhos

@@ -226,14 +226,22 @@ const char* wine_dir(const char* rel);
 const uint8_t* wfile_map(const char* path, uint64_t* size, void** tofree);
 void wensure_dir(const char* path);
 
+/* Dois lugares: SYSTEM32 (o PATH) e a raiz, que e o %windir%. O Claude Setup
+ * abre o app com %windir%\explorer.exe, como no Windows (C:\Windows\explorer.exe);
+ * sem o marcador ali, 12/12/2026: "GetFileAttributesEx D:\WINE\explorer.exe"
+ * e o Claude instalado nao abria no fim. */
 void wexplorer_stub(void) {
   static const char note[] = "explorer.exe interno do WINE.DLL do SODOS (marcador; nao e um programa)\r\n";
+  static const char* const rel[2] = {"SYSTEM32\\EXPLORER.EXE", "EXPLORER.EXE"};
   char p[300];
-  strncpy(p, wine_dir("SYSTEM32\\EXPLORER.EXE"), sizeof(p) - 1);
-  p[sizeof(p) - 1] = 0;
-  if (k_fsize(p) > 0) return;
-  wensure_dir(wine_dir("SYSTEM32"));
-  k_fsave(p, note, (int)sizeof(note) - 1);
+  int i;
+  for (i = 0; i < 2; i++) {
+    strncpy(p, wine_dir(rel[i]), sizeof(p) - 1);
+    p[sizeof(p) - 1] = 0;
+    if (k_fsize(p) > 0) continue;
+    if (i == 0) wensure_dir(wine_dir("SYSTEM32"));
+    k_fsave(p, note, (int)sizeof(note) - 1);
+  }
 }
 
 static int ends_ci(const char* s, const char* suf) {

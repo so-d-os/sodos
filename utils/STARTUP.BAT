@@ -7,7 +7,7 @@ IF %SODOSRAW%.==. SET SODOSRAW=https://raw.githubusercontent.com/so-d-os/sodos/m
 IF %SODOSDIST%.==. SET SODOSDIST=https://github.com/so-d-os/sodos/releases/download/distribution
 SET SRC=D:\SOURCE\SODOS
 SET VM=D:\APPS\VM
-SET CLAUDEDIR=D:\WINE\APPS\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc
+SET CLAUDEDIR=D:\WINE\APPS\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc
 IF NOT EXIST D:\CC.EXE GOTO SEMCC
 IF NOT EXIST D:\LIBC.DLL GOTO SEMCC
 IF NOT EXIST D:\TLS.DLL GOTO SEMCC
