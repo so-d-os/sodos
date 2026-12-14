@@ -669,10 +669,10 @@ static WINAPI BOOL CloseTouchInputHandle(HANDLE h) {
   (void)h;
   return 1;
 }
-static WINAPI HANDLE WindowFromDC(HANDLE dc) {
-  (void)dc;
-  return 0;
-}
+/* WindowFromDC: o de verdade fica no ogl.c. O stub que devolvia 0 vinha antes
+ * na busca (fill_syms antes de ogl_syms) e o opengl32 do Mesa nao achava o
+ * framebuffer da janela: DrvSetPixelFormat -> SetPixelFormat -> ... ate a
+ * pilha acabar (triple fault, 14/12). */
 static WINAPI BOOL InvertRect(HANDLE dc, const void* r) {
   (void)dc;
   (void)r;
@@ -2825,7 +2825,7 @@ const struct wine_sym fill_syms[] = {
     S(EnumDisplaySettingsExW), S(EnumDisplaySettingsW), S(EnumDisplaySettingsA), S(ChangeDisplaySettingsA),
     S(ChangeDisplaySettingsW), S(ChangeDisplaySettingsExA), S(ChangeDisplaySettingsExW), S(MonitorFromRect), S(GetMonitorInfoA),
     {"CharUpperA", (void*)CharUpperA_}, S(RegisterHotKey), S(UnregisterHotKey), S(ClipCursor),
-    S(CloseTouchInputHandle), S(WindowFromDC), S(InvertRect), S(DrawFrameControl), S(PrintWindow),
+    S(CloseTouchInputHandle), S(InvertRect), S(DrawFrameControl), S(PrintWindow),
     S(GetClipboardFormatNameW), S(UnregisterClassA),
     S(GetDpiForMonitor), S(GetScaleFactorForMonitor), S(DwmDefWindowProc), S(DwmExtendFrameIntoClientArea),
     S(DwmGetCompositionTimingInfo), S(QueryUnbiasedInterruptTimePrecise), S(CompareObjectHandles),

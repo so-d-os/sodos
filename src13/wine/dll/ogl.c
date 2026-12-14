@@ -368,20 +368,56 @@ static void pfd_fill(struct pfd* p) {
   p->cStencilBits = 8;
 }
 
+/* opengl32 do Mesa carregado do disco (pe.c, mesa_gl_on_disk): o gdi32 passa
+ * o pixel format e o SwapBuffers para os wgl* dele, como o gdi32 do Windows
+ * faz com o opengl32. O Mesa chama de volta o GetPixelFormat do gdi32 (no
+ * DrvSetPixelFormat), que responde pelo framebuffer dele: sem laco. */
+static struct wmod* mesa_gl(void) {
+  struct wmod* m = pe_find("opengl32.dll");
+  return m && !m->builtin ? m : 0;
+}
+static void* mesa_fn(const char* name) {
+  struct wmod* m = mesa_gl();
+  return m ? pe_getproc(m, name) : 0;
+}
+
 static WINAPI int ChoosePixelFormat(HANDLE dc, const void* want) {
-  (void)dc; (void)want;
+  int(WINAPI * f)(HANDLE, const void*) = (int(WINAPI*)(HANDLE, const void*))mesa_fn("wglChoosePixelFormat");
+  if (f) return f(dc, want);
   return 1;
 }
+/* Threads dentro do wglSetPixelFormat do Mesa: o DrvSetPixelFormat chama o
+ * SetPixelFormat do gdi32 de volta quando o GetPixelFormat ainda da 0; ali
+ * nao repassa de novo. Sem esta trava, um framebuffer que o Mesa nao acha
+ * (WindowFromDC 0) virava recursao ate o fim da pilha, e sem IST no kernel
+ * isso reinicia a maquina. A tabela e global (os dados do WINE.DLL sao
+ * compartilhados); a chave e a thread, unica no sistema. */
+static void* volatile spf_busy[16];
 static WINAPI BOOL SetPixelFormat(HANDLE dc, int fmt, const void* p) {
-  (void)dc; (void)fmt; (void)p;
+  BOOL(WINAPI * f)(HANDLE, int, const void*) = (BOOL(WINAPI*)(HANDLE, int, const void*))mesa_fn("wglSetPixelFormat");
+  if (f) {
+    void* me = wthread();
+    int i, slot = -1;
+    BOOL r;
+    for (i = 0; i < 16; i++)
+      if (spf_busy[i] == me) return TRUE; /* volta do proprio Mesa */
+    for (i = 0; i < 16 && slot < 0; i++)
+      if (!spf_busy[i] && __sync_bool_compare_and_swap(&spf_busy[i], (void*)0, me)) slot = i;
+    r = f(dc, fmt, p);
+    if (slot >= 0) spf_busy[slot] = 0;
+    return r;
+  }
   return TRUE;
 }
 static WINAPI int GetPixelFormat(HANDLE dc) {
-  (void)dc;
+  int(WINAPI * f)(HANDLE) = (int(WINAPI*)(HANDLE))mesa_fn("wglGetPixelFormat");
+  if (f) return f(dc);
   return 1;
 }
 static WINAPI int DescribePixelFormat(HANDLE dc, int fmt, unsigned bytes, struct pfd* p) {
-  (void)dc; (void)fmt;
+  int(WINAPI * f)(HANDLE, int, unsigned, struct pfd*) =
+      (int(WINAPI*)(HANDLE, int, unsigned, struct pfd*))mesa_fn("wglDescribePixelFormat");
+  if (f) return f(dc, fmt, bytes, p);
   if (p && bytes >= sizeof(struct pfd)) pfd_fill(p);
   return 1;
 }
@@ -399,6 +435,16 @@ static WINAPI BOOL SwapBuffers(HANDLE dc) {
   struct wdc* d = dc_of(dc);
   struct surf* s;
   int y, x, cw, ch, w, h;
+  {
+    BOOL(WINAPI * f)(HANDLE) = (BOOL(WINAPI*)(HANDLE))mesa_fn("wglSwapBuffers");
+    if (f) {
+      /* o Mesa apresenta por StretchDIBits no DC; o quadro vai ao WIN como o do TinyGL */
+      BOOL r = f(dc);
+      win_canvas_redraw(gui_get());
+      wsignal_global();
+      return r;
+    }
+  }
   if (!c || !c->ready || !d || !d->win) return FALSE;
   dc_prepare(d, d->win);
   s = dc_surf(d);

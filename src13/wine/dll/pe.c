@@ -266,6 +266,73 @@ static int app_crt_on_disk(const char* name) {
 #endif
 }
 
+/* opengl32 do Mesa (softpipe, GL 3.3) no lugar do TinyGL embutido (ogl.c):
+ * o opengl32.dll em disco, com o libgallium_wgl.dll ao lado, em
+ * D:\WINE\SYSTEM32 ou na pasta do programa. Vale para os EXEs listados em
+ * D:\WINE\MESA.TXT (um nome por linha, "*" = todos) ou para todos com
+ * SODOS_OPENGL=MESA; SODOS_OPENGL=TINYGL volta todos ao TinyGL. O
+ * opengl32.dll que o programa traz na pasta dele vale sempre. O wgpu (o
+ * WordCraft) pede GL 3.3 core: o TinyGL e 1.1. */
+const char* wine_dir(const char* rel); /* file.c */
+static int mesa_listed(const char* exe) {
+  char buf[2048];
+  const char* path = wine_dir("MESA.TXT");
+  int n = k_fsize(path), i = 0;
+  if (n <= 0) return 0;
+  if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+  if (k_fread(path, 0, buf, n) != n) return 0;
+  buf[n] = 0;
+  while (buf[i]) {
+    char line[WMOD_NAME];
+    int k = 0;
+    while (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n') i++;
+    while (buf[i] && buf[i] != '\r' && buf[i] != '\n') {
+      if (k < WMOD_NAME - 1) line[k++] = buf[i];
+      i++;
+    }
+    while (k > 0 && (line[k - 1] == ' ' || line[k - 1] == '\t')) k--;
+    line[k] = 0;
+    if (k && (strcmp(line, "*") == 0 || wstreq(line, exe))) return 1;
+  }
+  return 0;
+}
+static int mesa_gl_on_disk(const char* name) {
+  char n[WMOD_NAME];
+  char cand[300];
+  char v[16];
+  struct wproc* p = wp();
+  int i, mode = 0; /* 1 = Mesa, -1 = TinyGL, 0 = MESA.TXT */
+  norm_name(n, name);
+  if (!wstreq(n, "opengl32.dll") || !p->exe || !p->exe->path[0]) return 0;
+  if (strlen(p->exe->path) + strlen(n) < sizeof(cand)) {
+    strcpy(cand, p->exe->path);
+    for (i = (int)strlen(cand) - 1; i >= 0 && cand[i] != '\\'; i--) {
+    }
+    cand[i + 1] = 0;
+    strcat(cand, n);
+    if (k_fsize(cand) > 0) {
+      wlog("opengl32 da pasta do programa: ", cand);
+      return 1;
+    }
+  }
+#ifdef __i386__
+  (void)v;
+  (void)mode;
+  return 0; /* o Mesa do SYSTEM32 e de 64 bits */
+#else
+  if (k_getenv("SODOS_OPENGL", v, (int)sizeof(v)) > 0) mode = wstreq(v, "MESA") ? 1 : wstreq(v, "TINYGL") ? -1 : 0;
+  if (mode < 0 || (mode == 0 && !mesa_listed(p->exe->name))) return 0;
+  strcpy(cand, wine_dir("SYSTEM32"));
+  strcat(cand, "\\opengl32.dll");
+  if (k_fsize(cand) <= 0) {
+    wlog("opengl: Mesa pedido, mas falta ", cand);
+    return 0;
+  }
+  wlog("opengl: Mesa ", cand);
+  return 1;
+#endif
+}
+
 struct wmod* pe_from_addr(uint64_t addr) {
   struct wmod* m;
   for (m = wp()->mods; m; m = m->next)
@@ -1052,7 +1119,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
     if (m) return m;
     /* DLLs do sistema sao embutidas; .dll em disco so se nao houver a embutida
      * (fora o vcruntime140 que o programa traz) */
-    m = app_crt_on_disk(name) ? 0 : builtin_load(name);
+    m = app_crt_on_disk(name) || mesa_gl_on_disk(name) ? 0 : builtin_load(name);
     if (m) return m;
   }
   if (find_file(name, path, (int)sizeof(path)) != 0) {
