@@ -45,6 +45,14 @@ lapic_timer_stub:
   push qword 0xF2
   jmp isr_common
 
+; Relogio da CPU0 pelo timer do LAPIC (smp_clock_start): o tique de 1 ms que
+; era do IRQ0 do 8259. EOI do LAPIC no C (isr.c).
+global clock_lapic_stub
+clock_lapic_stub:
+  push qword 0
+  push qword 0xF7
+  jmp isr_common
+
 global resched_ipi_stub
 resched_ipi_stub:
   push qword 0

@@ -853,6 +853,8 @@ static int vmx_thread(void* arg) {
   }
   while (!vm->stop) {
     uint32_t reason;
+    uint64_t host_dr7;
+    int enter_rc;
     if (k_thread_cpu() != cpu) {
       stop(vm, 1, "a thread da VM mudou de CPU (%llu -> %llu)", (unsigned long long)cpu,
            (unsigned long long)k_thread_cpu(), 0);
@@ -893,7 +895,12 @@ static int vmx_thread(void* arg) {
     }
     prepare_irq(vm);
     vw(G_RSP, vm->regs.gpr[4]);
-    if (vmx_enter(&vm->regs)) {
+    /* a saida da VM poe DR7 = 0x400: a vigia das portas do 8259 que o kernel
+     * arma nesta CPU (isr_watch_pic) sumia justo enquanto o VMM roda */
+    __asm__ volatile("mov %%dr7, %0" : "=r"(host_dr7));
+    enter_rc = vmx_enter(&vm->regs);
+    __asm__ volatile("mov %0, %%dr7" : : "r"(host_dr7));
+    if (enter_rc) {
       /* erro 7/8: controles ou estado do host invalidos (SDM vol. 3, 31.4) */
       snprintf(vm->stop_why, sizeof vm->stop_why, "%s falhou (erro %llu do VMX)",
                vm->regs.launched ? "VMRESUME" : "VMLAUNCH", (unsigned long long)vr(F_INSN_ERR));

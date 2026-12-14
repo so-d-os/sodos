@@ -45,5 +45,8 @@ void smp_timer_start(void);
 void smp_ipi_ack(void);
 /* ESR do LAPIC desta CPU (erros de entrega, vetor ilegal); 0xFFFFFFFF sem LAPIC. */
 uint32_t smp_lapic_esr(void);
+uint32_t smp_lapic_reg(uint32_t off); /* registro cru do LAPIC desta CPU */
+/* 1 se o vetor v esta em servico no LAPIC desta CPU. */
+int smp_lapic_in_service(unsigned v);
 
 #endif

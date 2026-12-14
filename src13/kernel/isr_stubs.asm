@@ -21,6 +21,16 @@ isr%1_stub:
 %macro ISR_ERR 1
 global isr%1_stub
 isr%1_stub:
+  ; Sem codigo de erro (interrupcao externa de INTA torto, ou int n): ai
+  ; [rsp] = RIP e [rsp+8] = CS, um seletor (< 0x100); com codigo de erro
+  ; [rsp+8] = RIP, nunca tao baixo. Empilha um 0 no lugar e marca o numero
+  ; com 0x100 (isr.c trata como interrupcao, nunca como a excecao).
+  cmp qword [rsp + 8], 0x100
+  jae .tem
+  push qword 0
+  push qword (%1 + 0x100)
+  jmp isr_common
+.tem:
   push qword %1
   jmp isr_common
 %endmacro

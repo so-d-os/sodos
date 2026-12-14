@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "isr.h"
 #include "irq.h"
+#include "pic.h"
 #include "serial.h"
 #include "visual.h"
 #include "trace.h"
@@ -693,42 +694,271 @@ static int rip_divides(uint64_t rip) {
   return 1;
 }
 
-static volatile uint32_t vec0_falsos;
-static int vec0_falso(const isr_frame_t* f) {
+/* Um IRQ do 8259 chegou no vetor v (de excecao, ou sem entrada no IDT)?
+ * Devolve -1 (nao: excecao de verdade), -2 (sem causa: ignorado) ou 32+irq
+ * (era o IRQ; o PIC ja foi refeito e quem chama trata como esse IRQ).
+ * 12/12/2026, build 477 no Lenovo: o vetor 0 voltou com o Claude Setup e,
+ * ignorado sem EOI, o IRQ0 parou de vez; o irq_ticks (prazos dos futex,
+ * relogio do WINE) parou junto e o instalador ficou esperando timer. O
+ * CRASHT pic0 reproduz no QEMU: ICW1 com ICW2 = 0 no mestre faz o IRQ0
+ * chegar no vetor 0. 13/12/2026, RODACLAUDE: build 478, o mesmo ICW1 de fora
+ * deixou o IMR zerado e o IRQ4 chegou no vetor 4 antes do tique (#OF falso);
+ * build 479, a base virou 0xA8 e o IRQ0 caiu num vetor sem entrada no IDT
+ * (#GP err 0x543). Com base B o IRQ n chega em B+n: o bit (v & 7) do ISR.
+ * O 8259 so entrega na CPU0 (ExtINT pelo LINT0). Vetor 2 fica de fora: e o
+ * NMI, e o bit 2 do ISR do mestre e a cascata do escravo. Vetores com codigo
+ * de erro (8, 10..14, 17...) nao passam aqui: o quadro viria torto. */
+static volatile uint32_t vec0_falsos, vec0_pic;
+static volatile uint32_t dr7_refeito; /* definido com a vigia, mais abaixo */
+static const uint32_t vet_sem_erro = 0xFFFD82FBu; /* 0..7 menos 2, 9, 15, 16, 18-31 (os do ISR_NOERR) */
+/* Vetores que nenhuma instrucao levanta aqui: 9 (so no 386), 15, 20 (#VE, sem
+ * EPT do kernel), 22-28 e 31 (reservados). 13/12/2026, build 481, Lenovo com o
+ * Claude aberto: rajada do IRQ0 no vetor 0 (trace: isr 0x01, imr 0xEFF8) e
+ * depois um vetor 5 (#BR) no ocioso da CPU0, sem bit no ISR, e o kernel parou.
+ * BOUND (5) e INTO (4) sao invalidos em 64 bits (CS 0x08): la o 5 tambem so
+ * vem de interrupcao. */
+static const uint32_t vet_so_int = 0x9FD08200u; /* 9, 15, 20, 22-28, 31 */
+/* IRQ de maior prioridade em servico no 8259 (o bit mais baixo do ISR; o 2 do
+ * mestre e a cascata: o do escravo), ou -1. */
+static int pic_isr_top(uint16_t isr) {
+  unsigned m = isr & 0xFFu, sl = (unsigned)(isr >> 8) & 0xFFu;
+  if (!m) return -1;
+  if (__builtin_ctz(m) != 2) return __builtin_ctz(m);
+  return sl ? 8 + __builtin_ctz(sl) : -1;
+}
+/* NMI_STS (porta 0x61): bit 7 SERR, bit 6 IOCHK. Um NMI de hardware marca um
+ * deles; o vetor 2 de um INTA torto nao. */
+static inline uint8_t nmi_sts(void) {
+  uint8_t v;
+  __asm__ volatile("inb $0x61, %0" : "=a"(v));
+  return v;
+}
+/* solto: 0 vetor de excecao sem codigo de erro, 1/2 #GP de vetor sem entrada no
+ * IDT (com/sem EXT), 3 vetor 2 (NMI) que nao e de parada nem do hang.c */
+static int pic_irq_no_vetor(unsigned v, uint64_t rip, uint64_t rflags, uint64_t cs, int solto) {
   uint32_t n, esr;
-  int cpu;
-  if (f->int_no != 0 || rip_divides(f->eip)) return 0;
+  uint16_t isr = 0, imr = 0;
+  int cpu, irq = -1, lapic = 0, direto = 0;
+  unsigned b = v & 7u;
+  cpu = smp_cpu_self();
+  if (cpu <= 0) {
+    isr = pic_in_service();
+    imr = pic_masks();
+    if (b != 2 && (isr & (1u << b))) irq = (int)b;
+    else if (v != 2 && (isr & 4u) && ((isr >> 8) & (1u << b))) irq = 8 + (int)b; /* escravo */
+    if (irq >= 0) {
+      direto = 1;
+    } else if (solto != 2 && (rflags & 0x200u) && !(solto == 3 && (nmi_sts() & 0xC0u))) {
+      /* Qualquer vetor (build 485 no Lenovo: o 3, #BP, no ocioso; antes 0, 2,
+       * 4, 5, 0xA5, 0xA6, 0xA8): com IF ligado no ponto interrompido nenhum
+       * tratador de IRQ estava rodando, entao um bit em servico no ISR e do
+       * INTA que trouxe este vetor. Vale antes de olhar se o vetor podia ser
+       * excecao: uma excecao de verdade nao deixa bit no ISR. */
+      irq = pic_isr_top(isr);
+    }
+    if (direto) {
+      pic_reinit(0x20, 0x28);
+      __atomic_add_fetch(&vec0_pic, 1u, __ATOMIC_RELAXED);
+    }
+  }
+  if (irq < 0) {
+    if (solto == 2) return -1; /* sem EXT e sem 8259: um int n do programa */
+    if (solto == 3) {
+      /* NMI de verdade chega com IF desligado tambem e marca a porta 0x61 */
+      if (!(rflags & 0x200u) || (nmi_sts() & 0xC0u)) return -1;
+    } else if (solto) {
+      /* sem 8259: veio pelo LAPIC (MSI ou IPI com vetor errado); EOI se
+       * ele ficou em servico, senao o LAPIC segura os de prioridade menor */
+      lapic = smp_lapic_in_service(v);
+      if (lapic) smp_ipi_ack();
+    } else {
+      /* #OF nao existe em 64 bits (INTO e invalido): vetor 4 so de interrupcao */
+      if (v == 0) {
+        if (rip_divides(rip)) return -1;
+      } else if (v == 5) {
+        if ((cs & 0xFFFFu) != 0x08u) return -1; /* BOUND existe no codigo de 32 bits */
+      } else if (v != 4 && !((vet_so_int >> v) & 1u)) {
+        return -1;
+      }
+    }
+    /* E interrupcao, mas o vetor nao bate com nenhum bit do ISR. 13/12/2026,
+     * build 483 no Lenovo: vetor 0xA5 com o ISR so com o IRQ0 (0x01) e o IMR
+     * intacto (0xEFF8): o 8259 nao perdeu a base, o vetor do INTA e que veio
+     * torto (antes 0, 4, 5, 0xA8, sempre com o bit 0 no ISR; uma vez o LAPIC
+     * marcou ESR 0x40, vetor ilegal). Ignorado sem EOI, o bit do IRQ0 ficou
+     * preso no ISR e segurou o relogio, o teclado (IRQ1) e o touchpad (IRQ12):
+     * nada clicava e o uptime andou 53 s em 4 min. Com IF ligado no ponto
+     * interrompido nenhum tratador de IRQ estava rodando: o bit em servico e
+     * deste INTA. Trata como esse IRQ (o tratador manda o EOI). */
+    if (!lapic && cpu <= 0 && (rflags & 0x200u) && (irq = pic_isr_top(isr)) >= 0) {
+      pic_reinit(0x20, 0x28);
+      __atomic_add_fetch(&vec0_pic, 1u, __ATOMIC_RELAXED);
+    }
+    if (irq < 0 && solto == 3) return -1; /* sem IRQ em servico: NMI de fato */
+  }
   n = __atomic_add_fetch(&vec0_falsos, 1u, __ATOMIC_RELAXED);
   esr = smp_lapic_esr();
+  trace_event("8259 vetor/irq/isr", v, (uint32_t)irq, (uint32_t)isr | ((uint32_t)imr << 16));
   /* Os 16 primeiros com tudo; depois 1 a cada 1024 (uma rajada nao afoga o log). */
   if (n <= 16u || (n & 1023u) == 0) {
-    cpu = smp_cpu_self();
-    serial_puts("[exc] vetor 0 sem divisao no RIP (interrupcao no vetor 0?), segue: n=");
+    serial_puts(irq >= 0 ? "[exc] IRQ do 8259 num vetor errado (INTA torto ou base perdida), PIC refeito (0x20/0x28): vetor="
+                         : solto ? "[exc] interrupcao num vetor sem entrada no IDT, segue: vetor="
+                                 : "[exc] vetor sem causa no RIP (interrupcao?), segue: vetor=");
+    serial_hex32(v);
+    serial_puts(" irq=");
+    serial_hex32((uint32_t)irq);
+    serial_puts(" n=");
     serial_hex32(n);
     serial_puts(" cpu=");
     serial_hex32((uint32_t)cpu);
+    serial_puts(" lint0=");
+    serial_hex32(smp_lapic_reg(0x350));
+    serial_puts(" lint1=");
+    serial_hex32(smp_lapic_reg(0x360));
+    serial_puts(" irr0=");
+    serial_hex32(smp_lapic_reg(0x200));
+    serial_puts(" dr7x=");
+    serial_hex32(dr7_refeito);
+    serial_puts(" pid=");
+    serial_hex32(fault_pid());
+    serial_puts(" rip=0x");
+    serial_hex32((uint32_t)(rip >> 32));
+    serial_hex32((uint32_t)rip);
+    serial_puts(" rflags=0x");
+    serial_hex32((uint32_t)rflags);
+    serial_puts(" esr=0x");
+    serial_hex32(esr);
+    serial_puts(" lapic=");
+    serial_hex32((uint32_t)lapic);
+    serial_puts(" pic isr=0x");
+    serial_hex32(isr);
+    serial_puts(" imr=0x");
+    serial_hex32(imr);
+    serial_puts(" quer=0x");
+    serial_hex32(pic_masks_wanted());
+    serial_puts("\n");
+  }
+  /* Sem syslog aqui: a trava dele nao desliga interrupcoes e quem foi
+   * interrompido pode estar com ela. O serial desliga (ser_irq_save). */
+  return irq >= 0 ? 32 + irq : -2;
+}
+
+/* ---------- quem mexe no 8259? ----------
+ * Breakpoints de I/O (DR0..DR3 = portas 0x20, 0x24, 0x28, 0x2C, 4 bytes cada;
+ * RW = I/O, CR4.DE) em cada CPU: 0x20..0x2F e o 8259 mestre com os aliases
+ * do chipset Intel (24/25, 28/29, 2C/2D; os de 0x30..0x3D ficam de fora: LEN 8
+ * em I/O e indefinido no manual). Todo in/out ali da um #DB (trap,
+ * depois da instrucao). Os do pic.c passam calados; os outros vao para o
+ * serial e para o trace do kernel (sai no CRASH.LOG) com cpu, pid, RIP,
+ * porta e valor. Se o vetor errado voltar sem nenhum destes, quem escreveu
+ * nao foi codigo nesta CPU (SMM/firmware). Na CPU da VM do WSL a saida da VM
+ * zera o DR7 (0x400): ali nao vale. */
+/* DR7 da vigia; quem zera (a saida de uma VM do VT-x poe 0x400, um
+ * SetThreadContext do WINE...) deixava a CPU sem vigia: o isr_dispatch confere
+ * a cada entrada e conta as vezes que refez. */
+static uint64_t pic_dr7_quer;
+static volatile uint32_t dr7_refeito;
+void isr_watch_pic(void) {
+  uint64_t cr4, dr7 = 0x400u;
+  int i;
+  __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+  if (!(cr4 & 8u)) __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4 | 8u));
+  __asm__ volatile ("mov %0, %%dr0" : : "r"((uint64_t)0x20));
+  __asm__ volatile ("mov %0, %%dr1" : : "r"((uint64_t)0x24));
+  __asm__ volatile ("mov %0, %%dr2" : : "r"((uint64_t)0x28));
+  __asm__ volatile ("mov %0, %%dr3" : : "r"((uint64_t)0x2C));
+  for (i = 0; i < 4; i++)
+    dr7 |= (2ull << (i * 2)) /* Gi */ | (2ull << (16 + i * 4)) /* RW = I/O */ | (3ull << (18 + i * 4)) /* LEN = 4 */;
+  __asm__ volatile ("mov %0, %%dr7" : : "r"(dr7));
+  pic_dr7_quer = dr7;
+}
+
+static volatile uint32_t pic_io_fora;
+/* 1 se o #DB era um breakpoint do 8259 (ja tratado). */
+static int pic_watch_hit(const isr_frame_t* f) {
+  uint64_t dr6;
+  uint32_t n, port = 0xFFFFu, op = 0;
+  const uint8_t* b = (const uint8_t*)(uintptr_t)f->eip;
+  int ok;
+  __asm__ volatile ("mov %%dr6, %0" : "=r"(dr6));
+  if (!(dr6 & 0xFu)) return 0;
+  __asm__ volatile ("mov %0, %%dr6" : : "r"((uint64_t)0xFFFF0FF0u));
+  if (pic_io_rip(f->eip)) return 1;
+  ok = f->eip >= 4 && mapped(f->eip - 4);
+  if (ok) { /* out/in imm8 (E4..E7 nn) ou pela DX (EC..EF) */
+    if (b[-2] >= 0xE4 && b[-2] <= 0xE7) { op = b[-2]; port = b[-1]; }
+    else if (b[-1] >= 0xEC && b[-1] <= 0xEF) { op = b[-1]; port = (uint32_t)(f->rdx & 0xFFFFu); }
+  }
+  n = __atomic_add_fetch(&pic_io_fora, 1u, __ATOMIC_RELAXED);
+  trace_event("8259 porta: rip/pid/porta-al-cpu", (uint32_t)f->eip,
+              ((uint32_t)(f->eip >> 32) << 16) | (fault_pid() & 0xFFFFu),
+              (port << 16) | ((uint32_t)(f->rax & 0xFFu) << 8) | ((uint32_t)smp_cpu_self() & 0xFFu));
+  if (n <= 64u || (n & 1023u) == 0) {
+    serial_puts("[exc] 8259 (porta 0x20..0x2F) acessado fora do pic.c: n=");
+    serial_hex32(n);
+    serial_puts(" cpu=");
+    serial_hex32((uint32_t)smp_cpu_self());
     serial_puts(" pid=");
     serial_hex32(fault_pid());
     serial_puts(" rip=0x");
     serial_hex32((uint32_t)(f->eip >> 32));
     serial_hex32((uint32_t)f->eip);
-    serial_puts(" rflags=0x");
-    serial_hex32((uint32_t)f->eflags);
-    serial_puts(" esr=0x");
-    serial_hex32(esr);
+    serial_puts(" porta=0x");
+    serial_hex32(port);
+    serial_puts(" op=0x");
+    serial_hex32(op);
+    serial_puts(" al=0x");
+    serial_hex32((uint32_t)(f->rax & 0xFFu));
+    serial_puts(" bytes antes:");
+    if (ok) {
+      int i;
+      for (i = 4; i >= 1; i--) {
+        serial_puts(" ");
+        serial_hex32(b[-i]);
+      }
+    }
     serial_puts("\n");
   }
-  /* Sem syslog aqui: a trava dele nao desliga interrupcoes e quem foi
-   * interrompido pode estar com ela. O serial desliga (ser_irq_save). */
   return 1;
 }
 
 isr_ret_t isr_dispatch(isr_frame_t* f) {
   __asm__ volatile ("cli");
+  if (pic_dr7_quer) {
+    uint64_t d7;
+    __asm__ volatile ("mov %%dr7, %0" : "=r"(d7));
+    if (d7 != pic_dr7_quer) {
+      isr_watch_pic();
+      __atomic_add_fetch(&dr7_refeito, 1u, __ATOMIC_RELAXED);
+    }
+  }
 
-  /* Vetor 0 que nao veio de uma divisao: antes de tudo (o fault_target
-   * entregaria um SIGFPE/EXCEPTION_INT_DIVIDE_BY_ZERO falso ao programa). */
-  if (f->int_no == 0 && vec0_falso(f)) return isr_ret0;
+  /* IRQ do 8259 num vetor errado (ou o breakpoint das portas dele): antes de
+   * tudo (o fault_target entregaria um SIGFPE/#GP falso ao programa). */
+  if (f->int_no == 1 && pic_watch_hit(f)) return isr_ret0;
+  /* Vetor com codigo de erro (8, 10-14, 17) que chegou SEM ele: interrupcao
+   * externa (INTA torto) ou int n. O isr_stubs.asm ve pelo quadro, empilha um
+   * 0 e soma 0x100 ao numero. Nunca e a excecao. */
+  if (f->int_no >= 0x100u && f->int_no < 0x120u) {
+    int k = pic_irq_no_vetor((unsigned)(f->int_no - 0x100u), f->eip, f->eflags, f->cs, 1);
+    if (k < 32) return isr_ret0;
+    f->int_no = (uint64_t)k;
+  }
+  if (f->int_no < 32 && ((vet_sem_erro >> f->int_no) & 1u)) {
+    int k = pic_irq_no_vetor((unsigned)f->int_no, f->eip, f->eflags, f->cs, 0);
+    if (k == -2) return isr_ret0;
+    if (k >= 32) f->int_no = (uint64_t)k; /* o IRQ: conta e manda o EOI abaixo */
+  }
+  /* #GP com IDT (e EXT) no codigo de erro: uma interrupcao externa chegou num
+   * vetor sem entrada no IDT (err >> 3) */
+  if (f->int_no == 13 && (f->err_code & 2u)) {
+    /* sem EXT (o TCG do QEMU nao poe) so se o ISR do 8259 confirmar */
+    int k = pic_irq_no_vetor((unsigned)(f->err_code >> 3) & 0xFFu, f->eip, f->eflags, f->cs, (f->err_code & 1u) ? 1 : 2);
+    if (k != -1) {
+      if (k < 32) return isr_ret0;
+      f->int_no = (uint64_t)k;
+    }
+  }
 
   /* IPI do SMP (vetor 0xF1): so confirma no LAPIC e volta. */
   if (f->int_no == 0xF1) {
@@ -773,6 +1003,14 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
     kt_ipi_tlb();
     return isr_ret0;
   }
+  /* Relogio da CPU0 pelo timer do LAPIC (smp_clock_start): o mesmo caminho do
+   * IRQ0, sem o 8259 no meio. */
+  if (f->int_no == 0xF7) {
+    extern volatile int irq_lapic_tick;
+    smp_ipi_ack();
+    irq_lapic_tick = 1;
+    f->int_no = 32;
+  }
   /* NMI de parada: outra CPU teve uma excecao fatal. */
   if (f->int_no == 2 && kt_stopping()) {
     for (;;) __asm__ volatile ("cli; hlt");
@@ -782,6 +1020,13 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
   if (f->int_no == 2) {
     int hang_nmi(isr_frame_t* fr);
     if (hang_nmi(f)) return isr_ret0;
+  }
+  /* Vetor 2 do INTA torto (13/12/2026, build 484 no Lenovo: NMI na CPU0 com IF
+   * ligado, depois dos vetores 0, 0xA5 e 0xA6 com o IRQ0 no ISR): e o IRQ em
+   * servico no 8259. Vem depois do NMI de parada e do hang.c. */
+  if (f->int_no == 2) {
+    int k = pic_irq_no_vetor(2, f->eip, f->eflags, f->cs, 3);
+    if (k >= 32) f->int_no = (uint64_t)k;
   }
 
   /* IRQ 32..47: enviar EOI e retornar (nao travar) */

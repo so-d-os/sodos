@@ -308,8 +308,14 @@ void hang_tick(uint64_t rip);
 static void (*tick_hook)(uint64_t rip);
 void irq_set_tick_hook(void (*fn)(uint64_t rip)) { tick_hook = fn; }
 
+/* isr.c, vetor 0xF7: este tique do relogio veio do timer do LAPIC da CPU0, nao
+ * do IRQ0 do 8259 (o EOI do LAPIC ja foi; o do 8259 nao cabe). */
+volatile int irq_lapic_tick;
+
 void irq_handle(isr_frame_t* f) {
   uint32_t intno = f->int_no;
+  int do_lapic = irq_lapic_tick;
+  irq_lapic_tick = 0;
   if (intno >= 32 && intno <= 47) {
     uint8_t irq = (uint8_t)(intno - 32);
     if (irq == 0) {
@@ -356,7 +362,7 @@ void irq_handle(isr_frame_t* f) {
       /* Teclado/mouse: so tira o byte do 8042 e poe na fila (ps2in.c). */
       ps2in_isr();
     }
-    pic_send_eoi(irq);
+    if (!(irq == 0 && do_lapic)) pic_send_eoi(irq);
     /* Depois do EOI: o gancho pode trocar de tarefa e so voltar bem depois.
      * So com o mundo (WIN) nesta CPU, e so se o BKL estiver livre ou com
      * ele: com uma thread de outra CPU no kernel, fica para o proximo tick. */

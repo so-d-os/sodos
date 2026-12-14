@@ -6,6 +6,7 @@
  * as threads dos programas. Toda falha (sem ACPI, sem LAPIC, AP que nao
  * sobe) volta para 1 CPU sem derrubar o sistema.
  */
+#include "pic.h"
 #include <stdint.h>
 #include "mm.h"
 #include "smp.h"
@@ -271,6 +272,23 @@ static void lapic_calibrate(void) {
   serial_puts(" contagens/ms (div 16)\n");
 }
 
+/* Relogio do sistema (irq_ticks, 1 ms) pelo timer do LAPIC da CPU0, vetor 0xF7,
+ * no lugar do IRQ0 do 8259. 13/12/2026, Lenovo 83NS com o WINE no ar: o INTA do
+ * 8259 devolvia de vez em quando um vetor torto para o IRQ0 (0, 2, 3, 4, 5,
+ * 0xA5, 0xA6, 0xA8, com o bit 0 no ISR e o IMR intacto; ninguem escrevia nas
+ * portas dele) e cada um virava uma excecao falsa. Mil INTA por segundo saem
+ * do caminho; no 8259 ficam o teclado e o touchpad. O TSC (irq.c) continua
+ * acertando a contagem. Sem LAPIC calibrado fica o PIT. */
+int smp_clock_start(void) {
+  if (!lapic_per_ms || !lapic_base) return 0;
+  lapic_wr(0x3E0, 0x3);
+  lapic_wr(0x320, 0x20000u | 0xF7u);  /* periodico */
+  lapic_wr(0x380, lapic_per_ms);      /* 1 ms */
+  pic_mask_irq(0);
+  serial_puts("[smp] relogio da CPU0 no timer do LAPIC (vetor 0xF7); IRQ0 do 8259 mascarado\n");
+  return 1;
+}
+
 void smp_timer_start(void) {
   if (!lapic_per_ms) return;
   lapic_wr(0x3E0, 0x3);
@@ -327,6 +345,17 @@ void smp_ipi_ack(void) { lapic_wr(0xB0, 0); }
 
 /* ESR do LAPIC desta CPU (escreve antes: o valor so atualiza assim) e o
  * vetor ilegal (bits 5/6). 0xFFFFFFFF sem LAPIC ligado (como o smp_cpu_self). */
+/* 1 se o vetor v esta em servico no LAPIC desta CPU (ISR, 0x100..0x170). */
+int smp_lapic_in_service(unsigned v) {
+  if (!ap_online || !lapic_base || v > 255) return 0;
+  return (int)((lapic_rd(0x100u + (v >> 5) * 0x10u) >> (v & 31u)) & 1u);
+}
+
+uint32_t smp_lapic_reg(uint32_t off) {
+  if (!lapic_base) return 0xFFFFFFFFu;
+  return lapic_rd(off);
+}
+
 uint32_t smp_lapic_esr(void) {
   if (!ap_online || !lapic_base) return 0xFFFFFFFFu;
   lapic_wr(0x280, 0);
@@ -342,6 +371,7 @@ static void ap_cpu_setup(void) {
     __asm__ volatile ("xsetbv" :: "c"(0), "a"(bsp_xcr0_lo), "d"(bsp_xcr0_hi));
   __asm__ volatile ("fninit");
   mm_mtrr_ap();   /* mesmo tipo de cache da BSP na RAM acima de 4 GB */
+  { void isr_watch_pic(void); isr_watch_pic(); } /* breakpoint da porta 0x21 (isr.c) */
 }
 
 /* Corpo dos APs: nunca volta (o trampolim chamou sem return address). */
@@ -441,6 +471,7 @@ void smp_init(void) {
   }
   lapic_enable();
   lapic_calibrate();
+  smp_clock_start();
   bsp_id = (int)apic_id_self();
   serial_puts("[smp] bsp apic=0x");
   serial_hex32((uint32_t)bsp_id);

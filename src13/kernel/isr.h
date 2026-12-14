@@ -31,6 +31,9 @@ typedef struct {
   uint64_t cr2;
 } isr_ret_t;
 isr_ret_t isr_dispatch(isr_frame_t* f);
+/* Breakpoint de I/O na porta 0x21 (DR0/DR7) nesta CPU: acesso ao 8259 fora
+ * do pic.c vai para o serial. Chamar em cada CPU. */
+void isr_watch_pic(void);
 /* k_fault_entry: o programa corrente recebe as suas excecoes (#DE, #UD, #GP,
  * #PF, #MF, #AC, #XM) em entry em vez da tela de EXCEPTION. 0 desliga. */
 int isr_fault_set(uint64_t entry);

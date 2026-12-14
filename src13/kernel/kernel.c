@@ -2509,6 +2509,7 @@ void kmain(const struct BootInfo* bi) {
   pic_mask_all();
   pic_remap(0x20, 0x28);         /* IRQ0..7 -> 0x20; deixa o PIC mascarado */
   idt_init();
+  isr_watch_pic();               /* quem mais escreve no 8259? (isr.c) */
   boot_mark(16, 0xFF8000);
   /* Escalonador (CPU0 = o "mundo"), GS por CPU e BKL; os APs entram no smp_init. */
   kt_early_init();
