@@ -22,11 +22,19 @@ isr%1_stub:
 global isr%1_stub
 isr%1_stub:
   ; Sem codigo de erro (interrupcao externa de INTA torto, ou int n): ai
-  ; [rsp] = RIP e [rsp+8] = CS, um seletor (< 0x100); com codigo de erro
-  ; [rsp+8] = RIP, nunca tao baixo. Empilha um 0 no lugar e marca o numero
-  ; com 0x100 (isr.c trata como interrupcao, nunca como a excecao).
+  ; [rsp] = RIP, [rsp+8] = CS, um seletor (< 0x100), e [rsp+16] = RFLAGS.
+  ; Com codigo de erro [rsp+8] = RIP e [rsp+16] = CS. O RIP tambem fica
+  ; abaixo de 0x100 num salto a NULL (#PF do prog_null_jump, isr.c): quem
+  ; decide e o bit 1 de [rsp+16], sempre 1 no RFLAGS e 0 no CS (todos os
+  ; seletores de codigo, 0x08/0x10/0x18, tem RPL 0). Sem isto o #PF de um
+  ; ponteiro de funcao NULL saia como interrupcao, o iretq voltava com o
+  ; quadro torto e o sistema inteiro caia (14/12/2026). Sem codigo de erro:
+  ; empilha um 0 no lugar e marca o numero com 0x100 (isr.c trata como
+  ; interrupcao, nunca como a excecao).
   cmp qword [rsp + 8], 0x100
   jae .tem
+  test byte [rsp + 16], 2
+  jz .tem
   push qword 0
   push qword (%1 + 0x100)
   jmp isr_common

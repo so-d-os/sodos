@@ -18,6 +18,10 @@
  *   CRASHT inta2 o mesmo com o vetor 2 (o NMI do build 484 no Lenovo).
  *   CRASHT inta3 / inta13  o mesmo com o 3 (#BP, build 485) e o 13 (#GP, que
  *                viria sem codigo de erro: o isr_stubs.asm acerta o quadro).
+ *   CRASHT null  chama um ponteiro de funcao NULL (#PF com RIP 0): o kernel
+ *                encerra so o CRASHT (prog_null_jump) e o sistema segue. Com o
+ *                isr_stubs.asm do build 486..490 o #PF saia como interrupcao
+ *                e o sistema caia (14/12/2026).
  * O SODOS para (tela azul) e grava D:\CRASH.LOG (sem D:, na unidade deste
  * EXE ou no U:; o ramdisk Z: so em ultimo caso). */
 #include <stdio.h>
@@ -81,8 +85,15 @@ static int fundo(int n, int z) {
 int main(int argc, char** argv) {
   void (*fn)(void) = 0;
   if (argc < 2) {
-    printf("uso: CRASHT div | ud | gp | pf | int0 | int4 | int5 | inta5 | inta2 | inta3 | inta13 | pic0 | pic0m | picA8\n");
+    printf("uso: CRASHT div | ud | gp | pf | null | int0 | int4 | int5 | inta5 | inta2 | inta3 | inta13 | pic0 | pic0m | picA8\n");
     return 1;
+  }
+  if (!strcmp(argv[1], "null")) {
+    void (*volatile nulo)(void) = 0;
+    printf("CRASHT null: chamando NULL; so este programa deve ser encerrado\n");
+    nulo();
+    printf("nao houve excecao?\n");
+    return 2;
   }
   if (!strcmp(argv[1], "int0")) {
     /* o RIP do quadro fica depois do int (no ret), como numa interrupcao */
