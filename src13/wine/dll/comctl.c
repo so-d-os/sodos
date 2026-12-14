@@ -152,6 +152,7 @@ struct lv {
   HANDLE il[3];
   int ansi;  /* mae ANSI: LVN_GETDISPINFOA (o TListView do Delphi 7 so responde esse) */
   int asked; /* ja perguntou o WM_NOTIFYFORMAT */
+  int drag, drag_x, drag_cx; /* arrastando a borda da coluna drag-1 no cabecalho */
 };
 #define LVS_OWNERDATA 0x1000
 #define LVS_NOCOLUMNHEADER 0x4000
@@ -688,6 +689,65 @@ static intptr_t lv_ansi(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   return 0;
 }
 
+/* Borda de coluna no cabecalho perto de x (5 pixels): a coluna + 1, ou 0.
+ * Com colunas de largura 0 juntas, fica a ultima (a que se pode abrir). */
+static int lv_head_border(struct lv* l, int x) {
+  int c, cx = 1, best = 0, bd = 6;
+  for (c = 0; c < l->ncol; c++) {
+    int d;
+    cx += l->col[c].cx;
+    d = x > cx ? x - cx : cx - x;
+    if (d <= bd) {
+      bd = d;
+      best = c + 1;
+    }
+  }
+  return best;
+}
+/* Largura do conteudo da coluna c (LVSCW_AUTOSIZE; com o titulo:
+ * LVSCW_AUTOSIZE_USEHEADER). So os 2000 primeiros itens. */
+static int lv_fit(struct wwin* w, struct lv* l, int c, int header) {
+  wchar16 buf[260];
+  int i, best = 30;
+  if (c < 0 || c >= l->ncol) return 100;
+  if (header && l->col[c].text) best = text_width(l->col[c].text, -1) + 16;
+  for (i = 0; i < l->n && i < 2000; i++) {
+    const wchar16* t = lv_text(w, l, i, c, buf, 260);
+    int tw = t && (intptr_t)t != -1 ? text_width(t, -1) + 14 : 0;
+    if (tw > best) best = tw;
+  }
+  return best;
+}
+/* HDN_ITEMCHANGEDW (-321), como o cabecalho do Windows manda, para quem
+ * guarda as larguras. hwndFrom: a propria lista (nao ha HWND de cabecalho). */
+static void lv_col_resized(struct wwin* w, struct lv* l, int c) {
+  struct {
+    struct nmhdr h;
+    int item, button;
+    void* hdi;
+  } nm;
+  struct {
+    DWORD mask;
+    int cxy;
+    void* text;
+    HANDLE bm;
+    int cch, fmt;
+    intptr_t lparam;
+    int image, order;
+    DWORD type;
+    void* filter;
+    DWORD state;
+  } hdi;
+  memset(&nm, 0, sizeof(nm));
+  memset(&hdi, 0, sizeof(hdi));
+  hdi.mask = 1; /* HDI_WIDTH */
+  hdi.cxy = l->col[c].cx;
+  nm.item = c;
+  nm.hdi = &hdi;
+  notify(w, &nm.h, -321);
+  win_invalidate(w);
+}
+
 static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct lv* l = lv_of(w);
   if (!l) return wDefWindowProcW(w, m, wp_, lp);
@@ -723,7 +783,19 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       int i = lv_hit(w, l, x, y, &sub);
       win_set_focus(w);
       if (i == -2) {
-        int c, cx = 1;
+        int c, cx = 1, bc = lv_head_border(l, x);
+        if (bc && m == WM_LBUTTONDBLCLK_) { /* duplo clique na borda: largura do conteudo */
+          l->col[bc - 1].cx = lv_fit(w, l, bc - 1, 1);
+          lv_col_resized(w, l, bc - 1);
+          return 0;
+        }
+        if (bc && m == WM_LBUTTONDOWN) { /* comeca a arrastar a borda */
+          wset_cursor(WCUR_FORMA(1));
+          l->drag = bc;
+          l->drag_x = x;
+          l->drag_cx = l->col[bc - 1].cx;
+          return 0;
+        }
         if (m != WM_LBUTTONDOWN) return 0;
         for (c = 0; c < l->ncol; c++) {
           if (x >= cx && x < cx + l->col[c].cx) {
@@ -754,6 +826,41 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       if (m == WM_LBUTTONDBLCLK_ && i >= 0) lv_activate(w, l, LVN_ITEMACTIVATE, i, sub);
       return 0;
     }
+    case WM_SETCURSOR: { /* <-> na borda de uma coluna do cabecalho */
+      typedef BOOL(WINAPI * gcp_fn)(struct point*);
+      typedef BOOL(WINAPI * s2c_fn)(HANDLE, struct point*);
+      static gcp_fn gcp;
+      static s2c_fn s2c;
+      struct point p;
+      int hh = head_h(w);
+      if (!gcp) gcp = (gcp_fn)builtin_lookup("GetCursorPos");
+      if (!s2c) s2c = (s2c_fn)builtin_lookup("ScreenToClient");
+      if (l->drag || ((lp & 0xFFFF) == 1 && hh && gcp && s2c && gcp(&p) && s2c((HANDLE)w, &p) && p.y >= 0 &&
+                      p.y < hh + 1 && lv_head_border(l, p.x))) {
+        wset_cursor(WCUR_FORMA(1));
+        return 1;
+      }
+      return wDefWindowProcW((HANDLE)w, m, wp_, lp);
+    }
+    case WM_MOUSEMOVE:
+      if (l->drag > 0 && l->drag <= l->ncol) {
+        int x = (int)(int16_t)(lp & 0xFFFF), cx = l->drag_cx + x - l->drag_x;
+        if (!(wp_ & 1)) { /* o botao soltou fora: termina */
+          lv_col_resized(w, l, l->drag - 1);
+          l->drag = 0;
+          return 0;
+        }
+        if (cx < 0) cx = 0;
+        if (cx != l->col[l->drag - 1].cx) {
+          l->col[l->drag - 1].cx = cx;
+          win_invalidate(w);
+        }
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (l->drag > 0 && l->drag <= l->ncol) lv_col_resized(w, l, l->drag - 1);
+      l->drag = 0;
+      return 0;
     case WM_MOUSEWHEEL:
       l->top -= 3 * (int)(int16_t)(wp_ >> 16) / 120;
       lv_ensure(w, l, l->top < 0 ? 0 : l->top);
@@ -982,7 +1089,15 @@ static intptr_t lv_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
     case 0x101E:                                                   /* LVM_SETCOLUMNWIDTH */
       if ((int)wp_ >= 0 && (int)wp_ < l->ncol) {
         int cx = (int)(int16_t)(lp & 0xFFFF);
-        if (cx < 0) cx = (int)wp_ == l->ncol - 1 ? 120 : 100; /* LVSCW_AUTOSIZE* */
+        if (cx == -1 || cx == -2) { /* LVSCW_AUTOSIZE(_USEHEADER) */
+          int fit = lv_fit(w, l, (int)wp_, cx == -2), c, rest = w->w - 2;
+          if (cx == -2 && (int)wp_ == l->ncol - 1) { /* a ultima ocupa o que sobra */
+            for (c = 0; c < l->ncol - 1; c++) rest -= l->col[c].cx;
+            if (rest > fit) fit = rest;
+          }
+          cx = fit;
+        }
+        if (cx < 0) cx = 100;
         l->col[wp_].cx = cx;
         win_invalidate(w);
       }
@@ -1124,6 +1239,7 @@ struct tb {
   DWORD exstyle;
   int hot, down;
   HANDLE il[3];
+  HANDLE own; /* lista do TB_ADDBITMAP com HBITMAP */
 };
 #define TBSTATE_CHECKED 1
 #define TBSTATE_PRESSED 2
@@ -1350,7 +1466,30 @@ static intptr_t tb_proc(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
       return 1;
     case 0x41F: return 1;                                          /* TB_SETBUTTONSIZE */
     case 0x43A: tb_layout(w, t); return MAKELONG_(t->btn_w ? t->btn_w : t->bw + 8, t->btn_h); /* TB_GETBUTTONSIZE */
-    case 0x413: return 0;                                          /* TB_ADDBITMAP */
+    case 0x413: { /* TB_ADDBITMAP: TBADDBITMAP {hInst, nID}; hInst 0 = nID e um HBITMAP.
+                   * O WinRAR faz assim com os PNG dos recursos (GDI+). As
+                   * imagens padrao (HINST_COMMCTRL) e de recurso nao ha. */
+      typedef HANDLE(WINAPI * ilc_fn)(int, int, DWORD, int, int);
+      typedef int(WINAPI * ila_fn)(HANDLE, HANDLE, HANDLE);
+      typedef int(WINAPI * iln_fn)(HANDLE);
+      const uintptr_t* ab = (const uintptr_t*)lp;
+      ilc_fn mk = (ilc_fn)builtin_lookup("ImageList_Create");
+      ila_fn add = (ila_fn)builtin_lookup("ImageList_Add");
+      iln_fn cnt = (iln_fn)builtin_lookup("ImageList_GetImageCount");
+      int first, r;
+      if (!ab || ab[0] || !ab[1] || !mk || !add || !cnt) {
+        if (wine_debug) wlogx("toolbar: TB_ADDBITMAP que nao tenho, hInst ", ab ? (uint64_t)ab[0] : 0);
+        return -1;
+      }
+      if (!t->own) t->own = mk(t->bw, t->bh, 0x20 | 1, 0, 16); /* ILC_COLOR32 | ILC_MASK */
+      if (!t->own) return -1;
+      if (!t->il[0]) t->il[0] = t->own;
+      first = cnt(t->own);
+      r = add(t->own, (HANDLE)ab[1], 0);
+      if (wine_debug) wlogx("toolbar: TB_ADDBITMAP, primeira<<32 | n ", (uint64_t)(uint32_t)first << 32 | (uint32_t)cnt(t->own));
+      win_invalidate(w);
+      return r < 0 ? -1 : first;
+    }
     case 0x44D: {                                                  /* TB_ADDSTRINGW */
       int first = -1, r;
       if (wp_ && (uintptr_t)lp < 0x10000) {

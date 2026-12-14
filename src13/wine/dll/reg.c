@@ -64,6 +64,20 @@ static struct rkey* key_make(struct wreg* r, const char* path) {
   r->keys = k;
   return k;
 }
+/* A chave existe se esta na lista ou se ha alguma abaixo dela: o
+ * RegCreateKeyEx de "a\b\c" so grava a folha, e no Windows "a\b" passa a
+ * existir. O ClickToRun cria ...\<config>\culture\en-us.16 e depois abre
+ * ...\culture para listar as culturas; sem isto o mapa de culturas saia
+ * vazio ("CultureStreamMap should contain atleast 2 cultures", 14/12/2026).
+ * A implicita vira rkey so na memoria; vai ao disco se ganhar valor. */
+static struct rkey* key_find_implied(struct wreg* r, const char* path) {
+  struct rkey* k = key_find(r, path);
+  size_t n = strlen(path);
+  if (k) return k;
+  for (k = r->keys; k; k = k->next)
+    if (strncmp(k->path, path, n) == 0 && k->path[n] == '\\') return key_make(r, path);
+  return 0;
+}
 static struct rval* val_find(struct rkey* k, const char* name) {
   struct rval* v;
   for (v = k->vals; v; v = v->next)
@@ -383,7 +397,7 @@ static WINAPI long RegOpenKeyExW(HANDLE h, const wchar16* sub, DWORD opt, DWORD 
   (void)acc;
   s8[n] = 0;
   if (!r || !key_path(h, s8, path, (int)sizeof(path))) return ERROR_INVALID_HANDLE;
-  if (!key_find(r, path)) {
+  if (!key_find_implied(r, path)) {
     if (wine_debug) wlog("RegOpenKey (nao existe) ", path);
     return ERROR_FILE_NOT_FOUND;
   }
@@ -404,7 +418,7 @@ static WINAPI long RegCreateKeyExW(HANDLE h, const wchar16* sub, DWORD res, wcha
   (void)res; (void)cls; (void)opt; (void)acc; (void)sa;
   s8[n] = 0;
   if (!r || !key_path(h, s8, path, (int)sizeof(path))) return ERROR_INVALID_HANDLE;
-  if (disp) *disp = key_find(r, path) ? 2 : 1;
+  if (disp) *disp = key_find_implied(r, path) ? 2 : 1;
   if (disp && *disp == 1) reg_mark(r, key_make(r, path));
   else if (!key_make(r, path)) return ERROR_NOT_ENOUGH_MEMORY;
   if (wine_debug) wlog("RegCreateKey ", path);
@@ -421,7 +435,7 @@ static struct rkey* key_of(HANDLE h, const char* sub) {
   struct wreg* r = reg_get();
   char path[400];
   if (!r || !key_path(h, sub, path, (int)sizeof(path))) return 0;
-  return key_find(r, path);
+  return key_find_implied(r, path);
 }
 static long query(struct rkey* k, const char* name, DWORD* type, uint8_t* data, DWORD* size) {
   struct rval* v = k ? val_find(k, name) : 0;

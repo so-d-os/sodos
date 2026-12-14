@@ -18,6 +18,12 @@
  * O driver so cede a CPU (host->yield) entre trechos, sem ponteiro guardado
  * para os caches: outra chamada pode usar o volume nesse meio tempo.
  *
+ * Mapa de livres (fsum_*): quantos clusters livres ha em cada janela de 4096
+ * entradas da FAT. A busca de cluster livre pula sem ler as janelas cheias;
+ * com o disco quase cheio ela lia a FAT pedaco por pedaco a cada gravacao
+ * (PrtSc de 14/12/2026: ~150 ms de leitura com o BKL, o mouse parado). O mapa
+ * e montado uma vez, na primeira gravacao, e o fat_set o mantem em dia.
+ *
  * Roda no contexto do kernel: gcc -m64 -mno-sse -mno-red-zone, sem libc.
  */
 #include <stdint.h>
@@ -41,6 +47,7 @@
 #define DC_MIN 16u
 #define DC_MAX 1024u
 #define CL_END 0x0FFFFFF8u
+#define FSUM_ENT (FATC_SECS * 128u)    /* entradas da FAT por casa do mapa de livres */
 
 struct vol {
   const struct fsdrv_host* h;
@@ -95,6 +102,13 @@ struct vol {
     uint8_t* data;     /* csize bytes */
   } * dc;
   uint32_t dc_n, dc_tick;
+  /* Mapa de livres: fsum[w] = clusters livres em [w*FSUM_ENT, (w+1)*FSUM_ENT).
+   * Valido para w < fsum_done; pronto quando fsum_done == fsum_n. */
+  uint16_t* fsum;
+  uint32_t fsum_n, fsum_done;
+  /* Setores lidos por motivo, para o aviso de gravacao lenta (op_log). */
+  uint32_t st_fat, st_rc, st_clus;
+  uint32_t st_m1, st_m2;   /* total lido ao fim da alocacao e dos dados */
 };
 
 /* Uma entrada achada numa pasta. */
@@ -263,6 +277,7 @@ static int fat_win(struct vol* v, uint32_t sec) {
   n = v->fatsz - first;
   if (n > FATC_SECS) n = FATC_SECS;
   v->fatc_n = 0;
+  v->st_fat += n;
   if (v->h->read(v->disk, v->fat_lba + first, n, v->fatc) != 0) return -1;
   v->fatc_first = first;
   v->fatc_n = n;
@@ -299,6 +314,7 @@ static uint32_t fat_peek(struct vol* v, uint32_t c) {
   n = v->fatsz - first;
   if (n > FATC_SECS) n = FATC_SECS;
   w->n = 0;
+  v->st_rc += n;
   if (v->h->read(v->disk, v->fat_lba + first, n, w->buf) != 0) return ~0u;
   w->first = first;
   w->n = n;
@@ -321,6 +337,7 @@ static int load_clus(struct vol* v, uint32_t c) {
   if (v->cbuf_clus == c) return 0;
   v->cbuf_clus = 0;
   if (!valid_clus(v, c)) return -1;
+  v->st_clus += v->spc;
   if (v->h->read(v->disk, clus_lba(v, c), v->spc, v->cbuf) != 0) return -1;
   v->cbuf_clus = c;
   return 0;
@@ -559,6 +576,7 @@ static void f_umount(void* p) {
   if (!v) return;
   h = v->h;
   dc_free(v);
+  if (v->fsum) h->free(v->fsum);
   h->free(v->cbuf);
   h->free(v->fatc);
   {
@@ -877,6 +895,12 @@ static int fat_set(struct vol* v, uint32_t c, uint32_t val, uint8_t* sbuf) {
   if (!valid_clus(v, c) || fat_win(v, sec) < 0) return -1;
   rc_clear(v);
   e = &v->fatc[c - v->fatc_first * 128u];
+  if (v->fsum && c / FSUM_ENT < v->fsum_done) {
+    uint32_t w = c / FSUM_ENT;
+    int was_free = (*e & 0x0FFFFFFFu) == 0, now_free = (val & 0x0FFFFFFFu) == 0;
+    if (was_free && !now_free && v->fsum[w]) v->fsum[w]--;
+    else if (!was_free && now_free && v->fsum[w] < FSUM_ENT) v->fsum[w]++;
+  }
   *e = (*e & 0xF0000000u) | (val & 0x0FFFFFFFu);
   if (!v->fatc_d1) {
     v->fatc_d0 = sec;
@@ -898,23 +922,137 @@ static void fsinfo_save(struct vol* v, uint8_t* sbuf) {
   vwrite(v, v->fsinfo_lba, 1, sbuf);
 }
 
-/* Cluster novo, zerado no disco e marcado como fim de cadeia; prev != 0 e
- * ligado a ele. 0 se nao ha espaco ou erro (*err = -2 cheio, -3 disco). */
-static uint32_t clus_alloc(struct vol* v, uint32_t prev, uint8_t* sbuf, int* err) {
-  uint32_t c = v->next_free, n, val;
+/* Aviso na serial quando uma gravacao le mais de 1 MB do disco (o PrtSc de
+ * 14/12/2026 lia 31 MB para gravar 1,7 MB): quanto foi de janelas da FAT,
+ * do cache de leitura da FAT e de clusters (pastas). */
+static void op_start(struct vol* v) { v->st_fat = v->st_rc = v->st_clus = v->st_m1 = v->st_m2 = 0; }
+static uint32_t op_read(const struct vol* v) { return v->st_fat + v->st_rc + v->st_clus; }
+static char* put_dec(char* p, uint32_t x) {
+  char d[10];
+  int n = 0;
+  do {
+    d[n++] = (char)('0' + x % 10u);
+    x /= 10u;
+  } while (x);
+  while (n) *p++ = d[--n];
+  return p;
+}
+static void op_log(struct vol* v, const char* what, const char* path) {
+  char m[200];
+  char* p = m;
+  const char* s;
+  uint32_t kb = (v->st_fat + v->st_rc + v->st_clus) / 2u;
+  int i;
+  if (kb < 1024u) return;
+  for (s = "[fat32] "; *s;) *p++ = *s++;
+  for (s = what; *s;) *p++ = *s++;
+  *p++ = ' ';
+  for (i = 0; path[i] && i < 60; i++) *p++ = path[i];
+  for (s = ": leu "; *s;) *p++ = *s++;
+  p = put_dec(p, kb);
+  for (s = " KB (FAT "; *s;) *p++ = *s++;
+  p = put_dec(p, v->st_fat / 2u);
+  for (s = ", FAT leitura "; *s;) *p++ = *s++;
+  p = put_dec(p, v->st_rc / 2u);
+  for (s = ", clusters "; *s;) *p++ = *s++;
+  p = put_dec(p, v->st_clus / 2u);
+  if (v->st_m2) {
+    for (s = " KB; alocar "; *s;) *p++ = *s++;
+    p = put_dec(p, v->st_m1 / 2u);
+    for (s = ", dados "; *s;) *p++ = *s++;
+    p = put_dec(p, (v->st_m2 - v->st_m1) / 2u);
+    for (s = ", entrada "; *s;) *p++ = *s++;
+    p = put_dec(p, (op_read(v) - v->st_m2) / 2u);
+  }
+  for (s = " KB)\n"; *s;) *p++ = *s++;
+  *p = 0;
+  v->h->log(m);
+}
+
+/* Monta o mapa de livres (uma vez por montagem; sem memoria, fica sem e a
+ * busca le a FAT como antes). Le a FAT inteira pela janela fatc e cede a CPU
+ * entre as janelas: chamado no comeco de uma gravacao, antes de ela guardar
+ * qualquer estado. Uma janela ja contada acompanha as mudancas (fat_set);
+ * as que faltam sao lidas como estiverem na hora. Acerta free_clus. */
+static void fsum_build(struct vol* v) {
+  uint32_t w, total = 0;
+  if (!v->fsum) {
+    if (v->fsum_n) return;   /* ja tentou: sem memoria ou erro de disco */
+    v->fsum_n = (v->nclus + 2u + FSUM_ENT - 1u) / FSUM_ENT;
+    v->fsum = (uint16_t*)v->h->alloc(v->fsum_n * 2u);
+    if (!v->fsum) return;
+    v->fsum_done = 0;
+  }
+  while (v->fsum_done < v->fsum_n) {
+    uint32_t c, c0, c1, n = 0;
+    w = v->fsum_done;
+    if (fat_win(v, w * FATC_SECS) < 0) {
+      v->h->free(v->fsum);   /* erro de disco: sem mapa */
+      v->fsum = 0;
+      return;
+    }
+    c0 = w * FSUM_ENT;
+    c1 = c0 + FSUM_ENT;
+    if (c0 < 2u) c0 = 2u;
+    if (c1 > v->nclus + 2u) c1 = v->nclus + 2u;
+    for (c = c0; c < c1; c++)
+      if ((v->fatc[c - v->fatc_first * 128u] & 0x0FFFFFFFu) == 0) n++;
+    v->fsum[w] = (uint16_t)n;
+    v->fsum_done = w + 1;
+    v->h->yield();
+  }
+  for (w = 0; w < v->fsum_n; w++) total += v->fsum[w];
+  v->free_clus = total;
+  {
+    char m[96];
+    char* p = m;
+    const char* s;
+    for (s = "[fat32] mapa de livres pronto: "; *s;) *p++ = *s++;
+    p = put_dec(p, v->fsum_n);
+    for (s = " janelas, "; *s;) *p++ = *s++;
+    p = put_dec(p, total);
+    for (s = " clusters livres\n"; *s;) *p++ = *s++;
+    *p = 0;
+    v->h->log(m);
+  }
+}
+
+static int fsum_ok(const struct vol* v) { return v->fsum && v->fsum_done == v->fsum_n; }
+
+/* Primeiro cluster livre a partir da dica (sem marcar). 0 = cheio/erro. Com o
+ * mapa pronto, janela sem livre e pulada sem ler a FAT. */
+static uint32_t clus_free_find(struct vol* v, int* err) {
+  uint32_t c = v->next_free, n = 0, val, end = v->nclus + 2u;
   if (!valid_clus(v, c)) c = 2;
-  for (n = 0; n < v->nclus; n++) {
+  while (n < v->nclus) {
+    if (fsum_ok(v) && v->fsum[c / FSUM_ENT] == 0) {
+      uint32_t nx = (c / FSUM_ENT + 1u) * FSUM_ENT;
+      if (nx >= end) {
+        n += end - c;
+        c = 2;
+      } else {
+        n += nx - c;
+        c = nx;
+      }
+      continue;
+    }
     if (fat_get(v, c, &val) != 0) {
       *err = -3;
       return 0;
     }
-    if (val == 0) break;
-    if (++c >= v->nclus + 2) c = 2;
+    if (val == 0) return c;
+    n++;
+    if (++c >= end) c = 2;
   }
-  if (n == v->nclus) {
-    *err = -2;
-    return 0;
-  }
+  *err = -2;
+  return 0;
+}
+
+/* Cluster novo, zerado no disco e marcado como fim de cadeia; prev != 0 e
+ * ligado a ele. 0 se nao ha espaco ou erro (*err = -2 cheio, -3 disco). */
+static uint32_t clus_alloc(struct vol* v, uint32_t prev, uint8_t* sbuf, int* err) {
+  uint32_t c = clus_free_find(v, err);
+  if (!c) return 0;
   /* zera antes de ligar: uma pasta nunca aponta para lixo */
   mzero(v->cbuf, v->csize);
   v->cbuf_clus = 0;
@@ -1064,6 +1202,42 @@ static void sfn_tail(uint8_t* n11, const uint8_t* base, uint32_t num) {
   for (i = 0; i < tl; i++) n11[bl + i] = (uint8_t)t[i];
 }
 
+/* Numeros ~N ja usados na pasta por esta base (um bit por N < SFN_MAPN).
+ * Antes o dir_add tentava ~1, ~2, ... varrendo a pasta inteira a cada um: com
+ * 1373 printscreen-*.png no /d/\TEMP eram 1374 varreduras e 31 MB lidos da FAT
+ * para gravar um print (14/12/2026). Agora uma varredura marca os usados. */
+#define SFN_MAPN 65536u
+struct sfn_map_ctx {
+  const uint8_t* base;
+  uint8_t* bits;
+};
+
+static int sfn_map_cb(void* ctx, const struct ent* e) {
+  struct sfn_map_ctx* m = (struct sfn_map_ctx*)ctx;
+  const char* s = e->sname;
+  uint32_t num = 0;
+  int i = 0, nd = 0;
+  uint8_t n11[11], raw[32];
+  char want[13];
+  while (s[i] && s[i] != '~') i++;
+  if (s[i] != '~') return 0;
+  i++;
+  while (s[i] >= '0' && s[i] <= '9' && nd < 6) {
+    num = num * 10u + (uint32_t)(s[i] - '0');
+    i++;
+    nd++;
+  }
+  if (!nd || (s[i] && s[i] != '.') || num == 0 || num >= SFN_MAPN) return 0;
+  /* o 8.3 que sfn_tail daria a este N tem que ser exatamente o da entrada */
+  mcopy(n11, m->base, 11);
+  sfn_tail(n11, m->base, num);
+  mzero(raw, 32);
+  mcopy(raw, n11, 11);
+  short_name(raw, want);
+  if (name_eq_fold(e->sname, want)) m->bits[num >> 3] |= (uint8_t)(1u << (num & 7u));
+  return 0;
+}
+
 /* Separa path em pai (*parent: "" na raiz, ou par cortado na barra) e ultimo
  * nome (*leaf, dentro de par). 0 ok; -1 caminho invalido. */
 static int split_path(const char* path, char* par, const char** parent, const char** leaf) {
@@ -1098,15 +1272,40 @@ static int dir_add(struct vol* v, uint32_t dir, const char* leaf, const uint8_t*
   if (kind == 2 && (r = sfn_used(v, dir, n11, &e)) != 0) kind = 1;
   if (r < 0) return -3;
   if (kind == 1) {
-    uint32_t num;
+    uint32_t num = 0;
+    uint8_t* bits;
     mcopy(base, n11, 11);
-    for (num = 1; num < 1000000u; num++) {
-      sfn_tail(n11, base, num);
-      r = sfn_used(v, dir, n11, &e);
+    /* o menor ~N livre pelo mapa (uma varredura) e uma conferencia */
+    bits = (uint8_t*)v->h->alloc(SFN_MAPN / 8u);
+    if (bits) {
+      struct sfn_map_ctx m;
+      mzero(bits, SFN_MAPN / 8u);
+      m.base = base;
+      m.bits = bits;
+      r = dir_scan(v, dir, sfn_map_cb, &m, &e);
+      if (r >= 0)
+        for (num = 1; num < SFN_MAPN && ((bits[num >> 3] >> (num & 7u)) & 1u); num++) {
+        }
+      v->h->free(bits);
       if (r < 0) return -3;
-      if (r == 0) break;
+      if (num >= SFN_MAPN) num = 0;
+      if (num) {
+        sfn_tail(n11, base, num);
+        r = sfn_used(v, dir, n11, &e);
+        if (r < 0) return -3;
+        if (r != 0) num = 0;   /* o mapa errou: do jeito antigo */
+      }
     }
-    if (num >= 1000000u) return -1;
+    if (!num) {
+      for (num = 1; num < 1000000u; num++) {
+        sfn_tail(n11, base, num);
+        r = sfn_used(v, dir, n11, &e);
+        if (r < 0) return -3;
+        if (r == 0) break;
+      }
+      if (num >= 1000000u) return -1;
+    }
+    r = 0;
   }
   nl = kind ? (uint32_t)(slen(leaf) + 12) / 13u : 0;
   need = nl + 1;
@@ -1205,6 +1404,7 @@ static int f_mkdir(void* p, const char* path, uint16_t date, uint16_t time) {
   uint32_t dir, newc, i;
   int err = -3, r;
   if (!v || !path || split_path(path, par, &parent, &leaf) != 0) return -1;
+  if (!fsum_ok(v)) fsum_build(v);   /* antes de guardar estado: ele cede a CPU */
   if (lookup(v, parent, &e) != 0 || !(e.attr & 0x10)) return -1;
   dir = e.clus;
   fc.want = leaf;
@@ -1256,22 +1456,6 @@ static void chain_free(struct vol* v, uint32_t c, uint8_t* sbuf) {
   }
 }
 
-/* Primeiro cluster livre a partir da dica (sem marcar). 0 = cheio/erro. */
-static uint32_t clus_free_find(struct vol* v, int* err) {
-  uint32_t c = v->next_free, n, val;
-  if (!valid_clus(v, c)) c = 2;
-  for (n = 0; n < v->nclus; n++) {
-    if (fat_get(v, c, &val) != 0) {
-      *err = -3;
-      return 0;
-    }
-    if (val == 0) return c;
-    if (++c >= v->nclus + 2) c = 2;
-  }
-  *err = -2;
-  return 0;
-}
-
 static int f_write(void* p, const char* path, const void* data, uint32_t len, uint16_t date,
                    uint16_t time) {
   struct vol* v = (struct vol*)p;
@@ -1286,6 +1470,8 @@ static int f_write(void* p, const char* path, const void* data, uint32_t len, ui
   uint32_t dir, nclus, first = 0, prev = 0, i, c, done;
   int err = -3, r, exists;
   if (!v || !path || (len && !data) || split_path(path, par, &parent, &leaf) != 0) return -1;
+  if (!fsum_ok(v)) fsum_build(v);   /* antes de guardar estado: ele cede a CPU */
+  op_start(v);
   if (lookup(v, parent, &e) != 0 || !(e.attr & 0x10)) return -1;
   dir = e.clus;
   fc.want = leaf;
@@ -1317,6 +1503,7 @@ static int f_write(void* p, const char* path, const void* data, uint32_t len, ui
     v->next_free = c + 1 < v->nclus + 2 ? c + 1 : 2;
   }
   if (fat_flush(v) != 0) goto undo;
+  v->st_m1 = op_read(v);
 
   /* 2) dados: trechos de clusters seguidos direto do buffer; a ponta pelo cbuf */
   c = first;
@@ -1346,6 +1533,7 @@ static int f_write(void* p, const char* path, const void* data, uint32_t len, ui
     v->cbuf_clus = 0;
   }
   if (done < len) goto undo;
+  v->st_m2 = op_read(v);
 
   /* 3) entrada: troca no lugar ou cria; so depois solta a cadeia antiga */
   if (exists) {
@@ -1382,6 +1570,7 @@ out:
   fsinfo_save(v, sbuf);
   v->h->free(sbuf);
   pos_clear(v);
+  op_log(v, "gravar", path);
   return err;
 }
 
@@ -1401,6 +1590,7 @@ static int f_write_at(void* p, const char* path, uint32_t off, const void* data,
   uint32_t size, end, fin, nc, wc0, wc1, idx, clus, prev = 0, first, old_nc, walk;
   int err = 0, fat_changed = 0;
   if (!v || !path || (len && !data)) return -1;
+  if (!fsum_ok(v)) fsum_build(v);   /* antes de guardar estado: ele cede a CPU */
   if (lookup(v, path, &e) != 0 || (e.attr & 0x10) || (e.attr & 0x01)) return -1;
   size = e.size;
   first = e.clus;
@@ -1651,6 +1841,7 @@ static int f_rename(void* p, const char* from, const char* to) {
   uint32_t sdir = 0, dir = 0;
   int r, exists, same, err = 0;
   if (!v || !from || !to) return -2;
+  if (!fsum_ok(v)) fsum_build(v);   /* antes de guardar estado: ele cede a CPU */
   r = find_in_parent(v, from, par, &leaf, &sdir, &src);
   if (r <= 0) return r == 0 ? -1 : r;
   r = find_in_parent(v, to, par, &leaf, &dir, &dst);

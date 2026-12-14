@@ -1457,24 +1457,298 @@ static WINAPI long OleGetClipboard(void** obj) {
 }
 static WINAPI long OleFlushClipboard(void) { return 0; }
 
-/* ---------- arrastar e soltar ---------- */
+/* ---------- arrastar e soltar ----------
+ * Arquivo solto pelo WIN (GUI_EV_DROP, user.c drop_files): a janela que aceita
+ * arquivos (WS_EX_ACCEPTFILES ou DragAcceptFiles) recebe WM_DROPFILES com um
+ * HDROP como o do Windows: DROPFILES (20 bytes) e os nomes, terminados por um
+ * nome vazio. HGLOBAL aqui e o proprio ponteiro (GlobalAlloc, sys.c). */
+struct dropfiles {
+  DWORD files; /* deslocamento da lista */
+  int x, y;    /* ponto do soltar, no cliente */
+  BOOL nc, wide;
+};
 static WINAPI void DragAcceptFiles(HANDLE h, BOOL on) {
-  (void)h;
-  (void)on;
+  struct wwin* w = win_of(h);
+  if (!w) return;
+  if (on) w->exstyle |= 0x10; /* WS_EX_ACCEPTFILES */
+  else w->exstyle &= ~0x10u;
 }
+/* i = 0xFFFFFFFF: quantos arquivos; buf 0: tamanho do nome i (sem o 0) */
 static WINAPI DWORD DragQueryFileW(HANDLE d, DWORD i, wchar16* buf, DWORD n) {
-  (void)d; (void)i; (void)buf; (void)n;
-  return 0;
+  const struct dropfiles* df = (const struct dropfiles*)d;
+  const uint8_t* p;
+  DWORD k = 0, len, c;
+  if (!df || df->files < sizeof(*df)) return 0;
+  p = (const uint8_t*)df + df->files;
+  for (;;) {
+    if (df->wide) {
+      const wchar16* s = (const wchar16*)p;
+      for (len = 0; s[len]; len++) {
+      }
+    } else {
+      for (len = 0; p[len]; len++) {
+      }
+    }
+    if (!len) break;
+    if (k == i) {
+      if (!buf) return len;
+      if (!n) return 0;
+      for (c = 0; c < len && c < n - 1; c++) buf[c] = df->wide ? ((const wchar16*)p)[c] : (wchar16)p[c];
+      buf[c] = 0;
+      return c;
+    }
+    p += (len + 1) * (df->wide ? 2 : 1);
+    k++;
+  }
+  return i == 0xFFFFFFFFu ? k : 0;
 }
-static WINAPI void DragFinish(HANDLE d) { (void)d; }
+static WINAPI BOOL DragQueryPoint(HANDLE d, struct point* pt) {
+  const struct dropfiles* df = (const struct dropfiles*)d;
+  if (!df || !pt) return 0;
+  pt->x = df->x;
+  pt->y = df->y;
+  return !df->nc;
+}
+static WINAPI void DragFinish(HANDLE d) {
+  if (d) wheap_free(d);
+}
+/* ---------- arrastar e soltar pelo OLE ----------
+ * RegisterDragDrop guarda o IDropTarget da janela. Um arquivo solto pelo WIN
+ * numa janela com alvo (user.c drop_files -> mensagem interna 0x03FD, tratada
+ * no DispatchMessage, na thread da janela) vira DragEnter, DragOver e Drop com
+ * um IDataObject que da o arquivo como CF_HDROP, como o Explorer do Windows.
+ * O WinRAR so aceita arrastar assim (nunca chama DragAcceptFiles). */
+#include "winrt.h"
+#define DT_MAX 32
+static struct {
+  HANDLE h;
+  void* t;
+} dt_tab[DT_MAX];
+static volatile int dt_lock;
+typedef unsigned long(WINAPI* dt_ref_fn)(void*);
+
 static WINAPI long RegisterDragDrop(HANDLE h, void* t) {
-  (void)h;
-  (void)t;
+  int i, free_i = -1;
+  if (!win_of(h)) return (long)0x80040102; /* DRAGDROP_E_INVALIDHWND */
+  if (!t) return (long)0x80004003;         /* E_INVALIDARG/E_POINTER */
+  wglock(&dt_lock);
+  for (i = 0; i < DT_MAX; i++) {
+    if (dt_tab[i].h == h) {
+      wgunlock(&dt_lock);
+      return (long)0x80040101; /* DRAGDROP_E_ALREADYREGISTERED */
+    }
+    if (!dt_tab[i].h && free_i < 0) free_i = i;
+  }
+  if (free_i < 0) {
+    wgunlock(&dt_lock);
+    return (long)0x8007000E;
+  }
+  dt_tab[free_i].h = h;
+  dt_tab[free_i].t = t;
+  wgunlock(&dt_lock);
+  ((dt_ref_fn)(*(void***)t)[1])(t); /* AddRef */
   return 0;
 }
 static WINAPI long RevokeDragDrop(HANDLE h) {
-  (void)h;
+  int i;
+  void* t = 0;
+  wglock(&dt_lock);
+  for (i = 0; i < DT_MAX; i++)
+    if (dt_tab[i].h == h) {
+      t = dt_tab[i].t;
+      dt_tab[i].h = 0;
+      dt_tab[i].t = 0;
+      break;
+    }
+  wgunlock(&dt_lock);
+  if (!t) return (long)0x80040100; /* DRAGDROP_E_NOTREGISTERED */
+  ((dt_ref_fn)(*(void***)t)[2])(t); /* Release */
   return 0;
+}
+/* O IDropTarget registrado para h (0 = nenhum) */
+void* wole_drop_target(HANDLE h) {
+  int i;
+  void* t = 0;
+  wglock(&dt_lock);
+  for (i = 0; i < DT_MAX; i++)
+    if (dt_tab[i].h == h) t = dt_tab[i].t;
+  wgunlock(&dt_lock);
+  return t;
+}
+
+struct formatetc {
+  uint16_t cf;
+  void* ptd;
+  DWORD aspect;
+  int32_t lindex;
+  DWORD tymed;
+};
+struct stgmedium {
+  DWORD tymed;
+  void* h;
+  void* unk;
+};
+struct ddata {
+  uint8_t* hdrop; /* a lista (DROPFILES + nomes) */
+  size_t size;
+  int pos;        /* IEnumFORMATETC */
+};
+#define CF_HDROP_ 15
+#define DV_E_FORMATETC_ ((long)0x80040064)
+
+/* IID padrao {xxxxxxxx-0000-0000-C000-000000000046} com Data1 d1 */
+static int iid_std(const uint8_t* g, uint32_t d1) {
+  static const uint8_t tail[12] = {0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  return g && *(const uint32_t*)g == d1 && !memcmp(g + 4, tail, 12);
+}
+static int fmt_ok(const struct formatetc* f) {
+  return f && f->cf == CF_HDROP_ && (f->tymed & 1) && (f->aspect == 0 || f->aspect == 1); /* TYMED_HGLOBAL, DVASPECT_CONTENT */
+}
+static void fmt_fill(struct formatetc* f) {
+  f->cf = CF_HDROP_;
+  f->ptd = 0;
+  f->aspect = 1;
+  f->lindex = -1;
+  f->tymed = 1;
+}
+static struct comobj* denum_new(struct ddata* d);
+static long denum_handler(struct comobj* self, int slot, uintptr_t* a) {
+  struct ddata* d = (struct ddata*)self->data;
+  switch (slot) {
+    case 0: /* QueryInterface: IUnknown, IEnumFORMATETC */
+      if (iid_std((const uint8_t*)a[0], 0) || iid_std((const uint8_t*)a[0], 0x103)) return E_NOTIMPL;
+      *(void**)a[1] = 0;
+      return E_NOINTERFACE;
+    case 3: { /* Next(celt, FORMATETC*, *fetched) */
+      DWORD got = 0;
+      if (a[0] && d->pos == 0 && a[1]) {
+        fmt_fill((struct formatetc*)a[1]);
+        d->pos = 1;
+        got = 1;
+      }
+      if (a[2]) *(DWORD*)a[2] = got;
+      return got == (DWORD)a[0] ? S_OK : 1;
+    }
+    case 4: /* Skip */
+      d->pos += (int)a[0];
+      return d->pos <= 1 ? S_OK : 1;
+    case 5: /* Reset */
+      d->pos = 0;
+      return S_OK;
+    case 6: /* Clone */
+      if (!a[0]) return E_POINTER;
+      *(void**)a[0] = denum_new(d);
+      return *(void**)a[0] ? S_OK : E_OUTOFMEMORY;
+  }
+  return E_NOTIMPL;
+}
+static struct comobj* denum_new(struct ddata* src) {
+  struct ddata* d = (struct ddata*)wzalloc(sizeof(*d));
+  struct comobj* o;
+  if (!d) return 0;
+  *d = *src;
+  d->pos = 0;
+  o = com_new("EnumFORMATETC", denum_handler, d);
+  if (o) o->plain = 1;
+  return o;
+}
+static long dobj_handler(struct comobj* self, int slot, uintptr_t* a) {
+  struct ddata* d = (struct ddata*)self->data;
+  switch (slot) {
+    case 0: /* QueryInterface: IUnknown, IDataObject */
+      if (iid_std((const uint8_t*)a[0], 0) || iid_std((const uint8_t*)a[0], 0x10E)) return E_NOTIMPL;
+      *(void**)a[1] = 0;
+      return E_NOINTERFACE;
+    case 3: { /* GetData(FORMATETC*, STGMEDIUM*): uma copia que o programa solta */
+      struct stgmedium* m = (struct stgmedium*)a[1];
+      uint8_t* c;
+      if (!m) return E_POINTER;
+      if (!fmt_ok((const struct formatetc*)a[0])) return DV_E_FORMATETC_;
+      c = (uint8_t*)wheap_alloc(d->size);
+      if (!c) return E_OUTOFMEMORY;
+      memcpy(c, d->hdrop, d->size);
+      m->tymed = 1;
+      m->h = c;
+      m->unk = 0;
+      return S_OK;
+    }
+    case 4: /* GetDataHere */
+      return DV_E_FORMATETC_;
+    case 5: /* QueryGetData */
+      return fmt_ok((const struct formatetc*)a[0]) ? S_OK : DV_E_FORMATETC_;
+    case 6: /* GetCanonicalFormatEtc */
+      if (a[1]) ((struct formatetc*)a[1])->ptd = 0;
+      return (long)0x00040130; /* DATA_S_SAMEFORMATETC */
+    case 7: /* SetData */
+      return E_NOTIMPL_;
+    case 8: /* EnumFormatEtc(dir, IEnumFORMATETC**) */
+      if (!a[1]) return E_POINTER;
+      if (a[0] != 1) { /* so DATADIR_GET */
+        *(void**)a[1] = 0;
+        return E_NOTIMPL_;
+      }
+      *(void**)a[1] = denum_new(d);
+      return *(void**)a[1] ? S_OK : E_OUTOFMEMORY;
+    case 9: case 10: case 11: /* DAdvise, DUnadvise, EnumDAdvise */
+      return (long)0x80040003; /* OLE_E_ADVISENOTSUPPORTED */
+  }
+  return E_NOTIMPL;
+}
+
+/* Solta a lista hdrop (size bytes) no alvo OLE de h, no ponto (sx, sy) da
+ * tela. 1 = o alvo aceitou (Drop chamado), 0 = recusou ou nao tem alvo. */
+int wole_drop(HANDLE h, const uint8_t* hdrop, size_t size, int sx, int sy) {
+  typedef long(WINAPI * enter_fn)(void*, void*, DWORD, struct point, DWORD*);
+  typedef long(WINAPI * over_fn)(void*, DWORD, struct point, DWORD*);
+  typedef long(WINAPI * leave_fn)(void*);
+  typedef long(WINAPI * drop_fn)(void*, void*, DWORD, struct point, DWORD*);
+  void* t = wole_drop_target(h);
+  void** vt;
+  struct ddata* d;
+  struct comobj* o;
+  struct point pt;
+  DWORD eff;
+  long r;
+  if (!t) return 0;
+  d = (struct ddata*)wzalloc(sizeof(*d));
+  if (!d) return 0;
+  d->hdrop = (uint8_t*)wheap_alloc(size);
+  if (!d->hdrop) return 0;
+  memcpy(d->hdrop, hdrop, size);
+  d->size = size;
+  o = com_new("DataObject", dobj_handler, d);
+  if (!o) return 0;
+  o->plain = 1;
+  pt.x = sx;
+  pt.y = sy;
+  ((dt_ref_fn)(*(void***)t)[1])(t); /* AddRef: o alvo pode ser revogado no Drop */
+  vt = *(void***)t;
+  eff = 7; /* DROPEFFECT_COPY|MOVE|LINK, como o Explorer */
+  r = ((enter_fn)vt[3])(t, o, 1, pt, &eff); /* MK_LBUTTON */
+  if (r >= 0 && eff) {
+    eff = 7;
+    r = ((over_fn)vt[4])(t, 1, pt, &eff);
+  }
+  if (r < 0 || !eff) {
+    ((leave_fn)vt[5])(t);
+    ((dt_ref_fn)vt[2])(t);
+    wlogx("soltar: o alvo OLE recusou, efeito ", (uint64_t)eff);
+    return 0;
+  }
+  r = ((drop_fn)vt[6])(t, o, 0, pt, &eff);
+  ((dt_ref_fn)vt[2])(t);
+  wlogx("soltar: Drop do OLE, resultado ", (uint64_t)(uint32_t)r);
+  return 1;
+}
+
+/* ReleaseStgMedium: HGLOBAL (o nosso e o proprio ponteiro) ou o pUnkForRelease */
+static WINAPI void ReleaseStgMedium(struct stgmedium* m) {
+  if (!m) return;
+  if (m->unk) ((dt_ref_fn)(*(void***)m->unk)[2])(m->unk);
+  else if (m->tymed == 1 && m->h) wheap_free(m->h);
+  m->tymed = 0;
+  m->h = 0;
+  m->unk = 0;
 }
 /* Trava/destrava um objeto COM para ele nao sumir (o wxDropTarget do
  * FlameRobin chama ao registrar o arrastar-e-soltar). Sem arrastar-e-soltar
@@ -1621,17 +1895,26 @@ static WINAPI BOOL GetWindowPlacement(HANDLE h, struct wplacement* p) {
   if (!w || !p) return 0;
   memset(p, 0, sizeof(*p));
   p->len = sizeof(*p);
-  p->show = w->visible ? 1 : 0;
+  /* Como no Windows: SW_SHOWMINIMIZED, SW_SHOWMAXIMIZED ou SW_SHOWNORMAL,
+   * mesmo com a janela escondida. Devolver 0 (SW_HIDE) fazia quem salva e
+   * restaura a posicao voltar com a janela escondida. */
+  p->show = (w->style & 0x20000000u) ? 2 : (w->style & 0x01000000u) ? 3 : 1; /* WS_MINIMIZE, WS_MAXIMIZE */
   if (f) f(h, &p->normal);
   return 1;
 }
 static WINAPI BOOL SetWindowPlacement(HANDLE h, const struct wplacement* p) {
   typedef BOOL(WINAPI * swp)(HANDLE, HANDLE, int, int, int, int, DWORD);
+  typedef BOOL(WINAPI * shw)(HANDLE, int);
   swp f = (swp)builtin_lookup("SetWindowPos");
+  shw s = (shw)builtin_lookup("ShowWindow");
   if (!win_of(h) || !p) return 0;
   if (f)
     f(h, 0, p->normal.left, p->normal.top, p->normal.right - p->normal.left, p->normal.bottom - p->normal.top,
       0x14); /* SWP_NOZORDER|SWP_NOACTIVATE */
+  /* O showCmd tambem vale, como no Windows: o WinRAR cria a janela principal
+   * escondida e a mostra so por aqui (SW_SHOWNORMAL ou SW_SHOWMAXIMIZED).
+   * Sem isso ele lia o .rar e ficava rodando sem janela nenhuma. */
+  if (s) s(h, (int)p->show);
   return 1;
 }
 /* WindowFromPoint: em user.c (precisa do hit_top) */
@@ -2502,14 +2785,506 @@ static WINAPI BOOL GradientFill(HANDLE dc, void* v, DWORD nv, void* m, DWORD nm,
 #define GPOUT(n, k) \
   static WINAPI int n(void* a, void* b, void* c, void* d, void* e, void* f) { \
     void* v[6] = {a, b, c, d, e, f}; if (v[k]) *(void**)v[k] = 0; return GP_FAIL; }
-GP0(GdipAddPathArc) GP0(GdipAddPathLine) GP0(GdipBitmapGetPixel) GP0(GdipBitmapSetPixel)
-GPOUT(GdipCloneBrush, 1) GP0(GdipClosePathFigure) GPOUT(GdipCreateBitmapFromFile, 1)
-GPOUT(GdipCreateBitmapFromHBITMAP, 2) GPOUT(GdipCreateFromHDC, 1) GPOUT(GdipCreatePath, 1)
+GP0(GdipAddPathArc) GP0(GdipAddPathLine)
+GPOUT(GdipCloneBrush, 1) GP0(GdipClosePathFigure)
+GPOUT(GdipCreateFromHDC, 1) GPOUT(GdipCreatePath, 1)
 GPOUT(GdipCreatePen1, 3) GPOUT(GdipCreateSolidFill, 1) GP0(GdipDeleteBrush) GP0(GdipDeleteGraphics)
 GP0(GdipDeletePath) GP0(GdipDeletePen) GP0(GdipDrawEllipse) GP0(GdipDrawLine) GP0(GdipDrawLineI)
 GP0(GdipDrawPath) GP0(GdipDrawRectangle) GP0(GdipFillEllipse) GP0(GdipFillPath) GP0(GdipFillPolygon)
 GP0(GdipFillRectangle) GP0(GdipSetPenEndCap) GP0(GdipSetPenLineJoin) GP0(GdipSetPenStartCap)
 GP0(GdipSetSmoothingMode)
+
+/* ---------- GDI+ de imagens: PNG -> bitmap -> HBITMAP ----------
+ * O que o WinRAR faz com os icones da barra (PNG nos recursos):
+ * CreateStreamOnHGlobal, GdipCreateBitmapFromStream e
+ * GdipCreateHBITMAPFromBitmap, que vai para a ImageList. O desenho (caminhos,
+ * elipses) continua devolvendo erro acima. Os pixels ficam em ARGB sem
+ * pre-multiplicar, como a ImageList daqui mistura (gdi_draw_bgra). */
+#include "zip.h"
+#define GPBM_MAGIC 0x4D425047u /* "GPBM" */
+struct gpbitmap {
+  uint32_t magic;
+  int w, h;
+  uint32_t* px; /* 0xAARRGGBB, linha a linha de cima para baixo */
+};
+static struct gpbitmap* gpbm_of(void* p) {
+  struct gpbitmap* b = (struct gpbitmap*)p;
+  return (wptr_ok(b) && b->magic == GPBM_MAGIC) ? b : 0;
+}
+static struct gpbitmap* gpbm_new(int w, int h) {
+  struct gpbitmap* b;
+  if (w < 1 || h < 1 || (int64_t)w * h > 64 * 1024 * 1024) return 0;
+  b = (struct gpbitmap*)wzalloc(sizeof(*b));
+  if (!b) return 0;
+  b->px = (uint32_t*)wheap_alloc((size_t)w * (size_t)h * 4u);
+  if (!b->px) {
+    wheap_free(b);
+    return 0;
+  }
+  b->magic = GPBM_MAGIC;
+  b->w = w;
+  b->h = h;
+  return b;
+}
+
+/* -- PNG: todos os tipos de cor, 1 a 16 bits, tRNS, Adam7 -- */
+static uint32_t png_be32(const uint8_t* p) {
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static int png_paeth(int a, int b, int c) {
+  int p = a + b - c, pa = p > a ? p - a : a - p, pb = p > b ? p - b : b - p, pc = p > c ? p - c : c - p;
+  return (pa <= pb && pa <= pc) ? a : pb <= pc ? b : c;
+}
+/* amostra x (canal ch) de uma linha ja sem filtro, em 16 bits */
+static unsigned png_sample(const uint8_t* row, int x, int ch, int nch, int depth) {
+  if (depth == 8) return row[x * nch + ch];
+  if (depth == 16) return (unsigned)row[(x * nch + ch) * 2] << 8 | row[(x * nch + ch) * 2 + 1];
+  {
+    int bit = x * depth; /* depth < 8: so 1 canal (cinza ou paleta) */
+    return (row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1u << depth) - 1);
+  }
+}
+static struct gpbitmap* png_decode(const uint8_t* buf, size_t n) {
+  static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+  static const int ax[7] = {0, 4, 0, 2, 0, 1, 0}, ay[7] = {0, 0, 4, 0, 2, 0, 1};
+  static const int dx[7] = {8, 8, 4, 4, 2, 2, 1}, dy[7] = {8, 8, 8, 4, 4, 2, 2};
+  uint32_t w = 0, h = 0, pal[256];
+  int depth = 0, ct = -1, il = 0, npal = 0, nch, bpp, pass, npass, have_key = 0, ok = 0;
+  unsigned key[3] = {0, 0, 0};
+  uint8_t* idat = 0;
+  size_t ni = 0, capi = 0, need = 0, p = 8, off;
+  uint8_t* raw = 0;
+  struct gpbitmap* b = 0;
+  int i;
+  if (n < 8 || memcmp(buf, sig, 8)) return 0;
+  for (i = 0; i < 256; i++) pal[i] = 0xFF000000u;
+  while (p + 12 <= n) {
+    uint32_t len = png_be32(buf + p);
+    const uint8_t* t = buf + p + 4;
+    const uint8_t* d = buf + p + 8;
+    if (len > n - p - 12) break;
+    if (!memcmp(t, "IHDR", 4) && len >= 13) {
+      w = png_be32(d);
+      h = png_be32(d + 4);
+      depth = d[8];
+      ct = d[9];
+      il = d[12];
+    } else if (!memcmp(t, "PLTE", 4)) {
+      for (npal = 0; npal < 256 && (uint32_t)npal * 3 + 2 < len; npal++)
+        pal[npal] = 0xFF000000u | (uint32_t)d[npal * 3] << 16 | (uint32_t)d[npal * 3 + 1] << 8 | d[npal * 3 + 2];
+    } else if (!memcmp(t, "tRNS", 4)) {
+      if (ct == 3) {
+        for (i = 0; i < 256 && (uint32_t)i < len; i++) pal[i] = (pal[i] & 0xFFFFFFu) | (uint32_t)d[i] << 24;
+      } else if (ct == 0 && len >= 2) {
+        key[0] = (unsigned)d[0] << 8 | d[1];
+        have_key = 1;
+      } else if (ct == 2 && len >= 6) {
+        for (i = 0; i < 3; i++) key[i] = (unsigned)d[i * 2] << 8 | d[i * 2 + 1];
+        have_key = 1;
+      }
+    } else if (!memcmp(t, "IDAT", 4)) {
+      if (ni + len > capi) {
+        size_t nc = capi ? capi * 2 : 65536;
+        uint8_t* q;
+        while (nc < ni + len) nc *= 2;
+        q = (uint8_t*)wheap_realloc(idat, nc);
+        if (!q) goto out;
+        idat = q;
+        capi = nc;
+      }
+      memcpy(idat + ni, d, len);
+      ni += len;
+    } else if (!memcmp(t, "IEND", 4)) {
+      break;
+    }
+    p += 12 + (size_t)len;
+  }
+  nch = ct == 0 ? 1 : ct == 2 ? 3 : ct == 3 ? 1 : ct == 4 ? 2 : ct == 6 ? 4 : 0;
+  if (!nch || !w || !h || !idat || ni < 3 || (idat[0] & 0x0F) != 8 || (idat[1] & 0x20)) goto out;
+  if (!(depth == 8 || depth == 16 || ((ct == 0 || ct == 3) && (depth == 1 || depth == 2 || depth == 4)))) goto out;
+  if (ct == 3 && depth == 16) goto out;
+  b = gpbm_new((int)w, (int)h);
+  if (!b) goto out;
+  bpp = (nch * depth + 7) / 8; /* bytes por pixel para o filtro (>= 1) */
+  npass = il ? 7 : 1;
+  for (pass = 0; pass < npass; pass++) {
+    uint32_t pw = il ? (w > (uint32_t)ax[pass] ? (w - ax[pass] + dx[pass] - 1) / dx[pass] : 0) : w;
+    uint32_t ph = il ? (h > (uint32_t)ay[pass] ? (h - ay[pass] + dy[pass] - 1) / dy[pass] : 0) : h;
+    if (pw && ph) need += (size_t)ph * (1 + ((size_t)pw * nch * depth + 7) / 8);
+  }
+  raw = (uint8_t*)wheap_alloc(need + 16);
+  if (!raw || zip_inflate(idat + 2, ni - 2, raw, need + 16) < (long)need) goto out;
+  off = 0;
+  for (pass = 0; pass < npass; pass++) {
+    uint32_t pw = il ? (w > (uint32_t)ax[pass] ? (w - ax[pass] + dx[pass] - 1) / dx[pass] : 0) : w;
+    uint32_t ph = il ? (h > (uint32_t)ay[pass] ? (h - ay[pass] + dy[pass] - 1) / dy[pass] : 0) : h;
+    size_t rb = ((size_t)pw * nch * depth + 7) / 8;
+    uint8_t* prev = 0;
+    uint32_t y, x;
+    if (!pw || !ph) continue;
+    for (y = 0; y < ph; y++) {
+      uint8_t ft = raw[off];
+      uint8_t* r = raw + off + 1;
+      size_t k;
+      for (k = 0; k < rb; k++) {
+        int a = k >= (size_t)bpp ? r[k - bpp] : 0, up = prev ? prev[k] : 0, c = prev && k >= (size_t)bpp ? prev[k - bpp] : 0;
+        switch (ft) {
+          case 1: r[k] = (uint8_t)(r[k] + a); break;
+          case 2: r[k] = (uint8_t)(r[k] + up); break;
+          case 3: r[k] = (uint8_t)(r[k] + ((a + up) >> 1)); break;
+          case 4: r[k] = (uint8_t)(r[k] + png_paeth(a, up, c)); break;
+        }
+      }
+      for (x = 0; x < pw; x++) {
+        uint32_t px, ox = il ? ax[pass] + x * dx[pass] : x, oy = il ? ay[pass] + y * dy[pass] : y;
+        unsigned s0 = png_sample(r, (int)x, 0, nch, depth);
+        if (ct == 3) {
+          px = s0 < 256 ? pal[s0] : 0;
+        } else {
+          unsigned v[4], A = 255;
+          int c2;
+          for (c2 = 0; c2 < nch; c2++) {
+            unsigned s = c2 ? png_sample(r, (int)x, c2, nch, depth) : s0;
+            v[c2] = depth == 16 ? s >> 8 : depth == 8 ? s : s * 255u / ((1u << depth) - 1);
+          }
+          if (ct == 0 || ct == 4) {
+            if (ct == 4) A = v[1];
+            else if (have_key && s0 == key[0]) A = 0;
+            px = (uint32_t)A << 24 | (uint32_t)v[0] << 16 | (uint32_t)v[0] << 8 | v[0];
+          } else {
+            if (ct == 6) A = v[3];
+            else if (have_key && s0 == key[0] && png_sample(r, (int)x, 1, nch, depth) == key[1] &&
+                     png_sample(r, (int)x, 2, nch, depth) == key[2])
+              A = 0;
+            px = (uint32_t)A << 24 | (uint32_t)v[0] << 16 | (uint32_t)v[1] << 8 | v[2];
+          }
+        }
+        b->px[(size_t)oy * w + ox] = px;
+      }
+      prev = r;
+      off += 1 + rb;
+    }
+  }
+  ok = 1;
+out:
+  if (idat) wheap_free(idat);
+  if (raw) wheap_free(raw);
+  if (!ok && b) {
+    wheap_free(b->px);
+    b->magic = 0;
+    wheap_free(b);
+    b = 0;
+  }
+  return b;
+}
+
+/* -- IStream de memoria (CreateStreamOnHGlobal) -- */
+struct mstream {
+  uint8_t* buf;
+  size_t size, cap, pos;
+};
+static struct comobj* mstream_new(uint8_t* buf, size_t size, size_t cap, size_t pos);
+static long mstream_handler(struct comobj* self, int slot, uintptr_t* a) {
+  struct mstream* m = (struct mstream*)self->data;
+  switch (slot) {
+    case 0: /* IUnknown, IStream {0000000C}, ISequentialStream {0C733A30} */
+      if (iid_std((const uint8_t*)a[0], 0) || iid_std((const uint8_t*)a[0], 0x0C) ||
+          (a[0] && *(const uint32_t*)a[0] == 0x0C733A30u))
+        return E_NOTIMPL; /* o proprio objeto */
+      *(void**)a[1] = 0;
+      return E_NOINTERFACE;
+    case 3: { /* Read(pv, cb, *read) */
+      size_t k = (size_t)(uint32_t)a[1];
+      if (m->pos >= m->size) k = 0;
+      else if (k > m->size - m->pos) k = m->size - m->pos;
+      if (k) memcpy((void*)a[0], m->buf + m->pos, k);
+      m->pos += k;
+      if (a[2]) *(DWORD*)a[2] = (DWORD)k;
+      return k == (size_t)(uint32_t)a[1] ? S_OK : 1;
+    }
+    case 4: { /* Write(pv, cb, *written) */
+      size_t k = (size_t)(uint32_t)a[1], end = m->pos + k;
+      if (end > m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 4096;
+        uint8_t* q;
+        while (nc < end) nc *= 2;
+        q = (uint8_t*)wheap_realloc(m->buf, nc);
+        if (!q) return (long)0x80030008; /* STG_E_INSUFFICIENTMEMORY */
+        m->buf = q;
+        m->cap = nc;
+      }
+      if (m->pos > m->size) memset(m->buf + m->size, 0, m->pos - m->size);
+      memcpy(m->buf + m->pos, (const void*)a[0], k);
+      m->pos = end;
+      if (end > m->size) m->size = end;
+      if (a[2]) *(DWORD*)a[2] = (DWORD)k;
+      return S_OK;
+    }
+#ifdef __i386__
+    case 5: /* Seek: no x86 o LARGE_INTEGER ocupa a[0] e a[1] */
+    {
+      int64_t mv = (int64_t)((uint64_t)(uint32_t)a[0] | (uint64_t)(uint32_t)a[1] << 32);
+      DWORD org = (DWORD)a[2];
+      uint64_t* np = (uint64_t*)a[3];
+#else
+    case 5: /* Seek(LARGE_INTEGER, origin, ULARGE_INTEGER*) */
+    {
+      int64_t mv = (int64_t)a[0];
+      DWORD org = (DWORD)a[1];
+      uint64_t* np = (uint64_t*)a[2];
+#endif
+      int64_t base = org == 0 ? 0 : org == 1 ? (int64_t)m->pos : (int64_t)m->size;
+      if (org > 2 || base + mv < 0) return (long)0x80030001; /* STG_E_INVALIDFUNCTION */
+      m->pos = (size_t)(base + mv);
+      if (np) *np = m->pos;
+      return S_OK;
+    }
+    case 6: /* SetSize */
+      m->size = (size_t)a[0] <= m->cap ? (size_t)a[0] : m->size;
+      return (size_t)a[0] <= m->cap ? S_OK : (long)0x80030008;
+    case 8: case 9: /* Commit, Revert */
+      return S_OK;
+    case 10: case 11: /* LockRegion, UnlockRegion */
+      return (long)0x80030001;
+    case 12: { /* Stat(STATSTG*, flag): so o tamanho e o tipo (STGTY_STREAM) */
+      struct {
+        void* name;
+        DWORD type;
+        uint64_t size;
+      }* st = (void*)a[0];
+      if (!st) return E_POINTER;
+      memset((void*)a[0], 0, sizeof(void*) == 8 ? 80 : 72); /* sizeof(STATSTG) */
+      st->type = 2;
+      st->size = m->size;
+      return S_OK;
+    }
+    case 13: /* Clone */
+      if (!a[0]) return E_POINTER;
+      *(void**)a[0] = mstream_new(m->buf, m->size, m->cap, m->pos);
+      return *(void**)a[0] ? S_OK : E_OUTOFMEMORY;
+  }
+  return E_NOTIMPL;
+}
+static struct comobj* mstream_new(uint8_t* buf, size_t size, size_t cap, size_t pos) {
+  struct mstream* m = (struct mstream*)wzalloc(sizeof(*m));
+  struct comobj* o;
+  if (!m) return 0;
+  m->buf = buf;
+  m->size = size;
+  m->cap = cap;
+  m->pos = pos;
+  o = com_new("Stream", mstream_handler, m);
+  if (o) o->plain = 1;
+  return o;
+}
+/* HGLOBAL daqui e o proprio ponteiro (GlobalAlloc, sys.c): o tamanho e o do
+ * bloco (GlobalSize). h 0: um bloco novo que cresce com o Write. */
+static WINAPI long CreateStreamOnHGlobal(void* h, BOOL del, void** out) {
+  size_t n = h ? wheap_size(h) : 0;
+  (void)del;
+  if (!out) return E_POINTER;
+  *out = mstream_new((uint8_t*)h, n, n, 0);
+  return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* Le o IStream (de quem for) da posicao atual ao fim */
+static uint8_t* stream_read_all(void* st, size_t* n) {
+#ifdef __i386__
+  typedef long(WINAPI * seek_fn)(void*, uint32_t, uint32_t, DWORD, uint64_t*);
+#else
+  typedef long(WINAPI * seek_fn)(void*, int64_t, DWORD, uint64_t*);
+#endif
+  typedef long(WINAPI * read_fn)(void*, void*, DWORD, DWORD*);
+  void** vt = *(void***)st;
+  uint64_t cur = 0, end = 0;
+  size_t cap, got = 0;
+  uint8_t* b;
+#ifdef __i386__
+  if (((seek_fn)vt[5])(st, 0, 0, 1, &cur) >= 0 && ((seek_fn)vt[5])(st, 0, 0, 2, &end) >= 0)
+    ((seek_fn)vt[5])(st, (uint32_t)cur, (uint32_t)(cur >> 32), 0, 0);
+#else
+  if (((seek_fn)vt[5])(st, 0, 1, &cur) >= 0 && ((seek_fn)vt[5])(st, 0, 2, &end) >= 0)
+    ((seek_fn)vt[5])(st, (int64_t)cur, 0, 0);
+#endif
+  cap = end > cur && end - cur < 256u * 1024 * 1024 ? (size_t)(end - cur) : 65536;
+  b = (uint8_t*)wheap_alloc(cap);
+  for (;;) {
+    DWORD k = 0;
+    if (!b) return 0;
+    if (got == cap) {
+      uint8_t* q = (uint8_t*)wheap_realloc(b, cap * 2);
+      if (!q) break;
+      b = q;
+      cap *= 2;
+    }
+    if (((read_fn)vt[3])(st, b + got, (DWORD)(cap - got), &k) < 0 || !k) break;
+    got += k;
+  }
+  *n = got;
+  return b;
+}
+
+static WINAPI int gp_hook(uintptr_t* token) {
+  if (token) *token = 1;
+  return 0;
+}
+static WINAPI void gp_unhook(uintptr_t token) { (void)token; }
+/* Ok: as imagens funcionam; o desenho segue com GenericError. out: os ganchos
+ * do SuppressBackgroundThread. */
+static WINAPI int GdiplusStartup_(uintptr_t* token, const void* in, void** out) {
+  (void)in;
+  if (token) *token = 1;
+  if (out) {
+    out[0] = (void*)gp_hook;
+    out[1] = (void*)gp_unhook;
+  }
+  return 0;
+}
+static WINAPI int GdipCreateBitmapFromStream(void* st, struct gpbitmap** out) {
+  size_t n = 0;
+  uint8_t* b;
+  if (!out) return 2;
+  *out = 0;
+  if (!st) return 2;
+  b = stream_read_all(st, &n);
+  if (!b) return 3;
+  *out = png_decode(b, n);
+  wheap_free(b);
+  if (!*out) wlogx("GDI+: imagem nao e PNG (ou PNG que nao li), bytes ", (uint64_t)n);
+  return *out ? 0 : 13; /* UnknownImageFormat */
+}
+static WINAPI int GdipCreateBitmapFromFile(const wchar16* name, struct gpbitmap** out) {
+  typedef HANDLE(WINAPI * cf_fn)(const wchar16*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
+  typedef DWORD(WINAPI * gs_fn)(HANDLE, DWORD*);
+  typedef BOOL(WINAPI * rf_fn)(HANDLE, void*, DWORD, DWORD*, void*);
+  typedef BOOL(WINAPI * ch_fn)(HANDLE);
+  cf_fn cf = (cf_fn)builtin_lookup("CreateFileW");
+  gs_fn gs = (gs_fn)builtin_lookup("GetFileSize");
+  rf_fn rf = (rf_fn)builtin_lookup("ReadFile");
+  ch_fn ch = (ch_fn)builtin_lookup("CloseHandle");
+  HANDLE f;
+  DWORD n, got = 0;
+  uint8_t* b;
+  if (!out) return 2;
+  *out = 0;
+  if (!name || !cf || !gs || !rf || !ch) return 2;
+  f = cf(name, 0x80000000u, 1, 0, 3, 0, 0); /* GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING */
+  if (f == (HANDLE)(intptr_t)-1) return 10; /* FileNotFound */
+  n = gs(f, 0);
+  b = n && n != 0xFFFFFFFFu ? (uint8_t*)wheap_alloc(n) : 0;
+  if (b && !rf(f, b, n, &got, 0)) got = 0;
+  ch(f);
+  if (!b) return 3;
+  *out = png_decode(b, got);
+  wheap_free(b);
+  return *out ? 0 : 13;
+}
+static WINAPI int GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE pal, struct gpbitmap** out) {
+  uint8_t* src = 0;
+  int w, h, i;
+  struct gpbitmap* b;
+  (void)pal;
+  if (!out) return 2;
+  *out = 0;
+  if (!gdi_bitmap_bgra(hbm, &src, &w, &h)) return 2;
+  b = gpbm_new(w, h);
+  if (b)
+    for (i = 0; i < w * h; i++) /* PixelFormat32bppRGB: o alfa do HBITMAP nao vale */
+      b->px[i] = 0xFF000000u | (uint32_t)src[i * 4 + 2] << 16 | (uint32_t)src[i * 4 + 1] << 8 | src[i * 4];
+  k_free(src);
+  *out = b;
+  return b ? 0 : 3;
+}
+/* DIB de 32 bits de cima para baixo com o alfa da imagem. Fundo com alfa:
+ * os pixels transparentes ficam sobre ele (como o GDI+). */
+static WINAPI int GdipCreateHBITMAPFromBitmap(void* img, HANDLE* out, uint32_t bg) {
+  typedef HANDLE(WINAPI * cds_fn)(HANDLE, const void*, DWORD, void**, HANDLE, DWORD);
+  cds_fn cds = (cds_fn)builtin_lookup("CreateDIBSection");
+  struct gpbitmap* b = gpbm_of(img);
+  struct {
+    DWORD size;
+    int32_t w, h;
+    uint16_t planes, bits;
+    DWORD comp, isize;
+    int32_t xppm, yppm;
+    DWORD used, important;
+  } bih;
+  uint32_t* bits = 0;
+  size_t i, n;
+  if (!out) return 2;
+  *out = 0;
+  if (!b || !cds) return 2;
+  memset(&bih, 0, sizeof(bih));
+  bih.size = 40;
+  bih.w = b->w;
+  bih.h = -b->h;
+  bih.planes = 1;
+  bih.bits = 32;
+  *out = cds(0, &bih, 0, (void**)&bits, 0, 0);
+  if (!*out || !bits) return 3;
+  n = (size_t)b->w * (size_t)b->h;
+  for (i = 0; i < n; i++) {
+    uint32_t p = b->px[i], a = p >> 24, ba = bg >> 24;
+    if (ba && a < 255) { /* sobre o fundo */
+      uint32_t r = ((p >> 16 & 255) * a + (bg >> 16 & 255) * (255 - a)) / 255;
+      uint32_t g = ((p >> 8 & 255) * a + (bg >> 8 & 255) * (255 - a)) / 255;
+      uint32_t bl = ((p & 255) * a + (bg & 255) * (255 - a)) / 255;
+      uint32_t na = a + ba * (255 - a) / 255;
+      p = na << 24 | r << 16 | g << 8 | bl;
+    }
+    bits[i] = p;
+  }
+  return 0;
+}
+static WINAPI int GdipBitmapGetPixel(void* img, int x, int y, uint32_t* c) {
+  struct gpbitmap* b = gpbm_of(img);
+  if (!b || !c || x < 0 || y < 0 || x >= b->w || y >= b->h) return 2;
+  *c = b->px[(size_t)y * b->w + x];
+  return 0;
+}
+static WINAPI int GdipBitmapSetPixel(void* img, int x, int y, uint32_t c) {
+  struct gpbitmap* b = gpbm_of(img);
+  if (!b || x < 0 || y < 0 || x >= b->w || y >= b->h) return 2;
+  b->px[(size_t)y * b->w + x] = c;
+  return 0;
+}
+static WINAPI int GdipCloneImage(void* img, void** out) {
+  struct gpbitmap* b = gpbm_of(img);
+  struct gpbitmap* c;
+  if (!out) return 2;
+  *out = 0;
+  if (!b) return 2;
+  c = gpbm_new(b->w, b->h);
+  if (!c) return 3;
+  memcpy(c->px, b->px, (size_t)b->w * (size_t)b->h * 4u);
+  *out = c;
+  return 0;
+}
+static WINAPI int GdipDisposeImage(void* img) {
+  struct gpbitmap* b = gpbm_of(img);
+  if (!b) return 2;
+  b->magic = 0;
+  wheap_free(b->px);
+  wheap_free(b);
+  return 0;
+}
+static WINAPI int GdipGetImageWidth(void* img, DWORD* v) {
+  struct gpbitmap* b = gpbm_of(img);
+  if (!b || !v) return 2;
+  *v = (DWORD)b->w;
+  return 0;
+}
+static WINAPI int GdipGetImageHeight(void* img, DWORD* v) {
+  struct gpbitmap* b = gpbm_of(img);
+  if (!b || !v) return 2;
+  *v = (DWORD)b->h;
+  return 0;
+}
+static WINAPI int GdipGetImagePixelFormat(void* img, int* f) {
+  if (!gpbm_of(img) || !f) return 2;
+  *f = 0x26200A; /* PixelFormat32bppARGB */
+  return 0;
+}
 
 /* ---------- kernel32/ole32: o que o WinRAR.exe ainda pedia ---------- */
 static WINAPI int MulDiv(int a, int b, int c) {
@@ -2583,9 +3358,8 @@ static WINAPI long AppPolicyGetProcessTerminationMethod(HANDLE tok, int* m) {
   return 0;
 }
 static WINAPI HANDLE OpenSemaphoreW(DWORD acc, BOOL inh, const wchar16* name) {
-  (void)acc; (void)inh; (void)name;
-  wset_lasterr(ERROR_FILE_NOT_FOUND);
-  return 0;
+  (void)acc; (void)inh;
+  return wnamed_open(name, OBJ_SEM); /* obj.c: tabela de nomes */
 }
 static WINAPI HANDLE CreateNamedPipeW(const wchar16* n, DWORD om, DWORD pm, DWORD mx, DWORD ob, DWORD ib, DWORD to,
                                       void* sa) {
@@ -2801,8 +3575,8 @@ const struct wine_sym uimisc_syms[] = {
     S(SetWindowsHookExW), S(UnhookWindowsHookEx), S(CallNextHookEx), S(SetWinEventHook), S(UnhookWinEvent),
     S(OpenClipboard), S(CloseClipboard), S(EmptyClipboard), S(SetClipboardData), S(GetClipboardData),
     S(IsClipboardFormatAvailable), S(EnumClipboardFormats), S(GetClipboardSequenceNumber), S(OleSetClipboard),
-    S(OleGetClipboard), S(OleFlushClipboard), S(DragAcceptFiles), S(DragQueryFileW), S(DragFinish),
-    S(RegisterDragDrop), S(RevokeDragDrop), S(DoDragDrop), S(CoLockObjectExternal), S(SetScrollInfo), S(GetScrollInfo), S(SetScrollPos),
+    S(OleGetClipboard), S(OleFlushClipboard), S(DragAcceptFiles), S(DragQueryFileW), S(DragQueryPoint), S(DragFinish),
+    S(RegisterDragDrop), S(RevokeDragDrop), S(ReleaseStgMedium), S(DoDragDrop), S(CoLockObjectExternal), S(SetScrollInfo), S(GetScrollInfo), S(SetScrollPos),
     S(GetScrollPos), S(SetScrollRange), S(GetScrollRange), S(ShowScrollBar), S(EnableScrollBar),
     S(GetScrollBarInfo), S(ScrollWindowEx), S(ScrollWindow), S(GetWindowPlacement), S(SetWindowPlacement),
     S(ChildWindowFromPointEx), S(GetLastActivePopup), S(FlashWindow), S(FlashWindowEx),
@@ -2827,6 +3601,9 @@ const struct wine_sym uimisc_syms[] = {
     S(SetMapMode), S(DPtoLP), S(LPtoDP), S(ExcludeClipRect), S(IntersectClipRect), S(GradientFill),
     S(GdipAddPathArc), S(GdipAddPathLine), S(GdipBitmapGetPixel), S(GdipBitmapSetPixel), S(GdipCloneBrush),
     S(GdipClosePathFigure), S(GdipCreateBitmapFromFile), S(GdipCreateBitmapFromHBITMAP), S(GdipCreateFromHDC),
+    {"GdiplusStartup", (void*)GdiplusStartup_}, S(CreateStreamOnHGlobal), S(GdipCreateBitmapFromStream),
+    S(GdipCreateHBITMAPFromBitmap), S(GdipCloneImage), S(GdipDisposeImage), S(GdipGetImageWidth), S(GdipGetImageHeight),
+    S(GdipGetImagePixelFormat),
     S(GdipCreatePath), S(GdipCreatePen1), S(GdipCreateSolidFill), S(GdipDeleteBrush), S(GdipDeleteGraphics),
     S(GdipDeletePath), S(GdipDeletePen), S(GdipDrawEllipse), S(GdipDrawLine), S(GdipDrawLineI), S(GdipDrawPath),
     S(GdipDrawRectangle), S(GdipFillEllipse), S(GdipFillPath), S(GdipFillPolygon), S(GdipFillRectangle),

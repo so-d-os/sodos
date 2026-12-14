@@ -1392,8 +1392,9 @@ static WINAPI BOOL IsProcessorFeaturePresent(DWORD f) {
 }
 static WINAPI BOOL IsDebuggerPresent(void) { return 0; }
 static WINAPI DWORD GetVersion(void) { return 0x23F00206u; } /* 6.2 build 9200 */
-static WINAPI uint16_t GetACP(void) { return 65001; }
-static WINAPI uint16_t GetOEMCP(void) { return 437; }
+/* UINT: com uint16_t o x64 so escrevia o AX e o chamador lia 0xFFFFFDE9 */
+static WINAPI uint32_t GetACP(void) { return 65001; }
+static WINAPI uint32_t GetOEMCP(void) { return 437; }
 static WINAPI BOOL IsValidCodePage(DWORD cp) { return cp == 65001 || cp == 437 || cp == 1252 || cp == 0; }
 
 /* ---------- strings ---------- */

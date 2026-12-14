@@ -246,6 +246,7 @@ struct wobj* wobj_new(int type) {
     memset(o, 0, sizeof(*o));
     o->type = type;
     o->refs = 0;
+    o->born_ms = k_ms();
   }
   return o;
 }
@@ -327,6 +328,7 @@ static struct wobj* file_ro_alias(struct wobj* o, DWORD acc) {
 void wfile_close(struct wobj* o);   /* file.c */
 void wsock_close(struct wobj* o);   /* net.c */
 void wsection_close(struct wobj* o); /* map.c */
+static void wnamed_closed(struct wobj* o); /* objetos com nome, abaixo */
 
 int wh_close(HANDLE h) {
   struct wproc* p = wp();
@@ -341,6 +343,7 @@ int wh_close(HANDLE h) {
   }
   p->handles[(v - H_BASE) / 4] = 0;
   wunlock();
+  if (o->named) wnamed_closed(o);
   wobj_unref(o);
   return 1;
 }
@@ -379,10 +382,201 @@ void wh_proc_exit_pipes(void) {
   if (n && wine_debug) wlogx("fim do processo: pipes, jobs e secoes fechados ", (uint64_t)n);
 }
 
+/* ---------- objetos com nome ----------
+ * Mutex, evento e semaforo com nome valem entre processos, como no Windows.
+ * Antes o nome era ignorado e cada processo ganhava um objeto seu: o servico
+ * do Office (OfficeClickToRun.exe /service) pegava o mutex "scenario resume"
+ * que o processo da instalacao segurava, achava que nao havia cenario rodando
+ * e recusava as tarefas com o erro 122 (14/12/2026).
+ * Os dados do WINE.DLL sao um so para todos os processos de uma copia, e os
+ * objetos ficam em memoria sem dono (wobj_new): a tabela e so nome -> objeto.
+ * "Global\" e "Local\" caem no mesmo nome (uma sessao so).
+ * O fim de um processo nao fecha os handles dele (wh_proc_exit_pipes): cada
+ * entrada conta quantos handles cada processo abriu por nome, e o
+ * wnamed_pid_gone solta os de quem acabou; mutex que ficou com ele e
+ * abandonado (volta livre). */
+#define WNAMED_MAX 256
+#define WNAME_LEN 128
+#define WNAMED_USERS 8
+struct wnamed {
+  struct wobj* o; /* 0 = vaga livre; com o, refs > 0 sempre (wobj_unref tira) */
+  wchar16 name[WNAME_LEN];
+  struct {
+    uint32_t kpid;
+    int n;
+  } users[WNAMED_USERS];
+};
+static struct wnamed wnamed_tab[WNAMED_MAX];
+
+static int wname_prefix(const wchar16* s, const char* p) {
+  while (*p)
+    if (*s++ != (wchar16)*p++) return 0;
+  return 1;
+}
+static const wchar16* wname_key(const wchar16* n) {
+  if (wname_prefix(n, "Global\\")) return n + 7;
+  if (wname_prefix(n, "Local\\")) return n + 6;
+  return n;
+}
+static int wname_eq(const wchar16* a, const wchar16* b) {
+  while (*a && *a == *b) a++, b++;
+  return *a == *b;
+}
+/* com a trava */
+static struct wnamed* wnamed_find(const wchar16* key) {
+  int i;
+  for (i = 0; i < WNAMED_MAX; i++)
+    if (wnamed_tab[i].o && wname_eq(wnamed_tab[i].name, key)) return &wnamed_tab[i];
+  return 0;
+}
+static void wnamed_user(struct wnamed* e, uint32_t kpid, int d) {
+  int i, vaga = -1;
+  for (i = 0; i < WNAMED_USERS; i++) {
+    if (e->users[i].n > 0 && e->users[i].kpid == kpid) {
+      e->users[i].n += d;
+      if (e->users[i].n < 0) e->users[i].n = 0;
+      return;
+    }
+    if (e->users[i].n <= 0 && vaga < 0) vaga = i;
+  }
+  if (d > 0 && vaga >= 0) { /* mais de 8 processos: o resto nao e contado (so fica preso) */
+    e->users[vaga].kpid = kpid;
+    e->users[vaga].n = d;
+  }
+}
+/* com a trava: a ultima referencia saiu */
+static void wnamed_drop_locked(struct wobj* o) {
+  int i;
+  for (i = 0; i < WNAMED_MAX; i++)
+    if (wnamed_tab[i].o == o) {
+      memset(&wnamed_tab[i], 0, sizeof(wnamed_tab[i]));
+      break;
+    }
+  o->named = 0;
+}
+/* Handle para o objeto de nome name; fresh e o objeto novo ja pronto, usado
+ * se o nome nao existe (senao e solto: o bInitialOwner/estado inicial do
+ * Windows tambem nao valem para um objeto que ja existia). open = so abre
+ * (Open*W): sem o nome, ERROR_FILE_NOT_FOUND. */
+static HANDLE wnamed_handle(const wchar16* name, int type, struct wobj* fresh, int open) {
+  const wchar16* key;
+  struct wnamed* e;
+  struct wobj* o;
+  uint32_t me = wp()->kpid;
+  HANDLE h;
+  int i, len;
+  if (!name || !name[0]) {
+    if (open) {
+      wset_lasterr(ERROR_INVALID_PARAMETER);
+      return 0;
+    }
+    wset_lasterr(0);
+    return fresh ? wh_new(fresh) : 0;
+  }
+  key = wname_key(name);
+  for (len = 0; key[len]; len++) {
+  }
+  wlock();
+  e = len < WNAME_LEN ? wnamed_find(key) : 0;
+  if (e) {
+    o = e->o;
+    if (o->type != type) {
+      wunlock();
+      if (fresh) k_free(fresh);
+      wset_lasterr(ERROR_INVALID_HANDLE);
+      return 0;
+    }
+    o->refs++; /* segura ate o wh_new */
+    wnamed_user(e, me, 1);
+    wunlock();
+    if (fresh) k_free(fresh);
+    h = wh_new(o);
+    wobj_unref(o);
+    wset_lasterr(open ? 0 : 183); /* ERROR_ALREADY_EXISTS */
+    return h;
+  }
+  if (open || !fresh) {
+    wunlock();
+    if (fresh) k_free(fresh);
+    wset_lasterr(ERROR_FILE_NOT_FOUND);
+    return 0;
+  }
+  if (len < WNAME_LEN) {
+    for (i = 0; i < WNAMED_MAX && wnamed_tab[i].o; i++) {
+    }
+    if (i < WNAMED_MAX) {
+      e = &wnamed_tab[i];
+      memset(e, 0, sizeof(*e));
+      memcpy(e->name, key, (size_t)(len + 1) * sizeof(wchar16));
+      e->o = fresh;
+      fresh->named = 1;
+      wnamed_user(e, me, 1);
+    } else {
+      wlogx("wnamed: tabela de nomes cheia; objeto fica so do processo ", me);
+    }
+  }
+  wunlock();
+  wset_lasterr(0);
+  return wh_new(fresh);
+}
+/* wh_close de um handle de objeto com nome: um a menos deste processo */
+static void wnamed_closed(struct wobj* o) {
+  int i;
+  uint32_t me = wp()->kpid;
+  wlock();
+  if (o->named)
+    for (i = 0; i < WNAMED_MAX; i++)
+      if (wnamed_tab[i].o == o) {
+        wnamed_user(&wnamed_tab[i], me, -1);
+        break;
+      }
+  wunlock();
+}
+/* util.c (wine_pid_gone): o processo kpid acabou sem fechar os handles */
+void wnamed_pid_gone(uint32_t kpid) {
+  int i, j, n, n_mtx = 0, n_ref = 0;
+  for (i = 0; i < WNAMED_MAX; i++) {
+    struct wobj* o;
+    int sig = 0;
+    n = 0;
+    wlock();
+    o = wnamed_tab[i].o;
+    if (o) {
+      if (o->type == OBJ_MUTEX && o->owner && o->owner_kpid == kpid) {
+        o->owner = 0;
+        o->count = 0;
+        o->owner_kpid = 0;
+        sig = 1;
+      }
+      for (j = 0; j < WNAMED_USERS; j++)
+        if (wnamed_tab[i].users[j].n > 0 && wnamed_tab[i].users[j].kpid == kpid) {
+          n = wnamed_tab[i].users[j].n;
+          wnamed_tab[i].users[j].n = 0;
+        }
+      if (n || sig) o->refs++; /* segura enquanto solta */
+      else o = 0;
+    }
+    wunlock();
+    if (!o) continue;
+    if (sig) {
+      wsignal_obj(o);
+      n_mtx++;
+    }
+    n_ref += n;
+    while (n-- > 0) wobj_unref(o);
+    wobj_unref(o);
+  }
+  if ((n_mtx || n_ref) && wine_debug) {
+    wlogx("fim do processo: mutex com nome abandonados ", (uint64_t)n_mtx);
+    wlogx("fim do processo: handles com nome soltos ", (uint64_t)n_ref);
+  }
+}
+
 /* Solta uma referencia; a ultima fecha o objeto. */
 void wobj_unref(struct wobj* o) {
   wlock();
   if (--o->refs > 0) o = 0;
+  else if (o->named) wnamed_drop_locked(o);
   wunlock();
   if (o && o->real) { /* copia somente leitura: solta a do arquivo de verdade */
     struct wobj* r = o->real;
@@ -607,6 +801,7 @@ static int obj_ready(struct wobj* o, uintptr_t me, int take, uint64_t now) {
     case OBJ_MUTEX:
       if (o->owner && o->owner != me) return 0;
       if (take) {
+        if (o->owner != me) o->owner_kpid = wp()->kpid;
         o->owner = me;
         o->count++;
       }
@@ -955,34 +1150,41 @@ static WINAPI void RtlExitUserProcess(DWORD code) { wexit((int)code); }
  * ERROR_ALREADY_EXISTS logo depois. O Firebird (ISC_map_file) via o 183 que o
  * CreateFile(OPEN_ALWAYS) do fb_lock ja existente deixou e esperava outro
  * processo inicializar a tabela de travas: na 2a execucao o banco nao abria. */
-static HANDLE new_event(int manual, int initial) {
+static HANDLE new_event(int manual, int initial, const wchar16* name) {
   struct wobj* o = wobj_new(OBJ_EVENT);
   if (!o) return 0;
   o->manual = manual;
   o->signaled = initial;
-  wset_lasterr(0);
-  return wh_new(o);
+  return wnamed_handle(name, OBJ_EVENT, o, 0); /* zera o erro ou da 183 */
 }
+/* nome ANSI -> UTF-16 (so ASCII nos nomes de objeto) */
+static const wchar16* wname_a(const char* a, wchar16* w, int n) {
+  int i;
+  if (!a) return 0;
+  for (i = 0; a[i] && i < n - 1; i++) w[i] = (wchar16)(uint8_t)a[i];
+  w[i] = 0;
+  return w;
+}
+/* Open*W de outros arquivos (compat.c, uimisc.c) */
+HANDLE wnamed_open(const wchar16* name, int type) { return wnamed_handle(name, type, 0, 1); }
 static WINAPI HANDLE CreateEventA(void* sa, BOOL manual, BOOL initial, const char* name) {
+  wchar16 w[WNAME_LEN];
   (void)sa;
-  (void)name;
-  return new_event(manual, initial);
+  return new_event(manual, initial, wname_a(name, w, WNAME_LEN));
 }
 static WINAPI HANDLE CreateEventW(void* sa, BOOL manual, BOOL initial, const wchar16* name) {
   HANDLE h;
   struct wobj* o;
   (void)sa;
-  (void)name;
-  h = new_event(manual, initial);
+  h = new_event(manual, initial, name);
   o = h ? wh_get(h, OBJ_EVENT) : 0;
-  if (o) o->u2 = (uint64_t)(uintptr_t)__builtin_return_address(0); /* quem criou (log de espera longa) */
+  if (o && !o->u2) o->u2 = (uint64_t)(uintptr_t)__builtin_return_address(0); /* quem criou (log de espera longa) */
   return h;
 }
 static WINAPI HANDLE CreateEventExW(void* sa, const wchar16* name, DWORD fl, DWORD acc) {
   (void)sa;
-  (void)name;
   (void)acc;
-  return new_event(fl & 1, (fl & 2) != 0);
+  return new_event(fl & 1, (fl & 2) != 0, name);
 }
 static WINAPI BOOL SetEvent(HANDLE h) {
   struct wobj* o = wh_get(h, OBJ_EVENT);
@@ -1007,18 +1209,17 @@ static WINAPI BOOL ResetEvent(HANDLE h) {
 static WINAPI HANDLE CreateMutexW(void* sa, BOOL owned, const wchar16* name) {
   struct wobj* o = wobj_new(OBJ_MUTEX);
   (void)sa;
-  (void)name;
   if (!o) return 0;
   if (owned) {
     o->owner = (uintptr_t)wteb();
+    o->owner_kpid = wp()->kpid;
     o->count = 1;
   }
-  wset_lasterr(0);
-  return wh_new(o);
+  return wnamed_handle(name, OBJ_MUTEX, o, 0);
 }
 static WINAPI HANDLE CreateMutexA(void* sa, BOOL owned, const char* name) {
-  (void)name;
-  return CreateMutexW(sa, owned, 0);
+  wchar16 w[WNAME_LEN];
+  return CreateMutexW(sa, owned, wname_a(name, w, WNAME_LEN));
 }
 static WINAPI HANDLE CreateMutexExW(void* sa, const wchar16* name, DWORD fl, DWORD acc) {
   (void)acc;
@@ -1027,9 +1228,7 @@ static WINAPI HANDLE CreateMutexExW(void* sa, const wchar16* name, DWORD fl, DWO
 static WINAPI HANDLE OpenMutexW(DWORD acc, BOOL inh, const wchar16* name) {
   (void)acc;
   (void)inh;
-  (void)name;
-  wset_lasterr(ERROR_FILE_NOT_FOUND);
-  return 0;
+  return wnamed_handle(name, OBJ_MUTEX, 0, 1);
 }
 static WINAPI BOOL ReleaseMutex(HANDLE h) {
   struct wobj* o = wh_get(h, OBJ_MUTEX);
@@ -1038,6 +1237,7 @@ static WINAPI BOOL ReleaseMutex(HANDLE h) {
   if (--o->count <= 0) {
     o->count = 0;
     o->owner = 0;
+    o->owner_kpid = 0;
   }
   wunlock();
   wsignal_obj(o);
@@ -1046,16 +1246,14 @@ static WINAPI BOOL ReleaseMutex(HANDLE h) {
 static WINAPI HANDLE CreateSemaphoreW(void* sa, int initial, int max, const wchar16* name) {
   struct wobj* o = wobj_new(OBJ_SEM);
   (void)sa;
-  (void)name;
   if (!o) return 0;
   o->count = initial;
   o->max = max;
-  wset_lasterr(0);
-  return wh_new(o);
+  return wnamed_handle(name, OBJ_SEM, o, 0);
 }
 static WINAPI HANDLE CreateSemaphoreA(void* sa, int initial, int max, const char* name) {
-  (void)name;
-  return CreateSemaphoreW(sa, initial, max, 0);
+  wchar16 w[WNAME_LEN];
+  return CreateSemaphoreW(sa, initial, max, wname_a(name, w, WNAME_LEN));
 }
 static WINAPI HANDLE CreateSemaphoreExW(void* sa, int initial, int max, const wchar16* name, DWORD f, DWORD a) {
   (void)f;

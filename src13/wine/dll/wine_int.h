@@ -186,6 +186,8 @@ struct wobj {
   int skip_ok;              /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (pipes) */
   int count, max;
   uintptr_t owner;
+  uint32_t owner_kpid;          /* mutex: processo do dono (abandono no wine_pid_gone) */
+  int named;                    /* esta na tabela de nomes (obj.c, wnamed) */
   uint64_t due;                 /* timer: k_ms de disparo (64 bits) */
   int armed;
   int period;
@@ -221,7 +223,9 @@ struct wobj {
   void* p1;
   void* p2;
   uint64_t u1, u2;
+  uint32_t fgen;                /* arquivo na memoria: geracao do disco quando carregou (file.c) */
   void* watch_ov;               /* pasta: ReadDirectoryChangesW pendente */
+  uint64_t born_ms;             /* k_ms da criacao (file.c: handle de vida longa grava direto) */
 };
 int wdir_watch_cancel(struct wobj* f); /* fill.c: 1 se havia vigia pendente */
 
@@ -512,6 +516,8 @@ int wpipe_flush(HANDLE h); /* -1 = nao e pipe */
 int wpipe_fileinfo(HANDLE h, int cls, void* buf, DWORD len);
 int wpipe_mode(HANDLE h);
 void wobj_unref(struct wobj* o); /* obj.c */
+HANDLE wnamed_open(const wchar16* name, int type); /* obj.c: Open*W de mutex/evento/semaforo com nome */
+void wnamed_pid_gone(uint32_t kpid);                /* obj.c: handles com nome de quem acabou */
 void wh_proc_exit_pipes(void);   /* obj.c: fim do processo, fecha os handles de pipe */
 /* Handle que e ponteiro (GDI, menu, HSTRING...): so le o "magic" se o
  * endereco pode ser nosso. O Chromium passa valores invalidos de proposito

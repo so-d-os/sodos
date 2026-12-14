@@ -178,8 +178,10 @@ static WINAPI BOOL CancelSynchronousIo(HANDLE t) {
   return 0;
 }
 /* um usuario, sem compartilhamento entre maquinas: travas sempre concedidas */
+void wfile_lock_sync(HANDLE h); /* file.c: quem trava divide o arquivo */
 static WINAPI BOOL LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) {
-  (void)h; (void)lo; (void)hi; (void)nlo; (void)nhi;
+  (void)lo; (void)hi; (void)nlo; (void)nhi;
+  wfile_lock_sync(h);
   return 1;
 }
 static WINAPI BOOL UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) {
@@ -927,6 +929,24 @@ static WINAPI BOOL PathIsRootW(const wchar16* p) {
   return p[0] && p[1] == ':' && wsep(p[2]) && !p[3];
 }
 static WINAPI BOOL PathIsUNCW(const wchar16* p) { return p && wsep(p[0]) && wsep(p[1]); }
+/* "D:\x" -> 3; -1 sem letra de unidade. Faltava (stub devolvia 0 = A:) para o
+ * servico do Office, que mede o espaco livre pela unidade. */
+static WINAPI int PathGetDriveNumberW(const wchar16* p) {
+  wchar16 c;
+  if (!p) return -1;
+  if (wsep(p[0]) && wsep(p[1]) && p[2] == '?' && wsep(p[3])) p += 4;
+  c = p[0];
+  if (c >= 'a' && c <= 'z') c = (wchar16)(c - 'a' + 'A');
+  return c >= 'A' && c <= 'Z' && p[1] == ':' ? c - 'A' : -1;
+}
+static WINAPI int PathGetDriveNumberA(const char* p) {
+  wchar16 w[8];
+  int i;
+  if (!p) return -1;
+  for (i = 0; i < 7 && p[i]; i++) w[i] = (wchar16)(uint8_t)p[i];
+  w[i] = 0;
+  return PathGetDriveNumberW(w);
+}
 static WINAPI void PathUnquoteSpacesW(wchar16* p) {
   size_t n = wl16(p);
   if (n >= 2 && p[0] == '"' && p[n - 1] == '"') {
@@ -2313,6 +2333,34 @@ static WINAPI unsigned MsiInstallProductW(const wchar16* path, const wchar16* cm
   return 1619u;
 }
 
+/* ---------- Windows Overlay Filter (wofutil.dll) ----------
+ * Compressao transparente de arquivos (CompactOS). O SODOS nao tem: nunca
+ * comprime, nenhum arquivo e "externo", e pedir a compressao e aceito sem
+ * efeito (o arquivo fica como esta). O servico do Office (repoman.dll,
+ * OfficeClickToRun.exe) carrega a DLL antes de gravar os binarios e, sem ela,
+ * a instalacao parava com o erro 4024 "problem streaming" (14/12/2026). */
+static WINAPI BOOL WofShouldCompressBinaries(const wchar16* vol, DWORD* alg) {
+  (void)vol;
+  if (alg) *alg = 0;
+  return 0;
+}
+static WINAPI long WofIsExternalFile(const wchar16* path, BOOL* ext, DWORD* prov, void* info, DWORD* len) {
+  (void)path; (void)info;
+  if (ext) *ext = 0;
+  if (prov) *prov = 0;
+  if (len) *len = 0;
+  return 0;
+}
+static WINAPI long WofSetFileDataLocation(HANDLE f, DWORD prov, void* info, DWORD len) {
+  (void)f; (void)prov; (void)info; (void)len;
+  return 0;
+}
+static WINAPI long WofGetDriverVersion(HANDLE h, DWORD prov, DWORD* ver) {
+  (void)h; (void)prov;
+  if (ver) *ver = 0;
+  return (long)0x80070032; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): sem driver */
+}
+
 /* ---------- Windows Web Services (webservices.dll, WWSAPI) ----------
  * Leitor/escritor de XML e SOAP. Ainda nao existe aqui: cada funcao falha
  * com E_NOTIMPL (e zera a saida), com o tamanho certo de argumentos. Antes
@@ -2538,9 +2586,12 @@ static WINAPI long CopyFile2(const wchar16* from, const wchar16* to, const DWORD
   if (CopyFileExW(from, to, 0, 0, 0, params && params[0] >= 8 ? params[1] : 0)) return 0;
   return (long)(int)(0x80070000u | (wget_lasterr() & 0xFFFF));
 }
+BOOL wfile_link_copy(const wchar16* link, const wchar16* target, int sym, DWORD fl); /* file.c */
 static WINAPI uint8_t CreateSymbolicLinkW(const wchar16* link, const wchar16* target, DWORD fl) {
-  (void)link; (void)target; (void)fl;
-  wset_lasterr(1314); /* ERROR_PRIVILEGE_NOT_HELD: como no Windows sem o privilegio */
+  /* arquivo: vira copia (file.c); pasta: ERROR_PRIVILEGE_NOT_HELD, como no
+   * Windows sem o privilegio */
+  if (wfile_link_copy(link, target, 1, fl)) return 1;
+  if (wget_lasterr() == ERROR_NOT_SUPPORTED) wset_lasterr(1314);
   return 0;
 }
 static WINAPI int GetSystemDefaultLocaleName(wchar16* buf, int n) {
@@ -2726,6 +2777,7 @@ const struct wine_sym fill_syms[] = {
 #ifndef __i386__
     S(CreateActCtxW), S(ActivateActCtx), S(DeactivateActCtx),
 #endif
+    S(WofShouldCompressBinaries), S(WofIsExternalFile), S(WofSetFileDataLocation), S(WofGetDriverVersion),
     S(WsCreateError), S(WsCreateHeap), S(WsCreateReader), S(WsCreateWriter), S(WsFreeError), S(WsFreeHeap),
     S(WsFreeReader), S(WsFreeWriter), S(WsGetErrorProperty), S(WsGetErrorString), S(WsSetInput), S(WsFillReader),
     S(WsReadToStartElement), S(WsReadStartElement), S(WsReadType),
@@ -2785,7 +2837,7 @@ const struct wine_sym fill_syms[] = {
     S(PathMatchSpecW), S(IsOS),
     S(PathAppendW), S(PathCombineW), S(PathFileExistsW), S(PathIsDirectoryW), S(PathRemoveFileSpecW),
     S(PathAddBackslashW), S(PathRemoveBackslashW), S(PathStripPathW), S(PathIsRelativeW), S(PathIsRootW),
-    S(PathIsUNCW), S(PathUnquoteSpacesW), S(PathQuoteSpacesW), S(PathRenameExtensionW), S(PathGetArgsW),
+    S(PathIsUNCW), S(PathGetDriveNumberW), S(PathGetDriveNumberA), S(PathUnquoteSpacesW), S(PathQuoteSpacesW), S(PathRenameExtensionW), S(PathGetArgsW),
     S(PathCanonicalizeW), S(PathAllocCanonicalize), S(PathAllocCombine), S(PathAppendA), S(PathCombineA), S(PathFileExistsA), S(PathIsDirectoryA),
     S(PathRemoveFileSpecA), S(PathAddBackslashA), S(PathRemoveBackslashA), S(PathFindFileNameA),
     S(PathFindExtensionA), S(PathStripPathA), S(PathIsRelativeA), S(PathUnquoteSpacesA),

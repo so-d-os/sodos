@@ -555,6 +555,25 @@ static int dir_is_empty(const char* path) {
 
 /* ---------- objetos de arquivo ---------- */
 /* 0 gravou (ou nada a gravar); -1 o disco recusou. */
+/* Geracao do conteudo no disco, por caminho (hash; as variaveis do WINE.DLL
+ * sao comuns aos processos da mesma copia). Sobe a cada gravacao que chega ao
+ * disco; o handle com a copia na memoria guarda a do carregamento e, no
+ * LockFileEx, recarrega se mudou (ver wfile_lock_sync). */
+static volatile uint32_t fgen_tab[512];
+static volatile uint32_t* fgen_of(const char* path) {
+  uint32_t h = 2166136261u;
+  for (; *path; path++) {
+    unsigned char c = (unsigned char)*path;
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c == '/') c = '\\';
+    h = (h ^ c) * 16777619u;
+  }
+  return &fgen_tab[h & 511u];
+}
+static void fgen_bump(struct wobj* f) {
+  f->fgen = __sync_add_and_fetch(fgen_of(f->path), 1); /* a propria escrita nao obriga a recarregar */
+}
+
 int wfile_flush(struct wobj* f) {
   int rc = 0;
   if (f->type != OBJ_FILE || !f->writable || !f->dirty || !f->path || (f->u2 & 2u)) return 0; /* modo direto: ja esta no disco */
@@ -562,6 +581,7 @@ int wfile_flush(struct wobj* f) {
     wlog("erro gravando ", f->path);
     rc = -1;
   }
+  fgen_bump(f);
   f->dirty = 0;
   return rc;
 }
@@ -652,6 +672,7 @@ static int fdirect_extend(struct wobj* f, uint64_t want) {
   if (want <= f->size) return 0;
   if (want > 0x7FF00000u) return -1;
   if (k_fwrite_at(f->path, f->size, 0, 0, (unsigned)want) != 0) return -1;
+  fgen_bump(f);
   f->size = (uint32_t)want;
   return 0;
 }
@@ -662,6 +683,7 @@ static int fdirect_extend(struct wobj* f, uint64_t want) {
  * bloco contiguo na arena abaixo de 4 GB, e o WriteFile dava ERROR_DISK_FULL.
  * Os temporarios de /d//WINE//TEMP continuam em RAM (ver RAM_MIN). */
 #define DIRECT_AT (32u << 20)
+#define LONG_MS 3000u /* handle aberto ha mais que isto: modo direto na escrita */
 #define F_NODIRECT 4u /* a unidade nao grava no lugar (FAT16, RAM): fica na memoria */
 static int fgo_direct(struct wobj* f) {
   if (!f->path || (f->u2 & (F_DIRECT | F_NODIRECT)) || f->ram || is_temp_path(f->path)) return 0;
@@ -677,6 +699,7 @@ static int fgo_direct(struct wobj* f) {
   f->cap = 0;
   f->dirty = 0;
   f->u2 |= F_DIRECT;
+  fgen_bump(f);
   if (wine_debug) wlogx("  arquivo grande passou ao modo direto, bytes ", f->size);
   return 1;
 }
@@ -837,6 +860,7 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
     }
     if (wine_debug) wlog("  arquivo em modo direto: ", path);
   } else if (f->writable) {
+    f->fgen = *fgen_of(path);
     if (st && disp != 2 && disp != 5 && size) {
       /* +1: o k_fload grava um 0 depois do ultimo byte. Com grow(f, size) um
        * arquivo de 8192 bytes (cache/LevelDB do Chromium) ganhava um buffer
@@ -1011,6 +1035,13 @@ BOOL wfile_write(struct wobj* f, const void* buf, DWORD n, DWORD* done, struct o
   {
     uint64_t pos = ov ? ((uint64_t)ov->off_high << 32 | ov->off) : f->pos;
     if (!fdirect(f) && (pos > f->size ? pos : f->size) + n > DIRECT_AT) fgo_direct(f);
+    /* Handle de vida longa (banco SQLite do Chrome: Cookies, History) tambem
+     * grava no lugar: na memoria, o conteudo so ia ao disco no
+     * FlushFileBuffers/CloseHandle, que nao vem quando o WIN encerra o
+     * processo a forca. O Chrome voltava com os cookies de horas antes, ja
+     * trocados pelo Google, e a sessao caia ("Verify it's you", 14/12/2026).
+     * No Windows o que o WriteFile entregou sobrevive ao fim do processo. */
+    if (!fdirect(f) && !(f->u2 & F_NODIRECT) && k_ms() - f->born_ms > LONG_MS) fgo_direct(f);
     if (fdirect(f)) {
       int rc;
       fdirect_size(f);
@@ -1026,6 +1057,7 @@ BOOL wfile_write(struct wobj* f, const void* buf, DWORD n, DWORD* done, struct o
         wset_lasterr(112);
         return 0;
       }
+      fgen_bump(f);
       if (pos + n > f->size) f->size = (uint32_t)(pos + n);
       if (!ov) f->pos = pos + n;
       if (done) *done = n;
@@ -1214,8 +1246,37 @@ static WINAPI DWORD GetFileType(HANDLE h) {
   if (f->type == OBJ_MISC && f->u1 == 0x4C554E) return 2; /* NUL: CHAR */
   return 0;
 }
+/* Quem trava trechos (LockFileEx/LockFile) divide o arquivo com outro handle
+ * ou processo: o SQLite trava antes de cada leitura. Um handle de escrita com
+ * a copia na memoria (ver CreateFile) so lia o que carregou ao abrir: o
+ * repoman do Office tem duas conexoes no operations.db; a que grava passa ao
+ * modo direto (LONG_MS) e a outra, que so le, esperava para sempre por uma
+ * mudanca que nunca via (a instalacao parava depois do download, 14/12/2026).
+ * Agora, se outro handle gravou no disco desde a carga (fgen), a copia e
+ * recarregada. Ler tudo pelo modo direto era lento demais: o servico do
+ * Office levava mais de um minuto so para abrir o banco de 16 MB. */
+void wfile_lock_sync(HANDLE h) {
+  struct wobj* f = wh_get(h, 0);
+  uint32_t g;
+  int n;
+  if (!f || f->type != OBJ_FILE || f->is_dir || !f->writable || fdirect(f) || f->ram) return;
+  if (!f->path || is_temp_path(f->path)) return;
+  g = *fgen_of(f->path);
+  if (g == f->fgen) return;
+  if (f->dirty) { /* gravou e nao mandou ao disco: nao joga fora o que e dele */
+    if (wine_debug) wlog("  LockFile: o disco mudou, mas o handle tem escrita pendente: ", f->path);
+    return;
+  }
+  n = k_fsize(f->path);
+  if (n < 0 || !grow(f, (uint64_t)n + 1)) return;
+  if (n && k_fread(f->path, 0, (char*)f->data, n) != n) return;
+  f->size = (uint32_t)n;
+  f->fgen = g;
+  if (wine_debug >= 2) wlog("  LockFile: copia recarregada do disco: ", f->path);
+}
 static WINAPI BOOL LockFileEx(HANDLE h, DWORD f, DWORD r, DWORD lo, DWORD hi, void* ov) {
-  (void)h; (void)f; (void)r; (void)lo; (void)hi; (void)ov;
+  (void)f; (void)r; (void)lo; (void)hi; (void)ov;
+  wfile_lock_sync(h);
   return 1;
 }
 static WINAPI BOOL UnlockFileEx(HANDLE h, DWORD r, DWORD lo, DWORD hi, void* ov) {
@@ -1489,6 +1550,56 @@ static WINAPI BOOL CopyFileW(const wchar16* from, const wchar16* to, BOOL fail_e
     wset_lasterr(ERROR_FILE_NOT_FOUND);
     return 0;
   }
+  return 1;
+}
+/* Links (CreateHardLinkW, CreateSymbolicLinkW em compat.c e fill.c): o FAT
+ * nao tem; vira uma copia do arquivo. O Office Click-to-Run monta a pasta
+ * Microsoft Office\root com links para os arquivos baixados em
+ * Updates\Download (coluna HardLinkFlags do operations.db); com a recusa
+ * (ERROR_NOT_SUPPORTED, 1314) o servico tentava de novo a cada minuto e a
+ * instalacao parava depois do download (14/12/2026). Custa o espaco da copia.
+ * O alvo relativo do link simbolico conta da pasta do link. Pasta: nao. */
+BOOL wfile_link_copy(const wchar16* link, const wchar16* target, int sym, DWORD fl) {
+  char a[300], b[300];
+  wfpath16(link, a, (int)sizeof(a));
+  if (sym && target && target[0] && target[1] != ':' && target[0] != '\\' && target[0] != '/') {
+    char* t = wdup16to8(target);
+    char rel[600];
+    int n = (int)strlen(a);
+    while (n > 0 && a[n - 1] != '\\') n--;
+    if (!t || n + (int)strlen(t) >= (int)sizeof(rel)) {
+      if (t) k_free(t);
+      wset_lasterr(ERROR_PATH_NOT_FOUND);
+      return 0;
+    }
+    memcpy(rel, a, (size_t)n);
+    strcpy(rel + n, t);
+    k_free(t);
+    wfpath(rel, b, (int)sizeof(b));
+  } else {
+    wfpath16(target, b, (int)sizeof(b));
+  }
+  wlog(sym ? "link simbolico vira copia: " : "link fisico vira copia: ", a);
+  wlog("  de ", b);
+  if ((sym && (fl & 1)) || dir_exists(b)) {
+    wlog("  link de pasta: sem suporte ", b);
+    wset_lasterr(ERROR_NOT_SUPPORTED);
+    return 0;
+  }
+  if (k_fsize(a) >= 0 || dir_exists(a)) {
+    wset_lasterr(ERROR_ALREADY_EXISTS);
+    return 0;
+  }
+  if (k_fsize(b) < 0) {
+    wset_lasterr(ERROR_FILE_NOT_FOUND);
+    return 0;
+  }
+  if (!copy_file(b, a)) {
+    wlog("  a copia falhou: ", a);
+    wset_lasterr(ERROR_ACCESS_DENIED);
+    return 0;
+  }
+  wprof_touch(a);
   return 1;
 }
 static WINAPI BOOL CreateDirectoryW(const wchar16* name, void* sa) {

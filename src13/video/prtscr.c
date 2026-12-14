@@ -10,6 +10,9 @@
  * que copiar a mao. SET PRTSCRCOPY=pasta troca o destino; SET PRTSCRCOPY=0
  * desliga.
  *
+ * A tecla PrtSc so copia a tela no laco do WIN; o PNG e a gravacao vao para
+ * uma thread do kernel fora da CPU0 (shot_async, no fim do arquivo).
+ *
  * Nas telas de texto (Ctrl+F1..F12) o PNG e desenhado das celulas 80x25
  * (vga_text) com a fonte atual e a paleta VGA: 640x400, 8x16 por letra.
  */
@@ -24,6 +27,7 @@
 #include "fbcon.h"
 #include "visual.h"
 #include "clip.h"
+#include "kthread.h"
 
 int win_screen_bgr(int y, uint8_t* dst, int max);
 
@@ -146,6 +150,12 @@ static int shot_store(const char* path, uint8_t* rgb, int w, int h, char* out_pa
   return len;
 }
 
+static int shot_async(uint8_t* rgb, int w, int h);
+
+/* out_path 0 (a tecla PrtSc no laco do WIN): so a copia da tela fica aqui; o
+ * PNG e a gravacao vao para uma thread fora da CPU0 (shot_async) e o mouse
+ * nao para. Devolve 1 nesse caso. Com out_path (comando PRTSC), tudo aqui,
+ * e devolve o tamanho do PNG. */
 int prtscr_save(char* out_path, int max) {
   shot_last_copy[0] = 0;
   int w = 0, h = 0, y, x, n, rc;
@@ -154,8 +164,13 @@ int prtscr_save(char* out_path, int max) {
   char path[80];
   /* a tela que se ve: o comando PRTSC pode vir de uma tela do DOS ao fundo */
   if (!win_shown_size(&w, &h) || w < 1 || h < 1) return -1;
-  rc = shot_path(path);
-  if (rc < 0) return rc;
+  if (out_path) {
+    rc = shot_path(path);
+    if (rc < 0) return rc;
+  } else if (!drives_is_mounted('Z')) {
+    serial_puts("[prtscr] sem Z:\n");
+    return -2;
+  }
 
   row = (uint8_t*)kmalloc((uint32_t)(w * 3));
   rgb = (uint8_t*)umalloc_owned((uint32_t)w * (uint32_t)h * 3u, 0);
@@ -179,6 +194,14 @@ int prtscr_save(char* out_path, int max) {
   }
   win_shot_vram(0);
   kfree(row);
+  if (!out_path) {
+    if (shot_async(rgb, w, h) == 0) return 1;
+    rc = shot_path(path);   /* sem a thread: aqui mesmo, como antes */
+    if (rc < 0) {
+      ufree(rgb);
+      return rc;
+    }
+  }
   return shot_store(path, rgb, w, h, out_path, max);
 }
 
@@ -323,4 +346,94 @@ int prtscr_area_as(const void* rgba, int w, int h, const char* pre, char* out_pa
   }
   ufree(png);
   return ok ? len : -4;
+}
+
+/* ---------- PrtSc fora do laco do WIN ----------
+ * A tecla PrtSc parava o mouse ~0,4 s (14/12/2026, 3840x1080): o PNG
+ * (~130 ms) e a gravacao no Z: e no /d/TEMP rodavam dentro do laco do WIN,
+ * na CPU0. Agora o laco so copia a tela para a RAM e poe na fila; uma thread
+ * do kernel (pid 0, fora da CPU0) comprime sem o BKL (png.c pega o BKL so
+ * para alocar) e grava com ele. O disco ainda segura o BKL enquanto grava,
+ * mas o PNG, a parte maior, sai do caminho do mouse.
+ * As variaveis ficam no fim do arquivo por causa da TROCA (docs/TROCA.md). */
+#define SHOT_FILA 3
+/* Uma variavel so, com folga nas pontas: varias pequenas vizinhas deixavam
+ * a TROCA sem saber se um endereco era o fim de uma ou o comeco da outra. */
+static struct {
+  int folga0;
+  volatile int ini, fim, word;
+  int tid;
+  int w[SHOT_FILA], h[SHOT_FILA];
+  uint8_t* rgb[SHOT_FILA];
+  int folga1[2];
+} shot_q;
+
+static int shot_worker(void* arg) {
+  (void)arg;
+  for (;;) {
+    uint8_t* rgb;
+    uint8_t* png;
+    int w, h, k, len = 0;
+    char path[80];
+    kt_bkl_enter_kernel();
+    if (shot_q.ini == shot_q.fim) {
+      shot_q.word = 0;
+      kt_bkl_leave();
+      kt_futex_wait(&shot_q.word, 0, 60000);
+      continue;
+    }
+    k = shot_q.ini % SHOT_FILA;
+    rgb = shot_q.rgb[k];
+    w = shot_q.w[k];
+    h = shot_q.h[k];
+    shot_q.rgb[k] = 0;
+    shot_q.ini++;
+    kt_bkl_leave();
+
+    png = png_encode_rgb(rgb, w, h, w * 3, SHOT_LEVEL, &len);   /* sem o BKL */
+
+    kt_bkl_enter_kernel();
+    ufree(rgb);
+    if (!png) {
+      serial_puts("[prtscr] PNG falhou\n");
+    } else if (shot_path(path) == 0) {
+      int rc = file_save(path, (const char*)png, len);
+      serial_puts("[prtscr] ");
+      serial_puts(path);
+      serial_puts(rc == 0 ? " ok\n" : " ERRO ao gravar\n");
+      if (rc == 0) {
+        /* entre as duas gravacoes o WIN pega o BKL de volta */
+        kt_bkl_leave();
+        kt_bkl_enter_kernel();
+        shot_copy(path, png, len);
+      }
+    }
+    if (png) ufree(png);
+    kt_bkl_leave();
+  }
+  return 0;
+}
+
+/* Mundo (com o BKL): poe a copia da tela na fila da thread. 0 = ela cuida
+ * (e libera rgb); -1 = fila cheia ou sem thread, quem chamou grava. */
+static int shot_async(uint8_t* rgb, int w, int h) {
+  int k;
+  if (shot_q.fim - shot_q.ini >= SHOT_FILA) return -1;
+  if (!shot_q.tid || !kt_thread_alive(shot_q.tid)) {
+    if (kt_online_count() < 2) return -1;
+    shot_q.tid = kt_thread_create_kernel(shot_worker, 0, 65536, ~1u);
+    if (shot_q.tid <= 0) {
+      shot_q.tid = 0;
+      serial_puts("[prtscr] thread do PNG nao criada: grava no laco do WIN\n");
+      return -1;
+    }
+  }
+  k = shot_q.fim % SHOT_FILA;
+  shot_q.rgb[k] = rgb;
+  shot_q.w[k] = w;
+  shot_q.h[k] = h;
+  shot_q.fim++;
+  shot_q.word = 1;
+  kt_futex_wake(&shot_q.word, 1);
+  return 0;
 }

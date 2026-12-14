@@ -7,8 +7,10 @@ Headers no cc:
   include/unistd.h, dirent.h, fcntl.h, sys/types.h, sys/stat.h
 
 O que tem:
-  open/close/read/write/lseek/creat (arquivo inteiro na memoria, ate 64 MB;
-  grava no close ou no fsync), O_CREAT/O_TRUNC/O_APPEND/O_EXCL, ftruncate,
+  open/close/read/write/lseek/creat (arquivo inteiro na memoria, gravado no
+  close ou no fsync; acima de 64 MB, ou 256 MB com O_RDWR, le e grava direto
+  no disco em pedacos com k_fread/k_fwrite_at, ate 2 GB, onde a unidade grava
+  trecho no lugar: FAT32.DLL), O_CREAT/O_TRUNC/O_APPEND/O_EXCL, ftruncate,
   dup, fstat/stat (com st_mtime da entrada FAT), access, unlink, mkdir,
   rmdir, chdir, getcwd, isatty, opendir/readdir/closedir, getpid & cia,
   sleep/usleep (espera ocupada no k_ms), sysconf. read(0) le do stdin.

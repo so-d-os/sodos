@@ -825,6 +825,17 @@ __attribute__((noreturn, used)) void wine_unwind_impl(uint64_t end_frame, uint64
 }
 
 int wmem_readable(const void* p, size_t n); /* vm.c */
+/* excecao C++ cujo objeto leva E_NOTIMPL (0x80004001) nas primeiras palavras:
+ * sai na serial mesmo depois das 6 primeiras (o repoman do Office lanca
+ * dezenas antes da que interessa, 14/12/2026) */
+static int cxx_has_notimpl(const struct exc_record* rec) {
+  const uint32_t* o = (const uint32_t*)(uintptr_t)rec->info[1];
+  int k;
+  if (!o || !wmem_readable(o, 64)) return 0;
+  for (k = 0; k < 16; k++)
+    if (o[k] == 0x80004001u) return 1;
+  return 0;
+}
 /* 1 = algum handler mandou continuar (o contexto pode ter mudado). */
 static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
   struct wproc* p = wp();
@@ -841,7 +852,8 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
    * de proposito para o NullReferenceException): os 4 primeiros de cada
    * processo, antes de qualquer handler. O coreclr relanca os de codigo
    * nativo como "internal error" e o lugar original se perdia. */
-  if (rec->code == 0xE06D7363u && p->cxx_reports < 6 && rec->nparams >= 4) {
+  if (rec->code == 0xE06D7363u && rec->nparams >= 4 &&
+      (p->cxx_reports < 6 || (p->cxx_reports < 12 && cxx_has_notimpl(rec)))) {
     /* excecao C++: o nome do primeiro tipo do ThrowInfo e o comeco do objeto */
     struct wmod* m = pe_from_addr((uint64_t)(uintptr_t)rec->address);
     const uint8_t* base = (const uint8_t*)(uintptr_t)rec->info[3];

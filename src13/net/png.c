@@ -14,8 +14,23 @@
 #define PNG_FREE(p) free(p)
 #else
 #include "mm.h"
-#define PNG_ALLOC(n) umalloc_owned((uint32_t)(n), 0)
-#define PNG_FREE(p) ufree(p)
+#include "kthread.h"
+/* O PrtSc do WIN comprime numa thread do kernel sem o BKL (prtscr.c): so a
+ * alocacao precisa dele. No mundo, que ja o segura, so conta mais um. */
+static void* png_alloc(uint32_t n) {
+  void* p;
+  kt_bkl_enter_kernel();
+  p = umalloc_owned(n, 0);
+  kt_bkl_leave();
+  return p;
+}
+static void png_free(void* p) {
+  kt_bkl_enter_kernel();
+  ufree(p);
+  kt_bkl_leave();
+}
+#define PNG_ALLOC(n) png_alloc((uint32_t)(n))
+#define PNG_FREE(p) png_free(p)
 #endif
 
 #define PNG_ZHASH 16384

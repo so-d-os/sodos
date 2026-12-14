@@ -27,6 +27,7 @@
 #include "rec.h"
 #include "nvme.h"
 #include "reboot.h"
+#include "keymap.h"
 #include "wine.h"
 #include "vmem.h"
 #include "irq.h"
@@ -1278,6 +1279,15 @@ static int k_gui_dnd(int op, char* buf, int max) {
   gui_thread_leave(g);
   return r;
 }
+/* Forma da seta sobre a janela do programa: 0 seta, 1 <->, 2 vertical,
+ * 3 diagonal NO-SE, 4 diagonal NE-SO, 5 mover, 6 texto (SETA_* do so.h). Kernels
+ * de 2026-12-14 (build 497) em diante: k_dl_sym(0, "k_gui_cursor", 0). */
+static int k_gui_cursor(int forma) {
+  int g = gui_thread_enter();
+  int r = gui_cursor_set(forma);
+  gui_thread_leave(g);
+  return r;
+}
 static int k_gui_clip(int on) {
   int g = gui_thread_enter();
   int r = gui_clip_set(on);
@@ -1462,6 +1472,13 @@ static int k_gui_min(int op) {
   int r = gui_min_set(op);
   gui_thread_leave(g);
   return r;
+}
+/* Modificadores apertados agora: bit 0 Shift, 1 Ctrl, 2 Alt (os GUI_MOD_*).
+ * O clique do WIN (GUI_EV_DOWN) nao os leva: o Explorer pergunta aqui para o
+ * Ctrl+clique e o Shift+clique marcarem varios arquivos. So le as flags do
+ * teclado: sem BKL. */
+static int k_kbd_mods(void) {
+  return (keymap_shift() ? 1 : 0) | (kbd_ctrl_down() ? 2 : 0) | (kbd_alt_down() ? 4 : 0);
 }
 /* Tela cheia (F11) da janela do programa: id < 0 a principal (k_gui_open),
  * senao uma do k_gui_win_open. op < 0 consulta, 0 sai, 1 entra. Devolve 1 em
@@ -2285,6 +2302,7 @@ static const struct kexp table[] = {
   EXP(k_gui_raw),
   EXP(k_gui_hover),
   EXP(k_gui_dnd),
+  EXP(k_gui_cursor),
   EXP(k_gui_clip),
   EXP(k_gui_pixels),
   EXP(k_gui_quality),
@@ -2397,6 +2415,8 @@ static const struct kexp table[] = {
   EXP(k_sched_ctl),
   /* minimizar/restaurar a janela do programa (build 465) */
   EXP(k_gui_min),
+  /* Shift/Ctrl/Alt apertados (Ctrl+clique no Explorer) */
+  EXP_NOLOCK(k_kbd_mods),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

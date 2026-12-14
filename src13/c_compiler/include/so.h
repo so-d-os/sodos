@@ -87,6 +87,16 @@ unsigned k_drive_mask(void);
 int k_vput(int row, int col, const unsigned short* cells, int n);
 /* cursor na linha/coluna; row < 0 esconde */
 void k_cursor(int row, int col);
+/* Forma da seta do mouse sobre a janela do programa no WIN (com foco e o
+ * mouse na area dela). int k_gui_cursor(int forma), build 497 em diante:
+ * procure com k_dl_sym(0, "k_gui_cursor", 0). */
+#define SETA_NORMAL 0
+#define SETA_HORIZ 1   /* <-> (mudar a largura) */
+#define SETA_VERT 2    /* mudar a altura */
+#define SETA_NOSE 3    /* diagonal: canto de cima a esquerda */
+#define SETA_NESO 4    /* diagonal: canto de cima a direita */
+#define SETA_MOVER 5
+#define SETA_TEXTO 6
 /* Tamanho da tela de celulas (k_vput usa o passo cols). 80x25 no DOS; numa
  * janela do Command do WIN, depois desta chamada a grade segue o tamanho da
  * janela e cada mudanca chega a k_getc/k_trygetc como KEY_RESIZE.
@@ -686,6 +696,10 @@ int k_gui_transp(int on);
  * aplica no proximo quadro e o programa recebe GUI_EV_RESIZE. Build 76; quem
  * roda em kernel antigo procura com k_dl_sym(0, "k_gui_max", 0). */
 int k_gui_max(int op);
+/* Shift (bit 0), Ctrl (1) e Alt (2) apertados agora, como os GUI_MOD_*: o
+ * GUI_EV_DOWN nao os leva (Ctrl+clique, Shift+clique). Build 496; em kernel
+ * antigo procure com k_dl_sym(0, "k_kbd_mods", 0). */
+int k_kbd_mods(void);
 /* Tela cheia (a mesma do F11: sem titulo e sem barra de tarefas). id < 0 a
  * janela do k_gui_open, senao uma do k_gui_win_open. op 1 entra, 0 sai, < 0
  * so consulta. Devolve 1 em tela cheia, 0 nao, -1 sem janela. Procure com

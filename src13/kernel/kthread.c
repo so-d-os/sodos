@@ -2163,6 +2163,21 @@ int kt_thread_create_rt(int (*fn)(void*), void* arg, uint32_t stack_size, int cp
   return tid;
 }
 
+/* Thread comum do kernel (prioridade normal, sem CPU reservada) nas CPUs de
+ * mask: pid 0, como a de tempo real, para nao morrer no fim do programa que o
+ * mundo rodava quando ela nasceu (o PrtSc do WIN: prtscr.c). */
+int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask) {
+  int tid;
+  struct task* t;
+  kt_create_kernel = 1;
+  tid = kt_thread_create(fn, arg, stack_size, mask);
+  kt_create_kernel = 0;
+  if (tid <= 0) return tid;
+  t = find_tid(tid);
+  if (t) t->pid = 0;
+  return tid;
+}
+
 /* CPUs reservadas (para o TOP e o comando RIT). */
 uint32_t kt_rt_mask(void) { return rt_mask; }
 

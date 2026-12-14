@@ -893,6 +893,7 @@ void wine_pid_gone(uint32_t kpid) {
   }
 #endif
   wlock_pid_gone(kpid); /* obj.c: a trava global nao fica com quem acabou */
+  wnamed_pid_gone(kpid); /* obj.c: mutex/eventos com nome que ele segurava */
   {
     void wprops_pid_gone(uint32_t kpid); /* uimisc.c: SetProp, subclasses, menus, rolagem */
     void wdib_pid_gone(uint32_t kpid);   /* gdi.c: DIBs de 1..24 bits */

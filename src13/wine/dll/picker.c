@@ -10,6 +10,9 @@
  * do main.c, wpick_world_service: so ela pode abrir programa no WIN) abre
  *   D:\EXPLORER.EXE "/PICK|Z:\PICKn.TXT|pasta inicial|titulo"
  * e a thread espera o arquivo de resposta: "OK <pasta>\n" ou "CANCEL\n".
+ * Abrir com FOS_ALLOWMULTISELECT / OFN_ALLOWMULTISELECT (o "Enviar arquivos"
+ * do Google Drive no Chrome) pede "|MULTI" e le os outros nas linhas
+ * "MAIS <caminho>" ate o "FIM" (utils/explorer.c).
  *
  * Objetos COM (comobj generico de winrt.c, a vtable diz o metodo):
  *   FileOpenDialog  IUnknown 0-2, IModalWindow 3 Show, IFileDialog 4-26,
@@ -109,16 +112,51 @@ static void cp850_to_u8(const char* s, char* out, int max) {
   out[o] = 0;
 }
 
+/* Linhas "MAIS <caminho>" da resposta (CP850) -> caminhos em UTF-8 separados
+ * por '\n' (k_free). 0 = nenhuma. */
+static char* more_lines(const char* b) {
+  const char* p;
+  char* r;
+  int o = 0, cap = (int)strlen(b) * 3 + 1;
+  if (!strstr(b, "\nMAIS ")) return 0;
+  r = (char*)k_malloc((unsigned)cap);
+  if (!r) return 0;
+  r[0] = 0;
+  for (p = strstr(b, "\nMAIS "); p; p = strstr(p, "\nMAIS ")) {
+    char one[300];
+    int k = 0;
+    p += 6;
+    while (p[k] && p[k] != '\n' && k < (int)sizeof(one) - 1) {
+      one[k] = p[k];
+      k++;
+    }
+    one[k] = 0;
+    p += k;
+    if (!k) continue;
+    if (o) r[o++] = '\n';
+    cp850_to_u8(one, r + o, cap - o);
+    o += (int)strlen(r + o);
+  }
+  if (!o) {
+    k_free(r);
+    return 0;
+  }
+  return r;
+}
+
 /* Abre o Explorer como dialogo e espera. mode: "PICK" (pasta), "OPEN" ou
  * "SAVE" (arquivo; filters "Rotulo=*.a,*.b;..." e o nome sugerido). 1 =
- * escolheu (out; *flt = o filtro escolhido, a partir de 0). */
+ * escolheu (out; *flt = o filtro escolhido, a partir de 0). multi (so OPEN):
+ * o Explorer deixa marcar varios; o primeiro vem em out e os outros em *more
+ * (UTF-8, um por linha, k_free; 0 = so um). */
 int wpick_run(const char* mode, const char* title, const char* init, const char* filters, const char* fname,
-              char* out, int max, int* flt) {
+              char* out, int max, int* flt, int multi, char** more) {
   struct wproc* p = wp();
   char res[64], t[80], in[300], nm[300];
   int seq, n, got = 0;
   uint64_t t0;
   out[0] = 0;
+  if (more) *more = 0;
   /* um dialogo por vez no sistema todo (o WIN so guarda um pedido) */
   for (;;) {
     pk_take();
@@ -136,8 +174,9 @@ int wpick_run(const char* mode, const char* title, const char* init, const char*
     snprintf(pk_arg, sizeof(pk_arg), "/PICK|%s|%s|%s", res, in, t);
   } else {
     san(nm, fname ? fname : "", (int)sizeof(nm));
-    snprintf(pk_arg, sizeof(pk_arg), "/%s|%s|%s|%s|%s|%s", mode, res, in, t,
-             filters && filters[0] ? filters : "Todos os arquivos (*.*)=*.*", nm);
+    snprintf(pk_arg, sizeof(pk_arg), "/%s|%s|%s|%s|%s|%s%s", mode, res, in, t,
+             filters && filters[0] ? filters : "Todos os arquivos (*.*)=*.*", nm,
+             multi && mode[0] == 'O' ? "|MULTI" : "");
   }
   pk_owner = p;
   pk_state = 1;
@@ -151,23 +190,30 @@ int wpick_run(const char* mode, const char* title, const char* init, const char*
     for (;;) {
       n = k_fsize(res);
       if (n > 0) {
-        char b[600];
-        if (n >= (int)sizeof(b)) n = (int)sizeof(b) - 1;
-        if (k_fread(res, 0, b, n) == n) {
+        /* com varios arquivos a resposta passa de 600 bytes */
+        char* b = n < 4 * 1024 * 1024 ? (char*)k_malloc((unsigned)n + 1) : 0;
+        int done = 0;
+        if (b && k_fread(res, 0, b, n) == n) {
           b[n] = 0;
-          if (n > 0 && b[n - 1] == '\n') {
-            /* "OK caminho\n" (pasta) ou "OK caminho\nFILTRO n\nEXTRA n\n" */
-            char* e = strchr(b, '\n');
+          /* "OK caminho\n" (pasta), "OK caminho\nFILTRO n\nEXTRA n\n" ou,
+           * com varios, o mesmo + "MAIS caminho\n"... + "FIM\n" */
+          if (b[n - 1] == '\n' && (!strstr(b, "\nMAIS ") || (n >= 5 && !strcmp(b + n - 5, "\nFIM\n")))) {
             char* f = strstr(b, "\nFILTRO ");
+            char* m = more ? more_lines(b) : 0;
+            char* e = strchr(b, '\n');
             if (e) *e = 0;
             if (b[0] == 'O' && b[1] == 'K' && b[2] == ' ') {
               cp850_to_u8(b + 3, out, max);
               got = out[0] != 0;
               if (flt) *flt = f ? atoi(f + 8) : 0;
             }
-            break;
+            if (got && m) *more = m;
+            else k_free(m);
+            done = 1;
           }
         }
+        k_free(b);
+        if (done) break;
       }
       if (wnow_ms() - t0 > 30ull * 60 * 1000 || p->exit_req) break;
       k_futex_wait(&p->exit_req, 0, 150);
@@ -180,12 +226,28 @@ int wpick_run(const char* mode, const char* title, const char* init, const char*
   pk_give();
   k_futex_wake(&pk_state, -1);
   wlog(got ? "Dialogo do Explorer: escolhido " : "Dialogo do Explorer: cancelado", got ? out : 0);
+  if (got && more && *more) wlog("Dialogo do Explorer: e mais ", *more);
   return got;
 }
 
 /* Abre o Explorer no modo selecionar pasta e espera. 1 = escolheu (out). */
 int wpick_folder(const char* title, const char* init, char* out, int max) {
-  return wpick_run("PICK", title, init, 0, 0, out, max, 0);
+  return wpick_run("PICK", title, init, 0, 0, out, max, 0, 0, 0);
+}
+
+/* Rastro das chamadas aos objetos do seletor (dialogo, lista, itens): so
+ * acontecem com um dialogo aberto. "seletor: ShellItem slot 5 a0=...".
+ * QueryInterface (slot 0): o Data1 do IID. Ate 400 linhas por processo. */
+static volatile int pk_trace_n;
+static void pk_trace(struct comobj* self, int slot, const uintptr_t* a) {
+  char t[160];
+  if (wine_debug < 2 || __sync_fetch_and_add(&pk_trace_n, 1) >= 400) return; /* WINEDEBUG=2 */
+  if (slot == 0)
+    snprintf(t, sizeof(t), "%s QI %08x", self->name, a[0] ? (unsigned)*(const uint32_t*)a[0] : 0u);
+  else
+    snprintf(t, sizeof(t), "%s slot %d a0=%llx a1=%llx a2=%llx", self->name, slot, (unsigned long long)a[0],
+             (unsigned long long)a[1], (unsigned long long)a[2]);
+  wlog("seletor: ", t);
 }
 
 /* ---------- IShellItem / IShellItemArray ---------- */
@@ -200,8 +262,20 @@ static struct comobj* item_new8(const char* path) {
   return plain_new("ShellItem", item_handler, w);
 }
 
+/* 1 se path e uma pasta (raiz "D:\" inclusive) */
+static int path_is_dir16(const wchar16* path) {
+  typedef DWORD(WINAPI * gfa_fn)(const wchar16*);
+  gfa_fn gfa = (gfa_fn)builtin_lookup("GetFileAttributesW");
+  DWORD at;
+  if (!path || !path[0]) return 0;
+  if (!gfa) return 1;
+  at = gfa(path);
+  return at != 0xFFFFFFFFu && (at & 0x10); /* FILE_ATTRIBUTE_DIRECTORY */
+}
+
 static long item_handler(struct comobj* self, int slot, uintptr_t* a) {
   const wchar16* path = (const wchar16*)self->data;
+  pk_trace(self, slot, a);
   switch (slot) {
     case 5: { /* GetDisplayName(sigdn, LPWSTR*): o caminho em todos os modos */
       wchar16** out = (wchar16**)a[1];
@@ -258,8 +332,10 @@ static long item_handler(struct comobj* self, int slot, uintptr_t* a) {
       *out = d;
       return S_OK;
     }
-    case 6: { /* GetAttributes(mask, *attrs): pasta do sistema de arquivos */
-      uint32_t at = 0x40000000u | 0x20000000u | 0x00400000u; /* FILESYSTEM|FOLDER|... */
+    case 6: { /* GetAttributes(mask, *attrs) */
+      /* Pasta so se for pasta: antes todo item dizia SFGAO_FOLDER, ate o
+       * .png escolhido no "Anexar" do WinRAR. FILESYSTEM vale para os dois. */
+      uint32_t at = 0x40000000u | (path_is_dir16(path) ? 0x20000000u | 0x00400000u : 0); /* FILESYSTEM|FOLDER|FILESYSANCESTOR */
       if (a[1]) *(uint32_t*)a[1] = at & (uint32_t)a[0];
       return S_OK;
     }
@@ -289,20 +365,64 @@ static long item_handler(struct comobj* self, int slot, uintptr_t* a) {
   return E_NOTIMPL;
 }
 
+/* IShellItemArray: os itens escolhidos (varios no Abrir com
+ * FOS_ALLOWMULTISELECT: o "enviar arquivos" do Google Drive no Chrome) */
+struct iarr {
+  int n;
+  struct comobj* it[1];
+};
+static long array_handler(struct comobj* self, int slot, uintptr_t* a);
+
+/* first + os caminhos de more (um por linha) */
+static struct comobj* array_new8(const char* first, const char* more) {
+  struct iarr* r;
+  const char* p;
+  int n = 1;
+  for (p = more; p && *p; p++)
+    if (*p == '\n') n++;
+  if (more && more[0]) n++;
+  r = (struct iarr*)wzalloc(sizeof(*r) + sizeof(struct comobj*) * (size_t)n);
+  if (!r) return 0;
+  r->it[r->n++] = item_new8(first);
+  for (p = more; p && *p && r->n < n;) {
+    char one[300];
+    int k = 0;
+    while (p[k] && p[k] != '\n' && k < (int)sizeof(one) - 1) {
+      one[k] = p[k];
+      k++;
+    }
+    one[k] = 0;
+    p += k;
+    if (*p == '\n') p++;
+    if (k) r->it[r->n++] = item_new8(one);
+  }
+  return plain_new("ShellItemArray", array_handler, r);
+}
+
 static long array_handler(struct comobj* self, int slot, uintptr_t* a) {
-  struct comobj* it = (struct comobj*)self->data;
+  struct iarr* r = (struct iarr*)self->data;
+  pk_trace(self, slot, a);
   switch (slot) {
     case 7: /* GetCount */
-      *(DWORD*)a[0] = it ? 1 : 0;
+      *(DWORD*)a[0] = r ? (DWORD)r->n : 0;
       return S_OK;
     case 8: /* GetItemAt(i, IShellItem**) */
-      if (a[0] != 0 || !it) return E_FAIL;
-      __sync_fetch_and_add(&it->refs, 1);
-      *(void**)a[1] = it;
+      if (!r || a[0] >= (uintptr_t)r->n || !r->it[a[0]]) return E_FAIL;
+      __sync_fetch_and_add(&r->it[a[0]]->refs, 1);
+      *(void**)a[1] = r->it[a[0]];
       return S_OK;
-    case 6: /* GetAttributes(flags, mask, *attrs) */
-      if (a[2]) *(uint32_t*)a[2] = (uint32_t)a[1] & 0x60400000u;
+    case 6: { /* GetAttributes(SIATTRIBFLAGS_AND=1/OR=2, mask, *attrs): de todos os itens */
+      uint32_t acc = a[0] == 2 ? 0 : 0xFFFFFFFFu;
+      int i;
+      for (i = 0; r && i < r->n; i++) {
+        const wchar16* p = r->it[i] ? (const wchar16*)r->it[i]->data : 0;
+        uint32_t at = 0x40000000u | (path_is_dir16(p) ? 0x20400000u : 0);
+        acc = a[0] == 2 ? acc | at : acc & at;
+      }
+      if (!r || !r->n) acc = 0;
+      if (a[2]) *(uint32_t*)a[2] = acc & (uint32_t)a[1];
       return S_OK;
+    }
   }
   return E_NOTIMPL;
 }
@@ -322,8 +442,35 @@ struct fdlg {
   char filters[900];  /* "Rotulo=*.a,*.b;Rotulo2=*.*" */
   int nflt, flt;      /* quantos tipos; o escolhido (a partir de 0) */
   char result[300];
+  char* more;         /* Abrir de varios: os outros, UTF-8, um por linha */
   int done;
+  void* sink;         /* IFileDialogEvents do Advise (do programa) */
+  uintptr_t owner;    /* hwnd do Show (IOleWindow::GetWindow) */
+  struct comobj* olewin;
 };
+
+/* IOleWindow do dialogo: 3 GetWindow(HWND*), 4 ContextSensitiveHelp. O WinRAR
+ * pede no OnFileOk; antes o QI devolvia o proprio dialogo e o GetWindow caia
+ * no slot 3 dele, o Show: o seletor abria duas vezes. */
+static long olewin_handler(struct comobj* self, int slot, uintptr_t* a) {
+  struct fdlg* d = (struct fdlg*)self->data;
+  switch (slot) {
+    case 0: { /* QueryInterface: IUnknown e IOleWindow so */
+      uint32_t g = a[0] ? *(const uint32_t*)a[0] : 1;
+      if (g == 0 || g == 0x00000114u) return E_NOTIMPL; /* o proprio objeto */
+      *(void**)a[1] = 0;
+      return E_NOINTERFACE;
+    }
+    case 3:
+      if (!a[0]) return E_POINTER;
+      *(uintptr_t*)a[0] = d ? d->owner : 0;
+      return S_OK;
+    case 4:
+      return E_NOTIMPL;
+  }
+  return E_NOTIMPL;
+}
+#define FOS_ALLOWMULTISELECT 0x200u
 
 static void item_path8(uintptr_t v, char* out, int max) {
   struct comobj* o = (struct comobj*)v;
@@ -375,7 +522,18 @@ static void set_str16(char* out, int max, uintptr_t w) {
   }
 }
 
-static long dlg_show(struct fdlg* d) {
+/* Metodo slot do IFileDialogEvents do programa: f(sink, dialogo). 3 OnFileOk,
+ * 5 OnFolderChange, 6 OnSelectionChange. */
+static long dlg_event(struct fdlg* d, struct comobj* self, int slot) {
+  typedef long(WINAPI * ev_fn)(void*, void*);
+  void** vt;
+  if (!d->sink) return S_OK;
+  vt = *(void***)d->sink;
+  if (!vt || !vt[slot]) return S_OK;
+  return ((ev_fn)vt[slot])(d->sink, self);
+}
+
+static long dlg_show(struct comobj* self, struct fdlg* d) {
   char out[300];
   const char* init = d->folder[0] ? d->folder : "D:\\";
   if (d->opts & FOS_PICKFOLDERS) {
@@ -394,7 +552,10 @@ static long dlg_show(struct fdlg* d) {
       if (nm[1] == ':') init = nm;
       fn = sl + 1;
     }
-    if (!wpick_run(d->save ? "SAVE" : "OPEN", d->title, init, d->filters, fn, out, (int)sizeof(out), &f))
+    k_free(d->more);
+    d->more = 0;
+    if (!wpick_run(d->save ? "SAVE" : "OPEN", d->title, init, d->filters, fn, out, (int)sizeof(out), &f,
+                   !d->save && (d->opts & FOS_ALLOWMULTISELECT), &d->more))
       return ERROR_CANCELLED_HR;
     if (f >= 0 && f < (d->nflt ? d->nflt : 1)) d->flt = f;
     /* Salvar sem extensao: a do SetDefaultExtension */
@@ -409,23 +570,47 @@ static long dlg_show(struct fdlg* d) {
   }
   strcpy(d->result, out);
   d->done = 1;
+  /* Como no Windows ao clicar em Abrir: quem deu Advise le a escolha no
+   * OnFileOk. O WinRAR ("Anexar") so pega os arquivos ali e nunca chama
+   * GetResults depois do Show: sem o evento dava "No files selected". */
+  if (d->sink) {
+    long r;
+    dlg_event(d, self, 5); /* OnFolderChange */
+    dlg_event(d, self, 6); /* OnSelectionChange */
+    r = dlg_event(d, self, 3); /* OnFileOk: S_FALSE = o programa recusou */
+    if (r != S_OK && r != 1) wlogx("seletor: OnFileOk devolveu ", (uint64_t)(uint32_t)r);
+  }
   return S_OK;
 }
 
 static long dlg_handler(struct comobj* self, int slot, uintptr_t* a) {
   struct fdlg* d = (struct fdlg*)self->data;
+  pk_trace(self, slot, a);
   if (!d) return E_FAIL;
   switch (slot) {
     case 0: { /* QueryInterface: sem IFileDialogCustomize {E6FDD21A-...} nem eventos */
       uint32_t g = a[0] ? *(const uint32_t*)a[0] : 0;
-      if (g == 0xE6FDD21Au || g == 0x8016B7B3u) {
+      /* IFileDialog2 {61744FC7-...} tambem nao: os slots 27/28 dele
+       * (SetCancelButtonLabel, SetNavigationRoot) cairiam no GetResults */
+      if (g == 0xE6FDD21Au || g == 0x8016B7B3u || g == 0x61744FC7u) {
         *(void**)a[1] = 0;
         return E_NOINTERFACE;
+      }
+      if (g == 0x00000114u) { /* IOleWindow: objeto proprio (olewin_handler) */
+        if (!d->olewin) {
+          d->olewin = com_new("FileDialogOleWindow", olewin_handler, d);
+          if (d->olewin) d->olewin->plain = 1;
+        }
+        if (!d->olewin) return E_OUTOFMEMORY;
+        __sync_fetch_and_add(&d->olewin->refs, 1);
+        *(void**)a[1] = d->olewin;
+        return S_OK;
       }
       return E_NOTIMPL; /* o resto: o proprio objeto */
     }
     case 3: /* Show(hwnd) */
-      return dlg_show(d);
+      d->owner = a[0];
+      return dlg_show(self, d);
     case 4: /* SetFileTypes(n, COMDLG_FILTERSPEC*) */
       set_types(d, (unsigned)a[0], (const uintptr_t*)a[1]);
       return S_OK;
@@ -447,7 +632,22 @@ static long dlg_handler(struct comobj* self, int slot, uintptr_t* a) {
     case 12: /* SetFolder */
       item_path8(a[0], d->folder, (int)sizeof(d->folder));
       return S_OK;
-    case 13: /* GetFolder */
+    case 13: /* GetFolder: a pasta (depois do Show, a do arquivo escolhido) */
+      if (!a[0]) return E_POINTER;
+      if (d->done && !(d->opts & FOS_PICKFOLDERS)) {
+        /* Antes devolvia o proprio arquivo: o WinRAR ("Anexar") tira a pasta
+         * do nome de cada item e o arquivo, relativo a si mesmo, virava nome
+         * vazio no "Arquivos a adicionar". */
+        char dir[300];
+        char* sl;
+        strcpy(dir, d->result);
+        sl = strrchr(dir, '\\');
+        if (sl && sl - dir >= 2) sl[sl - dir == 2 ? 1 : 0] = 0; /* "D:\x" -> "D:\" */
+        *(void**)a[0] = item_new8(dir);
+        return S_OK;
+      }
+      *(void**)a[0] = item_new8(d->done ? d->result : (d->folder[0] ? d->folder : "D:\\"));
+      return S_OK;
     case 14: /* GetCurrentSelection */
       if (!a[0]) return E_POINTER;
       *(void**)a[0] = item_new8(d->done ? d->result : (d->folder[0] ? d->folder : "D:\\"));
@@ -477,6 +677,13 @@ static long dlg_handler(struct comobj* self, int slot, uintptr_t* a) {
     case 20: /* GetResult(IShellItem**) */
       if (!a[0]) return E_POINTER;
       if (!d->done) return E_FAIL;
+      /* Varios escolhidos: como no Windows, E_UNEXPECTED, e o programa usa o
+       * GetResults. O WinRAR ("Anexar") tenta o GetResult primeiro no
+       * OnFileOk: com S_OK e o primeiro item, so um arquivo entrava. */
+      if (d->more && d->more[0]) {
+        *(void**)a[0] = 0;
+        return (long)0x8000FFFF;
+      }
       *(void**)a[0] = item_new8(d->result);
       return S_OK;
     case 22: { /* SetDefaultExtension("jpg") */
@@ -490,18 +697,33 @@ static long dlg_handler(struct comobj* self, int slot, uintptr_t* a) {
       if (d->save) return S_OK;
       if (!a[0]) return E_POINTER;
       if (!d->done) return E_FAIL;
-      *(void**)a[0] = plain_new("ShellItemArray", array_handler, item_new8(d->result));
-      return S_OK;
+      *(void**)a[0] = array_new8(d->result, d->more);
+      return *(void**)a[0] ? S_OK : E_OUTOFMEMORY;
     case 29: case 31: /* Save: SetCollectedProperties, ApplyProperties */
       return d->save ? S_OK : E_NOTIMPL;
     case 30: /* Save: GetProperties */
       if (a[0]) *(void**)a[0] = 0;
       return E_NOTIMPL;
-    case 7: /* Advise(sink, *cookie): sem eventos */
+    case 7: /* Advise(IFileDialogEvents*, *cookie): os eventos vao no Show */
+      if (a[0]) {
+        typedef unsigned long(WINAPI * ref_fn)(void*);
+        void** vt = *(void***)a[0];
+        if (d->sink) ((ref_fn)(*(void***)d->sink)[2])(d->sink); /* Release do anterior */
+        d->sink = (void*)a[0];
+        ((ref_fn)vt[1])(d->sink); /* AddRef */
+      }
       if (a[1]) *(DWORD*)a[1] = 1;
       return S_OK;
-    case 8: case 18: case 19: case 21: case 23: case 24: case 25: case 26:
-      return S_OK; /* Unadvise, rotulos, lugares, Close, guid, filtro: nada a guardar */
+    case 8: /* Unadvise(cookie) */
+      if (d->sink) {
+        typedef unsigned long(WINAPI * ref_fn)(void*);
+        void* s = d->sink;
+        d->sink = 0;
+        ((ref_fn)(*(void***)s)[2])(s); /* Release */
+      }
+      return S_OK;
+    case 18: case 19: case 21: case 23: case 24: case 25: case 26:
+      return S_OK; /* rotulos, lugares, Close, guid, filtro: nada a guardar */
   }
   return E_NOTIMPL;
 }
@@ -645,11 +867,13 @@ static long fop_run(struct fileop* f) {
   return hr;
 }
 
-/* IShellItemArray nosso: so um item (array_handler) */
+/* IShellItemArray nosso (array_handler): o primeiro item */
 static uintptr_t array_item(uintptr_t v) {
   struct comobj* o = (struct comobj*)v;
+  struct iarr* r;
   if (!o || strcmp(o->name, "ShellItemArray") != 0) return 0;
-  return (uintptr_t)o->data;
+  r = (struct iarr*)o->data;
+  return r && r->n > 0 ? (uintptr_t)r->it[0] : 0;
 }
 
 static long fileop_handler(struct comobj* self, int slot, uintptr_t* a) {
@@ -880,6 +1104,68 @@ struct ofnw {
   const wchar16* defext;
 };
 
+/* OFN_ALLOWMULTISELECT com mais de um: "pasta\0nome1\0nome2\0\0" (o formato
+ * do OFN_EXPLORER), nFileOffset no primeiro nome. Os arquivos vem da mesma
+ * pasta (as marcas do Explorer); um de outra pasta vai com o caminho todo. */
+static BOOL ofn_multi(struct ofnw* o, struct fdlg* d) {
+  const char* list[2];
+  char dir[300];
+  char* sl;
+  char* all;
+  wchar16* w;
+  size_t dl, base, i, n, k;
+  int li;
+  strcpy(dir, d->result);
+  sl = strrchr(dir, '\\');
+  if (!sl) return 0;
+  if (sl - dir <= 2) sl[1] = 0; /* raiz: "D:\" */
+  else *sl = 0;
+  dl = strlen(dir);
+  base = dl == 3 ? 3 : dl + 1;
+  /* tudo em UTF-8 numa fila so, '\n' entre os itens; depois vira UTF-16 */
+  all = (char*)k_malloc((unsigned)(dl + strlen(d->result) + strlen(d->more) + 8));
+  if (!all) return 0;
+  strcpy(all, dir);
+  list[0] = d->result;
+  list[1] = d->more;
+  for (li = 0; li < 2; li++) {
+    const char* q = list[li];
+    while (*q) {
+      size_t m = 0;
+      while (q[m] && q[m] != '\n') m++;
+      if (m) {
+        /* sem a pasta quando ela bate */
+        int same = m > base && !strncmp(q, dir, dl) && (dl == 3 || q[dl] == '\\');
+        strcat(all, "\n");
+        strncat(all, same ? q + base : q, same ? m - base : m);
+      }
+      q += m;
+      if (*q == '\n') q++;
+    }
+  }
+  w = wdup8to16(all);
+  k_free(all);
+  if (!w) return 0;
+  n = wstrlen16(w);
+  if (n + 2 > o->nfile) {
+    /* FNERR_BUFFERTOOSMALL: o primeiro WCHAR diz o tamanho preciso */
+    if (o->nfile >= 1) o->file[0] = (wchar16)(n + 2 > 0xFFFF ? 0xFFFF : n + 2);
+    k_free(w);
+    return 0;
+  }
+  for (i = 0; i < n; i++) o->file[i] = w[i] == '\n' ? 0 : w[i];
+  o->file[n] = 0;
+  o->file[n + 1] = 0;
+  for (k = 0; k < n && w[k] != '\n'; k++) {
+  }
+  o->foff = (uint16_t)(k + 1);
+  o->fext = 0;
+  o->fidx = (DWORD)d->flt + 1;
+  if (o->ftitle && o->nftitle) o->ftitle[0] = 0;
+  k_free(w);
+  return 1;
+}
+
 static BOOL ofn_run(struct ofnw* o, int save) {
   struct fdlg* d;
   uintptr_t spec[16];
@@ -906,12 +1192,16 @@ static BOOL ofn_run(struct ofnw* o, int save) {
   if (o->title) set_str16(d->title, (int)sizeof(d->title), (uintptr_t)o->title);
   if (o->defext) set_str16(d->defext, (int)sizeof(d->defext), (uintptr_t)o->defext);
   set_str16(d->fname, (int)sizeof(d->fname), (uintptr_t)o->file);
-  if (dlg_show(d) == S_OK) {
+  if (!save && (o->flags & 0x200u)) d->opts |= FOS_ALLOWMULTISELECT; /* OFN_ALLOWMULTISELECT */
+  if (dlg_show(0, d) == S_OK && d->more && d->more[0]) {
+    ok = ofn_multi(o, d);
+  } else if (d->done) {
     wchar16* w = wdup8to16(d->result);
     size_t len = w ? wstrlen16(w) : 0;
     if (w && len < o->nfile) {
       size_t i, base = 0, ext = 0;
       memcpy(o->file, w, (len + 1) * 2);
+      if (len + 2 <= o->nfile) o->file[len + 1] = 0; /* fim duplo: quem pede varios procura */
       for (i = 0; i < len; i++)
         if (w[i] == '\\') base = i + 1;
       for (i = base; i < len; i++)
@@ -929,6 +1219,7 @@ static BOOL ofn_run(struct ofnw* o, int save) {
     }
     k_free(w);
   }
+  k_free(d->more);
   k_free(d);
   return ok;
 }

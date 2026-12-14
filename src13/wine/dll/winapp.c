@@ -947,10 +947,188 @@ static WINAPI long PathCchRemoveFileSpec(wchar16* p, size_t n) {
   p[i] = 0;
   return S_OK_;
 }
-static WINAPI long SHCreateStreamOnFileEx(const wchar16* f, DWORD mode, DWORD attr, BOOL create, void* tmpl, void** out) {
-  (void)f; (void)mode; (void)attr; (void)create; (void)tmpl;
+/* ---------- IStream sobre arquivo (SHCreateStreamOnFileEx) ----------
+ * Era stub com E_NOTIMPL: o repoman.dll do Office abre os stream.*.db da
+ * configuracao por aqui, e a tarefa STREAM do ClickToRunSvc parava em
+ * "OpenStreamSession ... 0x80004001" (14/12/2026). Por cima do CreateFileW
+ * e companhia do proprio WINE.DLL; o handle fecha no ultimo Release (no
+ * SODOS o que foi escrito so vai ao disco no CloseHandle/FlushFileBuffers). */
+struct fstm {
+  void* const* vtbl;
+  volatile int refs;
+  HANDLE h;
+  DWORD mode; /* STGM_* do pedido (o Stat devolve) */
+};
+static long fstm_err(void) {
+  API(gle, "GetLastError", DWORD(WINAPI*)(void));
+  DWORD e = gle ? gle() : 0;
+  return e ? (long)(0x80070000u | (e & 0xFFFFu)) : (long)0x80004005; /* HRESULT_FROM_WIN32 / E_FAIL */
+}
+static int fstm_iid(const uint8_t* iid) {
+  static const uint8_t tail[12] = {0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  static const uint8_t seq[16] = {0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11,
+                                  0xAD, 0xE5, 0, 0xAA, 0, 0x44, 0x77, 0x3D}; /* ISequentialStream */
+  uint32_t d1;
+  if (!iid) return 0;
+  if (memcmp(iid, seq, 16) == 0) return 1;
+  memcpy(&d1, iid, 4);
+  return (d1 == 0 || d1 == 0x0C) && memcmp(iid + 4, tail, 12) == 0; /* IUnknown, IStream */
+}
+static WINAPI long fstm_qi(struct fstm* t, const uint8_t* iid, void** out) {
+  if (!out) return (long)0x80004003; /* E_POINTER */
+  if (!fstm_iid(iid)) {
+    *out = 0;
+    return (long)0x80004002; /* E_NOINTERFACE */
+  }
+  __sync_fetch_and_add(&t->refs, 1);
+  *out = t;
+  return S_OK_;
+}
+static WINAPI DWORD fstm_addref(struct fstm* t) { return (DWORD)__sync_add_and_fetch(&t->refs, 1); }
+static WINAPI DWORD fstm_release(struct fstm* t) {
+  int r = __sync_sub_and_fetch(&t->refs, 1);
+  if (r == 0) {
+    close_handle(t->h);
+    k_free(t);
+  }
+  return r < 0 ? 0 : (DWORD)r;
+}
+static WINAPI long fstm_read(struct fstm* t, void* pv, DWORD cb, DWORD* got) {
+  API(rf, "ReadFile", BOOL(WINAPI*)(HANDLE, void*, DWORD, DWORD*, void*));
+  DWORD n = 0;
+  if (got) *got = 0;
+  if (!pv) return (long)0x80030009; /* STG_E_INVALIDPOINTER */
+  if (!rf || !rf(t->h, pv, cb, &n, 0)) return fstm_err();
+  if (got) *got = n;
+  return S_OK_; /* como o shlwapi: S_OK tambem no fim do arquivo */
+}
+static WINAPI long fstm_write(struct fstm* t, const void* pv, DWORD cb, DWORD* put) {
+  API(wf, "WriteFile", BOOL(WINAPI*)(HANDLE, const void*, DWORD, DWORD*, void*));
+  DWORD n = 0;
+  if (put) *put = 0;
+  if (!pv) return (long)0x80030009;
+  if (!wf || !wf(t->h, pv, cb, &n, 0)) return fstm_err();
+  if (put) *put = n;
+  return S_OK_;
+}
+static WINAPI long fstm_seek(struct fstm* t, int64_t mv, DWORD org, uint64_t* np) {
+  API(sp, "SetFilePointerEx", BOOL(WINAPI*)(HANDLE, int64_t, int64_t*, DWORD));
+  int64_t pos = 0;
+  if (org > 2) return (long)0x80030001; /* STG_E_INVALIDFUNCTION */
+  if (!sp || !sp(t->h, mv, &pos, org)) return fstm_err();
+  if (np) *np = (uint64_t)pos;
+  return S_OK_;
+}
+static WINAPI long fstm_setsize(struct fstm* t, uint64_t size) {
+  API(sp, "SetFilePointerEx", BOOL(WINAPI*)(HANDLE, int64_t, int64_t*, DWORD));
+  API(eof, "SetEndOfFile", BOOL(WINAPI*)(HANDLE));
+  int64_t cur = 0;
+  long r = S_OK_;
+  if (!sp || !eof || !sp(t->h, 0, &cur, 1)) return fstm_err();
+  if (!sp(t->h, (int64_t)size, 0, 0) || !eof(t->h)) r = fstm_err();
+  sp(t->h, cur, 0, 0);
+  return r;
+}
+static WINAPI long fstm_copyto(struct fstm* t, void* dst, uint64_t cb, uint64_t* rd, uint64_t* wr) {
+  uint8_t buf[4096];
+  uint64_t total_r = 0, total_w = 0;
+  long r = S_OK_;
+  if (rd) *rd = 0;
+  if (wr) *wr = 0;
+  if (!dst) return (long)0x80030009;
+  while (total_r < cb) {
+    DWORD want = cb - total_r > sizeof(buf) ? (DWORD)sizeof(buf) : (DWORD)(cb - total_r), got = 0, put = 0;
+    r = fstm_read(t, buf, want, &got);
+    if (r < 0 || !got) break;
+    total_r += got;
+    r = ((long(WINAPI*)(void*, const void*, DWORD, DWORD*))(*(void***)dst)[4])(dst, buf, got, &put);
+    total_w += put;
+    if (r < 0 || put != got) break;
+  }
+  if (rd) *rd = total_r;
+  if (wr) *wr = total_w;
+  return r < 0 ? r : S_OK_;
+}
+static WINAPI long fstm_commit(struct fstm* t, DWORD fl) {
+  API(fb, "FlushFileBuffers", BOOL(WINAPI*)(HANDLE));
+  (void)fl;
+  if (fb) fb(t->h);
+  return S_OK_;
+}
+static WINAPI long fstm_revert(struct fstm* t) {
+  (void)t;
+  return S_OK_;
+}
+static WINAPI long fstm_lock(struct fstm* t, uint64_t off, uint64_t cb, DWORD type) {
+  (void)t; (void)off; (void)cb; (void)type;
+  return (long)0x80030001; /* STG_E_INVALIDFUNCTION, como o Windows */
+}
+static WINAPI long fstm_stat(struct fstm* t, uint8_t* st, DWORD flag) {
+  API(gs, "GetFileSizeEx", BOOL(WINAPI*)(HANDLE, int64_t*));
+  API(gt, "GetFileTime", BOOL(WINAPI*)(HANDLE, uint64_t*, uint64_t*, uint64_t*));
+  int64_t size = 0;
+  uint64_t c = 0, a = 0, w = 0;
+  DWORD type = 2; /* STGTY_STREAM */
+  (void)flag; /* sem nome: o pwcsName fica NULL tambem sem STATFLAG_NONAME */
+  if (!st) return (long)0x80030009;
+  memset(st, 0, 80); /* STATSTG no x64 */
+  if (gs && !gs(t->h, &size)) return fstm_err();
+  if (gt) gt(t->h, &c, &a, &w);
+  memcpy(st + 8, &type, 4);
+  memcpy(st + 16, &size, 8);
+  memcpy(st + 24, &w, 8); /* mtime, ctime, atime */
+  memcpy(st + 32, &c, 8);
+  memcpy(st + 40, &a, 8);
+  memcpy(st + 48, &t->mode, 4);
+  return S_OK_;
+}
+static WINAPI long fstm_clone(struct fstm* t, void** out) {
+  (void)t;
   if (out) *out = 0;
-  return E_NOTIMPL_;
+  return E_NOTIMPL_; /* o shlwapi do Windows tambem nao clona */
+}
+static void* const fstm_vtbl[14] = {
+    (void*)fstm_qi,   (void*)fstm_addref,  (void*)fstm_release, (void*)fstm_read,   (void*)fstm_write,
+    (void*)fstm_seek, (void*)fstm_setsize, (void*)fstm_copyto,  (void*)fstm_commit, (void*)fstm_revert,
+    (void*)fstm_lock, (void*)fstm_lock,    (void*)fstm_stat,    (void*)fstm_clone};
+static WINAPI long SHCreateStreamOnFileEx(const wchar16* f, DWORD mode, DWORD attr, BOOL create, void* tmpl, void** out) {
+  API(cf, "CreateFileW", HANDLE(WINAPI*)(const wchar16*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE));
+  DWORD acc, share, disp;
+  HANDLE h;
+  struct fstm* t;
+  if (!out) return (long)0x80030009;
+  *out = 0;
+  if (!f || tmpl || !cf) return E_INVALIDARG_;
+  switch (mode & 3) { /* STGM_READ / WRITE / READWRITE */
+    case 0: acc = 0x80000000u; break;
+    case 1: acc = 0x40000000u; break;
+    case 2: acc = 0xC0000000u; break;
+    default: return E_INVALIDARG_;
+  }
+  switch (mode & 0x70) { /* STGM_SHARE_* */
+    case 0x10: share = 0; break;       /* EXCLUSIVE */
+    case 0x20: share = 1; break;       /* DENY_WRITE: os outros so leem */
+    case 0x30: share = 2; break;       /* DENY_READ: os outros so escrevem */
+    default: share = 1 | 2 | 4; break; /* DENY_NONE (e 0) */
+  }
+  disp = (mode & 0x1000) ? 2 : create ? 1 : 3; /* STGM_CREATE: CREATE_ALWAYS; fCreate: CREATE_NEW */
+  h = cf(f, acc, share, 0, disp, attr ? attr : 0x80, 0);
+  if (h == (HANDLE)(intptr_t)-1) return fstm_err();
+  t = (struct fstm*)wzalloc(sizeof(*t));
+  if (!t) {
+    close_handle(h);
+    return (long)0x8007000E; /* E_OUTOFMEMORY */
+  }
+  t->vtbl = fstm_vtbl;
+  t->refs = 1;
+  t->h = h;
+  t->mode = mode;
+  *out = t;
+  return S_OK_;
+}
+static WINAPI long SHCreateStreamOnFileW(const wchar16* f, DWORD mode, void** out) {
+  if (mode & 0x00020000u) return E_INVALIDARG_; /* STGM_CONVERT: o Windows recusa */
+  return SHCreateStreamOnFileEx(f, mode, 0x80, 0, 0, out);
 }
 static WINAPI BOOL GetVolumeNameForVolumeMountPointW(const wchar16* mp, wchar16* b, DWORD n) {
   (void)mp; (void)b; (void)n;
@@ -961,8 +1139,27 @@ static WINAPI BOOL RemoveDllDirectory(void* cookie) {
   (void)cookie;
   return 1;
 }
+/* Sem SxS. A classe 1 (ActivationContextBasicInformation: {HANDLE, DWORD})
+ * responde "sem contexto" (handle NULL), como o Windows para um modulo sem
+ * manifesto proprio. As IsolationAware* do programa comecam por ela: com
+ * erro 87 o C2RUI.dll do Office desistia antes do CreateActCtxW e nunca
+ * chamava o RegisterClassExW ("RegisterClassEx call failed", 14/12/2026). */
 static WINAPI BOOL QueryActCtxW(DWORD fl, HANDLE ctx, void* sub, DWORD cls, void* buf, size_t n, size_t* ret) {
-  (void)fl; (void)ctx; (void)sub; (void)cls; (void)buf; (void)n;
+  struct {
+    HANDLE h;
+    DWORD flags;
+  } basic;
+  (void)fl; (void)ctx; (void)sub;
+  if (cls == 1) {
+    if (ret) *ret = sizeof(basic);
+    if (!buf || n < sizeof(basic)) {
+      wset_lasterr(122u); /* ERROR_INSUFFICIENT_BUFFER */
+      return 0;
+    }
+    memset(&basic, 0, sizeof(basic));
+    memcpy(buf, &basic, sizeof(basic));
+    return 1;
+  }
   if (ret) *ret = 0;
   wset_lasterr(ERROR_INVALID_PARAMETER_);
   return 0;
@@ -1181,7 +1378,7 @@ const struct wine_sym winapp_syms[] = {
     S(VerifyPackageFamilyName), S(VerifyPackageFullName), S(TryCreatePackageDependency),
     S(DeletePackageDependency), S(AddPackageDependency), S(RemovePackageDependency),
     S(GetResolvedPackageFullNameForPackageDependency), S(GetIdForPackageDependencyContext), S(PathIsFileSpecW),
-    S(PathCchRemoveFileSpec), S(SHCreateStreamOnFileEx), S(GetVolumeNameForVolumeMountPointW), S(RemoveDllDirectory),
+    S(PathCchRemoveFileSpec), S(SHCreateStreamOnFileEx), S(SHCreateStreamOnFileW), S(GetVolumeNameForVolumeMountPointW), S(RemoveDllDirectory),
     S(QueryActCtxW), S(RegOpenCurrentUser), S(RegSetKeyValueW), S(GetRestrictedErrorInfo), S(SetRestrictedErrorInfo),
     S(RoFailFastWithErrorContext), S(RoOriginateErrorW), S(RoOriginateLanguageException), S(RoTransformError),
     S(RoTransformErrorW), S(RoClearError), S(RoCaptureErrorContext), S(RoReportUnhandledError),

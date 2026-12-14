@@ -1219,6 +1219,41 @@ static void xp_rel(struct xpe* e, struct xval* set, int deep) {
     e->p += deep ? 2 : 1;
   }
 }
+/* UTF-8 por caractere (translate, substring) */
+static int u8_get(const char** p) {
+  const uint8_t* s = (const uint8_t*)*p;
+  int c = *s, n;
+  if (!c) return 0;
+  if (c < 0x80) n = 0;
+  else if ((c & 0xE0) == 0xC0) c &= 0x1F, n = 1;
+  else if ((c & 0xF0) == 0xE0) c &= 0x0F, n = 2;
+  else c &= 0x07, n = 3;
+  s++;
+  while (n-- > 0 && (*s & 0xC0) == 0x80) c = (c << 6) | (*s++ & 0x3F);
+  *p = (const char*)s;
+  return c;
+}
+static void u8_put(struct sbuf* b, int c) {
+  char t[4];
+  int n;
+  if (c < 0x80) t[0] = (char)c, n = 1;
+  else if (c < 0x800) t[0] = (char)(0xC0 | (c >> 6)), t[1] = (char)(0x80 | (c & 0x3F)), n = 2;
+  else if (c < 0x10000)
+    t[0] = (char)(0xE0 | (c >> 12)), t[1] = (char)(0x80 | ((c >> 6) & 0x3F)), t[2] = (char)(0x80 | (c & 0x3F)), n = 3;
+  else
+    t[0] = (char)(0xF0 | (c >> 18)), t[1] = (char)(0x80 | ((c >> 12) & 0x3F)), t[2] = (char)(0x80 | ((c >> 6) & 0x3F)),
+    t[3] = (char)(0x80 | (c & 0x3F)), n = 4;
+  sb_put(b, t, n);
+}
+/* round() do XPath: metade para cima; NaN fica NaN */
+static double xp_round(double d) {
+  double f;
+  if (d != d || d > 9e15 || d < -9e15) return d;
+  f = (double)(int64_t)d;
+  if (f > d) f -= 1; /* floor */
+  return d - f >= 0.5 ? f + 1 : f;
+}
+static char* sb_take(struct sbuf* b) { return b->s ? b->s : xdup(""); }
 static struct xval xp_func(struct xpe* e, const struct xctx* c, const char* fn, int fl) {
   struct xval arg[4], r;
   int n = 0, i;
@@ -1279,6 +1314,69 @@ static struct xval xp_func(struct xpe* e, const struct xctx* c, const char* fn, 
       *w = 0;
     }
     r = xv_str(a);
+  } else if (FN("translate") && n == 3) {
+    /* o Office: translate(@ID, 'ABC...', 'abc...') para comparar sem caixa */
+    char *a = val_str(&arg[0]), *f = val_str(&arg[1]), *t = val_str(&arg[2]);
+    struct sbuf b = {0, 0, 0, 0};
+    const char* q = a;
+    int ch;
+    while (a && f && t && (ch = u8_get(&q)) != 0) {
+      const char *fp = f, *tp = t;
+      int k = 0, fc, idx = -1;
+      while ((fc = u8_get(&fp)) != 0) {
+        if (fc == ch) {
+          idx = k;
+          break;
+        }
+        k++;
+      }
+      if (idx < 0) u8_put(&b, ch);
+      else {
+        int tc = 0;
+        for (k = 0; k <= idx && (tc = u8_get(&tp)) != 0; k++) {
+        }
+        if (tc && k > idx) u8_put(&b, tc); /* sem par no terceiro argumento: some */
+      }
+    }
+    if (a) k_free(a);
+    if (f) k_free(f);
+    if (t) k_free(t);
+    r = xv_str(sb_take(&b));
+  } else if (FN("substring") && (n == 2 || n == 3)) {
+    char* a = val_str(&arg[0]);
+    double st = xp_round(val_num(&arg[1])), en = n == 3 ? st + xp_round(val_num(&arg[2])) : 1e300;
+    struct sbuf b = {0, 0, 0, 0};
+    const char* q = a;
+    int ch, pos = 1;
+    while (a && (ch = u8_get(&q)) != 0) {
+      if ((double)pos >= st && (double)pos < en) u8_put(&b, ch);
+      pos++;
+    }
+    if (a) k_free(a);
+    r = xv_str(sb_take(&b));
+  } else if ((FN("substring-before") || FN("substring-after")) && n == 2) {
+    char *a = val_str(&arg[0]), *b = val_str(&arg[1]), *hit = a && b ? strstr(a, b) : 0;
+    r = xv_str(!hit ? xdup("") : FN("substring-before") ? xdupn(a, (int)(hit - a)) : xdup(hit + strlen(b)));
+    if (a) k_free(a);
+    if (b) k_free(b);
+  } else if ((FN("floor") || FN("ceiling") || FN("round")) && n == 1) {
+    double d = val_num(&arg[0]), f = d;
+    if (d == d && d < 9e15 && d > -9e15) {
+      f = (double)(int64_t)d;
+      if (FN("floor") && f > d) f -= 1;
+      if (FN("ceiling") && f < d) f += 1;
+      if (FN("round")) f = xp_round(d);
+    }
+    r = xv_num(f);
+  } else if (FN("sum") && n == 1 && arg[0].t == V_SET) {
+    double t = 0;
+    for (i = 0; i < arg[0].n; i++) {
+      char* a = node_text(arg[0].a[i], 0);
+      struct xval sv = xv_str(a);
+      t += val_num(&sv);
+      xv_free(&sv);
+    }
+    r = xv_num(t);
   } else if ((FN("name") || FN("local-name") || FN("namespace-uri")) && (!n || (n == 1 && arg[0].t == V_SET))) {
     struct xnode* k = !n ? c->node : arg[0].n ? arg[0].a[0] : 0;
     r = xv_str(xdup(!k ? "" : FN("name") ? xs(k->name) : FN("local-name") ? local_name(k) : ns_of(k)));
@@ -1511,7 +1609,7 @@ static int xp_select(struct xnode* n, const char* expr, struct xval* out) {
   *out = xp_or(&e, &c);
   xp_ws(&e);
   if (e.bad || *e.p || out->t != V_SET) {
-    if (wine_debug) wlog("msxml: XPath nao entendido: ", expr);
+    wlog("msxml: XPath nao entendido: ", expr); /* sempre: e raro e e o que falta implementar */
     xv_free(out);
     return 0;
   }

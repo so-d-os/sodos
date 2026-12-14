@@ -277,9 +277,8 @@ static WINAPI BOOL SetProcessAffinityMask(HANDLE h, uintptr_t m) {
   return 1;
 }
 static WINAPI HANDLE OpenEventW(DWORD a, BOOL i, const wchar16* n) {
-  (void)a; (void)i; (void)n;
-  wset_lasterr(ERROR_FILE_NOT_FOUND);
-  return 0;
+  (void)a; (void)i;
+  return wnamed_open(n, OBJ_EVENT); /* obj.c: tabela de nomes */
 }
 static WINAPI HANDLE OpenFileMappingW(DWORD a, BOOL i, const wchar16* n) {
   (void)a; (void)i; (void)n;
@@ -307,10 +306,10 @@ static WINAPI BOOL DeviceIoControl(HANDLE h, DWORD code, void* in, DWORD nin, vo
   wset_lasterr(ERROR_NOT_SUPPORTED);
   return 0;
 }
+BOOL wfile_link_copy(const wchar16* link, const wchar16* target, int sym, DWORD fl); /* file.c */
 static WINAPI BOOL CreateHardLinkW(const wchar16* a, const wchar16* b, void* sa) {
-  (void)a; (void)b; (void)sa;
-  wset_lasterr(ERROR_NOT_SUPPORTED);
-  return 0;
+  (void)sa;
+  return wfile_link_copy(a, b, 0, 0);
 }
 static WINAPI HANDLE FindFirstStreamW(const wchar16* f, int lvl, void* data, DWORD fl) {
   (void)f; (void)lvl; (void)data; (void)fl;

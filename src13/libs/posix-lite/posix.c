@@ -1,6 +1,7 @@
 /* posix-lite - subset POSIX sobre k_* (Fase 1 do port MC).
  * Compila como POSIX.DLL pelo cc do SODOS. Arquivos abertos com open()
- * ficam inteiros na memoria e sao gravados no close/fsync. */
+ * ficam inteiros na memoria e sao gravados no close/fsync; os grandes
+ * (DIRECT_MIN) vao direto ao disco em pedacos. */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,23 @@ static inline void px_guard_end_(int* p) {
  * no binario (D:\FIREFOX\FILECAP.TXT). */
 #define FILE_CAP (512 * 1024 * 1024)
 
+/* Modo direto: arquivo grande nao fica na memoria. Le do disco (k_fread) e
+ * grava em pedacos no lugar (k_fwrite_at), como o stdio faz no fopen
+ * (SPILL, c_compiler/lib/stdio.c). Em 14/12/2026 o download de 278 MB do
+ * Foxit parou em 268 MB com "There is not sufficient memory": o write fazia
+ * realloc do arquivo inteiro a cada pedaco e faltou um bloco contiguo do
+ * dobro abaixo de 4 GB (ENOMEM -> NS_ERROR_OUT_OF_MEMORY).
+ * DIRECT_MIN: um fd so de escrita (download, cache) que passa disto vai para
+ * o modo direto, e um arquivo maior que isto aberto so para ler ou so para
+ * escrever ja abre nele. DIRECT_RDWR: limite para quem le e grava (o SQLite,
+ * que le paginas soltas e fica mais rapido com o banco na memoria).
+ * DIRECT_CAP: offsets e tamanhos sao int aqui. */
+#define DIRECT_MIN (64 * 1024 * 1024)
+#define DIRECT_RDWR (256 * 1024 * 1024)
+#define DIRECT_CAP 0x7FF00000
+#define WB_CAP (8 * 1024 * 1024) /* buffer de escrita em sequencia */
+#define RB_CAP (1024 * 1024)     /* leitura adiantada em sequencia */
+
 /* Um arquivo aberto: os bytes ficam na memoria e o fsync/close grava no
  * disco so as paginas de 4 KB que mudaram (k_fwrite_at, FAT32.DLL), ou o
  * arquivo inteiro (k_fsave) onde a unidade nao sabe gravar um trecho (FAT16,
@@ -75,6 +93,16 @@ struct fobj {
   int gone;          /* unlink com o arquivo aberto: nao grava mais */
   char path[PATH_MAX];
   char* data;
+  int cap;           /* bytes alocados em data (sem o NUL) */
+  /* modo direto (DIRECT_MIN): data e pmap ficam nulos, o disco tem o arquivo
+   * ate disk_size e wb o resto, a partir de wb_off (wb_off <= disk_size) */
+  int direct;
+  int nodirect;      /* a unidade nao grava trecho: nao tenta de novo */
+  char* wb;
+  int wb_off, wb_len;
+  char* rb;          /* copia de [rb_off, rb_off + rb_len) do disco */
+  int rb_off, rb_len;
+  int rnext;         /* fim da ultima leitura: a seguinte em sequencia adianta */
 };
 
 struct fd_ent {
@@ -206,6 +234,24 @@ static kwa_fn kwa_get(void) {
   return k_f;
 }
 
+/* Modo direto: o buffer de escrita vai para o disco. 0 ok; <0 o codigo do
+ * k_fwrite_at (-2 disco cheio). */
+static int dir_wflush(struct fobj* o) {
+  kwa_fn k_wa = kwa_get();
+  int r;
+  if (!o->wb_len) return 0;
+  if (o->gone) {
+    o->wb_len = 0;
+    return 0;
+  }
+  if (!k_wa) return -1;
+  r = k_wa(o->path, (unsigned)o->wb_off, o->wb, o->wb_len, ~0u);
+  if (r < 0) return r;
+  if (o->wb_off + o->wb_len > o->disk_size) o->disk_size = o->wb_off + o->wb_len;
+  o->wb_len = 0;
+  return 0;
+}
+
 /* So as paginas sujas, no lugar. 0 ok; <0 nao deu (quem chama grava inteiro). */
 static int fobj_patch(struct fobj* o, unsigned t0) {
   kwa_fn k_wa = kwa_get();
@@ -248,6 +294,7 @@ static int fobj_patch(struct fobj* o, unsigned t0) {
 
 static int fobj_flush(struct fobj* o) {
   unsigned t0;
+  if (o->direct) return dir_wflush(o) < 0 ? -1 : 0;
   if (!o->dirty || o->gone) return 0;
   t0 = k_ms();
   if (fobj_patch(o, t0) == 0) {
@@ -270,18 +317,151 @@ static void fobj_release(struct fobj* o) {
   free(o->pmap);
   o->pmap = 0;
   o->pmap_n = 0;
+  free(o->wb);
+  o->wb = 0;
+  free(o->rb);
+  o->rb = 0;
   o->refs = 0;
 }
 
-/* Garante espaco para need bytes (+ NUL). */
+/* Garante espaco para need bytes (+ NUL). Cresce com 1/8 de folga (em 64 KB):
+ * antes era o tamanho exato, e cada write de um arquivo que crescia fazia um
+ * realloc (e uma copia) do arquivo inteiro. */
 static int fobj_grow(struct fobj* o, int need) {
   char* nb;
+  int ncap;
   if (need > FILE_CAP) return -1;
-  if (o->data && need <= o->size) return 0;
-  nb = (char*)realloc(o->data, (size_t)need + 1);
-  if (!nb) return -1;
+  if (o->data && need <= o->cap) return 0;
+  ncap = need + need / 8;
+  if (ncap > FILE_CAP) ncap = FILE_CAP;
+  ncap = (ncap + 0xFFFF) & ~0xFFFF;
+  nb = (char*)realloc(o->data, (size_t)ncap + 1);
+  if (!nb) {
+    ncap = need;
+    nb = (char*)realloc(o->data, (size_t)ncap + 1);
+    if (!nb) return -1;
+  }
   o->data = nb;
+  o->cap = ncap;
   return 0;
+}
+
+/* A unidade grava um trecho no lugar? (Z: em RAM e o FAT16 do kernel nao.)
+ * Gravar 0 bytes no fim nao muda nada; COPY e o stdio perguntam assim. */
+static int dir_can_write(const char* path, int size) {
+  kwa_fn k_wa = kwa_get();
+  return k_wa && k_wa(path, (unsigned)size, "", 0, ~0u) == 0;
+}
+
+/* Passa o objeto da memoria para o modo direto: grava o que mudou e solta a
+ * copia. 0 ok; -1 nao deu e ele continua na memoria. */
+static int fobj_go_direct(struct fobj* o) {
+  if (o->direct) return 0;
+  if (o->nodirect || o->nopatch || o->gone) return -1;
+  if (fobj_flush(o) < 0) return -1;
+  if (o->nopatch || !dir_can_write(o->path, o->size)) {
+    o->nodirect = 1;
+    return -1;
+  }
+  free(o->data);
+  o->data = 0;
+  o->cap = 0;
+  free(o->pmap);
+  o->pmap = 0;
+  o->pmap_n = 0;
+  o->all = 0;
+  o->dirty = 0;
+  o->disk_size = o->size;
+  o->wb_len = o->rb_len = 0;
+  o->rnext = -1;
+  o->direct = 1;
+  io_note("direto", o->path, o->size, k_ms());
+  return 0;
+}
+
+/* Modo direto: tamanho novo no disco (encolhe ou completa com zeros). */
+static int dir_resize(struct fobj* o, int len) {
+  kwa_fn k_wa = kwa_get();
+  int r;
+  o->rb_len = 0;
+  if (o->gone) {
+    o->wb_len = 0;
+    o->size = len;
+    return 0;
+  }
+  if ((r = dir_wflush(o)) < 0) return r;
+  if (!k_wa) return -1;
+  r = k_wa(o->path, (unsigned)(len < o->disk_size ? len : o->disk_size), "", 0, (unsigned)len);
+  if (r < 0) return r;
+  o->size = o->disk_size = len;
+  return 0;
+}
+
+/* Modo direto: n bytes em pos. Em sequencia junta no wb; o resto vai direto.
+ * 0 ok; <0 o codigo do k_fwrite_at. */
+static int dir_write(struct fobj* o, int pos, const char* buf, int n) {
+  kwa_fn k_wa = kwa_get();
+  int r;
+  o->rb_len = 0;
+  if (o->gone) {
+    if (pos + n > o->size) o->size = pos + n;
+    return 0;
+  }
+  if (!k_wa) return -1;
+  if (o->wb_len && pos != o->wb_off + o->wb_len && (r = dir_wflush(o)) < 0) return r;
+  /* escrever alem do fim deixa um buraco de zeros, como no Unix */
+  if (pos > o->size && (r = dir_resize(o, pos)) < 0) return r;
+  if (!o->wb_len) o->wb_off = pos;
+  if (!o->wb && n < WB_CAP) o->wb = (char*)malloc(WB_CAP);
+  if (o->wb && o->wb_len + n > WB_CAP && (r = dir_wflush(o)) < 0) return r;
+  if (o->wb && n < WB_CAP) {
+    if (!o->wb_len) o->wb_off = pos;
+    memcpy(o->wb + o->wb_len, buf, (size_t)n);
+    o->wb_len += n;
+  } else {
+    /* pedaco grande (ou sem buffer): direto, com o wb ja no disco */
+    if ((r = dir_wflush(o)) < 0) return r;
+    r = k_wa(o->path, (unsigned)pos, buf, n, ~0u);
+    if (r < 0) return r;
+    if (pos + n > o->disk_size) o->disk_size = pos + n;
+  }
+  if (pos + n > o->size) o->size = pos + n;
+  return 0;
+}
+
+/* Modo direto: ate n bytes de pos. Leitura em sequencia adianta RB_CAP; a
+ * solta (paginas do SQLite) le so o que pediram. Quantos; <0 erro. */
+static int dir_read(struct fobj* o, int pos, char* buf, int n) {
+  int r, want;
+  if (o->wb_len && dir_wflush(o) < 0) return -1;
+  if (pos >= o->size) return 0;
+  if (n > o->size - pos) n = o->size - pos;
+  if (o->rb_len && pos >= o->rb_off && pos + n <= o->rb_off + o->rb_len) {
+    memcpy(buf, o->rb + (pos - o->rb_off), (size_t)n);
+    o->rnext = pos + n;
+    return n;
+  }
+  if (pos == o->rnext && n < RB_CAP) {
+    if (!o->rb) o->rb = (char*)malloc(RB_CAP);
+    if (o->rb) {
+      want = o->size - pos < RB_CAP ? o->size - pos : RB_CAP;
+      r = k_fread(o->path, (unsigned)pos, o->rb, want);
+      if (r <= 0) {
+        o->rb_len = 0;
+        return -1;
+      }
+      o->rb_off = pos;
+      o->rb_len = r;
+      if (n > r) n = r;
+      memcpy(buf, o->rb, (size_t)n);
+      o->rnext = pos + n;
+      return n;
+    }
+  }
+  r = k_fread(o->path, (unsigned)pos, buf, n);
+  if (r < 0) return -1;
+  o->rnext = pos + r;
+  return r;
 }
 static struct __so_DIR dirs[DIR_MAX];
 
@@ -679,6 +859,27 @@ __export int open(const char* path, int flags, ...) {
     e->f = o;
     o->refs++;
     if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) {
+      if (o->direct) {
+        /* volta para a memoria, vazio; o disco fica com o que ja tinha e o
+         * flush o encolhe (o wb e descartado: o arquivo vai ser zerado) */
+        char* nd = (char*)malloc(1);
+        o->wb_len = o->rb_len = 0;
+        if (nd) {
+          free(o->wb);
+          o->wb = 0;
+          free(o->rb);
+          o->rb = 0;
+          o->data = nd;
+          o->cap = 0;
+          o->direct = 0;
+        } else if (dir_resize(o, 0) < 0) {
+          o->refs--;
+          e->used = 0;
+          e->f = 0;
+          errno = EIO;
+          return -1;
+        }
+      }
       o->size = 0;
       if (o->data) o->data[0] = 0;
       o->dirty = 1;  /* o flush encolhe o arquivo no disco */
@@ -709,14 +910,35 @@ __export int open(const char* path, int flags, ...) {
   }
   dsz = sz;
   if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR))) sz = 0;
-  if (sz > FILE_CAP) {
-    errno = EIO;
-    return -1;
-  }
   fd = fd_alloc();
   o = fobj_new(full);
   if (fd < 0 || !o) {
     errno = ENOMEM;
+    return -1;
+  }
+  {
+    /* Grande: modo direto, sem carregar. So para ler serve qualquer unidade
+     * (k_fread); para gravar, so a que grava trecho no lugar. */
+    int acc = flags & (O_WRONLY | O_RDWR);
+    int big = sz > ((acc & O_RDWR) ? DIRECT_RDWR : DIRECT_MIN) || sz > FILE_CAP;
+    if (big && sz <= DIRECT_CAP && (!acc || dir_can_write(full, sz))) {
+      o->direct = 1;
+      o->size = o->disk_size = sz;
+      o->rnext = 0;
+      o->refs = 1;
+      io_note("direto", full, sz, k_ms());
+      e = &fds[fd];
+      memset(e, 0, sizeof(*e));
+      e->used = 1;
+      e->flags = flags;
+      e->f = o;
+      e->pos = (flags & O_APPEND) ? sz : 0;
+      errno = 0;
+      return fd;
+    }
+  }
+  if (sz > FILE_CAP) {
+    errno = EIO;
     return -1;
   }
   o->data = (char*)malloc((size_t)sz + 1);
@@ -736,6 +958,7 @@ __export int open(const char* path, int flags, ...) {
   }
   o->data[sz] = 0;
   o->size = sz;
+  o->cap = sz;
   o->disk_size = dsz;
   o->dirty = (flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR));
   o->refs = 1;
@@ -886,6 +1109,17 @@ __export ssize_t read(int fd, void* buf, size_t n) {
     return (ssize_t)n;
   }
   if (!e->f || e->pos >= e->f->size) return 0;
+  if (e->f->direct) {
+    int r;
+    if (n > (size_t)RB_CAP * 64) n = (size_t)RB_CAP * 64;
+    r = dir_read(e->f, e->pos, (char*)buf, (int)n);
+    if (r < 0) {
+      errno = EIO;
+      return -1;
+    }
+    e->pos += r;
+    return (ssize_t)r;
+  }
   left = (size_t)(e->f->size - e->pos);
   if (n > left) n = left;
   memcpy(buf, e->f->data + e->pos, n);
@@ -951,14 +1185,32 @@ __export ssize_t write(int fd, const void* buf, size_t n) {
     return -1;
   }
   if (e->flags & O_APPEND) e->pos = o->size;
-  need = e->pos + (int)n;
-  if (need > FILE_CAP) {
-    errno = EIO;
+  if (e->pos > DIRECT_CAP || n > (size_t)(DIRECT_CAP - e->pos)) {
+    errno = EFBIG;
     return -1;
   }
-  if (fobj_grow(o, need) < 0) {
-    errno = ENOMEM;
-    return -1;
+  need = e->pos + (int)n;
+  if (!o->direct) {
+    /* Cresceu demais para a memoria: vai para o disco em pedacos. */
+    if (need > ((e->flags & O_RDWR) ? DIRECT_RDWR : DIRECT_MIN) || need > FILE_CAP) fobj_go_direct(o);
+    if (!o->direct && need > FILE_CAP) {
+      errno = EIO;
+      return -1;
+    }
+    /* sem um bloco contiguo para crescer: tenta o disco antes de desistir */
+    if (!o->direct && fobj_grow(o, need) < 0 && fobj_go_direct(o) < 0) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
+  if (o->direct) {
+    int r = dir_write(o, e->pos, (const char*)buf, (int)n);
+    if (r < 0) {
+      errno = r == -2 ? ENOSPC : EIO;
+      return -1;
+    }
+    e->pos += (int)n;
+    return (ssize_t)n;
   }
   /* escrever alem do fim deixa um buraco de zeros, como no Unix */
   if (e->pos > o->size) memset(o->data + o->size, 0, (size_t)(e->pos - o->size));
@@ -1028,6 +1280,19 @@ __export int ftruncate(int fd, off_t len) {
   if (!o || !(e->flags & (O_WRONLY | O_RDWR))) {
     errno = EACCES;
     return -1;
+  }
+  if (len > DIRECT_CAP) {
+    errno = EFBIG;
+    return -1;
+  }
+  if (!o->direct && len > o->size && (len > DIRECT_RDWR || len > FILE_CAP)) fobj_go_direct(o);
+  if (o->direct) {
+    int r = len == o->size ? 0 : dir_resize(o, (int)len);
+    if (r < 0) {
+      errno = r == -2 ? ENOSPC : EIO;
+      return -1;
+    }
+    return 0;
   }
   if (len > o->size) {
     if (fobj_grow(o, (int)len) < 0) {

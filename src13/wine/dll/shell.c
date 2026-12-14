@@ -122,11 +122,31 @@ static WINAPI BOOL IsDBCSLeadByteEx(DWORD cp, uint8_t b) {
   (void)b;
   return 0;
 }
+/* GetLocaleInfoW: en-US. O LocaleWin do Blink (o Chrome formata numeros, como
+ * o "2 arquivos" de um <input type=file multiple>) le LOCALE_IDIGITSUBSTITUTION;
+ * com 0 ele pega os 10 digitos de LOCALE_SNATIVEDIGITS, e com esse texto vazio
+ * o Substring(i, 1) cai num CHECK: a aba do Google Drive morria com
+ * STATUS_BREAKPOINT ao escolher varios arquivos (14/12/2026). */
+static const char* const loc_days[7] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
+static const char* const loc_months[12] = {"January", "February", "March",     "April",   "May",      "June",
+                                           "July",    "August",   "September", "October", "November", "December"};
 static WINAPI int GetLocaleInfoW(DWORD lcid, DWORD type, wchar16* buf, int n) {
   const char* v = "";
+  char ab[4];
   DWORD t = type & 0xFFFF;
   int num = -1;
   (void)lcid;
+  if (t >= 0x2A && t <= 0x30) v = loc_days[t - 0x2A];          /* LOCALE_SDAYNAME1..7 */
+  else if (t >= 0x38 && t <= 0x43) v = loc_months[t - 0x38];   /* LOCALE_SMONTHNAME1..12 */
+  else if ((t >= 0x31 && t <= 0x37) || (t >= 0x44 && t <= 0x4F)) {
+    memcpy(ab, t <= 0x37 ? loc_days[t - 0x31] : loc_months[t - 0x44], 3); /* abreviados */
+    ab[3] = 0;
+    v = ab;
+  } else if (t >= 0x60 && t <= 0x66) { /* LOCALE_SSHORTESTDAYNAME1..7 */
+    memcpy(ab, loc_days[t - 0x60], 2);
+    ab[2] = 0;
+    v = ab;
+  }
   switch (t) {
     case 0x01: v = "0409"; break;                 /* LOCALE_ILANGUAGE */
     case 0x02: v = "English (United States)"; break;
@@ -137,7 +157,15 @@ static WINAPI int GetLocaleInfoW(DWORD lcid, DWORD type, wchar16* buf, int n) {
     case 0x10: v = "3;0"; break;                  /* LOCALE_SGROUPING */
     case 0x11: v = "2"; num = 2; break;           /* LOCALE_IDIGITS */
     case 0x12: v = "1"; num = 1; break;           /* LOCALE_ILZERO */
+    case 0x13: v = "0123456789"; break;           /* LOCALE_SNATIVEDIGITS */
     case 0x14: v = "$"; break;                    /* LOCALE_SCURRENCY */
+    case 0x15: v = "USD"; break;                  /* LOCALE_SINTLSYMBOL */
+    case 0x16: v = "."; break;                    /* LOCALE_SMONDECIMALSEP */
+    case 0x17: v = ","; break;                    /* LOCALE_SMONTHOUSANDSEP */
+    case 0x18: v = "3;0"; break;                  /* LOCALE_SMONGROUPING */
+    case 0x19: v = "2"; num = 2; break;           /* LOCALE_ICURRDIGITS */
+    case 0x1B: v = "0"; num = 0; break;           /* LOCALE_ICURRENCY */
+    case 0x1C: v = "0"; num = 0; break;           /* LOCALE_INEGCURR */
     case 0x1D: v = "/"; break;                    /* LOCALE_SDATE */
     case 0x1E: v = ":"; break;                    /* LOCALE_STIME */
     case 0x1F: v = "M/d/yyyy"; break;             /* LOCALE_SSHORTDATE */
@@ -146,6 +174,8 @@ static WINAPI int GetLocaleInfoW(DWORD lcid, DWORD type, wchar16* buf, int n) {
     case 0x23: v = "0"; num = 0; break;           /* LOCALE_ITIME */
     case 0x28: v = "AM"; break;                   /* LOCALE_S1159 */
     case 0x29: v = "PM"; break;                   /* LOCALE_S2359 */
+    case 0x50: v = ""; break;                     /* LOCALE_SPOSITIVESIGN */
+    case 0x51: v = "-"; break;                    /* LOCALE_SNEGATIVESIGN */
     case 0x59: v = "en"; break;                   /* LOCALE_SISO639LANGNAME */
     case 0x5A: v = "US"; break;                   /* LOCALE_SISO3166CTRYNAME */
     case 0x5C: v = "en-US"; break;                /* LOCALE_SNAME */
@@ -153,8 +183,11 @@ static WINAPI int GetLocaleInfoW(DWORD lcid, DWORD type, wchar16* buf, int n) {
     case 0x1002: v = "United States"; break;
     case 0x1003: v = "h:mm:ss tt"; break;         /* LOCALE_STIMEFORMAT */
     case 0x1004: v = "1252"; num = 1252; break;   /* LOCALE_IDEFAULTANSICODEPAGE */
-    case 0x1009: v = "0"; num = 0; break;         /* LOCALE_IFIRSTDAYOFWEEK... */
-    case 0x100C: v = "0"; num = 0; break;
+    case 0x1009: v = "1"; num = 1; break;         /* LOCALE_ICALENDARTYPE: gregoriano */
+    case 0x100C: v = "6"; num = 6; break;         /* LOCALE_IFIRSTDAYOFWEEK: domingo */
+    case 0x100D: v = "0"; num = 0; break;         /* LOCALE_IFIRSTWEEKOFYEAR */
+    case 0x1010: v = "1"; num = 1; break;         /* LOCALE_INEGNUMBER: -1.1 */
+    case 0x1014: v = "1"; num = 1; break;         /* LOCALE_IDIGITSUBSTITUTION: 0-9 */
   }
   if (type & 0x20000000u) { /* LOCALE_RETURN_NUMBER */
     if (num < 0) num = 0;
@@ -1193,12 +1226,7 @@ static WINAPI long OleInitialize(void* r) {
   return wcom_init(2); /* OLE e sempre STA */
 }
 static WINAPI void OleUninitialize(void) { wcom_uninit(); }
-static WINAPI long CreateStreamOnHGlobal(void* h, BOOL del, void** out) {
-  (void)h;
-  (void)del;
-  if (out) *out = 0;
-  return (long)0x80004001; /* E_NOTIMPL: sem GDI+, nao ha quem leia */
-}
+/* CreateStreamOnHGlobal: uimisc.c (o GDI+ de imagens le dele) */
 static WINAPI BOOL InitCommonControlsEx(const void* p) {
   (void)p;
   return 1;
@@ -1235,7 +1263,7 @@ const struct wine_sym shell_syms[] = {
     S(SetThreadExecutionState), S(InitializeSecurityDescriptor), S(SetSecurityDescriptorDacl), S(SetEntriesInAclW),
     S(SetNamedSecurityInfoW), S(SHGetSpecialFolderLocation), S(SHCloneSpecialIDList), S(ILFree), S(ILGetSize), S(ILClone), S(ILFindLastID), S(ILCombine), S(ILRemoveLastID), S(ILIsEqual), S(SHGetFileInfoW), S(SHBrowseForFolderW), S(SHGetPathFromIDListW), S(SHFileOperationW),
     S(SHChangeNotify), S(SHAutoComplete), S(SHGetMalloc), S(CoGetMalloc), S(OleInitialize), S(OleUninitialize),
-    S(CreateStreamOnHGlobal), S(InitCommonControlsEx), S(InitCommonControls), S(DllGetVersion),
+    S(InitCommonControlsEx), S(InitCommonControls), S(DllGetVersion),
     {"SHCreateItemFromParsingName", (void*)SHCreateItemFromParsingName_stub},
     
 #ifndef __i386__

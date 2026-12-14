@@ -37,7 +37,7 @@
  * Dialogos do sistema (um argumento so, campos separados por |; quem chama
  * espera o arquivo de resposta, como o WINE no Escolher pasta):
  *   EXPLORER "/PICK|saida|pasta inicial|titulo"            escolher pasta
- *   EXPLORER "/OPEN|saida|pasta|titulo|filtros|nome"        abrir arquivo
+ *   EXPLORER "/OPEN|saida|pasta|titulo|filtros|nome|MULTI"  abrir arquivo(s)
  *   EXPLORER "/SAVE|saida|pasta|titulo|filtros|nome|extra"  salvar como
  * filtros: "Documentos de texto (*.txt)=*.txt;Todos os arquivos (*.*)=*.*"
  * (rotulos em UTF-8; varios padroes por virgula). extra (so /SAVE, opcional):
@@ -45,6 +45,11 @@
  * Codificacao do Notepad. Pastas e nome: bytes do FAT (CP850). Resposta:
  *   "OK <caminho>\nFILTRO <n>\nEXTRA <n>\n" ou "CANCEL\n"
  * (no /PICK so "OK <pasta>\n"). "/PICK saida [pasta]" tambem vale.
+ * MULTI (so /OPEN, opcional): Ctrl+clique, Shift+clique, Shift+setas e
+ * Ctrl+A marcam varios; o Nome mostra "a.txt" "b.txt". Com mais de um, a
+ * resposta segue o OK do primeiro com "MAIS <caminho>\n" por arquivo e
+ * termina em "FIM\n". Ctrl+clique e Shift+clique precisam do k_kbd_mods
+ * (kernel 496) e tambem valem no Explorer comum.
  * EXPLORER @arquivo: o argumento vem da primeira linha do arquivo (que e
  * apagado): o WIN guarda so 192 bytes de argumentos por programa e um
  * /SAVE com pasta, nome e codificacao passa disso.
@@ -110,6 +115,8 @@ static int g_abrir;
 #define PK_OPEN 2
 #define PK_SAVE 3
 static int g_pick;
+static int g_multi;                 /* /OPEN com MULTI: varios arquivos */
+static int g_anchor = -1;           /* Shift+clique: marca do anchor ate o clicado */
 static int g_pick_done;
 static char g_pick_out[PATHMAX];
 static char g_pick_title[80];
@@ -136,6 +143,8 @@ static int g_ren_x, g_ren_y, g_ren_w, g_ren_h;
  * comeca com k_ de proposito: o cc so passa os argumentos em registradores
  * (como o kernel espera) para chamadas a nomes k_*. */
 static int (*k_dnd)(int, char*, int);
+/* Shift/Ctrl apertados no clique (kernel 496; k_: o cc passa em registrador) */
+static int (*k_mods)(void);
 static int g_dn_row = -1;          /* linha com o botao apertado: pode virar arrasto */
 static int g_dn_x, g_dn_y;
 static int g_drag_on;              /* passou do limiar: levando g_drag_path */
@@ -2332,6 +2341,128 @@ static void pick_answer_file(const char* full) {
 
 static int run = 1;
 
+/* /OPEN MULTI: varios arquivos. O primeiro vai no OK (quem so le o OK fica
+ * com ele), os outros em linhas "MAIS <caminho>" e o fim em "FIM". */
+static void pick_answer_files(char** full, int n) {
+  int i, o, cap = 64 + n * (PATHMAX + 8);
+  char* b;
+  if (g_pick_done || n <= 0) return;
+  if (n == 1) {
+    pick_answer_file(full[0]);
+    return;
+  }
+  b = (char*)malloc((size_t)cap);
+  if (!b) {
+    pick_answer_file(full[0]);
+    return;
+  }
+  g_pick_done = 1;
+  o = snprintf(b, (size_t)cap, "OK %s\nFILTRO %d\nEXTRA %d\n", full[0], g_flt, g_xsel);
+  for (i = 1; i < n && o < cap - PATHMAX - 16; i++) o += snprintf(b + o, (size_t)(cap - o), "MAIS %s\n", full[i]);
+  snprintf(b + o, (size_t)(cap - o), "FIM\n");
+  pick_write(b);
+  free(b);
+}
+
+/* Arquivos (nao pastas) marcados que a lista mostra, na ordem dela */
+static int marked_files(int* out, int max) {
+  int i, n = 0;
+  for (i = 0; i < g_nv && n < max; i++)
+    if (row_marked(i) && !g_ent[g_vis[i]].dir) out[n++] = g_vis[i];
+  return n;
+}
+
+/* /OPEN MULTI: o Nome mostra os marcados como no Windows: "a.txt" "b.txt"
+ * (um so: o nome puro). Sem marcas, o arquivo do cursor. */
+static void fname_from_marks(void) {
+  char t[512];
+  int idx[256], n, i, o = 0;
+  struct k_direntl* e;
+  n = g_nmark > 0 ? marked_files(idx, 256) : 0;
+  if (n == 0) {
+    e = sel_ent();
+    if (e && !e->dir) gui_edit_set(&g_fname, e->name);
+    return;
+  }
+  if (n == 1) {
+    gui_edit_set(&g_fname, g_ent[idx[0]].name);
+    return;
+  }
+  t[0] = 0;
+  for (i = 0; i < n; i++) {
+    int l = (int)strlen(g_ent[idx[i]].name);
+    if (o + l + 4 >= (int)sizeof(t)) break;   /* o campo enche: a resposta usa as marcas */
+    o += snprintf(t + o, sizeof(t) - (size_t)o, "%s\"%s\"", o ? " " : "", g_ent[idx[i]].name);
+  }
+  gui_edit_set(&g_fname, t);
+}
+
+static void marks_status(void) {
+  char b[80];
+  if (g_nmark <= 0) return;
+  snprintf(b, sizeof(b), "%d item(ns) marcado(s)", g_nmark);
+  set_status(b);
+}
+
+/* /OPEN MULTI com o Nome entre aspas: os marcados ou, sem marcas, os nomes
+ * digitados ("a.txt" "b.txt", na pasta aberta). 1 = tratado (respondeu ou
+ * avisou de um nome que nao existe); 0 = segue o Abrir de um arquivo so. */
+static int multi_accept(const char* nm) {
+  int idx[1024], n, i, cnt = 0, ok = 1;
+  char** full;
+  if (!g_multi || nm[0] != '"') return 0;
+  n = g_nmark > 0 ? marked_files(idx, 1024) : 0;
+  full = (char**)malloc(sizeof(char*) * 1024);
+  if (!full) return 0;
+  if (n > 0) {
+    for (i = 0; i < n; i++) {
+      full[cnt] = (char*)malloc(PATHMAX);
+      if (!full[cnt]) break;
+      copy_str(full[cnt], g_path, PATHMAX);
+      cat_str(full[cnt], g_ent[idx[i]].name, PATHMAX);
+      cnt++;
+    }
+  } else {
+    const char* p = nm;
+    while (*p && cnt < 1024) {
+      char one[PATHMAX];
+      int k = 0;
+      while (*p == ' ') p++;
+      if (*p != '"') break;
+      p++;
+      while (*p && *p != '"' && k < PATHMAX - 1) one[k++] = *p++;
+      one[k] = 0;
+      if (*p == '"') p++;
+      if (!k) continue;
+      full[cnt] = (char*)malloc(PATHMAX);
+      if (!full[cnt]) break;
+      if (one[1] == ':') copy_str(full[cnt], one, PATHMAX);
+      else {
+        copy_str(full[cnt], g_path, PATHMAX);
+        cat_str(full[cnt], one, PATHMAX);
+      }
+      if (k_fsize(full[cnt]) < 0) {
+        char m[400], u[300];
+        cp_to_u8(one, u, (int)sizeof(u));
+        snprintf(m, sizeof(m), "%s\nArquivo n\xc3\xa3o encontrado.\nVerifique o nome e tente de novo.", u);
+        dk_open(DK_MSG, g_pick_title[0] ? g_pick_title : "Abrir", m);
+        free(full[cnt]);
+        ok = 0;
+        break;
+      }
+      cnt++;
+    }
+  }
+  if (ok && cnt > 0) {
+    pick_answer_files(full, cnt);
+    run = 0;
+  }
+  for (i = 0; i < cnt; i++) free(full[i]);
+  free(full);
+  return ok ? cnt > 0 : 1;
+}
+
+
 /* Abrir / Salvar do /OPEN /SAVE: o Nome (ou a pasta marcada) */
 static void file_accept(void) {
   char nm[PATHMAX], full[PATHMAX];
@@ -2342,6 +2473,7 @@ static void file_accept(void) {
   if (i) memmove(nm, nm + i, strlen(nm + i) + 1);
   n = (int)strlen(nm);
   while (n > 0 && (nm[n - 1] == ' ')) nm[--n] = 0;
+  if (g_pick == PK_OPEN && multi_accept(nm)) return;
   if (!n) {
     struct k_direntl* e = sel_ent();
     if (is_up_row(g_sel)) go_up();
@@ -3797,6 +3929,11 @@ static int pick_args(int argc, char** argv, char* init, int imax) {
       }
       arg_field(a, 5, f, (int)sizeof(f));
       gui_edit_set(&g_fname, f);
+      if (mode == PK_OPEN) {
+        /* "MULTI": o programa aceita varios (FOS_ALLOWMULTISELECT) */
+        arg_field(a, 6, f, (int)sizeof(f));
+        g_multi = up_c((unsigned char)f[0]) == 'M' && up_c((unsigned char)f[1]) == 'U';
+      }
       if (mode == PK_SAVE) {
         /* "Rotulo=op1,op2,...=indice" */
         char* e1;
@@ -4138,16 +4275,42 @@ static void on_down(int x, int y, int button) {
       break;
     case H_ROW: {
       unsigned now = k_ms();
-      int dbl = last_row == arg && now - last_ms < 480;
-      last_row = arg;
+      /* Ctrl+clique liga/desliga a marca; Shift+clique marca do anchor ate
+       * aqui (no Explorer e no Abrir que aceita varios) */
+      int mods = k_mods && (!g_pick || g_multi) && !is_up_row(arg) ? k_mods() & (GUI_MOD_SHIFT | GUI_MOD_CTRL) : 0;
+      int dbl = !mods && last_row == arg && now - last_ms < 480;
+      last_row = mods ? -1 : arg;
       last_ms = now;
-      g_sel = arg;
-      marks_clear();
       g_confirm_del = 0;
+      if (mods & GUI_MOD_SHIFT) {
+        int a = g_anchor >= 0 && g_anchor < g_nv ? g_anchor : g_sel >= 0 ? g_sel : arg, b = arg, i;
+        if (a > b) {
+          int t = a;
+          a = b;
+          b = t;
+        }
+        if (!(mods & GUI_MOD_CTRL)) marks_clear();
+        for (i = a; i <= b; i++) mark_set(i, 1);
+        g_sel = arg;
+        marks_status();
+      } else if (mods & GUI_MOD_CTRL) {
+        /* o que estava so selecionado entra na marca */
+        if (g_nmark == 0 && g_sel >= 0 && g_sel != arg && !is_up_row(g_sel)) mark_set(g_sel, 1);
+        if (!(g_nmark == 0 && g_sel == arg)) mark_set(arg, !row_marked(arg));
+        g_sel = arg;
+        g_anchor = arg;
+        marks_status();
+      } else {
+        g_sel = arg;
+        g_anchor = arg;
+        marks_clear();
+      }
       if (g_pick >= PK_OPEN) {
         struct k_direntl* e = sel_ent();
-        if (e && !e->dir) gui_edit_set(&g_fname, e->name);
+        if (g_multi) fname_from_marks();
+        else if (e && !e->dir) gui_edit_set(&g_fname, e->name);
       }
+      if (mods) break;
       if (dbl) {
         last_row = -1;
         g_dn_row = -1;
@@ -4293,6 +4456,11 @@ static int on_key(int k, int mods) {
     }
     return 0;
   }
+  if (g_focus == FOC_NAME && g_multi && k == 1) {   /* Ctrl+A no Abrir de varios */
+    mark_all();
+    fname_from_marks();
+    return 0;
+  }
   if (g_focus == FOC_NAME && !g_pick) {
     if (k == 1) {   /* Ctrl+A */
       mark_all();
@@ -4323,7 +4491,8 @@ static int on_key(int k, int mods) {
       struct k_direntl* e;
       list_key(k, g_rows);
       e = sel_ent();
-      if (e && !e->dir) gui_edit_set(&g_fname, e->name);
+      if (g_multi) fname_from_marks();   /* Shift+setas marcam varios */
+      else if (e && !e->dir) gui_edit_set(&g_fname, e->name);
     } else
       gui_edit_key(&g_fname, k);
     return 0;
@@ -4418,6 +4587,7 @@ int main(int argc, char** argv) {
    * transferencia): o Explorer cola arquivos, ou o texto na caixa */
   k_gui_clip(1);
   k_dnd = (int (*)(int, char*, int))k_dl_sym(0, "k_gui_dnd", 0);
+  k_mods = (int (*)(void))k_dl_sym(0, "k_kbd_mods", 0);
   k_win_size(&scr_w, &scr_h);
   pal_sync();
   ui_font_init(scr_h >= 1000 ? 16 : scr_h >= 700 ? 15 : 13);

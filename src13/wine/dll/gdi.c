@@ -2108,13 +2108,7 @@ static WINAPI int GetTextFaceW(HANDLE dc, int n, wchar16* buf) {
   return 8;
 }
 
-/* ---------- GDI+ : nao ha (quem chama segue sem as imagens PNG) ---------- */
-static WINAPI int GdiplusStartup(uintptr_t* token, const void* in, void* out) {
-  (void)in;
-  (void)out;
-  if (token) *token = 0;
-  return 1; /* GenericError */
-}
+/* ---------- GDI+ : GdiplusStartup e as imagens (PNG) em uimisc.c ---------- */
 static WINAPI void GdiplusShutdown(uintptr_t token) { (void)token; }
 static WINAPI int GdipNotImplemented(void) { return 6; } /* NotImplemented */
 static WINAPI void* GdipAlloc(size_t n) { return k_malloc((unsigned)(n ? n : 1)); }
@@ -2140,8 +2134,6 @@ const struct wine_sym gdi_syms[] = {
     S(Ellipse), S(RoundRect), S(StretchBlt), S(BitBlt), S(AlphaBlend), S(TransparentBlt), S(CreateDIBSection),
     S(CreateCompatibleBitmap), S(CreateDIBitmap), S(CreateBitmap), S(SetDIBitsToDevice), S(StretchDIBits), S(LoadBitmapW),
     S(ExtTextOutW), S(ExtTextOutA), S(TextOutW), S(TextOutA), S(DrawTextW), S(DrawTextExW), S(GetTextExtentPoint32W),
-    S(GetTextExtentExPointW), S(GetTextMetricsW), S(GetTextFaceW), S(GdiplusStartup), S(GdiplusShutdown),
-    {"GdipCreateBitmapFromStream", (void*)GdipNotImplemented}, {"GdipCreateHBITMAPFromBitmap", (void*)GdipNotImplemented},
-    {"GdipDisposeImage", (void*)GdipNotImplemented}, {"GdipCloneImage", (void*)GdipNotImplemented}, S(GdipAlloc),
+    S(GetTextExtentExPointW), S(GetTextMetricsW), S(GetTextFaceW), S(GdiplusShutdown), S(GdipAlloc), /* o resto do GDI+: uimisc.c */
     S(GdipFree),
     {0, 0}};

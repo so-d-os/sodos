@@ -183,6 +183,7 @@ struct wclass {
                            * embutido (subclasse: TButton do Delphi sobre Button);
                            * kind e o do controle, mas o proc e do programa */
   uint32_t style;         /* CS_*: CS_DBLCLKS decide o WM_LBUTTONDBLCLK */
+  HANDLE cursor;          /* hCursor: o DefWindowProc poe no WM_SETCURSOR */
 };
 
 #define WEXTRA 128
@@ -256,6 +257,7 @@ struct sentmsg {
   intptr_t lp;
   intptr_t result;
   volatile int done;
+  volatile int taken; /* a thread da janela ja tirou da fila e esta atendendo */
 };
 
 #define MSGQ 512
@@ -420,6 +422,11 @@ int ctl_kind_of_proc(wndproc_fn p);   /* o tipo daquele wndproc, ou -1 */
 /* dlg.c */
 intptr_t WINAPI wDefDlgProcW(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
 intptr_t WINAPI wDefWindowProcW(HANDLE h, DWORD m, uintptr_t wp, intptr_t lp);
+/* Cursores (user.c): LoadCursorW(0, IDC_*) da WCUR_SETA + forma (SETA_* do
+ * so.h); wset_cursor muda a seta do WIN sobre a janela do programa. */
+#define WCUR_SETA 0x10020u
+#define WCUR_FORMA(n) ((HANDLE)(uintptr_t)((n) ? 0x10040u + (n) : WCUR_SETA))
+HANDLE wset_cursor(HANDLE c);
 int dlg_units_x(int du);
 int dlg_units_y(int du);
 

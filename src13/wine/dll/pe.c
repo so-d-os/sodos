@@ -594,7 +594,7 @@ void trace64_post(void); /* asm abaixo */
 static WINAPI void trace64_pre(struct trec* r, uint64_t* retslot, uint64_t a1) {
   struct tshadow* s;
   int n = __sync_fetch_and_add(&r->n, 1);
-  if (n >= 12 || trace64_lines >= 1500) return;
+  if (n >= 12 || trace64_lines >= 4000) return;
   s = tshadow_get();
   if (!s || s->n >= TSHADOW) return;
   __sync_fetch_and_add(&trace64_lines, 1);
@@ -673,6 +673,18 @@ static int trace64_wanted(const char* importer) {
     wlog("WINETRACE: alvo ", want);
   }
   return strstr(low, want) != 0;
+}
+/* imports do runtime C/C++ (msvcp, vcruntime, api-ms-win-crt...) ficam fora:
+ * as chamadas de iostream e memcpy gastavam o limite antes de chegar ao que
+ * interessa (o repoman do Office: 200 chamadas so na carga, 14/12/2026) */
+static int trace64_runtime(const char* dll) {
+  static const char* const rt[] = {"msvcp", "vcruntime", "api-ms-win-crt", "ucrtbase", "msvcrt", "concrt"};
+  char low[64];
+  unsigned i;
+  wlower(low, dll, (int)sizeof(low));
+  for (i = 0; i < sizeof(rt) / sizeof(rt[0]); i++)
+    if (strncmp(low, rt[i], strlen(rt[i])) == 0) return 1;
+  return 0;
 }
 static void* trace_wrap64(const char* name, void* fn) {
   static const uint8_t pre[] = {
@@ -776,7 +788,7 @@ static int resolve_imports(struct wmod* m, const struct pe_info* pi) {
       /* o que le o quadro de quem chamou (unwind, contexto, setjmp) nao
        * pode ganhar um quadro do rastreador no meio */
       if (tr && !THUNK_ORD(t) && strncmp(fname, "Rtl", 3) != 0 && strcmp(fname, "RaiseException") != 0 &&
-          strcmp(fname, "_setjmp") != 0 && strcmp(fname, "longjmp") != 0)
+          strcmp(fname, "_setjmp") != 0 && strcmp(fname, "longjmp") != 0 && !trace64_runtime(dll))
         fn = trace_wrap64(fname, fn);
 #endif
       iat[i] = (thunk_t)(uintptr_t)fn;

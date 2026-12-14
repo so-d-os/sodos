@@ -158,6 +158,10 @@ static WINAPI BOOL InitOnceBeginInitialize(volatile uintptr_t* once, DWORD fl, B
       if (ctx) *ctx = (void*)(v & ~(uintptr_t)3);
       return 1;
     }
+    if (fl & 1) { /* INIT_ONCE_CHECK_ONLY: so diz se ja esta pronto */
+      wset_lasterr(31 /* ERROR_GEN_FAILURE */);
+      return 0;
+    }
     if (v == 0 && __sync_bool_compare_and_swap(once, 0, 1)) {
       if (pending) *pending = 1;
       return 1;
@@ -172,6 +176,46 @@ static WINAPI BOOL InitOnceComplete(volatile uintptr_t* once, DWORD fl, void* ct
   }
   *once = ((uintptr_t)ctx & ~(uintptr_t)3) | 2;
   return 1;
+}
+/* ntdll: o mesmo InitOnce, devolvendo NTSTATUS (o OffReg.dll do Office
+ * importa assim; sem eles o servico ClickToRunSvc saia com 0xC0000139 ao
+ * gravar o registro do Office, 14/12/2026) */
+static WINAPI long RtlRunOnceBeginInitialize(volatile uintptr_t* once, DWORD fl, void** ctx) {
+  BOOL pending = 0;
+  if (!InitOnceBeginInitialize(once, fl, &pending, ctx)) return (long)0xC0000001; /* STATUS_UNSUCCESSFUL */
+  return pending ? 0x103 : 0; /* STATUS_PENDING: quem chamou inicializa */
+}
+static WINAPI long RtlRunOnceComplete(volatile uintptr_t* once, DWORD fl, void* ctx) {
+  InitOnceComplete(once, fl, ctx);
+  return 0;
+}
+static WINAPI void RtlInitializeSRWLock(void** l) { *l = 0; }
+/* RTL_BITMAP: ULONG SizeOfBitMap; PULONG Buffer (x64: em +8) */
+struct rtl_bitmap {
+  DWORD size;
+  DWORD* buf;
+};
+static int bm_get(const struct rtl_bitmap* b, DWORD i) { return (int)((b->buf[i >> 5] >> (i & 31)) & 1u); }
+static WINAPI DWORD RtlNumberOfSetBits(const struct rtl_bitmap* b) {
+  DWORD i, n = 0;
+  for (i = 0; b && i < b->size; i++) n += (DWORD)bm_get(b, i);
+  return n;
+}
+/* o proximo trecho de bits 0 a partir de from (volta ao comeco); devolve o tamanho */
+static WINAPI DWORD RtlFindNextForwardRunClear(const struct rtl_bitmap* b, DWORD from, DWORD* start) {
+  DWORD i, n = 0;
+  if (start) *start = 0;
+  if (!b || !b->size) return 0;
+  if (from >= b->size) from = 0;
+  for (i = from; i < b->size && bm_get(b, i); i++) {
+  }
+  if (i >= b->size)
+    for (i = 0; i < from && bm_get(b, i); i++) {
+    }
+  if (i >= b->size || bm_get(b, i)) return 0;
+  if (start) *start = i;
+  while (i + n < b->size && !bm_get(b, i + n)) n++;
+  return n;
 }
 static WINAPI BOOL TryAcquireSRWLockShared(void* l) {
   volatile intptr_t* v = (volatile intptr_t*)l;
@@ -1315,7 +1359,8 @@ const struct wine_sym procmisc_syms[] = {
     S(IsThreadAFiber), S(CheckRemoteDebuggerPresent), S(OpenThread), S(SetProcessShutdownParameters),
     S(RegisterApplicationRestart), S(WerRegisterRuntimeExceptionModule), S(RtlGetLastNtStatus),
     S(RtlCaptureStackBackTrace), S(VerSetConditionMask), S(VerifyVersionInfoW),
-    S(InitOnceBeginInitialize), S(InitOnceComplete), S(TryAcquireSRWLockShared), S(CreateJobObjectW),
+    S(InitOnceBeginInitialize), S(InitOnceComplete), S(RtlRunOnceBeginInitialize), S(RtlRunOnceComplete),
+    S(RtlInitializeSRWLock), S(RtlNumberOfSetBits), S(RtlFindNextForwardRunClear), S(TryAcquireSRWLockShared), S(CreateJobObjectW),
     S(AssignProcessToJobObject), S(SetInformationJobObject), S(QueryInformationJobObject), S(TerminateJobObject),
     S(CreateJobObjectA),
     S(InitializeProcThreadAttributeList), S(UpdateProcThreadAttribute), S(DeleteProcThreadAttributeList),

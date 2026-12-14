@@ -1,0 +1,34 @@
+FATGROW - cresce o FAT32 do D: (SODOSHD) ate o fim da particao
+
+Situacao em 14/12/2026: a particao 3 do WD (SODOSHD, setor 2318876672) ja
+tem 465 GB (976564224 setores), mas o FAT32 dentro dela ficou com 32 GB: a
+FAT tem 16384 setores e so comporta ~2 milhoes de clusters. Crescer exige uma
+FAT maior (238361 setores), o que renumera os clusters e muda o comeco da area
+de dados: nao da para fazer com o D: montado, entao roda no Linux Mint do SSD
+SPCC (a particao 4 dele e o mesmo ext4 que a VM do WSL monta em /mnt/linux).
+
+Por que nao o fatresize: o fatresize 1.1.0 erra a geometria quando a particao
+nao comeca no setor 2048 ("-s max" recusa, "-s N" aborta no snap()) e, mesmo
+no 2048, o "-s max" grava um total de setores maior que a particao. O fatgrow
+chama a mesma libparted-fs-resize direto, com o dispositivo sendo a propria
+particao (FAT32 no setor 0) e o tamanho exato dela; recusa dispositivo
+montado.
+
+No Mint (ja copiado para /sodos-build/fatgrow, compilado la com o gcc-9 e a
+libparted 3.3 do Mint):
+
+    sudo sh /sodos-build/fatgrow/FAZER.sh
+
+O roteiro acha o WD pelo modelo, confere inicio e tamanho da particao 3, roda
+fsck.fat -n, guarda os primeiros 32 GB em D-antes.img (precisa de 40 GB livres
+no ext4), confere a copia, pede GRAVAR, cresce e confere de novo. Desfazer:
+dd da D-antes.img de volta (comando no fim do FAZER.sh).
+
+Testado na VM (14/12): imagem com a geometria real, FAT32 99% cheio e
+fragmentado (md5 de 2280 arquivos ok depois de crescer); SODOS no QEMU com um
+D: de 465 GB montou (mapa de livres 7447 janelas), copiou 1 GB e o fsck ficou
+limpo; o FAZER.sh inteiro e o desfazer, no chroot do Mint.
+
+Compilar de novo (dentro do chroot do Mint, com os cabecalhos do parted do
+Debian em inc/):
+    gcc -O2 -Wall -Iinc -o fatgrow fatgrow.c -l:libparted-fs-resize.so.0 -l:libparted.so.2

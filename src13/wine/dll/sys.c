@@ -569,6 +569,10 @@ static WINAPI long SHGetFolderPathW(HANDLE w, int csidl, HANDLE tok, DWORD fl, w
     case 0x02: rel = "USERS\\SODOS\\START MENU\\PROGRAMS"; break;
     case 0x24: rel = ""; break;
     case 0x25: rel = "SYSTEM32"; break;
+    case 0x29: rel = "SYSWOW64"; break;                     /* CSIDL_SYSTEMX86 (o servico do Office) */
+    case 0x2A: rel = "PROGRAM FILES"; break;                /* CSIDL_PROGRAM_FILESX86 */
+    case 0x2B: case 0x2C: rel = "PROGRAM FILES\\COMMON FILES"; break; /* CSIDL_PROGRAM_FILES_COMMON(X86) */
+    case 0x14: rel = "FONTS"; break;                        /* CSIDL_FONTS */
     default: return (long)0x80070057;
   }
   return put16(folder_path(rel), out, &n) ? 0 : (long)0x8007007A;

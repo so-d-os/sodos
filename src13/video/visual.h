@@ -72,6 +72,9 @@ int gui_clip_set(int on);
  * que caiu nesta janela (GUI_EV_DROP; devolve 1 se pasta); 4: buf = nome de
  * um item novo do desktop, que fica onde soltaram; 0: desiste. */
 int gui_dnd(int op, char* buf, int max);
+/* Forma da seta sobre a janela do programa (k_gui_cursor, SETA_* do so.h):
+ * vale com a janela em foco e o mouse na area dela. */
+int gui_cursor_set(int n);
 #define GUI_DND_NADA    0  /* ainda arrastando, ou nada pendente */
 #define GUI_DND_PROPRIA 1  /* soltou na propria janela: o programa decide */
 #define GUI_DND_PASTA   2  /* mover/copiar para a pasta buf (desktop ou pasta dele) */

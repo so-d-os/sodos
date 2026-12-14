@@ -252,7 +252,7 @@ struct wndclassexw {
 };
 static uint16_t atom_seq = 0xC100;
 static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, int extra, HANDLE inst,
-                               const wchar16* menu, uint32_t style) {
+                               const wchar16* menu, uint32_t style, HANDLE cursor) {
   struct wgui* g = gui_get();
   struct wclass* c;
   if (!g || !name) return 0;
@@ -264,6 +264,7 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   c->bg_sys = (uintptr_t)bg <= 31 ? (uintptr_t)bg : 0;
   c->extra = extra;
   c->style = style;
+  c->cursor = cursor;
   c->kind = CK_APP;
   c->menu_inst = inst; /* lpszMenuName: o menu das janelas de topo da classe */
   c->menu_name = (uintptr_t)menu < 0x10000 ? (wchar16*)menu : wcs_dup(menu);
@@ -285,7 +286,7 @@ static uint16_t class_register(const wchar16* name, wndproc_fn proc, HANDLE bg, 
   return c->atom;
 }
 static WINAPI uint16_t RegisterClassExW(const struct wndclassexw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style, wc->cursor);
 }
 struct wndclassw {
   uint32_t style;
@@ -296,7 +297,7 @@ struct wndclassw {
   const wchar16* name;
 };
 static WINAPI uint16_t RegisterClassW(const struct wndclassw* wc) {
-  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style);
+  return class_register(wc->name, wc->proc, wc->bg, wc->wnd_extra, wc->inst, wc->menu, wc->style, wc->cursor);
 }
 static WINAPI BOOL UnregisterClassW(const wchar16* name, HANDLE inst) {
   (void)name;
@@ -397,7 +398,11 @@ intptr_t wsend(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   wunlock();
   wsignal_global();
   wwait_begin("SendMessage (espera a thread da janela)", w, 0, 0, __builtin_return_address(0));
-  while (!s.done && !p->exit_req && !w->destroyed) k_futex_wait(&s.done, 0, 20);
+  /* janela destruida: so desiste se ninguem pegou a mensagem. Se a thread da
+   * janela ja esta atendendo (o WM_CLOSE que chama DestroyWindow), ela ainda
+   * vai gravar s.result e s.done aqui na pilha: sair antes deixava a escrita
+   * cair numa pilha que ja nao existia (C2RUI.dll do Office, 14/12/2026). */
+  while (!s.done && !p->exit_req && (!w->destroyed || s.taken)) k_futex_wait(&s.done, 0, 20);
   wwait_end();
   if (!s.done) { /* a janela morreu: tira da fila */
     struct sentmsg** pp;
@@ -422,6 +427,7 @@ static void serve_sent(struct wgui* g) {
       if ((*pp)->w->thread == me()) {
         s = *pp;
         *pp = s->next;
+        s->taken = 1;
         break;
       }
     wunlock();
@@ -2379,11 +2385,17 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
   int title, x, y;
   struct wwin* t;
   struct wwin* target;
+  /* movimento sem captura: WM_SETCURSOR antes (a forma da seta); fora de
+   * uma area de cliente volta a seta */
+  int sc = m == WM_MOUSEMOVE && !(g->capture && !g->capture->destroyed);
   {
     /* menu aberto: o rato e dele; clique na barra de menus abre */
     int tt = 0;
     struct wwin* bw = hit_top(g, root, cxp, cyp, &tt);
-    if (menu_mouse(g, root, tt == 3 && !g->capture ? bw : 0, m, cxp, cyp, scr_canvas(g, root))) return;
+    if (menu_mouse(g, root, tt == 3 && !g->capture ? bw : 0, m, cxp, cyp, scr_canvas(g, root))) {
+      if (sc) wset_cursor((HANDLE)(uintptr_t)WCUR_SETA);
+      return;
+    }
   }
   if (g->capture && !g->capture->destroyed) {
     int ax = 0, ay = 0;
@@ -2394,6 +2406,9 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
     y = cyp - ct->cy - ay;
   } else {
     t = hit_top(g, root, cxp, cyp, &title);
+    if (!t || title) {
+      if (sc) wset_cursor((HANDLE)(uintptr_t)WCUR_SETA);
+    }
     if (!t) return;
     if (title) {
       if (title == 3) return;
@@ -2432,6 +2447,7 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
   }
   if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) g->capture = target;
   if (m == WM_LBUTTONUP) g->capture = 0;
+  if (sc) q_push(g, target, WM_SETCURSOR, (uintptr_t)target, 1 | (intptr_t)WM_MOUSEMOVE << 16, 0);
   q_push(g, target, m, (uintptr_t)key, ((intptr_t)(y & 0xFFFF) << 16) | (x & 0xFFFF), 0);
 }
 
@@ -2738,6 +2754,106 @@ static void raw_buttons(struct wgui* g, struct wwin* root, int nb, int x, int y)
 
 /* Eventos de uma tela: root = 0 a janela principal do WIN (k_gui_event, que
  * cede a vez ao WIN quando nao ha nada), senao a janela a mais id. */
+/* GUI_EV_DROP (10): o WIN soltou um arquivo ou pasta do Explorer ou do desktop
+ * em (x, y) do canvas; o caminho (CP850) vem de k_gui_dnd(3). Vai como
+ * WM_DROPFILES, com um HDROP (uimisc.c DragQueryFileW), para a janela sob o
+ * ponto que aceita arquivos (WS_EX_ACCEPTFILES / DragAcceptFiles), subindo das
+ * filhas para a mae. Antes o evento se perdia e arrastar para o WinRAR nao
+ * fazia nada. */
+#define WM_OLEDROP_ 0x03FD /* interna (livre no Windows): soltar pelo OLE */
+void* wole_drop_target(HANDLE h);                                   /* uimisc.c */
+int wole_drop(HANDLE h, const uint8_t* hdrop, size_t size, int sx, int sy); /* uimisc.c */
+static void drop_files(struct wgui* g, struct wwin* root, int x, int y) {
+  typedef int (*dnd_fn)(int, char*, int);
+  typedef void*(WINAPI * galloc_fn)(DWORD, size_t);
+  static dnd_fn dnd;
+  static int tried;
+  char path[320];
+  struct wwin* t;
+  struct wwin* w;
+  int title, cx, cy, len, i;
+  uint8_t* h;
+  wchar16* s;
+  galloc_fn galloc = (galloc_fn)builtin_lookup("GlobalAlloc");
+  if (!tried) {
+    tried = 1;
+    dnd = (dnd_fn)k_dl_sym(0, "k_gui_dnd", 0);
+  }
+  if (!dnd || !galloc) return;
+  path[0] = 0;
+  if (dnd(3, path, (int)sizeof(path) - 1) < 0 || !path[0]) return;
+  path[sizeof(path) - 1] = 0;
+  len = (int)strlen(path);
+  if (len > 3 && path[len - 1] == '\\') path[--len] = 0; /* pasta: sem a barra do fim */
+  t = hit_top(g, root, x, y, &title);
+  if (!t || title || !t->enabled) {
+    wlog("soltar: nenhuma janela no ponto para ", path);
+    return;
+  }
+  w = hit_child(t, x - t->cx, y - t->cy, &cx, &cy);
+  /* a primeira, das filhas para a mae, com alvo OLE (RegisterDragDrop) ou
+   * WS_EX_ACCEPTFILES */
+  while (w && !wole_drop_target(w) && !(w->exstyle & 0x10)) { /* WS_EX_ACCEPTFILES */
+    if (!w->parent) {
+      w = 0;
+      break;
+    }
+    cx += w->x;
+    cy += w->y;
+    w = w->parent;
+  }
+  if (!w) {
+    wlog("soltar: a janela nao aceita arquivos: ", path);
+    return;
+  }
+  /* DROPFILES (20 bytes) + nome em UTF-16 + 0 + 0 final da lista */
+  h = (uint8_t*)galloc(0x42, 20 + (size_t)(len + 2) * 2); /* GMEM_MOVEABLE|GMEM_ZEROINIT */
+  if (!h) return;
+  ((DWORD*)h)[0] = 20;
+  ((int32_t*)h)[1] = cx;
+  ((int32_t*)h)[2] = cy;
+  ((DWORD*)h)[3] = 0; /* fNC */
+  ((DWORD*)h)[4] = 1; /* fWide */
+  s = (wchar16*)(h + 20);
+  for (i = 0; i < len; i++) s[i] = (wchar16)cp850_uni((uint8_t)path[i]);
+  s[len] = 0;
+  s[len + 1] = 0;
+  if (wole_drop_target(w)) {
+    /* OLE: DragEnter/Drop na thread da janela, pelo DispatchMessage */
+    wlog("soltar: IDropTarget ", path);
+    if (!q_push(g, w, WM_OLEDROP_, (uintptr_t)h, ((intptr_t)(cy & 0xFFFF) << 16) | (cx & 0xFFFF), 0)) wheap_free(h);
+    return;
+  }
+  wlog("soltar: WM_DROPFILES ", path);
+  if (!q_push(g, w, 0x0233, (uintptr_t)h, 0, 0)) wheap_free(h); /* WM_DROPFILES */
+}
+
+/* Tamanho de um HDROP nosso: DROPFILES + nomes UTF-16 + o 0 final */
+static size_t hdrop_size(const uint8_t* h) {
+  const wchar16* s = (const wchar16*)(h + ((const DWORD*)h)[0]);
+  size_t n = 0;
+  while (s[n] || s[n + 1]) n++;
+  return ((const DWORD*)h)[0] + (n + 2) * 2;
+}
+
+/* WM_OLEDROP_ (drop_files): entrega ao IDropTarget da janela; se ele recusar
+ * e a janela aceitar arquivos, vai como WM_DROPFILES. */
+static void ole_drop_msg(struct wwin* w, uint8_t* h, intptr_t lp) {
+  struct point p;
+  p.x = (int16_t)(lp & 0xFFFF);
+  p.y = (int16_t)((lp >> 16) & 0xFFFF);
+  ClientToScreen(w, &p);
+  if (wole_drop(w, h, hdrop_size(h), p.x, p.y)) {
+    wheap_free(h);
+    return;
+  }
+  if ((w->exstyle & 0x10) && w->proc) {
+    w->proc(w, 0x0233, (uintptr_t)h, 0); /* WM_DROPFILES: o programa faz DragFinish */
+    return;
+  }
+  wheap_free(h);
+}
+
 static void pump_scr(struct wgui* g, struct wwin* root, int id) {
   int ev[4], n;
   if (!root && g->raw_want && !g->raw_on && g->canvas_open) {
@@ -2900,6 +3016,9 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
         else if (scr_main(g, root)) q_push(g, scr_main(g, root), WM_SYSCOMMAND, 0xF060, 0, 0);
         break;
       }
+      case 10: /* DROP: arquivo solto pelo WIN */
+        drop_files(g, root, ev[1], ev[2]);
+        break;
       case 11: { /* FORA: clique fora do painel do menu (k_gui_menu) */
         struct wwin* c;
         if (root) break;
@@ -3081,6 +3200,10 @@ intptr_t WINAPI wDispatchMessageW(const struct msg* m) {
     return 0;
   }
   if (!w) return 0;
+  if (m->message == WM_OLEDROP_) { /* interna: arquivo solto (drop_files) */
+    ole_drop_msg(w, (uint8_t*)m->wparam, m->lparam);
+    return 0;
+  }
   return w->proc ? w->proc(w, m->message, m->wparam, m->lparam) : 0;
 }
 static WINAPI BOOL PostMessageW(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
@@ -3273,6 +3396,13 @@ intptr_t WINAPI wDefWindowProcW(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
     case WM_CTLCOLORLISTBOX:
       return 0;
     case WM_SETCURSOR:
+      /* a mae decide primeiro (TRUE = ja pos); senao o cursor da classe */
+      if ((w->style & WS_CHILD) && w->parent && wsend(w->parent, WM_SETCURSOR, wp_, lp)) return 1;
+      if ((lp & 0xFFFF) == 1) { /* HTCLIENT */
+        HANDLE c = w->cls ? w->cls->cursor : 0;
+        if (!c && w->cls && w->cls->kind == CK_EDIT && !w->cls->sub) c = WCUR_FORMA(6);
+        wset_cursor(c ? c : (HANDLE)(uintptr_t)WCUR_SETA);
+      }
       return 0;
   }
   return 0;
@@ -3506,10 +3636,22 @@ static WINAPI BOOL SystemParametersInfoW(DWORD a, DWORD b, void* p, DWORD f) {
   if (p) memset(p, 0, 4);
   return 0;
 }
+/* Cursores do sistema (IDC_*) com forma no WIN; os outros e os dos
+ * recursos do programa ficam a seta. */
+static HANDLE cursor_sys(uintptr_t id) {
+  switch (id) {
+    case 32644: return WCUR_FORMA(1); /* IDC_SIZEWE */
+    case 32645: return WCUR_FORMA(2); /* IDC_SIZENS */
+    case 32642: return WCUR_FORMA(3); /* IDC_SIZENWSE */
+    case 32643: return WCUR_FORMA(4); /* IDC_SIZENESW */
+    case 32646: return WCUR_FORMA(5); /* IDC_SIZEALL */
+    case 32513: return WCUR_FORMA(6); /* IDC_IBEAM */
+  }
+  return (HANDLE)(uintptr_t)WCUR_SETA;
+}
 static WINAPI HANDLE LoadCursorW(HANDLE inst, const wchar16* name) {
-  (void)inst;
-  (void)name;
-  return (HANDLE)(uintptr_t)0x10020;
+  if (!inst && (uintptr_t)name < 0x10000) return cursor_sys((uintptr_t)name);
+  return (HANDLE)(uintptr_t)WCUR_SETA;
 }
 static WINAPI HANDLE LoadIconW(HANDLE inst, const wchar16* name) {
   (void)inst;
@@ -3527,6 +3669,7 @@ static WINAPI HANDLE LoadImageW(HANDLE inst, const wchar16* name, DWORD type, in
     if (e) return bitmap_from_dib(m->base + *(const uint32_t*)e, 0);
     return 0;
   }
+  if (type == 2 && !inst && (uintptr_t)name < 0x10000) return cursor_sys((uintptr_t)name); /* OCR_* = IDC_* */
   return (HANDLE)(uintptr_t)(type == 2 ? 0x10020 : 0x10024);
 }
 static WINAPI BOOL DestroyIcon(HANDLE h) {
@@ -3542,7 +3685,31 @@ static WINAPI BOOL DrawIconEx(HANDLE dc, int x, int y, HANDLE icon, int cx, int 
   return 1;
 }
 static WINAPI BOOL DrawIcon(HANDLE dc, int x, int y, HANDLE icon) { return DrawIconEx(dc, x, y, icon, 0, 0, 0, 0, 3); }
-static WINAPI HANDLE SetCursor(HANDLE c) { return c; }
+/* A forma vai para o WIN (k_gui_cursor, build 497); kernel antigo: nada
+ * muda na tela. SetCursor(0) esconderia a seta: aqui fica como esta. */
+static HANDLE cur_now = (HANDLE)(uintptr_t)WCUR_SETA;
+HANDLE wset_cursor(HANDLE c) {
+  typedef int (*kc_fn)(int);
+  static kc_fn kc;
+  static int tried, last;
+  HANDLE old = cur_now;
+  uintptr_t v = (uintptr_t)c;
+  int n;
+  if (!c) return old;
+  cur_now = c;
+  n = v > 0x10040u && v <= 0x10046u ? (int)(v - 0x10040u) : 0;
+  if (!tried) {
+    tried = 1;
+    kc = (kc_fn)k_dl_sym(0, "k_gui_cursor", 0);
+  }
+  if (kc && n != last) {
+    last = n;
+    kc(n);
+  }
+  return old;
+}
+static WINAPI HANDLE SetCursor(HANDLE c) { return wset_cursor(c); }
+static WINAPI HANDLE GetCursor(void) { return cur_now; }
 static WINAPI BOOL GetCursorPos(struct point* p) {
   struct wgui* g = (struct wgui*)wp()->user;
   p->x = mouse_sx + (g ? g->scr_dx + g->warp_dx : 0);
@@ -3812,7 +3979,7 @@ const struct wine_sym gui_syms[] = {
     S(SetProcessDpiAwarenessContext), S(SetProcessDpiAwareness), S(AdjustWindowRectEx), S(AdjustWindowRect),
     S(AdjustWindowRectExForDpi), S(IsProcessDPIAware), S(GetWindowInfo),
     S(SystemParametersInfoW), S(LoadCursorW), S(LoadIconW), S(LoadImageW), S(DestroyIcon), S(CopyImage),
-    S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursorPos), S(SetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
+    S(DrawIconEx), S(DrawIcon), S(SetCursor), S(GetCursor), S(GetCursorPos), S(SetCursorPos), S(WindowFromPoint), S(ShowCursor), S(GetKeyState), S(GetAsyncKeyState),
     S(MonitorFromWindow), S(MonitorFromPoint), S(GetMonitorInfoW), S(MessageBeep), S(SetUserObjectInformationW),
     S(WaitForInputIdle), S(SetProcessDefaultLayout), S(FlashWindowEx),
     S(IsWindowUnicode), S(SetRect), S(SetRectEmpty), S(CopyRect), S(OffsetRect), S(InflateRect), S(PtInRect),

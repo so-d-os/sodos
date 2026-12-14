@@ -44,7 +44,10 @@ static const char* const known[] = {
      * ordinal na carga atrasada */
     "msi",
     /* Windows Web Services (fill.c): ainda so falha com E_NOTIMPL */
-    "webservices", 0};
+    "webservices",
+    /* Windows Overlay Filter (fill.c): o servico do Office (repoman.dll) pergunta
+     * se comprime os binarios; sem a DLL a instalacao parava no "streaming" */
+    "wofutil", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 extern const struct wine_sym ntio_syms[]; /* ntio.c */

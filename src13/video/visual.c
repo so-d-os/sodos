@@ -2673,28 +2673,156 @@ static void ps2_enable_keyboard_port(void) {
 /* Seta do Windows: B = contorno preto, W = miolo branco, espaco = transparente.
  * A ponta (canto superior esquerdo) e o hotspot e pode encostar na borda.
  * O rabinho (linhas de baixo) e torto de proposito: nao "conserte". */
-#define CUR_W 11
+/* Todas as formas tem CUR_W x CUR_H (a seta com espacos a direita); o
+ * hotspot (cur_hx, cur_hy) e o ponto do mouse, em pixels da forma. As outras
+ * formas o programa pede pelo k_gui_cursor (o WINE: SetCursor), 14/12/26. */
+#define CUR_W 17
 #define CUR_H 17
 #define CUR_SCALE_MAX 2
-static const char cur_row[CUR_H][CUR_W + 1] = {
-  "B          ",
-  "BB         ",
-  "BWB        ",
-  "BWWB       ",
-  "BWWWB      ",
-  "BWWWWB     ",
-  "BWWWWWB    ",
-  "BWWWWWWB   ",
-  "BWWWWWWWB  ",
-  "BWWWWWWWWB ",
-  "BWWWWBBBBBB",
-  "BWWBWB     ",
-  "BWB BWB    ",
-  "BB   BWB   ",
-  "B     BWB  ",
-  "       BWB ",
-  "        BB ",
+static const char cur_seta[CUR_H][CUR_W + 1] = {
+  "B                ",
+  "BB               ",
+  "BWB              ",
+  "BWWB             ",
+  "BWWWB            ",
+  "BWWWWB           ",
+  "BWWWWWB          ",
+  "BWWWWWWB         ",
+  "BWWWWWWWB        ",
+  "BWWWWWWWWB       ",
+  "BWWWWBBBBBB      ",
+  "BWWBWB           ",
+  "BWB BWB          ",
+  "BB   BWB         ",
+  "B     BWB        ",
+  "       BWB       ",
+  "        BB       ",
 };
+static const char cur_we[CUR_H][CUR_W + 1] = {
+  "                 ",
+  "                 ",
+  "                 ",
+  "                 ",
+  "    B       B    ",
+  "   BWB     BWB   ",
+  "  BWWB     BWWB  ",
+  " BWWWBBBBBBBWWWB ",
+  "BWWWWWWWWWWWWWWWB",
+  " BWWWBBBBBBBWWWB ",
+  "  BWWB     BWWB  ",
+  "   BWB     BWB   ",
+  "    B       B    ",
+  "                 ",
+  "                 ",
+  "                 ",
+  "                 ",
+};
+static const char cur_ns[CUR_H][CUR_W + 1] = {
+  "        B        ",
+  "       BWB       ",
+  "      BWWWB      ",
+  "     BWWWWWB     ",
+  "    BWWWWWWWB    ",
+  "     BBBWBBB     ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "     BBBWBBB     ",
+  "    BWWWWWWWB    ",
+  "     BWWWWWB     ",
+  "      BWWWB      ",
+  "       BWB       ",
+  "        B        ",
+};
+static const char cur_nwse[CUR_H][CUR_W + 1] = {
+  " BBBBBB          ",
+  "BWWWWWWB         ",
+  "BWWWWWB          ",
+  "BWWWWB           ",
+  "BWWWWB           ",
+  "BWWBBWB          ",
+  "BWB  BWB         ",
+  " B    BWB        ",
+  "       BWB       ",
+  "        BWB    B ",
+  "         BWB  BWB",
+  "          BWBBWWB",
+  "           BWWWWB",
+  "           BWWWWB",
+  "          BWWWWWB",
+  "         BWWWWWWB",
+  "          BBBBBB ",
+};
+static const char cur_nesw[CUR_H][CUR_W + 1] = {
+  "          BBBBBB ",
+  "         BWWWWWWB",
+  "          BWWWWWB",
+  "           BWWWWB",
+  "           BWWWWB",
+  "          BWBBWWB",
+  "         BWB  BWB",
+  "        BWB    B ",
+  "       BWB       ",
+  " B    BWB        ",
+  "BWB  BWB         ",
+  "BWWBBWB          ",
+  "BWWWWB           ",
+  "BWWWWB           ",
+  "BWWWWWB          ",
+  "BWWWWWWB         ",
+  " BBBBBB          ",
+};
+static const char cur_tudo[CUR_H][CUR_W + 1] = {
+  "        B        ",
+  "       BWB       ",
+  "      BWWWB      ",
+  "     BWWWWWB     ",
+  "    BWWWWWWWB    ",
+  "   BWBBBWBBBWB   ",
+  "  BWWB BWB BWWB  ",
+  " BWWWBBBWBBBWWWB ",
+  "BWWWWWWWWWWWWWWWB",
+  " BWWWBBBWBBBWWWB ",
+  "  BWWB BWB BWWB  ",
+  "   BWBBBWBBBWB   ",
+  "    BWWWWWWWB    ",
+  "     BWWWWWB     ",
+  "      BWWWB      ",
+  "       BWB       ",
+  "        B        ",
+};
+static const char cur_ibeam[CUR_H][CUR_W + 1] = {
+  "      BB BB      ",
+  "     BWWBWWB     ",
+  "      BBWBB      ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "       BWB       ",
+  "      BBWBB      ",
+  "     BWWBWWB     ",
+  "      BB BB      ",
+};
+/* SETA_*: k_gui_cursor; a ordem e a do so.h */
+static const struct {
+  const char (*rows)[CUR_W + 1];
+  int hx, hy;
+} cur_formas[] = {
+  {cur_seta, 0, 0}, {cur_we, 8, 8}, {cur_ns, 8, 8}, {cur_nwse, 8, 8},
+  {cur_nesw, 8, 8}, {cur_tudo, 8, 8}, {cur_ibeam, 8, 8},
+};
+#define SETA_N ((int)(sizeof(cur_formas) / sizeof(cur_formas[0])))
+static const char (*cur_row)[CUR_W + 1] = cur_seta; /* a forma na tela */
+static int cur_hx, cur_hy, cur_n;
 static uint32_t cursor_under[CUR_W * CUR_SCALE_MAX * CUR_H * CUR_SCALE_MAX];
 static int cursor_saved;
 static int old_mx, old_my, cur_bw, cur_bh;
@@ -2806,6 +2934,8 @@ static void rc_draw(int mx, int my) {
   int bw = CUR_W * scale, bh = CUR_H * scale;
   int k = 0, dy, dx, ry, rx, oy, ox;
   uint32_t black = PIXA(0, 0, 0), white = PIXA(255, 255, 255);
+  mx -= cur_hx * scale; /* a caixa comeca antes do ponto do mouse */
+  my -= cur_hy * scale;
   if (mx < 0) mx = 0;
   if (my < 0) my = 0;
   if ((uint32_t)mx >= gfx_w) mx = (int)gfx_w - 1;
@@ -2874,8 +3004,8 @@ static void rc_copy_rect(int x0, int y0, int x1, int y1) {
   if (x0 >= x1 || y0 >= y1) return;
   if (show) {
     /* a mesma caixa de rc_draw */
-    nx = (int)rit_x;
-    ny = (int)rit_y;
+    nx = (int)rit_x - cur_hx * scale;
+    ny = (int)rit_y - cur_hy * scale;
     if (nx < 0) nx = 0;
     if (ny < 0) ny = 0;
     if ((uint32_t)nx >= gfx_w) nx = (int)gfx_w - 1;
@@ -3014,6 +3144,8 @@ static void cursor_redraw_at(int mx, int my, uint32_t cursor_color) {
   }
   uint32_t white = gfx_bochs ? PIXA(255, 255, 255) : 15u;
   (void)cursor_color;
+  mx -= cur_hx * scale;
+  my -= cur_hy * scale;
   if (mx < 0) mx = 0;
   if (my < 0) my = 0;
   if ((uint32_t)mx >= gfx_w) mx = (int)gfx_w - 1;
@@ -3215,20 +3347,24 @@ static void gfx_hwcur_move(int x, int y) {
   }
 }
 
-/* Entrega a seta (cur_row, na escala da tela) ao driver, se ele tem cursor. */
-static void gfx_hwcur_on(void) {
+/* Entrega a forma da seta (cur_row, na escala da tela) ao driver. */
+static int gfx_hwcur_img(void) {
   int scale = cur_scale(), w = CUR_W * scale, h = CUR_H * scale, x, y;
   uint32_t* img;
-  if (!gpu_drv || !(gpu_drv->caps & GPU_CAP_CURSOR) || w > 64 || h > 64) return;
+  if (!gpu_drv || !(gpu_drv->caps & GPU_CAP_CURSOR) || w > 64 || h > 64) return 0;
   img = (uint32_t*)umalloc_owned((uint32_t)(w * h) * 4u, 0);
-  if (!img) return;
+  if (!img) return 0;
   for (y = 0; y < h; y++)
     for (x = 0; x < w; x++) {
       char c = cur_row[y / scale][x / scale];
       img[y * w + x] = c == 'W' ? 0xFFFFFFFFu : c == 'B' ? 0xFF000000u : 0u;
     }
-  gpu_cursor_set(img, w, h, 0, 0);
+  gpu_cursor_set(img, w, h, cur_hx * scale, cur_hy * scale);
   ufree(img);
+  return 1;
+}
+static void gfx_hwcur_on(void) {
+  if (!gfx_hwcur_img()) return;
   if (gpu_hwcur) {
     /* a seta saiu do quadro: o proximo quadro inteiro vem sem ela */
     cursor_saved = 0;
@@ -3253,6 +3389,41 @@ static void cursor_draw(int mx, int my, uint32_t cursor_color) {
     r[1] = gfx_cur_shown;
     gfx_gpu_show(r[0].w > 0 ? r : r + 1, r[0].w > 0 ? 2 : 1);
   }
+}
+
+/* Troca a forma da seta na tela (SETA_*). A caixa guardada (fundo) nao
+ * depende da forma: tira a velha e desenha a nova no mesmo lugar. */
+static void seta_forma(int n) {
+  uint64_t f;
+  if (n < 0 || n >= SETA_N) n = 0;
+  if (n == cur_n) return;
+  if (gpu_hwcur) {
+    cur_row = cur_formas[n].rows;
+    cur_hx = cur_formas[n].hx;
+    cur_hy = cur_formas[n].hy;
+    cur_n = n;
+    gfx_hwcur_img();
+    gfx_hwcur_move((int)sys_mx, (int)sys_my);
+    return;
+  }
+  f = rc_take();
+  if (rit_run && rc_active()) {
+    rc_restore();
+    cur_row = cur_formas[n].rows;
+    cur_hx = cur_formas[n].hx;
+    cur_hy = cur_formas[n].hy;
+    cur_n = n;
+    if (!rc_hidden) rc_draw((int)rit_x, (int)rit_y);
+    rc_drop(f);
+    return;
+  }
+  rc_drop(f);
+  if (cursor_saved) cursor_restore();
+  cur_row = cur_formas[n].rows;
+  cur_hx = cur_formas[n].hx;
+  cur_hy = cur_formas[n].hy;
+  cur_n = n;
+  cursor_draw((int)sys_mx, (int)sys_my, 0);
 }
 
 /* Uma so posicao para o desktop e para a janela canvas (navegador). */
@@ -8286,6 +8457,37 @@ static int gui_raw_focus(int teclado) {
   if (!gwins[gui_focus].open || !gwins[gui_focus].raw) return -1;
   if (teclado && gwins[gui_focus].raw != 1) return -1;
   return gui_focus;
+}
+
+/* k_gui_cursor: a forma que cada janela de programa quer (0 = seta), valida
+ * enquanto o pid for o mesmo. Vale com o mouse na area dela e a janela com
+ * foco, ou com um botao apertado que comecou nela (arrasto). */
+static uint8_t gwin_seta[GUI_MAX];
+static uint32_t gwin_seta_pid[GUI_MAX];
+int gui_cursor_set(int n) {
+  if (!gui_ok() || gui_ix < 0 || gui_ix >= GUI_MAX) return -1;
+  if (n < 0 || n >= SETA_N) n = 0;
+  gwin_seta[gui_ix] = (uint8_t)n;
+  gwin_seta_pid[gui_ix] = gui.pid;
+  return 0;
+}
+static int seta_quer(void) {
+  int rf = gui_raw_focus(0), rx, ry;
+  struct gui_win* g;
+  if (rf < 0 || !gwin_seta[rf] || gwin_seta_pid[rf] != gwins[rf].pid) return 0;
+  g = &gwins[rf];
+  if (g->min) return 0;
+  if (g->raw_btn) return gwin_seta[rf];
+  rx = (int)sys_mx - g->ox;
+  ry = (int)sys_my - (g->oy + g->title_h);
+  return rx >= 0 && ry >= 0 && rx < g->cw && ry < g->ch ? gwin_seta[rf] : 0;
+}
+/* Uma vez por volta do laco do WIN, entre quadros. */
+static void seta_bomba(void) {
+  int n;
+  if (!gfx_live || !vt_win_fg()) return;
+  n = seta_quer();
+  if (n != cur_n) seta_forma(n);
 }
 
 /* Movimento cru: junta com o anterior se os botoes nao mudaram. */
@@ -19894,6 +20096,7 @@ static int win_wm_run_u(void) {
     bv_bomba();   /* teclado e mouse das BOX e das areas */
     av_vigia();
     gui_modelo_acima();
+    seta_bomba();
     if (win_api_dirty) {
       /* 2: so janelas de programa mudaram; vira need_draw 2 se nada mais pediu */
       need_draw = win_api_dirty == 2 && need_draw != 1 ? 2 : 1;

@@ -47,6 +47,8 @@ void kt_world_kick(void);        /* RIT: entrada chegou, o mundo para de emprest
 /* Tempo real (RIT): thread do kernel presa a cpu, na frente da fila; com 3+
  * CPUs a cpu fica reservada (as outras threads saem dela). */
 int kt_thread_create_rt(int (*fn)(void*), void* arg, uint32_t stack_size, int cpu, int reserve);
+/* Thread comum do kernel (pid 0: nao e de programa nenhum) nas CPUs de mask. */
+int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask);
 uint32_t kt_rt_mask(void);
 /* Boost do primeiro plano: threads do pid passam na frente por ms. */
 void kt_boost_pid(uint32_t pid, uint32_t ms);
