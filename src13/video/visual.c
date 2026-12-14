@@ -20628,7 +20628,9 @@ static int win_wm_run_u(void) {
         }
         if ((left && !prev_left) || (((packet[0] >> 1) & 1) && !prev_right)) menu_fora((int)mx, (int)my);
         if (!left && prev_left && desk_press >= 0 && !desk_arr) {
-          desk_soltou = desk_press;   /* clique simples: abre como antes */
+          /* abre so no segundo clique (o soltar dos dois, perto e em ate 450 ms);
+           * o primeiro so marca o icone */
+          if (dbl_click(6000 + desk_press, (int)mx, (int)my)) desk_soltou = desk_press;
           desk_press = -1;
         }
         if (left && gwins && g_rs >= 0 && g_rs < GUI_MAX && gwins[g_rs].open) {
@@ -20952,7 +20954,7 @@ static int win_wm_run_u(void) {
             menu_cfg = 0;
             menu_tela = 0;
             desk_mark_item(DESK_MARK_FIXED + 3);
-            wm_open_command(wins, &focus, big);
+            if (dbl_click(5903, (int)mx, (int)my)) wm_open_command(wins, &focus, big);
             handled = 1;
             need_draw = 1;
           } else if (icons_on && wm_pt((int)mx, (int)my, 12, icon3_y, icon, icon)) {
@@ -20960,7 +20962,7 @@ static int win_wm_run_u(void) {
             menu_cfg = 0;
             menu_tela = 0;
             desk_mark_item(DESK_MARK_FIXED + 2);
-            wm_open_browser(wins, &focus, big);
+            if (dbl_click(5902, (int)mx, (int)my)) wm_open_browser(wins, &focus, big);
             handled = 1;
             need_draw = 1;
           } else if (icons_on && wm_pt((int)mx, (int)my, 12, icon2_y, icon, icon)) {
@@ -20968,7 +20970,7 @@ static int win_wm_run_u(void) {
             menu_cfg = 0;
             menu_tela = 0;
             desk_mark_item(DESK_MARK_FIXED + 1);
-            wm_open_notepad(wins, &focus, big);
+            if (dbl_click(5901, (int)mx, (int)my)) wm_open_notepad(wins, &focus, big);
             handled = 1;
             need_draw = 1;
           } else if (icons_on && wm_pt((int)mx, (int)my, 12, 12, icon, icon)) {
@@ -20976,7 +20978,7 @@ static int win_wm_run_u(void) {
             menu_cfg = 0;
             menu_tela = 0;
             desk_mark_item(DESK_MARK_FIXED + 0);
-            wm_open_mgr(wins, &focus, big);
+            if (dbl_click(5900, (int)mx, (int)my)) wm_open_mgr(wins, &focus, big);
             handled = 1;
             need_draw = 1;
           } else if (icons_on && desk_soltou < 0 &&

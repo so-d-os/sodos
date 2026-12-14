@@ -922,6 +922,27 @@ struct overlapped {
 };
 
 int wsock_read(struct wobj* s, void* buf, DWORD n, DWORD* done, void* ov);  /* net.c */
+int wiocp_post(struct wobj* port, DWORD bytes, uintptr_t key, void* ov); /* obj.c */
+
+/* Fim de um ReadFile/WriteFile com OVERLAPPED num arquivo: como no Windows,
+ * liga o evento do OVERLAPPED e, com o handle numa porta de conclusao, poe o
+ * pacote nela mesmo tendo terminado na hora (so nao poe com
+ * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS ou o bit 0 do hEvent). O Chromium
+ * (net::FileStream, upload de arquivo pelo <input type=file>) chama ReadFile e
+ * sempre espera a conclusao pela porta: sem o pacote o envio parava em 0%. */
+static void file_ov_done(struct wobj* f, struct overlapped* ov, DWORD got) {
+  uintptr_t ev = (uintptr_t)ov->event;
+  if (ev & ~(uintptr_t)1) {
+    struct wobj* e = wh_get((HANDLE)(ev & ~(uintptr_t)1), OBJ_EVENT);
+    if (e) {
+      wlock();
+      e->signaled = 1;
+      wunlock();
+      wsignal_obj(e);
+    }
+  }
+  if (f->p1 && !f->skip_ok && !(ev & 1)) wiocp_post((struct wobj*)f->p1, got, (uintptr_t)f->u1, ov);
+}
 int wsock_write(struct wobj* s, const void* buf, DWORD n, DWORD* done, void* ov);
 
 static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct overlapped* ov) {
@@ -973,6 +994,7 @@ static WINAPI BOOL ReadFile(HANDLE h, void* buf, DWORD n, DWORD* done, struct ov
         wset_lasterr(ERROR_HANDLE_EOF);
         return 0;
       }
+      file_ov_done(f, ov, got);
     }
     return 1;
   }
@@ -1071,7 +1093,9 @@ static WINAPI BOOL WriteFile(HANDLE h, const void* buf, DWORD n, DWORD* done, st
     if (done) *done = n;
     return 1;
   }
-  return wfile_write(f, buf, n, done, ov);
+  if (!wfile_write(f, buf, n, done, ov)) return 0;
+  if (ov) file_ov_done(f, ov, n);
+  return 1;
 }
 
 static WINAPI BOOL WriteConsoleA(HANDLE h, const void* buf, DWORD n, DWORD* done, void* r) {
