@@ -379,6 +379,8 @@ void ap_main(uint32_t cpu) {
   if (cpu >= (uint32_t)ncpu || cpu >= SMP_MAX) {   /* AP que reiniciou */
     for (;;) __asm__ volatile ("cli; hlt");
   }
+  /* TR desta CPU antes de tudo: o #DF e o #MC da IDT usam IST (idt.c) */
+  { void tss_load(int cpu); tss_load((int)cpu); }
   ap_cpu_setup();
   lapic_enable();
   if (!ap_up[cpu]) {                      /* reentrada por SIPI nao conta 2x */

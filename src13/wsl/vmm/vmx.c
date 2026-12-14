@@ -421,6 +421,19 @@ static int host_tss_install(void) {
   }
   memcpy(X.gdt, (const void*)(uintptr_t)g.base, (size_t)g.lim + 1);
   off = ((uint32_t)g.lim + 1 + 7) & ~7u;
+  {
+    /* Kernel com TSS (idt.c, tss_init): as pilhas IST do #DF e do #MC desta
+     * CPU (a VM fica presa a ela) vem junto. Sem isto, depois da VM o TR e o
+     * deste TSS, com IST 0: um #DF iria para a pilha 0 (triple fault). */
+    uint16_t tr = 0;
+    __asm__ volatile("str %0" : "=r"(tr));
+    if (tr >= 8 && (uint32_t)tr + 15u <= (uint32_t)g.lim) {
+      const uint8_t* d = (const uint8_t*)(uintptr_t)g.base + tr;
+      uint64_t dl = *(const uint64_t*)d, dh = *(const uint64_t*)(d + 8);
+      uint64_t tb = ((dl >> 16) & 0xFFFFFFull) | (((dl >> 56) & 0xFFull) << 24) | (dh << 32);
+      memcpy(X.tss, (const void*)(uintptr_t)tb, 0x68);
+    }
+  }
   *(uint16_t*)(X.tss + 0x66) = 0x68; /* sem mapa de I/O */
   b = (uint64_t)(uintptr_t)X.tss;
   lo = 0x67 | ((b & 0xFFFFFFull) << 16) | (0x89ull << 40) | (((b >> 24) & 0xFF) << 56);

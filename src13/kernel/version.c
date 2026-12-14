@@ -179,6 +179,73 @@ static int try_log(char letter, const char* line) {
   return 0;
 }
 
+/* Motivo do reset anterior, do FCH da AMD (familia 17h em diante):
+ * S5_RESET_STATUS em 0xFED80300 + 0xC0 (FCH::PM), o mesmo registrador que o
+ * Linux mostra em "x86/amd: Previous system reset reason". Explica o reboot
+ * sem linha "REBOOT pelo" no BOOT.LOG: o de 14/12/2026 19:08 foi o bit 23,
+ * triple fault. So le. Vazio fora da AMD ou sem o registrador. Nomes do
+ * Linux (arch/x86/kernel/cpu/amd.c); bits sem nome so no valor em hexa. */
+static const char* const rst_txt[32] = {
+  "pino de thermal trip", "botao de energia por 4 s", "pino de shutdown", 0,
+  "power off remoto (ASF)", 0, 0, 0, 0, "limite termico da CPU", 0, 0, 0, 0, 0, 0,
+  "botao Reset (pino SYS_RST)", "reset PCI por software", "0x4 em 0xCF9", "0x6 em 0xCF9",
+  "0xE em 0xCF9", "troca de estado ACPI", "pino de reset do teclado",
+  "triple fault (shutdown da CPU)", "falha no boot (timer)", "watchdog de hardware",
+  "reset remoto (ASF)", "erro de hardware nao corrigido (sync flood)", 0,
+  "FCH e MP1 sem handshake no reset", "erro de paridade", "sync flood por software"};
+static char rst_note[200];
+
+/* va mapeado na tabela de paginas atual (como o mapped do isr.c) */
+static int rst_mapped(uint64_t va) {
+  uint64_t cr3, e;
+  volatile uint64_t* t;
+  int sh;
+  __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+  t = (volatile uint64_t*)(uintptr_t)(cr3 & 0x000FFFFFFFFFF000ull);
+  for (sh = 39; sh >= 12; sh -= 9) {
+    if ((uintptr_t)t >= 0x100000000ull) return 0;
+    e = t[(va >> sh) & 511u];
+    if (!(e & 1u)) return 0;
+    if (sh == 12 || (sh <= 30 && (e & 0x80u))) return 1;
+    t = (volatile uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  }
+  return 0;
+}
+
+static void reset_reason(void) {
+  static const char hx[] = "0123456789ABCDEF";
+  uint32_t a, b, c, d, fam, v;
+  char h[11];
+  int i, any = 0;
+  rst_note[0] = 0;
+  __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u), "c"(0u));
+  if (b != 0x68747541u || d != 0x69746E65u || c != 0x444D4163u) return; /* AuthenticAMD */
+  __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
+  fam = (a >> 8) & 0xFu;
+  if (fam == 0xFu) fam += (a >> 20) & 0xFFu;
+  if (fam < 0x17u || !rst_mapped(0xFED803C0ull)) return;
+  v = *(volatile uint32_t*)(uintptr_t)0xFED803C0ull;
+  if (v == 0 || v == 0xFFFFFFFFu) return;
+  cat(rst_note, (int)sizeof rst_note, "reset anterior: ");
+  for (i = 0; i < 32; i++) {
+    if (!(v & (1u << i)) || !rst_txt[i]) continue;
+    if (any) cat(rst_note, (int)sizeof rst_note, ", ");
+    cat(rst_note, (int)sizeof rst_note, rst_txt[i]);
+    any = 1;
+  }
+  if (!any) cat(rst_note, (int)sizeof rst_note, "?");
+  h[0] = ' ';
+  h[1] = '(';
+  h[2] = '0';
+  h[3] = 'x';
+  h[4] = 0;
+  cat(rst_note, (int)sizeof rst_note, h);
+  for (i = 0; i < 8; i++) h[i] = hx[(v >> (28 - 4 * i)) & 0xFu];
+  h[8] = ')';
+  h[9] = 0;
+  cat(rst_note, (int)sizeof rst_note, h);
+}
+
 /* Uma linha por boot: data/hora (RTC, UTC), versao e as CPUs ligadas. */
 /* Data e hora deste boot, AAAAMMDD-HHMMSS (vazio sem relogio): o nome dos
  * logs por boot, o mesmo da pasta LOG/SERIAL (kernel.c, serial_log_history). */
@@ -187,7 +254,7 @@ const char* version_boot_stamp(void) { return boot_stamp; }
 
 void version_boot_log(void) {
   static const char order[] = {'D', 'U', 'Z'};
-  char line[200];
+  char line[400];
   int d = rtc_date(), t = rtc_time();
   int ncpu = smp_cpu_count(), on = 0, i;
   struct k_cpu_stat st;
@@ -235,6 +302,11 @@ void version_boot_log(void) {
       cat(line, (int)sizeof line, "  relogio irq0");
     }
   }
+  reset_reason();
+  if (rst_note[0]) {
+    cat(line, (int)sizeof line, "  ");
+    cat(line, (int)sizeof line, rst_note);
+  }
   cat(line, (int)sizeof line, "\r\n");
 
   serial_puts("[ver] ");
@@ -262,6 +334,11 @@ void version_print(int full) {
       puts_k(log_path);
       puts_k("]");
     }
+    puts_k("\n");
+  }
+  if (rst_note[0]) {
+    puts_k("  ");
+    puts_k(rst_note);
     puts_k("\n");
   }
   if (full) {

@@ -20,5 +20,9 @@ struct idt_ptr {
 } __attribute__((packed));
 
 void idt_init(void);
+/* GDT com um TSS por CPU: #DF e #MC numa pilha propria (IST). tss_init na
+ * BSP depois do idt_init e antes do smp_init; tss_load(cpu) em cada AP. */
+void tss_init(void);
+void tss_load(int cpu);
 
 #endif

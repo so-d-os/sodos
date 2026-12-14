@@ -960,6 +960,13 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
     }
   }
 
+  /* #DF e #MC sao abortos e chegam pela pilha IST desta CPU (idt.c,
+   * tss_init): nada de voltar ao programa nem de encerrar so a thread (ela
+   * seguiria na pilha IST). Direto para a tela azul e o CRASH.LOG. Antes do
+   * TSS um #DF com a pilha ruim virava triple fault: o PC reiniciava sem
+   * registro nenhum (14/12/2026 19:08, S5_RESET_STATUS bit 23). */
+  if (f->int_no == 8 || f->int_no == 18) goto fatal;
+
   /* IPI do SMP (vetor 0xF1): so confirma no LAPIC e volta. */
   if (f->int_no == 0xF1) {
     smp_ipi_ack();
@@ -1095,6 +1102,7 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
   }
 
   /* Daqui em diante e fatal: as outras CPUs param. */
+fatal:
   kt_stop_others();
 
   /* Excecao 0..31: log, panic e halt */

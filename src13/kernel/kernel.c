@@ -2513,6 +2513,9 @@ void kmain(const struct BootInfo* bi) {
   boot_mark(16, 0xFF8000);
   /* Escalonador (CPU0 = o "mundo"), GS por CPU e BKL; os APs entram no smp_init. */
   kt_early_init();
+  /* GDT com TSS: #DF e #MC numa pilha propria (idt.c). Antes do smp_init:
+   * os APs copiam a GDT da BSP. */
+  tss_init();
   boot_mark(17, 0xFFFFFF);
   /* B1: liga so o IRQ0 (timer). O IRQ1 continua mascarado: o teclado e lido
    * por polling. Neste ponto o PIT ainda esta no modo do BIOS (~18 Hz);

@@ -1,5 +1,7 @@
-/* idt.c - Interrupt Descriptor Table setup */
+/* idt.c - Interrupt Descriptor Table setup, GDT com TSS e pilhas IST */
 #include "idt.h"
+#include "troca.h"
+#include "serial.h"
 
 #define IDT_SEL_CODE 0x08
 #define IDT_FLAGS    0x8E  /* present, ring0, interrupt gate (long mode) */
@@ -118,4 +120,96 @@ void idt_init(void) {
 
   __asm__ volatile ("lidt %0" : : "m"(idtp));
   /* Nao dar sti aqui */
+}
+
+/* ---------- TSS por CPU e pilhas IST ----------
+ * Sem TSS, uma falta com a pilha ruim (estouro, RSP torto) nao tem onde
+ * empilhar o quadro: vira #DF, que tambem nao tem, e a CPU faz shutdown
+ * (triple fault). O PC reinicia sem tela azul nem CRASH.LOG (14/12/2026
+ * 19:08, S5_RESET_STATUS bit 23). Agora o #DF (IST1) e o #MC (IST2) trocam
+ * para uma pilha propria de cada CPU e vao para a tela azul do isr.c. O NMI
+ * fica na pilha corrente: o hang.c manda NMI para fotografar as CPUs, e um
+ * NMI aninhado numa IST sobrescreveria o quadro do primeiro.
+ *
+ * A GDT nova, os TSS e as pilhas ficam num bloco do troca_alloc, fora da
+ * imagem do kernel: o TROCA KERNEL nao os move. A GDT repete as 3 entradas
+ * do boot (0x4000), poe o codigo e os dados de 32 bits do WINE32 em 0x18 e
+ * 0x20 (o wow64.c do WINE.DLL acha os dois e reaproveita a tabela) e os TSS
+ * a partir de 0x28, 16 bytes por CPU. Os APs pegam a GDT pelo sgdt do
+ * smp.c (write_params) e carregam o TR no ap_main. */
+#define TSS_CPUS    8u            /* = SMP_MAX do smp.c */
+#define TSS_SEL0    0x28u
+#define IST_DF_SZ   16384u
+#define IST_MC_SZ   8192u
+#define DESC_CODE32 0x00CF9B000000FFFFull
+#define DESC_DATA32 0x00CF93000000FFFFull
+
+struct tss64 {
+  uint32_t r0;
+  uint64_t rsp[3];
+  uint64_t r1;
+  uint64_t ist[7];
+  uint64_t r2;
+  uint16_t r3;
+  uint16_t iomap;
+} __attribute__((packed));
+
+static uint64_t* tss_gdt;          /* 0 = sem TSS (o boot segue como antes) */
+
+void tss_load(int cpu) {
+  uint32_t sel;
+  if (!tss_gdt || cpu < 0 || (uint32_t)cpu >= TSS_CPUS) return;
+  sel = TSS_SEL0 + 16u * (uint32_t)cpu;
+  /* o ltr marca o descritor como ocupado (tipo 0xB) e recusa (#GP) um ja
+   * ocupado: um AP que volta ao ap_main (SIPI repetido) carrega de novo */
+  tss_gdt[5u + 2u * (uint32_t)cpu] &= ~(0x2ull << 40);
+  __asm__ volatile ("ltr %%ax" : : "a"(sel) : "memory");
+}
+
+void tss_init(void) {
+  struct idt_ptr g;                /* mesmo formato do GDTR */
+  const uint64_t* old;
+  uint8_t* blk;
+  struct tss64* tab;
+  uint32_t i;
+  __asm__ volatile ("sgdt %0" : "=m"(g));
+  if (g.limit != 23u) {
+    serial_puts("[idt] GDT do boot diferente da esperada (3 entradas): sem TSS\n");
+    return;
+  }
+  blk = (uint8_t*)troca_alloc(4096u + TSS_CPUS * (IST_DF_SZ + IST_MC_SZ));
+  if (!blk) {
+    serial_puts("[idt] sem memoria para o TSS: #DF continua sem pilha propria\n");
+    return;
+  }
+  old = (const uint64_t*)(uintptr_t)g.base;
+  tab = (struct tss64*)(blk + 512);  /* a GDT usa 0x28 + 16*8 = 168 bytes */
+  ((uint64_t*)blk)[0] = old[0];
+  ((uint64_t*)blk)[1] = old[1];
+  ((uint64_t*)blk)[2] = old[2];
+  ((uint64_t*)blk)[3] = DESC_CODE32;
+  ((uint64_t*)blk)[4] = DESC_DATA32;
+  for (i = 0; i < TSS_CPUS; i++) {
+    struct tss64* t = &tab[i];
+    uint8_t* pilha = blk + 4096u + i * (IST_DF_SZ + IST_MC_SZ);
+    uint64_t base = (uint64_t)(uintptr_t)t;
+    uint64_t lim = (uint64_t)sizeof(struct tss64) - 1u;
+    t->ist[0] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ);              /* IST1: #DF */
+    t->ist[1] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ + IST_MC_SZ);  /* IST2: #MC */
+    t->iomap = (uint16_t)sizeof(struct tss64);                           /* sem mapa de I/O */
+    ((uint64_t*)blk)[5 + 2 * i] = (lim & 0xFFFFu) | ((base & 0xFFFFFFull) << 16) | (0x89ull << 40) |
+                                  (((lim >> 16) & 0xFu) << 48) | (((base >> 24) & 0xFFu) << 56);
+    ((uint64_t*)blk)[6 + 2 * i] = base >> 32;
+  }
+  g.limit = (uint16_t)(TSS_SEL0 + 16u * TSS_CPUS - 1u);
+  g.base = (uint64_t)(uintptr_t)blk;
+  __asm__ volatile ("lgdt %0" : : "m"(g) : "memory");
+  tss_gdt = (uint64_t*)blk;
+  tss_load(0);
+  /* so agora: um #DF com IST e sem TR carregado tambem derrubaria a CPU */
+  idt[8].ist = 1;
+  idt[18].ist = 2;
+  serial_puts("[idt] GDT com TSS em 0x");
+  serial_hex32((uint32_t)(uintptr_t)blk);
+  serial_puts(": #DF e #MC com pilha propria em cada CPU\n");
 }

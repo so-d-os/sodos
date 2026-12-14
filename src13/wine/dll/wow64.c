@@ -57,11 +57,14 @@ struct __attribute__((packed)) dtr {
  * solta (todo iretq le a GDT). Uma vez por boot: o proximo WINE.DLL acha a
  * tabela pelo sgdt e reaproveita. */
 static uint64_t gdt_new;
+/* 39 = as 5 entradas. A GDT do kernel com TSS (idt.c, tss_init) ja traz o
+ * 0x18 e o 0x20 e segue com os TSS das CPUs: o limite dela fica. */
+static uint16_t gdt_lim = 39;
 
 static void segs_load(void) {
   uint32_t lo, hi;
   struct dtr g;
-  g.limit = 39;
+  g.limit = gdt_lim;
   g.base = gdt_new;
   __asm__ volatile("lgdt %0" ::"m"(g));
   /* DS/ES/FS com o dados de 32 bits (em modo 64 nao muda nada); o seletor do
@@ -92,7 +95,8 @@ static int gdt_setup(void) {
   __asm__ volatile("sgdt %0" : "=m"(g));
   d = (volatile uint64_t*)(uintptr_t)g.base;
   if (g.limit >= 39 && d[3] == DESC_CODE32 && d[4] == DESC_DATA32) {
-    gdt_new = g.base; /* ja feita neste boot (outra copia do WINE.DLL) */
+    gdt_new = g.base; /* ja feita neste boot (outra copia do WINE.DLL) ou a do kernel */
+    gdt_lim = g.limit;
   } else if (g.base == GDT_BASE && g.limit == 23) {
     void* (*talloc)(unsigned) = (void* (*)(unsigned))k_dl_sym(0, "k_troca_alloc", 0);
     volatile uint64_t* t = talloc ? (volatile uint64_t*)talloc(64) : 0;
