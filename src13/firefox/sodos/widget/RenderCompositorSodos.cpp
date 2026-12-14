@@ -66,9 +66,12 @@ RenderCompositorSodos::RenderCompositorSodos(
           mGL->IsExtensionSupported(gl::GLContext::EXT_read_format_bgra);
   // G4d-1: GL_AMD_pinned_memory (o radeonsi a tem quando o winsys aceita
   // memoria do programa: ac_drm_create_bo_from_user_mem -> KG_RAM). O
-  // contexto e core: a lista vem pelo glGetStringi. SET SODOS_PINO=0 desliga.
+  // contexto e core: a lista vem pelo glGetStringi. Desligado por padrao
+  // (2026-12-14): a CPU lia linhas velhas da cache, e a copia na RAM, que o
+  // WIN mostra com um menu aberto, ficava minutos atrasada e aos pedacos
+  // (docs/GPU.md, G4d-1). SODOS_PINO=1 no D:\SODOS\ENV.TXT liga.
   const char* env = getenv("SODOS_PINO");
-  if (mBgra && !(env && env[0] == '0')) {
+  if (mBgra && env && env[0] == '1') {
     GLint n = 0;
     mGL->fGetIntegerv(LOCAL_GL_NUM_EXTENSIONS, &n);
     for (GLint i = 0; i < n && !mPinoOk; i++) {

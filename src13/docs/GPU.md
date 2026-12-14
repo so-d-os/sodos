@@ -2087,9 +2087,20 @@ faixas de 256 linhas (4 `k_gui_pixels` por quadro de 1080, eram 16).
 ### G4d: o quadro do Firefox sem passar pela RAM (plano, 2026-12-08)
 
 G4d-1 (feita, sem ganho): `glReadPixels` pela `GL_AMD_pinned_memory` direto no
-buffer do widget (alinhado a 4 KB; `SET SODOS_PINO=0` desliga). Funciona, mas
+buffer do widget (alinhado a 4 KB). Funciona, mas
 a leitura em tela cheia ficou em 7-8 ms (era 4-7): o custo e o quadro sair da
-VRAM para a RAM e a espera, nao a copia da CPU dentro do Mesa. Hoje o quadro
+VRAM para a RAM e a espera, nao a copia da CPU dentro do Mesa.
+
+**Desligado por padrao desde 2026-12-14** (`SODOS_PINO=1` no
+`D:\SODOS\ENV.TXT` liga; o `SET` do prompt nao chega ao Firefox). Com a
+janela na VRAM (J4), a RAM so recebe o que mudou a cada 0,5 s, e e ela que o
+WIN mostra com um menu aberto (`gui_win_gpu_present` da -4). Pelo pino a CPU
+lia linhas velhas da cache: a RAM ficava minutos atrasada e aos pedacos (a
+pagina rolada voltava ao topo com a foto em blocos; no video
+`D:\TEMP\RC110829.MKV` a aba do GitHub virava a "New Tab" velha a cada
+clique no botao SODOS). Com `SODOS_PINO=0` a copia com o menu aberto saiu
+atual. Para religar, falta tirar as linhas da cache (`clflush`, como o
+`g3_le_limpa` do `gfx8.c`) antes do `Compose` ler. Hoje o quadro
 faz VRAM -> RAM (leitura) -> RAM (`Compose`) -> RAM (`k_gui_pixels`, buffer
 da janela) -> back buffer do WIN -> VRAM (`sd_present`).
 
