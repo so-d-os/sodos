@@ -15,6 +15,8 @@
 #               baixa direto: WSL.EXE em D:\, o resto em D:\APPS\VM, e faz
 #               "WSL novo". O Debian nao vai na release: o 1o WSL run instala a
 #               rust:1-trixie do Docker Hub e o resto pelo apt no disco de la)
+#   BASH.EXE    (wine/scripts/build-bash.sh: o busybox-w32, o bash do Claude
+#               Code como programa do Windows; vai para D:\WINE\BIN)
 #   PAKFF.BAT   FIREFOX.000 ...  (tar da arvore de D:\APPS\FIREFOX, partes de
 #               64 MB; o UNTAR.EXE do SODOS extrai)
 # So o que o SODOS nao compila: o resto (WGET, UNTAR, GIT, o atalho
@@ -32,7 +34,7 @@
 set -e
 S=$(cd "$(dirname "$0")/.." && pwd)   # src13
 OUT=${1:-$HOME/sodos-pacote}
-SO=${SO:-wsl firefox}
+SO=${SO:-wsl bash firefox}
 PART=64M
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -50,6 +52,16 @@ pak_wsl() {
   cp "$IMG/VMLINUZ" "$OUT/VMLINUZ" || return 1
   cp "$IMG/INITRD.IMG" "$OUT/INITRD.IMG" || return 1
   echo "WSL: WSL.EXE, VMLINUZ, INITRD.IMG (o Debian vem do Docker Hub e do apt no 1o WSL run)"
+}
+
+# ---------------------------------------------------------------- bash
+# O bash do Claude Code como programa do Windows (busybox-w32, pelo WINE.DLL,
+# sem a VM): o STARTUP.BAT poe em D:\WINE\BIN\BASH.EXE.
+pak_bash() {
+  EXE=$S/wine/build/bash/BASH.EXE
+  [ -f "$EXE" ] || { echo "bash: falta $EXE (sh wine/scripts/build-bash.sh)"; return 1; }
+  cp "$EXE" "$OUT/BASH.EXE" || return 1
+  echo "bash: BASH.EXE (busybox-w32)"
 }
 
 # ---------------------------------------------------------------- Firefox
@@ -109,6 +121,7 @@ pak_firefox() {
 for c in $SO; do
   case $c in
     wsl) pak_wsl || echo "WSL: fora do pacote" ;;
+    bash) pak_bash || echo "bash: fora do pacote" ;;
     firefox) pak_firefox || echo "Firefox: fora do pacote" ;;
     *) echo "SO=$c? use wsl e/ou firefox" ;;
   esac

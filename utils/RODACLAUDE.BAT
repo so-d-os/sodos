@@ -13,7 +13,9 @@ SET LINKEXT=1
 SET WINEBROWSER=D:\FIREFOX\FIREFOX.EXE
 REM Claude Code (aba Code e agente): sem bash nem PowerShell o claude.exe
 REM sai com codigo 1 logo na partida e a resposta nunca chega. O bash dele
-REM e o WSL.EXE copiado como D:\WINE\BIN\BASH.EXE (precisa do SET WSL=1);
+REM e o D:\WINE\BIN\BASH.EXE: o busybox-w32, um programa do Windows que roda
+REM pelo WINE e enxerga o D: (wine/docs/09-bash.md), ou, sem ele, o WSL.EXE
+REM com esse nome, que manda o comando ao Linux da VM (precisa do SET WSL=1);
 REM o WINEENV leva a variavel ao ambiente dos programas do Windows.
 REM O Claude Code 2.1.3xx so aceita como shell um caminho com "bash" em
 REM minusculas, vindo do CLAUDE_CODE_SHELL (sem ele, todo comando dava

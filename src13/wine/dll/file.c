@@ -74,6 +74,7 @@ static void appdata_disk(char* out, int max) {
   strcpy(out, t);
 }
 
+static int wstat(const char* path, uint32_t* size);
 char* wpath(const char* in, char* out, int max) {
   int i = 0, o = 0, raw;
   if (!in) in = "";
@@ -109,6 +110,42 @@ char* wpath(const char* in, char* out, int max) {
       }
     }
     o = w - 1;
+  }
+  /* "/d/PASTA" (aqui ja "\d\PASTA") e a unidade D:, como no Git Bash: o Claude
+   * Code escreve os caminhos assim para o bash dele, que no SODOS e um
+   * programa do Windows (busybox-w32). So com a letra de uma unidade montada,
+   * ou c (a do sistema, abaixo). */
+  if (!raw && out[0] == '\\' && (out[1] | 32) >= 'a' && (out[1] | 32) <= 'z' && (out[2] == '\\' || !out[2]) &&
+      ((out[1] | 32) == 'c' || (k_drive_mask() & (1u << ((out[1] | 32) - 'a')))) && o + 2 < max) {
+    out[0] = (char)(out[1] & ~32);
+    out[1] = ':';
+    if (!out[2]) {
+      out[2] = '\\';
+      out[3] = 0;
+      o = 3;
+    }
+  }
+  /* O mesmo com a unidade atual na frente: o cd do busybox-w32 monta
+   * "C:/d/WINE" a partir de "/d/WINE" antes de chamar o Windows. So quando a
+   * unidade nao tem mesmo uma pasta com esse nome de uma letra. */
+  if (!raw && o >= 4 && out[1] == ':' && out[2] == '\\' && (out[3] | 32) >= 'a' && (out[3] | 32) <= 'z' &&
+      (out[4] == '\\' || !out[4]) && ((out[3] | 32) == 'c' || (k_drive_mask() & (1u << ((out[3] | 32) - 'a'))))) {
+    char one[8];
+    one[0] = (out[0] | 32) == 'c' && !(k_drive_mask() & 4u) ? 'D' : out[0];
+    one[1] = ':';
+    one[2] = '\\';
+    one[3] = out[3];
+    one[4] = 0;
+    if (wstat(one, 0) != 2) {
+      out[0] = (char)(out[3] & ~32);
+      if (out[4]) {
+        memmove(out + 2, out + 4, (size_t)(o - 4) + 1);
+        o -= 2;
+      } else {
+        out[3] = 0;
+        o = 3;
+      }
+    }
   }
   /* "D:\PASTA\" -> "D:\PASTA" (a raiz fica) */
   while (o > 3 && out[o - 1] == '\\') o--;
@@ -500,6 +537,14 @@ static int parent_is_dir(const char* path) {
   if (s == par + 2 && par[1] == ':') return 1;
   *s = 0;
   return wstat(par, 0) == 2;
+}
+
+/* 1 se path e uma pasta que existe (a raiz de uma unidade conta). O mkdir -p
+ * de um shell (busybox-w32) tenta criar "D:\" e "D:\WINE" antes da pasta nova
+ * e so segue com ERROR_ALREADY_EXISTS; o k_mkdir da raiz devolve erro. */
+static int dir_exists(const char* path) {
+  if (path[0] && path[1] == ':' && (!path[2] || (path[2] == '\\' && !path[3]))) return 1;
+  return wstat(path, 0) == 2;
 }
 
 /* 1 se a pasta nao tem nada alem de . e .. (ou ja nao existe). */
@@ -1428,6 +1473,7 @@ static WINAPI BOOL CreateDirectoryW(const wchar16* name, void* sa) {
   (void)sa;
   wprof_touch(p);
   if (is_lock_path(p)) wlog(r == 0 ? "trava pega: " : r == 1 ? "trava ocupada: " : "trava: mkdir falhou ", p);
+  if (r != 0 && r != 1 && dir_exists(p)) r = 1;
   if (r == 1) {
     wset_lasterr(ERROR_ALREADY_EXISTS);
     return 0;
@@ -1442,6 +1488,7 @@ static WINAPI BOOL CreateDirectoryA(const char* name, void* sa) {
   char p[300];
   int r = k_mkdir(wfpath(name, p, (int)sizeof(p)));
   (void)sa;
+  if (r != 0 && r != 1 && dir_exists(p)) r = 1;
   if (r == 1) wset_lasterr(ERROR_ALREADY_EXISTS);
   else if (r) wset_lasterr(ERROR_PATH_NOT_FOUND);
   if (is_lock_path(p)) wlog(r == 0 ? "trava pega: " : r == 1 ? "trava ocupada: " : "trava: mkdir falhou ", p);
@@ -1556,6 +1603,16 @@ static WINAPI HANDLE FindFirstFileW(const wchar16* spec, struct find_dataw* d) {
       if (n < max || max >= 65536) break;
       k_free(ents);
       max *= 4;
+    }
+    /* Pasta vazia que nao e a raiz: "." e "..", como no Windows. Sem nenhum item
+     * o FindFirstFile falha, e o opendir do busybox-w32 (find, rm -rf) tomava a
+     * pasta vazia por erro. */
+    if (n <= 0 && strlen(dir) > 3 && dir_exists(dir)) {
+      memset(ents, 0, sizeof(*ents) * 2);
+      strcpy(ents[0].name, ".");
+      strcpy(ents[1].name, "..");
+      ents[0].dir = ents[1].dir = 1;
+      n = 2;
     }
   }
   if (n < 0) {

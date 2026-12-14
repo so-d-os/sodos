@@ -20,6 +20,11 @@
  * isso o BASH.EXE roda como antes, porque e ele quem faz o SET WSL=1 (o
  * kernel abre a tela Ctrl+F10 nessa hora, coisa que uma thread nao pode).
  * SET WINE_BASHBOX=0 desliga este caminho.
+ *
+ * Quando o D:\WINE\BIN\bash.exe e um programa do Windows (o busybox-w32 de
+ * wine/scripts/build-bash.sh), nada disto vale: ele roda pelo WINE.DLL como
+ * qualquer EXE, sem a VM, e ve as unidades do SODOS direto. Daqui so sai a
+ * resposta ao "bash --version" (proc.c bash_route).
  */
 #include <so.h>
 #include <string.h>
@@ -148,6 +153,10 @@ static void parse_args(struct bjob* j, int argc, char** argv) {
     j->what = 1;
     return;
   }
+  if (argc >= 2 && !strcmp(argv[1], "--version=wine")) { /* proc.c: o bash.exe e do Windows */
+    j->what = 4;
+    return;
+  }
   for (i = 1; i < argc; i++) {
     const char* a = argv[i];
     if (!strcmp(a, "--login")) {
@@ -221,6 +230,12 @@ static int run(struct bjob* j) {
   if (j->what == 1) {
     static const char v[] = "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\n"
                             "SODOS: o bash roda no Linux do WSL.EXE (SET WSL=1), comandos por -c\n";
+    put(j, 0, v, (uint32_t)sizeof v - 1);
+    return 0;
+  }
+  if (j->what == 4) {
+    static const char v[] = "GNU bash, version 5.2.21(1)-release (x86_64-pc-msys)\n"
+                            "SODOS: o bash e o busybox-w32 (ash), um programa do Windows pelo WINE.DLL\n";
     put(j, 0, v, (uint32_t)sizeof v - 1);
     return 0;
   }

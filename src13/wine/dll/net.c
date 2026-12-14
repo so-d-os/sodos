@@ -1127,6 +1127,11 @@ static WINAPI uintptr_t WSASocketW(int af, int type, int proto, void* info, DWOR
   (void)proto; (void)info; (void)g; (void)fl;
   return new_socket(af, type);
 }
+/* WSASocketA: o protocolo info (ANSI) nao e usado; o wget e o nc do
+ * busybox-w32 criam o socket por aqui */
+static WINAPI uintptr_t WSASocketA(int af, int type, int proto, void* info, DWORD g, DWORD fl) {
+  return WSASocketW(af, type, proto, info, g, fl);
+}
 static WINAPI uintptr_t ms_socket(int af, int type, int proto) {
   (void)proto;
   return new_socket(af, type);
@@ -2254,7 +2259,7 @@ const struct wine_sym net_syms[] = {
     {"inet_ntop", (void*)ms_inet_ntop}, S(InetPtonW), S(InetNtopW), S(WSAAddressToStringA), S(WSAAddressToStringW), {"getaddrinfo", (void*)ms_getaddrinfo},
     {"freeaddrinfo", (void*)FreeAddrInfoW}, S(GetAddrInfoExW), S(FreeAddrInfoExW), S(GetAddrInfoExCancel),
     {"getnameinfo", (void*)ms_getnameinfo}, S(GetNameInfoW), {"gethostbyname", (void*)ms_gethostbyname},
-    S(WSAStartup), S(WSACleanup), S(WSAGetLastError), S(WSASetLastError), S(WSASocketW),
+    S(WSAStartup), S(WSACleanup), S(WSAGetLastError), S(WSASetLastError), S(WSASocketW), S(WSASocketA),
     {"socket", (void*)ms_socket}, S(closesocket), {"shutdown", (void*)ms_shutdown},
     {"bind", (void*)ms_bind}, {"setsockopt", (void*)ms_setsockopt},
     {"getsockopt", (void*)ms_getsockopt}, S(ioctlsocket), S(ConnectEx), S(AcceptEx), S(GetAcceptExSockaddrs),

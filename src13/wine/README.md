@@ -7,6 +7,7 @@ O que foi preciso para o instalador do Claude Desktop:
 7-Zip instalado e rodando: [docs/03-7zip.md](docs/03-7zip.md).
 WinRAR instalado pelo instalador gráfico, `Rar.exe` e a janela do `WinRAR.exe`: [docs/04-winrar.md](docs/04-winrar.md).
 Google Chrome baixado do Google pelo `INSTCHRM.EXE` e aberto pelo `D:\RODACHROME.BAT`: [docs/06-chrome.md](docs/06-chrome.md).
+O bash do Claude Code como programa do Windows (busybox-w32), sem a VM do WSL: [docs/09-bash.md](docs/09-bash.md).
 
 ```
 SET WINE=1          liga (nada e carregado ainda)
