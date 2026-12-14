@@ -56,7 +56,7 @@ O bash do Windows roda os `.EXE` do SODOS direto, mas não os comandos internos 
 sh /d/WSL/SODOS <linha do prompt do SODOS>
 ```
 
-Na VM o script manda a linha para a API do SODOS (10.0.3.2:8797) e devolve a saída, até 32 KB; no bash do Windows ele grava a linha num `.BAT` temporário e roda o `D:\BAT.EXE`. Os caminhos `/d/x/y` viram `D:\x\y`; opções como `/w` não são alteradas. Escreva os caminhos como `/d/...`: no `sh`, um `D:\x` sem aspas perde a barra. `|`, `>` e `<` vão para o shell do SODOS. A linha tem no máximo 240 caracteres, e os pedidos são atendidos um por vez.
+Na VM o script manda a linha para a API do SODOS (10.0.3.2:8797) e devolve a saída, até 32 KB; no bash do Windows ele grava a linha num `.BAT` temporário e roda o `D:\BAT.EXE`. Os caminhos `/d/x/y` viram `D:\x\y`; opções como `/w` não são alteradas. Escreva os caminhos como `/d/...`: no `sh`, um `D:\x` sem aspas perde a barra. `|`, `>` e `<` vão para o shell do SODOS. A linha não tem limite fixo: pela API ela vai inteira desde o build 493 (o pedido HTTP todo cabe em 8 KB; antes cortava em 239 caracteres), e pelo `BAT.EXE` não há teto. Os pedidos são atendidos um por vez.
 
 Cuidado: pela API (bash da VM) a linha roda dentro do laço do WIN, e o desktop fica parado até ela terminar. Use para comandos rápidos (`dir`, `type`, `copy`, `cc` de um arquivo, os comandos abaixo). Programas longos ou interativos devem ir por `command`.
 

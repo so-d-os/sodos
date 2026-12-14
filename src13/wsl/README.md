@@ -383,8 +383,9 @@ estiver fragmentado, e conta no `SET HIMEM`. Testado com `-m 8192`.
 - CPU AMD com SVM e NPT, ou Intel com VT-x, EPT e controles secundários
   (Core de 2010 em diante). Se o WSL2 roda no Windows, a virtualização já está
   ligada no BIOS.
-- Até 239 caracteres na linha de comando do SODOS: um `-x` comprido é cortado
-  ali (use um script na imagem).
+- O texto do `-x` vai até 1023 caracteres (o buffer dele em `main.c`); para
+  mais, use um script na imagem. A linha de comando do SODOS não tem limite
+  (BAT.EXE, Command e `k_shell` desde o build 414; a API HTTP desde o 493).
 - O Windows num SSD **NVMe**; o SODOS usa o mesmo SSD da partição SODOSHD, ou
   o primeiro NVMe se ela não existir. **BitLocker** não é suportado.
 - Um Windows que hibernou ou usou o "Inicialização rápida" deixa o NTFS sujo.

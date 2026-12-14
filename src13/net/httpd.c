@@ -82,6 +82,61 @@ static int form_get(const char* s, const char* key, char* dst, int max) {
   return 0;
 }
 
+/* Como o form_get, mas o valor vem num kmalloc do tamanho dele (kfree depois),
+ * ou 0 se a chave nao esta em s ou falta memoria. Sem teto: o pedido inteiro
+ * ja cabe no buffer do net_srv_take (8 KB). */
+static char* form_dup(const char* s, const char* key) {
+  int klen = 0;
+  if (!s || !key) return 0;
+  while (key[klen]) klen++;
+  while (*s) {
+    int i = 0;
+    while (i < klen && s[i] == key[i]) i++;
+    if (i == klen && s[i] == '=') {
+      const char* v = s + i + 1;
+      int n = 0, k;
+      char* d;
+      while (v[n] && v[n] != '&') n++;
+      d = (char*)kmalloc((uint32_t)n + 1u);
+      if (!d) return 0;
+      for (k = 0; k < n; k++) d[k] = v[k];
+      d[n] = 0;
+      urldec(d);
+      return d;
+    }
+    while (*s && *s != '&') s++;
+    if (*s == '&') s++;
+  }
+  return 0;
+}
+
+/* A linha de /exec e /win/execute: cmd= na query, cmd= no corpo, ou a
+ * primeira linha do corpo. Do tamanho que vier (antes cortava em 239
+ * caracteres); kfree depois. 0 = vazia ou sem memoria. */
+static char* cmd_get(const char* q, const char* body) {
+  char* c = form_dup(q, "cmd");
+  if (c && !c[0]) {
+    kfree(c);
+    c = 0;
+  }
+  if (!c) c = form_dup(body, "cmd");
+  if (!c && body && body[0]) {
+    int n = 0, k;
+    while (body[n] && body[n] != '\r' && body[n] != '\n') n++;
+    c = (char*)kmalloc((uint32_t)n + 1u);
+    if (c) {
+      for (k = 0; k < n; k++) c[k] = body[k];
+      c[n] = 0;
+      urldec(c);
+    }
+  }
+  if (c && !c[0]) {
+    kfree(c);
+    c = 0;
+  }
+  return c;
+}
+
 static int num_of(const char* s, int* out) {
   int sign = 1;
   int v = 0;
@@ -139,7 +194,9 @@ static int is_win_word(const char* s) {
 
 /* 1 = a conexao ainda e a mesma e a resposta pode sair. */
 static int run_cmd(const char* cmd, const char* pids, char* out, int* outn, int max) {
-  char line[240];
+  /* a linha vai picada pelo shell (tokenize): copia do tamanho dela, sem
+   * teto (antes line[240] cortava em 239 caracteres) */
+  char* line;
   const char* quem;
   static char saved[CAP_MAX];
   int saved_n = 0;
@@ -148,17 +205,20 @@ static int run_cmd(const char* cmd, const char* pids, char* out, int* outn, int 
   int nested;
   void (*prev)(char c);
   struct drives_state* dprev;
-  while (cmd[i] && cmd[i] != '\r' && cmd[i] != '\n' && i < (int)sizeof(line) - 1) {
-    line[i] = cmd[i];
-    i++;
+  while (cmd[i] && cmd[i] != '\r' && cmd[i] != '\n') i++;
+  line = (char*)kmalloc((uint32_t)i + 1u);
+  if (line) {
+    int k;
+    for (k = 0; k < i; k++) line[k] = cmd[k];
+    line[i] = 0;
   }
-  line[i] = 0;
-  if (in_cmd && is_win_word(line)) {
-    const char* m = "win ja aberto\n";
+  if (!line || (in_cmd && is_win_word(line))) {
+    const char* m = line ? "win ja aberto\n" : "sem memoria para a linha\n";
     int n = 0;
     while (m[n] && n < max - 1) { out[n] = m[n]; n++; }
     out[n] = 0;
     *outn = n;
+    if (line) kfree(line);
     return 1;
   }
   nested = in_cmd;
@@ -186,6 +246,7 @@ static int run_cmd(const char* cmd, const char* pids, char* out, int* outn, int 
     shell_exec_line(line);
     api_exec_t0 = antes;
   }
+  kfree(line);
   (void)win_box_quem(quem);
   drives_state_use(dprev);
   poll_lock = 1;
@@ -470,21 +531,10 @@ static void handle(char* req) {
     return;
   }
   if (eq(path, "/exec")) {
-    char cmd[240];
+    char* cmd = cmd_get(q, body);
     char pids[80];
-    cmd[0] = 0;
-    if (!form_get(q, "cmd", cmd, (int)sizeof(cmd)))
-      form_get(body, "cmd", cmd, (int)sizeof(cmd));
-    if (!cmd[0] && body && body[0]) {
-      int n = 0;
-      while (body[n] && body[n] != '\r' && body[n] != '\n' && n < (int)sizeof(cmd) - 1) {
-        cmd[n] = body[n];
-        n++;
-      }
-      cmd[n] = 0;
-      urldec(cmd);
-    }
-    if (!cmd[0]) {
+    int ok;
+    if (!cmd) {
       reply(400, "Bad Request", "comando vazio\n", 14, head);
       return;
     }
@@ -492,8 +542,9 @@ static void handle(char* req) {
     pids[0] = 0;
     if (!form_get(q, "pids", pids, (int)sizeof(pids)) && body)
       form_get(body, "pids", pids, (int)sizeof(pids));
-    if (run_cmd(cmd, pids, out, &outn, (int)sizeof(out)))
-      reply(200, "OK", out, outn, head);
+    ok = run_cmd(cmd, pids, out, &outn, (int)sizeof(out));
+    kfree(cmd);
+    if (ok) reply(200, "OK", out, outn, head);
     return;
   }
   if (eq(path, "/win")) {
@@ -603,25 +654,15 @@ static void handle(char* req) {
       return;
     }
     if (eq(path, "/win/execute")) {
-      char cmd[240];
-      cmd[0] = 0;
-      if (!form_get(q, "cmd", cmd, (int)sizeof(cmd)))
-        form_get(body, "cmd", cmd, (int)sizeof(cmd));
-      if (!cmd[0] && body && body[0]) {
-        int n = 0;
-        while (body[n] && body[n] != '\r' && body[n] != '\n' && n < (int)sizeof(cmd) - 1) {
-          cmd[n] = body[n];
-          n++;
-        }
-        cmd[n] = 0;
-        urldec(cmd);
-      }
-      if (!cmd[0]) {
+      char* cmd = cmd_get(q, body);
+      int ok;
+      if (!cmd) {
         reply(400, "Bad Request", "comando vazio\n", 14, head);
         return;
       }
-      if (run_cmd(cmd, "", out, &outn, (int)sizeof(out)))
-        reply(200, "OK", out, outn, head);
+      ok = run_cmd(cmd, "", out, &outn, (int)sizeof(out));
+      kfree(cmd);
+      if (ok) reply(200, "OK", out, outn, head);
       return;
     }
   }
