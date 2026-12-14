@@ -2847,6 +2847,50 @@ static WCDECL double u_wcstod(const wchar16* s, wchar16** e) {
   if (e) *e = (wchar16*)(s + (ee - b));
   return v;
 }
+/* qsort_s (msvcrt): comparacao com contexto. O Mesa (libgallium_wgl.dll do
+ * opengl32 por software) chama na criacao do contexto. Shell sort no lugar:
+ * sem recursao e sem memoria extra alem de um elemento. */
+static WCDECL void u_qsort_s(void* base, size_t n, size_t sz, int(WCDECL* cmp)(void*, const void*, const void*),
+                              void* ctx) {
+  static const size_t gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
+  char* b = (char*)base;
+  char* t;
+  size_t g, i, j;
+  int k;
+  if (!b || !cmp || n < 2 || !sz) return;
+  t = (char*)k_malloc((unsigned)sz);
+  if (!t) return;
+  for (k = 0; k < 8; k++) {
+    g = gaps[k];
+    if (g >= n) continue;
+    for (i = g; i < n; i++) {
+      memcpy(t, b + i * sz, sz);
+      for (j = i; j >= g && cmp(ctx, b + (j - g) * sz, t) > 0; j -= g) memcpy(b + j * sz, b + (j - g) * sz, sz);
+      memcpy(b + j * sz, t, sz);
+    }
+  }
+  k_free(t);
+}
+/* _ultoa (msvcrt): unsigned long (32 bits no Windows) em texto na base pedida */
+static WCDECL char* u_ultoa(unsigned int v, char* buf, int radix) {
+  char t[40];
+  int k = 0, i;
+  if (!buf) return buf;
+  if (radix < 2 || radix > 36) radix = 10;
+  do {
+    int d = (int)(v % (unsigned)radix);
+    t[k++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    v /= (unsigned)radix;
+  } while (v);
+  for (i = 0; i < k; i++) buf[i] = t[k - 1 - i];
+  buf[k] = 0;
+  return buf;
+}
+/* _set_error_mode (msvcrt): sem caixa de erro; devolve o modo anterior (0) */
+static WCDECL int u_set_error_mode(int m) {
+  (void)m;
+  return 0;
+}
 static WCDECL int u_ui64toa_s(unsigned long long v, char* buf, size_t n, int radix) {
   char t[72];
   int k = 0;
@@ -3264,6 +3308,16 @@ F1(floorf) F1(log10f) F1(log2f) F1(logf) F1(roundf) F1(sinf) F1(sinhf) F1(sqrtf)
 F1(truncf)
 D2(atan2) D2(fmax) D2(fmin) D2(fmod) D2(hypot) D2(remainder) D2(copysign)
 F2(atan2f) F2(fmodf) F2(powf)
+D1(logb)
+/* a libm do WINE.DLL nao tem erf nem exp2f */
+static WCDECL float u_exp2f(float x) { return (float)exp2((double)x); }
+static WCDECL double u_erf(double x) { /* Abramowitz-Stegun 7.1.26, erro < 1,5e-7 */
+  double s = x < 0 ? -1 : 1, t, y;
+  x = fabs(x);
+  t = 1.0 / (1.0 + 0.3275911 * x);
+  y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+  return s * y;
+}
 static WCDECL double u_fma(double a, double b, double c) { return fma(a, b, c); }
 static WCDECL float u_fmaf(float a, float b, float c) { return (float)fma(a, b, c); }
 /* a libm do SODOS nao tem estas versoes float */
@@ -3832,6 +3886,87 @@ void ucrt_longjmp(void* buf, int v);
 
 #define S(n) {#n, (void*)u_##n}
 #define N(name, fn) {name, (void*)fn}
+/* ---------- variantes _l: o locale e sempre o "C" ----------
+ * O libc++ do LLVM (llvmpipe do mesa-dist-win) cria locales com o
+ * _create_locale e chama as _l. O _locale_t do Windows e um ponteiro para
+ * {locinfo, mbcinfo}: os dois apontam para um bloco zerado, para quem olhar
+ * dentro nao cair num NULL. */
+static uint64_t loc_info[64];
+static void* loc_c[2] = {loc_info, loc_info};
+static WCDECL void* u_create_locale(int cat, const char* name) {
+  (void)cat;
+  (void)name;
+  return loc_c;
+}
+static WCDECL void u_free_locale(void* l) { (void)l; }
+static WCDECL int u_tolower_l(int c, void* l) {
+  (void)l;
+  return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+static WCDECL int u_toupper_l(int c, void* l) {
+  (void)l;
+  return c >= 'a' && c <= 'z' ? c - 32 : c;
+}
+#define WL(n, r)                                                  \
+  static WCDECL r u_##n##_l(unsigned short c, void* l) { \
+    (void)l;                                                      \
+    return u_##n(c);                                              \
+  }
+WL(towlower, unsigned short) WL(towupper, unsigned short) WL(iswalpha, int) WL(iswcntrl, int) WL(iswdigit, int)
+WL(iswlower, int) WL(iswprint, int) WL(iswpunct, int) WL(iswspace, int) WL(iswupper, int) WL(iswxdigit, int)
+#undef WL
+static WCDECL int u_mbtowc_l(wchar16* pwc, const char* s, size_t n, void* l) {
+  (void)l;
+  return u_mbtowc(pwc, s, n);
+}
+static WCDECL int u_strcoll_l(const char* a, const char* b, void* l) {
+  (void)l;
+  return u_strcoll(a, b);
+}
+static WCDECL size_t u_strxfrm_l(char* d, const char* s, size_t n, void* l) {
+  (void)l;
+  return u_strxfrm(d, s, n);
+}
+static WCDECL int u_wcscoll_l(const wchar16* a, const wchar16* b, void* l) {
+  (void)l;
+  return u_wcscoll(a, b);
+}
+static WCDECL size_t u_wcsxfrm_l(wchar16* d, const wchar16* s, size_t n, void* l) {
+  (void)l;
+  return u_wcsxfrm(d, s, n);
+}
+static WCDECL size_t u_strftime_l(char* out, size_t max, const char* f, const struct mstm* tm, void* l) {
+  (void)l;
+  return u_strftime(out, max, f, tm);
+}
+static WCDECL double u_strtod_l(const char* s, char** e, void* l) {
+  (void)l;
+  return strtod(s, e);
+}
+static WCDECL int u_wcrtomb_s(size_t* ret, char* dst, size_t sz, wchar16 c, void* ps) {
+  char b[8];
+  size_t r = u_wcrtomb(b, c, ps);
+  if (r == (size_t)-1) {
+    if (ret) *ret = r;
+    return 42; /* EILSEQ */
+  }
+  if (dst) {
+    if (sz < r) return 34; /* ERANGE */
+    memcpy(dst, b, r);
+  }
+  if (ret) *ret = r;
+  return 0;
+}
+static WCDECL void u__Exit(int code) {
+  typedef void(WCDECL * ex_fn)(int);
+  ex_fn ex = W("_exit", ex_fn);
+  if (ex) ex(code);
+}
+static WCDECL int u_heapwalk(void* e) {
+  (void)e;
+  return -5; /* _HEAPEND */
+}
+
 const struct wine_sym ucrt_syms[] = {
     /* stdio: arquivos (substituem os do crt.c) */
     S(fopen), N("_wfopen", u_wfopen), {"fopen_s", (void*)u_fopen_s}, {"_wfopen_s", (void*)u_wfopen_s}, N("_fdopen", u_fdopen),
@@ -3903,7 +4038,7 @@ const struct wine_sym ucrt_syms[] = {
     N("wcstol", u_wcstol), N("wcstoul", u_wcstoul), N("wcstoll", u_wcstoll), N("wcstoull", u_wcstoull),
     N("_wcstoi64", u_wcstoll), N("_wcstoui64", u_wcstoull), N("wcstod", u_wcstod), N("_wtoi", u_wtoi),
     N("_wtol", u_wcstol), N("atol", u_atol), N("strtoumax", u_strtoumax), N("strtoimax", u_strtoumax),
-    N("_ui64toa_s", u_ui64toa_s),
+    N("_ui64toa_s", u_ui64toa_s), N("qsort_s", u_qsort_s), N("_ultoa", u_ultoa), N("_set_error_mode", u_set_error_mode),
     /* cadeias */
     N("isalnum", u_isalnum), N("iscntrl", u_iscntrl), N("isgraph", u_isgraph), N("islower", u_islower),
     N("isupper", u_isupper), N("isprint", u_isprint), N("ispunct", u_ispunct), N("isxdigit", u_isxdigit),
@@ -3928,7 +4063,16 @@ const struct wine_sym ucrt_syms[] = {
     N("_copysign", u_copysign), S(atan2f), S(fmodf), S(powf), S(fma), S(fmaf), S(lrint), S(lround), S(lroundf),
     S(llroundf), S(llround), S(llrint), S(modf), S(modff), S(ldexp), S(ldexpf), S(rint), S(rintf),
     N("_isnan", u_isnan), N("_finite", u_finite), N("_j0", u_j0), N("_j1", u_j1), N("_jn", u_jn), N("_y0", u_y0),
-    N("_y1", u_y1), N("_yn", u_yn),
+    N("_y1", u_y1), N("_yn", u_yn), S(erf), S(logb), S(exp2f),
+    /* variantes _l (o libc++ do LLVM do Mesa pronto, mesa-dist-win) */
+    N("_create_locale", u_create_locale), N("_free_locale", u_free_locale), N("_tolower_l", u_tolower_l),
+    N("_toupper_l", u_toupper_l), N("_towlower_l", u_towlower_l), N("_towupper_l", u_towupper_l),
+    N("_iswalpha_l", u_iswalpha_l), N("_iswcntrl_l", u_iswcntrl_l), N("_iswdigit_l", u_iswdigit_l),
+    N("_iswlower_l", u_iswlower_l), N("_iswprint_l", u_iswprint_l), N("_iswpunct_l", u_iswpunct_l),
+    N("_iswspace_l", u_iswspace_l), N("_iswupper_l", u_iswupper_l), N("_iswxdigit_l", u_iswxdigit_l),
+    N("_mbtowc_l", u_mbtowc_l), N("_strcoll_l", u_strcoll_l), N("_strxfrm_l", u_strxfrm_l),
+    N("_wcscoll_l", u_wcscoll_l), N("_wcsxfrm_l", u_wcsxfrm_l), N("_strftime_l", u_strftime_l),
+    N("_strtod_l", u_strtod_l), N("wcrtomb_s", u_wcrtomb_s), N("_Exit", u__Exit), N("_heapwalk", u_heapwalk),
     /* utilidades */
     S(bsearch), S(div), S(ldiv), S(rand), S(srand), S(abs), S(labs), S(llabs),
     /* tempo */

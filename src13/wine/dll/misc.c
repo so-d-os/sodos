@@ -102,6 +102,17 @@ static WINAPI DWORD GetTimeZoneInformation(uint8_t* tz) {
   tz_name((wchar16*)(tz + 4 + 64 + 16 + 4), off); /* DaylightName */
   return 0; /* TIME_ZONE_ID_UNKNOWN */
 }
+/* O mesmo fuso para qualquer ano (sem horario de verao: StandardDate e
+ * DaylightDate zerados). O chrono do Rust (WordCraft) pede o do ano corrente;
+ * sem ela (stub que devolvia 0) o Local::now() dava "No such local time" e o
+ * programa fechava logo na partida. O dtzi (fuso pedido) e ignorado. */
+static WINAPI BOOL GetTimeZoneInformationForYear(uint16_t year, const void* dtzi, uint8_t* tz) {
+  (void)year;
+  (void)dtzi;
+  if (!tz) return 0;
+  GetTimeZoneInformation(tz);
+  return 1;
+}
 static WINAPI DWORD GetDynamicTimeZoneInformation(uint8_t* tz) {
   memset(tz, 0, 432);
   GetTimeZoneInformation(tz);
@@ -1153,7 +1164,7 @@ static WINAPI long PackageFullNameFromId(const struct package_id* id, DWORD* len
 #define S(n) {#n, (void*)n}
 const struct wine_sym misc_syms[] = {
     S(GetSystemTime), S(GetLocalTime), S(FileTimeToSystemTime), S(SystemTimeToFileTime),
-    S(FileTimeToLocalFileTime), S(GetTimeZoneInformation), S(GetDynamicTimeZoneInformation),
+    S(FileTimeToLocalFileTime), S(GetTimeZoneInformation), S(GetTimeZoneInformationForYear), S(GetDynamicTimeZoneInformation),
     S(GetProcessId), S(OpenProcess), S(ProcessIdToSessionId), S(WTSGetActiveConsoleSessionId),
     S(QueryFullProcessImageNameW), S(GetActiveProcessorCount), S(GetMaximumProcessorCount),
     S(GetPriorityClass), S(GetProcessTimes), S(SetDefaultDllDirectories), S(AddDllDirectory),

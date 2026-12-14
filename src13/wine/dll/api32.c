@@ -2232,6 +2232,53 @@ static WINAPI uint16_t RegisterClassA(const struct wndclass_* wc) {
   }
   return f(&w);
 }
+/* WNDCLASSEXA -> WNDCLASSEXW. O wgpu (WordCraft) registra a janela escondida
+ * do WGL com o RegisterClassExA; sem ele o backend GL nao subia ("Failed to
+ * create surface for any enabled backend"). */
+struct wndclassex_ {
+  uint32_t size, style;
+  void* proc;
+  int cls_extra, wnd_extra;
+  HANDLE inst, icon, cursor, brush;
+  const void* menu;
+  const void* name;
+  HANDLE icon_sm;
+};
+static WINAPI uint16_t RegisterClassExA(const struct wndclassex_* wc) {
+  typedef uint16_t(WINAPI * fn)(const struct wndclassex_*);
+  fn f = W("RegisterClassExW", fn);
+  struct wndclassex_ w;
+  wchar16 menu[128], name[128];
+  if (!f || !wc) return 0;
+  w = *wc;
+  if ((uintptr_t)wc->menu > 0xFFFF) {
+    a2w(menu, (const char*)wc->menu, 128);
+    w.menu = menu;
+  }
+  if ((uintptr_t)wc->name > 0xFFFF) {
+    a2w(name, (const char*)wc->name, 128);
+    w.name = name;
+  }
+  return f(&w);
+}
+static WINAPI BOOL GetClassInfoExA(HANDLE inst, const char* name, struct wndclassex_* out) {
+  typedef BOOL(WINAPI * fn)(HANDLE, const void*, struct wndclassex_*);
+  fn f = W("GetClassInfoExW", fn);
+  wchar16 wn[128];
+  const void* n = name;
+  BOOL r;
+  if (!f || !out) return 0;
+  if ((uintptr_t)name > 0xFFFF) {
+    a2w(wn, name, 128);
+    n = wn;
+  }
+  r = f(inst, n, out);
+  if (r) {
+    out->name = name; /* o W apontaria para o texto UTF-16 */
+    out->menu = 0;
+  }
+  return r;
+}
 
 static WINAPI intptr_t GetWindowLongPtrA(HANDLE h, int i) {
   typedef intptr_t(WINAPI * fn)(HANDLE, int);
@@ -2673,7 +2720,7 @@ const struct wine_sym api64_syms[] = {
     S(RegisterClipboardFormatA), S(GetKeyboardLayoutNameA), S(GetProcessDpiAwareness), S(Module32FirstW),
     {"Module32NextW", (void*)Module32FirstW}, S(GetLocaleInfoA), S(ActivateKeyboardLayout), S(GetSystemWindowsDirectoryA),
     S(SHGetFolderPathA), S(GetFileAttributesExA), S(GetLongPathNameA), S(ExtractIconExW), S(ExtractIconExA),
-    S(SystemParametersInfoA), S(GetUserObjectInformationA), S(RegisterClassA), S(SendMessageA), S(PostMessageA),
+    S(SystemParametersInfoA), S(GetUserObjectInformationA), S(RegisterClassA), S(RegisterClassExA), S(GetClassInfoExA), S(SendMessageA), S(PostMessageA),
     S(DefWindowProcA), S(CallWindowProcA), S(PeekMessageA), S(DispatchMessageA), S(IsDialogMessageA),
     S(GetWindowLongA), S(SetWindowLongA), S(GetWindowLongPtrA), S(SetWindowLongPtrA), S(GetMessageA),
     S(GlobalMemoryStatus), S(DwmEnableBlurBehindWindow), S(LoadCursorA), S(LoadImageA), S(GlobalAddAtomA),
