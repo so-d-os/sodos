@@ -31,6 +31,14 @@ pref("startup.homepage_welcome_url", "");
 pref("startup.homepage_welcome_url.additional", "");
 pref("browser.startup.homepage_override.mstone", "ignore");
 pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+// "Make Nightly your default browser?": no SODOS o Firefox nunca vira o
+// navegador padrao, e o "Not now" so adia (conta em defaultBrowserCheckCount
+// e pergunta de novo a cada abertura).
+pref("browser.shell.checkDefaultBrowser", false);
+// Traducao: a interface e em ingles e as paginas em portugues, entao o painel
+// "Try private translations" abria em toda pagina e o "Cancel" nao fica
+// gravado. O icone de traduzir continua na barra de endereco.
+pref("browser.translations.automaticallyPopup", false);
 // Telemetria desligada: com o envio ligado o Glean grava o banco dele
 // (datareporting/glean/db/data.safe.bin, rkv em modo "safe") inteiro a cada
 // metrica registrada, mais o rename. Medido no QEMU/KVM (tools/qprof): a partir
