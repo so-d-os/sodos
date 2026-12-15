@@ -11385,14 +11385,18 @@ static void desk_label(int x, int iw, int y, const char* s, int marked, uint32_t
 }
 
 /* Icone do tema para um item do desktop: o do proprio programa (FIREFOX.EXE
- * -> FIREFOX.ICN), senao o do tipo. */
+ * -> FIREFOX.ICN, CHROME.LNK -> CHROME.ICN), senao o do tipo. So programa e
+ * atalho: um claude.txt nao ganha o logo do Claude. */
 static int desk_theme_icon(const struct desk_item* it, int x, int y, int s) {
   char base[12];
   const char* kind;
   int i;
   for (i = 0; it->name[i] && it->name[i] != '.' && i < 11; i++) base[i] = it->name[i];
   base[i] = 0;
-  if (!it->dir && th_desk_icon(base, x, y, s)) return 1;
+  if (!it->dir && (it->lnk || desk_ext_is(it->name, "EXE") || desk_ext_is(it->name, "BAT") ||
+                   desk_ext_is(it->name, "COM")) &&
+      th_desk_icon(base, x, y, s))
+    return 1;
   if (it->dir) kind = "PASTA";
   else if (it->image == 1) kind = "IMAGEM";
   else if (it->image == 2) kind = "VIDEO";

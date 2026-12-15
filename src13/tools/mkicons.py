@@ -76,6 +76,12 @@ class Pen:
     def fpoly(self, pts):
         self.d.polygon(self._p(pts), fill=self.rgb)
 
+    def tinta(self, rgb):
+        """Outra caneta na mesma tela, com outra cor (o ponto vermelho do REC)."""
+        q = Pen.__new__(Pen)
+        q.d, q.rgb, q.w = self.d, rgb + (255,), self.w
+        return q
+
 
 # ---------------------------------------------------------------- icones ---
 # Cada funcao desenha um glifo na grade 64x64 (margem ~6).
@@ -254,6 +260,16 @@ def g_video(p):
     p.rect(6, 12, 58, 52, 4)
     p.line((26, 22), (26, 42), (42, 32), (26, 22))
 
+def g_recvideo(p):         # filmadora com o ponto vermelho de gravacao (RECVID)
+    p.rect(4, 18, 44, 50, 6)
+    p.line((44, 28), (58, 19), (58, 49), (44, 40))
+    p.tinta((235, 52, 52)).dot(24, 34, 8)
+
+
+def c_video(p):            # arquivo de video como no Explorer: ladrilho rosa com o play
+    p.tinta((226, 76, 122)).frect(4, 4, 60, 60, r=12)
+    p.tinta((255, 255, 255)).fpoly([(24.5, 19.5), (44.5, 32), (24.5, 44.5)])
+
 def g_atalho(p):
     p.rect(8, 8, 56, 56, 6)
     p.line((22, 44), (22, 32), (26, 26), (34, 24), (44, 24))
@@ -396,7 +412,14 @@ GLYPHS = {
     # programas conhecidos (NOME.EXE no desktop usa NOME.ICN)
     "FIREFOX": g_web, "NETSURF": g_web, "IMAGEVW": g_imagem, "VIDEOCFG": g_monitor,
     "TOP": g_gerenc, "MC": g_pasta, "NET": g_rede, "QEMU": g_monitor,
+    "RECVIDEO": g_recvideo, "RECVID": g_recvideo,
+    # com logo em content/logos (o desenho de traco so vale sem o PNG)
+    "CHROME": g_web, "CLAUDE": g_programa, "DEEPSEEK": g_programa,
 }
+
+# Desenhos de cor fixa, iguais em todos os temas (sem a cor do traco do tema).
+# VIDEO segue o icone de arquivo de video do Explorer.
+COLORIDOS = {"VIDEO": c_video}
 
 # Logos coloridos prontos (content/logos/NOME.PNG, 64x64 RGBA): no lugar do
 # desenho de traco, iguais em todos os temas. FIREFOX = default64.png do
@@ -606,6 +629,8 @@ def main():
             if logo.exists():
                 Image.open(logo).convert("RGBA").resize((N, N), Image.LANCZOS).save(
                     d / f"{g}.PNG", optimize=True)
+            elif g in COLORIDOS:
+                glyph(COLORIDOS[g], (255, 255, 255)).save(d / f"{g}.PNG", optimize=True)
             else:
                 glyph(fn, t["stroke"]).save(d / f"{g}.PNG", optimize=True)
         plate(t["face"], t["shadow"], t["edge"]).save(d / "FUNDO.PNG", optimize=True)
