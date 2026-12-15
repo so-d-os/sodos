@@ -137,7 +137,7 @@ void idt_init(void) {
  * 0x20 (o wow64.c do WINE.DLL acha os dois e reaproveita a tabela) e os TSS
  * a partir de 0x28, 16 bytes por CPU. Os APs pegam a GDT pelo sgdt do
  * smp.c (write_params) e carregam o TR no ap_main. */
-#define TSS_CPUS    8u            /* = SMP_MAX do smp.c */
+#define TSS_CPUS    16u           /* = SMP_MAX do smp.c */
 #define TSS_SEL0    0x28u
 #define IST_DF_SZ   16384u
 #define IST_MC_SZ   8192u
@@ -183,7 +183,7 @@ void tss_init(void) {
     return;
   }
   old = (const uint64_t*)(uintptr_t)g.base;
-  tab = (struct tss64*)(blk + 512);  /* a GDT usa 0x28 + 16*8 = 168 bytes */
+  tab = (struct tss64*)(blk + 512);  /* a GDT usa 0x28 + 16*16 = 296 bytes */
   ((uint64_t*)blk)[0] = old[0];
   ((uint64_t*)blk)[1] = old[1];
   ((uint64_t*)blk)[2] = old[2];

@@ -10,6 +10,8 @@ void smp_init(void);
 
 /* Quantas CPUs foram encontradas no MADT (inclui a BSP). */
 int smp_cpu_count(void);
+/* Quantas a MADT anuncia, mesmo as que passam do SMP_MAX e ficam paradas. */
+int smp_madt_count(void);
 
 /* Estado de uma CPU (0 = BSP) para o TOP. Mesmo layout de struct k_cpu_stat
  * em c_compiler/include/so.h. busy_ms/idle_ms: desde o boot. */

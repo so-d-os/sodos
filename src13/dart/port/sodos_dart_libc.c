@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,7 +31,7 @@
 #define UTIME_OMIT_ ((1l << 30) - 2l)
 #define PATHN 1024
 
-int utimes(const char* path, const void* times); /* sodos_linux_abi.c */
+/* utimes: sys/time.h (sodos_linux_abi.c) */
 long syscall(long number, ...);                  /* c_compiler/lib/misc.c */
 ssize_t getrandom(void* buf, size_t n, unsigned int flags); /* posix-lite */
 int sodos_dirfd_new(const char* path);           /* sodos_epoll.c */
@@ -183,9 +184,7 @@ int sodos_symlinkat(const char* target, int newdirfd, const char* linkpath) {
 
 /* UTIME_OMIT num campo mantem o valor atual (lido do stat); UTIME_NOW = agora. */
 int sodos_utimensat(int dirfd, const char* path, const struct timespec t[2], int flags) {
-  struct {
-    long tv_sec, tv_usec;
-  } tv[2];
+  struct timeval tv[2];
   char full[PATHN];
   struct stat st;
   int i;

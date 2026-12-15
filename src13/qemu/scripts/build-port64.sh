@@ -4,7 +4,9 @@
 # flags do firefox/sodos/libcxx64/build.sh, mas so os .c mais novos que o .o.
 set -e
 S=$(cd "$(dirname "$0")/.." && pwd)
-. "$S/scripts/env.sh"
+# So o SRC13 do env.sh: este script nao usa o meson, e o env.sh para quando
+# falta o venv das ferramentas do QEMU (caso do build do Dart numa VM nova).
+SRC13=${SRC13:-$(dirname "$S")}
 F=$SRC13/firefox
 PO=$F/build/libcxx64/port
 mkdir -p "$PO"

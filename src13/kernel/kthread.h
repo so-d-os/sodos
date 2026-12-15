@@ -16,7 +16,7 @@
 #pragma once
 #include <stdint.h>
 
-#define KT_CPU_MAX 8
+#define KT_CPU_MAX 16  /* = SMP_MAX do smp.c */
 #define KT_MAX     1024  /* o Firefox cria ~60-100 threads; o Claude (Electron), 6-8 processos com 30-40 cada */
 
 /* Uma vez no kmain, antes do sti: CPU0, o mundo, GS base, thunks. */

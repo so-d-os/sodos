@@ -8,7 +8,7 @@
 #define CH (ROWS - 3)
 #define CW (COLS - 2)
 #define ATUALIZA 500
-#define CPU_MAX 8
+#define CPU_MAX 16  /* = KT_CPU_MAX do kernel */
 
 static const char* const rotulos[10] = {
   "Ajuda", "", "Temp", "", "Atualiz", "", "", "", "", "Sair"
@@ -65,7 +65,7 @@ static const char* estado(const struct k_cpu_stat* s) {
 static void desenha(void) {
   char b[80], t[16];
   unsigned carga = 0, total = 0;
-  int i, r, online = 0;
+  int i, r, online = 0, duas = 0;
 
   for (i = 0; i < n; i++) {
     if (c[i].online) online++;
@@ -85,7 +85,34 @@ static void desenha(void) {
   separador(CR + 2, CC, CW);
   textow(CR + 3, CC + 2, "CPU  PAPEL  ESTADO   USO (0-100%)                 TEMPO", CW - 4, C_CABECA);
 
-  for (i = 0; i < n; i++) {
+  /* Mais CPUs que linhas livres (16 no Ryzen, 25 linhas): duas colunas
+   * compactas, sem PAPEL e TEMPO. */
+  if (n > CH - 11 && CW >= 78) {
+    int lin = (n + 1) / 2, cw2 = (CW - 4) / 2;
+    textow(CR + 3, CC + 2, "CPU   ESTADO   USO (0-100%)", cw2, C_CABECA);
+    textow(CR + 3, CC + 2 + cw2, "CPU   ESTADO   USO (0-100%)", cw2, C_CABECA);
+    for (i = 0; i < n; i++) {
+      unsigned p = pct(i);
+      int x = CC + 2 + (i / lin) * cw2;
+      r = CR + 4 + i % lin;
+      sprintf(b, "CPU%d", i);
+      textow(r, x, b, 6, C_FORTE);
+      textow(r, x + 6, estado(&c[i]), 8, c[i].online ? C_FORTE : C_FRACO);
+      barra(r, x + 15, 14, p, 100);
+      sprintf(b, "%3u%%", p);
+      textow(r, x + 30, b, 4, C_FORTE);
+    }
+    sprintf(b, "APIC ids:");
+    for (i = 0; i < n; i++) {
+      char id[16];
+      sprintf(id, " %u", c[i].id);
+      strcat(b, id);
+    }
+    textow(CR + 4 + lin, CC + 2, b, CW - 4, C_FRACO);
+    duas = 1;
+  }
+
+  for (i = 0; i < n && !duas; i++) {
     unsigned p = pct(i);
     r = CR + 4 + i;
     sprintf(b, "CPU%d", i);
@@ -102,7 +129,7 @@ static void desenha(void) {
 
   if (n == 0) {
     textow(CR + 4, CC + 2, "Nenhuma CPU informada pelo kernel.", CW - 4, C_FRACO);
-  } else {
+  } else if (!duas) {
     sprintf(b, "APIC ids:");
     for (i = 0; i < n; i++) {
       char id[16];

@@ -291,6 +291,11 @@ void version_boot_log(void) {
   cat_u(line, (int)sizeof line, (unsigned)on, 1);
   cat(line, (int)sizeof line, "/");
   cat_u(line, (int)sizeof line, (unsigned)ncpu, 1);
+  if (smp_madt_count() > ncpu) {      /* MADT com mais CPUs que o SMP_MAX */
+    cat(line, (int)sizeof line, " (MADT ");
+    cat_u(line, (int)sizeof line, (unsigned)smp_madt_count(), 1);
+    cat(line, (int)sizeof line, ")");
+  }
   {
     struct irq_clock ck;
     irq_clock_info(&ck);

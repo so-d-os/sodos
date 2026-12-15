@@ -15,7 +15,7 @@
 #include "irq.h"
 #include "kthread.h"
 
-#define SMP_MAX        8
+#define SMP_MAX        16  /* o Ryzen 7 5825U tem 8 nucleos e 16 threads (SMT) */
 #define TRAMP_ADDR     0x8000u
 #define TRAMP_SIZE     0xF80u
 #define LAPIC_DEFAULT  0xFEE00000u
@@ -30,6 +30,7 @@ void ap_main(uint32_t cpu);
 static uint32_t lapic_base = LAPIC_DEFAULT;
 static uint32_t ids[SMP_MAX];
 static int ncpu;
+static int madt_total;                      /* CPUs ligadas na MADT, mesmo acima de SMP_MAX */
 static int bsp_id;
 static volatile uint32_t ap_online;
 static volatile uint8_t ap_up[SMP_MAX];
@@ -131,6 +132,7 @@ static void add_id(uint32_t id) {
   if (id >= 256) return;              /* so xAPIC (8 bits) */
   for (i = 0; i < ncpu; i++)
     if (ids[i] == id) return;
+  madt_total++;
   if (ncpu >= SMP_MAX) return;
   ids[ncpu++] = id;
 }
@@ -183,8 +185,8 @@ static int ipi(uint32_t id, uint32_t cmd) {
 
 /* Todas as CPUs ligadas pelo SODOS menos esta, uma IPI por destino.
  * Antes era o shorthand 11 ("todas menos esta"), que chega tambem as CPUs
- * que o SODOS nao liga (SMP_MAX 8; o Ryzen 7 5825U tem 16 threads, as 8
- * de cima esperando SIPI). No notebook a primeira IPI de TLB depois do
+ * que o SODOS nao liga (CPUs acima de SMP_MAX, esperando SIPI; ate o build
+ * 505 eram as 8 de cima do Ryzen 7 5825U). No notebook a primeira IPI de TLB depois do
  * smp_init (pci_mmio_map do NVMe) parava o SMU: Tctl e RAPL congelados,
  * sem controle de temperatura/ventoinha, PC desligando/resetando. */
 static void ipi_others(uint32_t cmd) {
@@ -396,6 +398,7 @@ void ap_main(uint32_t cpu) {
 }
 
 int smp_cpu_count(void) { return ncpu; }
+int smp_madt_count(void) { return madt_total; }
 
 int smp_run(int cpu, void (*fn)(void*), void* arg) {
   uint32_t t0, dt;
@@ -459,7 +462,9 @@ void smp_init(void) {
 
   serial_puts("[smp] cpus=0x");
   serial_hex32((uint32_t)ncpu);
-  serial_puts(" lapic=0x");
+  serial_puts(" (MADT 0x");
+  serial_hex32((uint32_t)madt_total);
+  serial_puts(") lapic=0x");
   serial_hex32(lapic_base);
   serial_puts("\n");
   if (ncpu == 1) return;
@@ -484,6 +489,20 @@ void smp_init(void) {
     if ((int)ids[i] == bsp_id) {
       uint32_t t = ids[0];
       ids[0] = ids[i];
+      ids[i] = t;
+      break;
+    }
+  }
+  /* O irmao SMT da BSP (APIC id ^ 1 no AMD e no Intel) vai para o ultimo
+   * indice. A BIOS lista um thread de cada nucleo e depois os irmaos, entao
+   * ele seria a CPU logo depois dos nucleos, e as threads dos programas ali
+   * dividiriam o nucleo com o mundo (WIN). No ultimo indice ele recebe a
+   * RIT (video/visual.c, CPU n-1, reservada), que passa quase todo o tempo
+   * em hlt. Sem SMT o id ^ 1 e outro nucleo e so muda de lugar. */
+  for (i = 1; i < ncpu - 1; i++) {
+    if (ids[i] == ((uint32_t)bsp_id ^ 1u)) {
+      uint32_t t = ids[ncpu - 1];
+      ids[ncpu - 1] = ids[i];
       ids[i] = t;
       break;
     }

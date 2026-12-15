@@ -1,18 +1,31 @@
 #!/bin/sh
 # build-dart.sh - compila o DARTAOT.EXE (dartaotruntime_product do Dart 3.13.2)
-# para o SODOS (SOX2/LP64) e, com "sdk", o Dart SDK linux-x64 do mesmo commit
-# (gen_snapshot, dart2js_aot.dart.snapshot...) que gera os snapshots.
+# e o GENSNAP.EXE (gen_snapshot_product) para o SODOS (SOX2/LP64) e, com "sdk",
+# o Dart SDK linux-x64 do mesmo commit (gen_kernel_aot e dart2js_aot snapshots,
+# vm_platform*.dill) de onde saem as ferramentas Dart que rodam no DARTAOT.
 #
-#   sh dart/scripts/build-dart.sh          # so o DARTAOT.EXE
+#   sh dart/scripts/build-dart.sh          # DARTAOT.EXE e GENSNAP.EXE
 #   sh dart/scripts/build-dart.sh sdk      # tambem o SDK de referencia (~10 min)
 #
-# Fonte em ~/dartsrc/sdk (scripts/fetch-dart.sh). Saida: dart/build/DARTAOT.EXE.
+# Fonte em ~/dartsrc/sdk (scripts/fetch-dart.sh). Saida: dart/build/*.EXE.
 # Roda no WSL.
 set -e
 D=$(cd "$(dirname "$0")/.." && pwd)
 SDK=${DART_SRC:-$HOME/dartsrc/sdk}
 OUT=$SDK/out/SodosX64
 export PATH=$HOME/dartsrc/depot_tools:$PATH DEPOT_TOOLS_UPDATE=0
+
+# A libc++ 18 do port usa o builtin __is_convertible: precisa de GCC >= 13 (o
+# Debian 12 traz o 12). GCC13 = prefixo de um GCC 13 (o do port do Firefox,
+# firefox/docs/05-firefox-build.md).
+if [ "$(gcc -dumpversion | cut -d. -f1)" -lt 13 ]; then
+  for g in "$GCC13" /mnt/linux/sodos-build/home/ffsrc/gcc-13 "$HOME/ffsrc/gcc-13"; do
+    [ -n "$g" ] && [ -x "$g/bin/gcc" ] || continue
+    export PATH=$g/bin:$PATH LD_LIBRARY_PATH=$g/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    break
+  done
+  [ "$(gcc -dumpversion | cut -d. -f1)" -ge 13 ] || { echo "build-dart: precisa de GCC >= 13 (GCC13=prefixo)"; exit 1; }
+fi
 
 [ -d "$SDK/runtime" ] || { echo "build-dart: $SDK nao existe; rode dart/scripts/fetch-dart.sh"; exit 1; }
 
@@ -65,15 +78,19 @@ else
   rm -f "$OUT/args.gn.new"
 fi
 
-# 4. o runtime; o passo depois do link (extrair simbolos de um ELF) falha porque
-#    a saida e SOX: o que importa e o executavel.
-rm -f "$OUT/dartaotruntime_product"
-buildtools/ninja/ninja -C "$OUT" dartaotruntime_product >"$D/build/ninja.log" 2>&1 || true
-grep -E "^FAILED|error:" "$D/build/ninja.log" | grep -v "dartaotruntime_product.sym\|exe.stripped" | head -20
-[ -f "$OUT/dartaotruntime_product" ] || { echo "build-dart: falhou (dart/build/ninja.log)"; exit 1; }
+# 4. o runtime e o gen_snapshot (produto: o snapshot tem de casar com o
+#    dartaotruntime_product); o passo depois do link (extrair simbolos de um
+#    ELF) falha porque a saida e SOX: o que importa e o executavel.
+mkdir -p "$D/build"
+rm -f "$OUT/dartaotruntime_product" "$OUT/gen_snapshot_product"
+buildtools/ninja/ninja -C "$OUT" dartaotruntime_product gen_snapshot_product >"$D/build/ninja.log" 2>&1 || true
+grep -E "^FAILED|error:" "$D/build/ninja.log" | grep -v "\.sym\|exe.stripped" | head -20
+for t in dartaotruntime_product:DARTAOT gen_snapshot_product:GENSNAP; do
+  [ -f "$OUT/${t%%:*}" ] || { echo "build-dart: ${t%%:*} falhou (dart/build/ninja.log)"; exit 1; }
+  cp "$OUT/${t%%:*}" "$D/build/${t##*:}.EXE"
+  echo "build-dart: $D/build/${t##*:}.EXE"
+done
 grep elf2sox2 "$D/build/ninja.log" || true
-cp "$OUT/dartaotruntime_product" "$D/build/DARTAOT.EXE"
-echo "build-dart: $D/build/DARTAOT.EXE"
 
 # 5. SDK de referencia linux-x64 (os snapshots tem de ser deste commit)
 if [ "$1" = sdk ]; then

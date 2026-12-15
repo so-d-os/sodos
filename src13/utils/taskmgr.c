@@ -43,7 +43,7 @@ static int (*k_sched)(int, unsigned, unsigned, void*, int);
 
 #define MAXP 96
 #define MAXT 1024
-#define MAXC 8
+#define MAXC 16  /* = KT_CPU_MAX do kernel */
 
 struct prow {
   char name[32];
@@ -757,8 +757,8 @@ static int hover(int x, int y, int w, int h) {
 #define ID_RESV_NONE 330
 #define ID_PREF 400      /* + pref + 1 */
 static int mn_kind;
-static struct mi mn_items[20];
-static char mn_txt[20][64];
+static struct mi mn_items[24];   /* afinidade: 16 CPUs + 4 */
+static char mn_txt[24][64];
 static int mn_x, mn_y, mn_hot = -1;
 static unsigned mn_pid;      /* o programa do menu */
 static int mn_cpu;
@@ -783,7 +783,7 @@ static int mi_checked(int id) {
 }
 
 static void mn_add(int* n, const char* t, const char* k, int id) {
-  if (*n >= 19) return;
+  if (*n >= 23) return;
   scopy(mn_txt[*n], t, 64);
   mn_items[*n].t = mn_txt[*n];
   mn_items[*n].k = k;
@@ -1082,7 +1082,7 @@ static void draw_cmdbar(void) {
 }
 
 /* lugares do painel: tipo 0 cabecalho, 1 programas, 2 threads, 3 CPUs, 4 CPU arg */
-#define NPL 16
+#define NPL 24   /* 5 + uma por CPU (MAXC) */
 static char pl_lab[NPL][32];
 static int pl_kind[NPL], pl_arg[NPL];
 static int npl;
@@ -1249,7 +1249,7 @@ static void draw_status(void) {
 
 static void draw_dialog(void) {
   int nl = 1, mw = 0, k, w, h, x, y, th = f_ui.h + 14, by, bw = 96, bh = f_ui.h + 14;
-  int box_h = dk == DK_AFF ? 2 * (f_ui.h + 14) + 8 : 0;
+  int box_h = dk == DK_AFF ? (g_nc + 3) / 4 * (f_ui.h + 14) + 8 : 0;   /* 4 CPUs por linha */
   char line[200];
   int j, n = 0;
   if (!dk) return;
@@ -1509,7 +1509,10 @@ static int on_key(int k, int mods) {
   if (dk) {
     if (k == 27 || ((k == 'n' || k == 'N') && dk == DK_KILL)) dk_answer(dk == DK_MSG);
     else if (k == '\r' || k == '\n' || ((k == 's' || k == 'S') && dk == DK_KILL)) dk_answer(1);
-    else if (dk == DK_AFF && k >= '0' && k < '0' + g_nc && g_c[k - '0'].s.online) dk_mask ^= 1u << (k - '0');
+    else if (dk == DK_AFF) {          /* 0-9 e A-F: CPU 0 a 15 */
+      int c = k >= '0' && k <= '9' ? k - '0' : k >= 'a' && k <= 'f' ? k - 'a' + 10 : k >= 'A' && k <= 'F' ? k - 'A' + 10 : -1;
+      if (c >= 0 && c < g_nc && g_c[c].s.online) dk_mask ^= 1u << c;
+    }
     return 0;
   }
   if (mn_kind) {
