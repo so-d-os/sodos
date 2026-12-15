@@ -398,6 +398,11 @@ GLYPHS = {
     "TOP": g_gerenc, "MC": g_pasta, "NET": g_rede, "QEMU": g_monitor,
 }
 
+# Logos coloridos prontos (content/logos/NOME.PNG, 64x64 RGBA): no lugar do
+# desenho de traco, iguais em todos os temas. FIREFOX = default64.png do
+# browser/branding/official do fonte do Firefox.
+LOGOS = ROOT / "content" / "logos"
+
 
 def glyph(fn, rgb, w=3.2):
     img = Image.new("RGBA", (C, C), (0, 0, 0, 0))
@@ -597,7 +602,12 @@ def main():
         d = OUT / name
         d.mkdir(parents=True, exist_ok=True)
         for g, fn in GLYPHS.items():
-            glyph(fn, t["stroke"]).save(d / f"{g}.PNG", optimize=True)
+            logo = LOGOS / f"{g}.PNG"
+            if logo.exists():
+                Image.open(logo).convert("RGBA").resize((N, N), Image.LANCZOS).save(
+                    d / f"{g}.PNG", optimize=True)
+            else:
+                glyph(fn, t["stroke"]).save(d / f"{g}.PNG", optimize=True)
         plate(t["face"], t["shadow"], t["edge"]).save(d / "FUNDO.PNG", optimize=True)
         (d / "TEMA.CFG").write_text(CFG[name].replace("\n", "\r\n"))
         (d / "LEIAME.TXT").write_text(LEIAME.format(nome=name.title()).replace("\n", "\r\n"))

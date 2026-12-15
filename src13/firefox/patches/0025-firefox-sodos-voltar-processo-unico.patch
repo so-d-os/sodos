@@ -1,0 +1,61 @@
+Fase: navegacao. O botao Voltar derrubava o Firefox.
+Arquivo: dom/ipc/WindowGlobalParent.cpp
+Sintoma: clicar no Voltar (seta da barra, history.back) em certas paginas
+fechava o FIREFOX.EXE de repente; o WIN mostrava "FIREFOX.EXE falhou" e o
+/d/LOG/FIREFOX.LOG registrava "falta de CPU: sinal 11, endereco 28" em
+nsDocShellLoadState::Serialize, vindo de nsDocShell::GoBack ->
+nsSHistory::LoadEntry -> WindowGlobalParent::
+CheckIfUnloadingIsCanceledForTraversable (2 quedas em 15/12/2026).
+Causa: com a Navigation API, o voltar pergunta ao documento da aba de cima
+se a navegacao pode seguir (beforeunload e o evento "navigate"). O
+CheckPermitUnloadRequest::Run manda essa pergunta por IPC com
+cp->SendDispatch...(), sem olhar se ha ContentParent. No SODOS (processo
+unico, sem filhos) cp e nulo e o Send serializa num ator nulo. O ramo de
+baixo do mesmo Run (iframes) ja trata cp nulo chamando o ContentChild no
+proprio processo; o ramo da aba de cima nao.
+Agora, sem ContentParent, o ramo de cima faz o mesmo: roda o
+ContentChild::DispatchBeforeUnloadToSubtree (ou, no eDontPromptAndUnload,
+o MaybeFireTraversableTraverseHistory do docShell) no processo principal,
+na fila da thread principal como a resposta do IPC.
+Teste: abrir uma pagina, navegar para outra (por ex. digitar github.com e
+abrir um repositorio) e clicar no Voltar varias vezes ate a primeira; a
+janela fica aberta e a seta fica cinza na primeira pagina.
+
+--- a/dom/ipc/WindowGlobalParent.cpp
++++ b/dom/ipc/WindowGlobalParent.cpp
+@@ -987,8 +987,33 @@
+       // but we still need to handle the traversable navigate handler.
+       mozilla::NotNull<RefPtr<nsDocShellLoadState>> loadState =
+           WrapNotNull(aDocShellLoadState);
+-      if (mAction ==
+-          nsIDocumentViewer::PermitUnloadAction::eDontPromptAndUnload) {
++      if (!cp) {
++        // SODOS: sem e10s (processo unico) a janela nao tem ContentParent;
++        // o cp->Send... abaixo caia com ponteiro nulo ao voltar/avancar.
++        // Como no ramo de baixo, roda no proprio processo.
++        bool navigateOnly =
++            mAction ==
++            nsIDocumentViewer::PermitUnloadAction::eDontPromptAndUnload;
++        NS_DispatchToMainThread(NS_NewRunnableFunction(
++            "DispatchBeforeUnloadToSubtree",
++            [bc = RefPtr{bc}, loadState, navigateOnly,
++             resolve]() MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
++              if (!navigateOnly) {
++                ContentChild::DispatchBeforeUnloadToSubtree(
++                    bc, Some(loadState), resolve);
++                return;
++              }
++              RefPtr docShell = nsDocShell::Cast(bc->GetDocShell());
++              if (bc->IsDiscarded() || !docShell) {
++                resolve(nsIDocumentViewer::eContinue);
++                return;
++              }
++              RefPtr<nsDocShellLoadState> state = loadState.get();
++              resolve(docShell->MaybeFireTraversableTraverseHistory(
++                  state, Nothing()));
++            }));
++      } else if (mAction ==
++                 nsIDocumentViewer::PermitUnloadAction::eDontPromptAndUnload) {
+         cp->SendDispatchNavigateToTraversable(bc, loadState, resolve, reject);
+       } else {
+         cp->SendDispatchBeforeUnloadToSubtree(bc, Some(loadState), resolve,
