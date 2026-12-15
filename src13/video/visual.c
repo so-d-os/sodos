@@ -11376,8 +11376,8 @@ static void desk_thm_cantos(uint32_t* px, int w, int h, int rad) {
 }
 
 /* Miniatura (.THM) de uma imagem no quadrado (x, y, s) do icone. Com o prato
- * do tema (a bolha), vai dentro dela como os outros icones, um pouco maior
- * que o glifo; sem prato, ocupa o quadrado. Reduz com media (icn_scale, a
+ * do tema (a bolha), vai dentro dela do tamanho dos outros icones e logos
+ * (54%); sem prato, ocupa o quadrado. Reduz com media (icn_scale, a
  * mesma dos icones do tema) e mistura o alfa; a copia reduzida fica no item
  * ate o tamanho mudar. */
 static void desk_thm_draw(struct desk_item* it, int x, int y, int s) {
@@ -11397,7 +11397,7 @@ static void desk_thm_draw(struct desk_item* it, int x, int y, int s) {
   }
   if (prato) {
     int c = s * 29 / 64;   /* centro do circulo do prato */
-    gs = s * 60 / 100;
+    gs = s * 54 / 100;   /* o tamanho do glifo e dos logos (th_desk_icon) */
     ox = x + c - gs / 2;
     oy = y + c - gs / 2;
   }
@@ -11414,7 +11414,7 @@ static void desk_thm_draw(struct desk_item* it, int x, int y, int s) {
     it->sc = e.sc;
     return;
   }
-  if (nova) desk_thm_cantos(e.sc, e.sw, e.sh, (e.sw < e.sh ? e.sw : e.sh) / 7);
+  if (nova) desk_thm_cantos(e.sc, e.sw, e.sh, (e.sw < e.sh ? e.sw : e.sh) / 5);
   it->sc = e.sc;
   it->ss = e.ss;
   it->sw = e.sw;
