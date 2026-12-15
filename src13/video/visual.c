@@ -10177,6 +10177,9 @@ static int ma_barra(const char* path) {
   return 1;
 }
 
+/* 1 = o proximo task_spawn sem Command roda sem janela (MKTHUMB do desktop) */
+static int task_oculto;
+
 /* con: o Command que abriu o programa recebe a saida. Sem ele, janela propria. */
 static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path,
                       struct wm_win* owner, int argc, char** argv, struct cmd_con* con) {
@@ -10242,7 +10245,7 @@ static int task_spawn(struct wm_win* wins, int* focus, int big, const char* path
   }
   wm_copy_str(t->path, (int)sizeof(t->path), path ? path : "");
   task_set_args(t, argc, argv);
-  if (!con && syslog_production()) {
+  if (!con && (syslog_production() || task_oculto)) {
     /* Producao: nada de janela de saida (o WINE abre varios filhos com
      * --wine-spawn=N); o texto e o codigo de saida ficam no Ctrl+F12. */
     t->logout = 1;
@@ -10646,7 +10649,9 @@ struct desk_item {
   int dir;
   int lnk;   /* NOME.LNK: atalho, o conteudo e o caminho do programa */
   int tw, th;
-  uint8_t* px;
+  uint8_t* px;      /* NOME.THM inteiro (cabecalho THM1 + RGBA), kmalloc */
+  uint32_t* sc;     /* px reduzida ao lado ss (icn_scale), cantos arredondados */
+  int ss, sw, sh;
 };
 static struct desk_item desk_items[DESK_MAX];
 static int desk_n;
@@ -10793,12 +10798,18 @@ static int desk_kbd;
 static int desk_mark = -1;
 static char desk_mark_name[DESK_NAME];
 
+/* Solta a miniatura de um item (THM lido e a copia reduzida). */
+static void desk_thm_solta(struct desk_item* it) {
+  if (it->px) kfree(it->px);
+  if (it->sc) ufree(it->sc);
+  it->px = 0;
+  it->sc = 0;
+  it->ss = it->sw = it->sh = 0;
+}
+
 static void desk_free(void) {
   int i;
-  for (i = 0; i < desk_n; i++) {
-    if (desk_items[i].px) kfree(desk_items[i].px);
-    desk_items[i].px = 0;
-  }
+  for (i = 0; i < desk_n; i++) desk_thm_solta(&desk_items[i]);
   desk_n = 0;
 }
 
@@ -10828,14 +10839,21 @@ static int desk_is_video(const char* name) {
          desk_ext_is(name, "OGV");
 }
 
-static void desk_load_thm(struct desk_item* it) {
+/* Miniatura NOME.THM ao lado da imagem: "THM1", largura e altura (16 bits) e
+ * RGBA, ate DESK_THM_MAX de lado (o MKTHUMB.EXE grava ate 128; as antigas
+ * tinham 48). 0 = carregou; 1 = nao ha .THM (ou e da versao de 48 px):
+ * vale pedir ao MKTHUMB; -1 = nao serve. */
+#define DESK_THM_MAX 128
+static int desk_load_thm(struct desk_item* it) {
   char thm[DESK_PATH];
   int i, n = 0, dot = -1, sz, w, h;
   uint8_t* b;
+  it->sc = 0;
+  it->ss = it->sw = it->sh = 0;
   while (it->path[n]) n++;
   for (i = 0; i < n; i++)
     if (it->path[i] == '.') dot = i;
-  if (dot <= 0 || n - dot != 4 || dot + 5 > (int)sizeof(thm)) return;
+  if (dot <= 0 || n - dot != 4 || dot + 5 > (int)sizeof(thm)) return -1;
   for (i = 0; i < dot; i++) thm[i] = it->path[i];
   thm[dot] = '.';
   thm[dot + 1] = 'T';
@@ -10843,23 +10861,26 @@ static void desk_load_thm(struct desk_item* it) {
   thm[dot + 3] = 'M';
   thm[dot + 4] = 0;
   sz = file_size(thm);
-  if (sz < 8 || sz > 8 + 64 * 64 * 4) return;
+  if (sz < 0) return 1;
+  if (sz < 8 || sz > 8 + DESK_THM_MAX * DESK_THM_MAX * 4) return -1;
   b = (uint8_t*)kmalloc((uint32_t)sz + 1);
-  if (!b) return;
+  if (!b) return -1;
   if (file_load(thm, (char*)b, sz + 1) < 8 ||
       b[0] != 'T' || b[1] != 'H' || b[2] != 'M' || b[3] != '1') {
     kfree(b);
-    return;
+    return -1;
   }
   w = b[4] | (b[5] << 8);
   h = b[6] | (b[7] << 8);
-  if (w < 1 || h < 1 || w > 64 || h > 64 || 8 + w * h * 4 > sz) {
+  if (w < 1 || h < 1 || w > DESK_THM_MAX || h > DESK_THM_MAX || 8 + w * h * 4 > sz) {
     kfree(b);
-    return;
+    return -1;
   }
   it->tw = w;
   it->th = h;
   it->px = b;
+  /* a de 48 px do mkthumb antigo: mostra, mas pede uma nova */
+  return (w == 48 || h == 48) && w <= 48 && h <= 48 ? 1 : 0;
 }
 
 #define DESK_LIST 65536 /* ~250 nomes longos; os de 8.3 cabem aos milhares */
@@ -10878,6 +10899,8 @@ static int desk_read_list(char* list, const char** prefix) {
   }
   return n;
 }
+
+static void desk_thm_pede(const char* path);   /* mais abaixo, junto do cmd_spawn */
 
 static void desk_load(void) {
   static char list[DESK_LIST]; /* fora da pilha */
@@ -10925,9 +10948,11 @@ static void desk_load(void) {
     else if (!dir && desk_is_video(it->name)) it->image = 2;
     it->tw = it->th = 0;
     it->px = 0;
-    if (it->image == 1) desk_load_thm(it);
+    it->sc = 0;
+    if (it->image == 1 && desk_load_thm(it) == 1) desk_thm_pede(it->path);
     desk_n++;
   }
+  desk_thm_pede(0);   /* manda os pedidos juntos ao MKTHUMB.EXE */
   if (desk_ren >= 0) {
     /* a lista mudou durante a edicao: acha o item pelo nome antigo */
     int i, j;
@@ -10961,11 +10986,19 @@ static void desk_mark_item(int i) {
 
 /* Depois de um comando: rele as miniaturas so se a lista de arquivos mudou.
  * 1 se mudou (o desktop precisa de um quadro inteiro). */
+static volatile int desk_thm_novo;   /* um .THM do desktop foi gravado */
+
 static int desk_refresh(void) {
   static char list[DESK_LIST];
   const char* prefix;
   int n = desk_read_list(list, &prefix);
   int i;
+  /* .THM regravado (o MKTHUMB trocando a de 48 px): mesma lista, outra imagem */
+  if (desk_thm_novo) {
+    desk_thm_novo = 0;
+    desk_load();
+    return 1;
+  }
   if (n == desk_last_n) {
     for (i = 0; i < n && i < DESK_LIST && list[i] == desk_last[i]; i++) { }
     if (i >= n || i >= DESK_LIST) return 0;
@@ -10987,6 +11020,11 @@ void win_desk_touch(const char* path) {
       if (c != key[j]) break;
     }
     if (!key[j]) {
+      int n = i;
+      while (path[n]) n++;
+      if (n > 4 && path[n - 4] == '.' && (path[n - 3] | 32) == 't' && (path[n - 2] | 32) == 'h' &&
+          (path[n - 1] | 32) == 'm')
+        desk_thm_novo = 1;
       desk_dirty = 1;
       return;
     }
@@ -11307,32 +11345,81 @@ static uint32_t desk_color(int r, int g, int b) {
   return (uint32_t)best;
 }
 
-static void desk_blit(int x, int y, int side, const uint8_t* rgba, int tw, int th) {
-  int iw, ih, ox, oy, iy, ix;
-  if (tw < 1 || th < 1 || side < 1) return;
-  if (tw >= th) {
-    iw = side;
-    ih = th * side / tw;
-    if (ih < 1) ih = 1;
-  } else {
-    ih = side;
-    iw = tw * side / th;
-    if (iw < 1) iw = 1;
-  }
-  ox = x + (side - iw) / 2;
-  oy = y + (side - ih) / 2;
-  for (iy = 0; iy < ih; iy++) {
-    int sy = iy * th / ih;
-    if (sy >= th) sy = th - 1;
-    for (ix = 0; ix < iw; ix++) {
-      int sx = ix * tw / iw;
-      const uint8_t* p;
-      if (sx >= tw) sx = tw - 1;
-      p = rgba + ((uint32_t)sy * (uint32_t)tw + (uint32_t)sx) * 4;
-      if (p[3] < 128) continue;
-      put_pixel(ox + ix, oy + iy, desk_color(p[0], p[1], p[2]));
+/* Cantos arredondados e lisos na miniatura reduzida (ARGB pre-multiplicada):
+ * cada pixel do canto vale a fracao dele (4x4 amostras) dentro do arco. */
+static void desk_thm_cantos(uint32_t* px, int w, int h, int rad) {
+  int y, x;
+  if (rad < 2) return;
+  if (rad * 2 > w) rad = w / 2;
+  if (rad * 2 > h) rad = h / 2;
+  for (y = 0; y < h; y++) {
+    int cy = y < rad ? rad : y >= h - rad ? h - rad : -1;
+    if (cy < 0) continue;
+    for (x = 0; x < w; x++) {
+      int cx = x < rad ? rad : x >= w - rad ? w - rad : -1, a, b, in = 0;
+      uint32_t p, k;
+      if (cx < 0) continue;
+      /* centro do arco em (cx, cy); amostras no meio de cada quarto de pixel */
+      for (a = 0; a < 4; a++)
+        for (b = 0; b < 4; b++) {
+          int dx = (x * 4 + b) * 2 + 1 - cx * 8, dy = (y * 4 + a) * 2 + 1 - cy * 8;
+          if (dx * dx + dy * dy <= rad * rad * 64) in++;
+        }
+      if (in == 16) continue;
+      p = px[y * w + x];
+      k = (uint32_t)in;
+      px[y * w + x] = ((((p >> 24) & 0xFFu) * k / 16u) << 24) |
+                      ((((p >> 16) & 0xFFu) * k / 16u) << 16) |
+                      ((((p >> 8) & 0xFFu) * k / 16u) << 8) | ((p & 0xFFu) * k / 16u);
     }
   }
+}
+
+/* Miniatura (.THM) de uma imagem no quadrado (x, y, s) do icone. Com o prato
+ * do tema (a bolha), vai dentro dela como os outros icones, um pouco maior
+ * que o glifo; sem prato, ocupa o quadrado. Reduz com media (icn_scale, a
+ * mesma dos icones do tema) e mistura o alfa; a copia reduzida fica no item
+ * ate o tamanho mudar. */
+static void desk_thm_draw(struct desk_item* it, int x, int y, int s) {
+  struct icn_ent e;
+  int gs = s, ox = x, oy = y, prato = 0, nova;
+  if (!it->px || it->tw < 1 || it->th < 1 || s < 1) return;
+  if (ui_th.icons && ui_th.plate[0]) {
+    if (ui_th.plate_glass) {
+      prato = th_glass_plate(x, y, s);
+    } else {
+      struct icn_ent* p = icn_get(ui_th.plate);
+      if (p) {
+        icn_draw(p, x, y, s);
+        prato = 1;
+      }
+    }
+  }
+  if (prato) {
+    int c = s * 29 / 64;   /* centro do circulo do prato */
+    gs = s * 60 / 100;
+    ox = x + c - gs / 2;
+    oy = y + c - gs / 2;
+  }
+  e.src = it->px;
+  e.w = it->tw;
+  e.h = it->th;
+  e.sc = it->sc;
+  e.ss = it->ss;
+  e.sw = it->sw;
+  e.sh = it->sh;
+  e.miss = 0;
+  nova = !e.sc || e.ss != gs;
+  if (!icn_scale(&e, gs)) {
+    it->sc = e.sc;
+    return;
+  }
+  if (nova) desk_thm_cantos(e.sc, e.sw, e.sh, (e.sw < e.sh ? e.sw : e.sh) / 7);
+  it->sc = e.sc;
+  it->ss = e.ss;
+  it->sw = e.sw;
+  it->sh = e.sh;
+  icn_draw(&e, ox, oy, gs);
 }
 
 /* Rotulo de icone do desktop: letras com sombra direto sobre o fundo (cor ou
@@ -11415,7 +11502,7 @@ static void desk_draw(int icon, int ch, int scale, int sw, int sh, int bar_h,
     struct desk_item* it = &desk_items[i];
     if (!desk_place(i, icon, ch, scale, sw, sh, bar_h, &x, &y)) break;
     if (it->px && it->tw > 0) {
-      desk_blit(x, y, icon, it->px + 8, it->tw, it->th);
+      desk_thm_draw(it, x, y, icon);
     } else if (ui_th.icons && desk_theme_icon(it, x, y, icon)) {
       /* icone do tema */
     } else if (it->image == 2) {
@@ -14138,8 +14225,7 @@ static int bx_ci(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 /* tira o atalho i da caixa e apaga o .lnk (o original fica) */
 static void bx_ic_tira(int i) {
   if (!bx_ic || i < 0 || i >= BX_IC_MAX || !bx_ic[i].num) return;
-  if (bx_ic[i].it.px) kfree(bx_ic[i].it.px);
-  bx_ic[i].it.px = 0;
+  desk_thm_solta(&bx_ic[i].it);
   bx_ic[i].num = 0;
   (void)drives_del(bx_ic[i].lnk);
 }
@@ -14228,7 +14314,7 @@ static void bx_ic_pinta(int k, int scale) {
     bx_ic_lugar(k, c, &x, &y);
     for (j = 0; c->rot[j] && c->rot[j] != '.' && j < 11; j++) t[j] = c->rot[j];
     t[j] = 0;
-    if (c->it.px && c->it.tw > 0) desk_blit(x, y, s, c->it.px + 8, c->it.tw, c->it.th);
+    if (c->it.px && c->it.tw > 0) desk_thm_draw(&c->it, x, y, s);
     else if (ui_th.icons && (th_desk_icon(t, x, y, s) || desk_theme_icon(&c->it, x, y, s)))
       ;   /* icone do tema */
     else fill_round(x, y, s, s, s / 5, gui_col(c->it.dir ? 0xD9A534u : 0x5A7FB0u));
@@ -14260,6 +14346,7 @@ static int bx_poe_icone(int k, const char* path, int dir, const char* rot, int x
     for (i = 0; i < BX_IC_MAX; i++) {
       bx_ic[i].num = 0;
       bx_ic[i].it.px = 0;
+      bx_ic[i].it.sc = 0;
     }
   }
   for (i = 0; i < BX_IC_MAX; i++)
@@ -14338,7 +14425,10 @@ static int bx_poe_icone(int k, const char* path, int dir, const char* rot, int x
   c->it.image = dir ? 0 : desk_is_image(alvo) ? 1 : desk_is_video(alvo) ? 2 : 0;
   c->it.tw = c->it.th = 0;
   c->it.px = 0;
-  if (c->it.image == 1) desk_load_thm(&c->it);
+  if (c->it.image == 1 && desk_load_thm(&c->it) == 1) {
+    desk_thm_pede(c->it.path);
+    desk_thm_pede(0);
+  }
   c->x = x - bx[k].x - bx_ic_lado() / 2;
   c->y = y - bx[k].y - bx_ic_lado() / 2;
   c->num = bx[k].num;
@@ -16404,6 +16494,46 @@ static int cmd_spawn(const char* path, int argc, char** argv) {
                    : "Sem vaga para outro programa.\n");
   }
   return 1;
+}
+
+/* Miniaturas do desktop: imagem sem .THM (ou com a antiga de 48 px) vai para
+ * o D:\MKTHUMB.EXE, sem janela, todas de uma vez: desk_thm_pede(path) junta,
+ * desk_thm_pede(0) manda. Cada imagem e pedida uma vez por boot (se nao
+ * decodificar, nao fica pedindo de novo). Quando o .THM aparece, a lista da
+ * pasta muda e o desk_refresh rele as miniaturas. */
+#define DESK_THM_EXE "D:\\MKTHUMB.EXE"
+#define DESK_THM_PEDIDOS 64
+#define DESK_THM_LOTE 16
+static char desk_thm_ja[DESK_THM_PEDIDOS][DESK_PATH];
+static int desk_thm_nja;
+static char desk_thm_lote[DESK_THM_LOTE][DESK_PATH];
+static int desk_thm_nlote;
+
+static void desk_thm_pede(const char* path) {
+  char* argv[DESK_THM_LOTE + 1];
+  int i, r;
+  if (path) {
+    for (i = 0; i < desk_thm_nja; i++)
+      if (desk_nome_eq(desk_thm_ja[i], path)) return;
+    if (desk_thm_nja >= DESK_THM_PEDIDOS || desk_thm_nlote >= DESK_THM_LOTE) return;
+    wm_copy_str(desk_thm_ja[desk_thm_nja++], DESK_PATH, path);
+    wm_copy_str(desk_thm_lote[desk_thm_nlote++], DESK_PATH, path);
+    return;
+  }
+  if (!desk_thm_nlote) return;
+  if (!host_on || task_cur >= 0 || !c_wins || file_size(DESK_THM_EXE) <= 0) {
+    /* nao deu para mandar agora (WIN subindo...): fica para a proxima leitura */
+    desk_thm_nja -= desk_thm_nlote;
+    desk_thm_nlote = 0;
+    return;
+  }
+  argv[0] = (char*)DESK_THM_EXE;
+  for (i = 0; i < desk_thm_nlote; i++) argv[i + 1] = desk_thm_lote[i];
+  task_oculto = 1;
+  r = task_spawn(c_wins, 0, c_big, DESK_THM_EXE, 0, desk_thm_nlote + 1, argv, 0);
+  task_oculto = 0;
+  serial_puts(r == 0 ? "[desk] MKTHUMB pedido\n" : "[desk] MKTHUMB nao rodou\n");
+  desk_thm_nlote = 0;
 }
 
 /* Comando interno de tela cheia (EDIT): tarefa como um .EXE, com a tela da janela. */
