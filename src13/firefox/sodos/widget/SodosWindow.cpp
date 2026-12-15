@@ -1,5 +1,6 @@
 /* SodosWindow.cpp - janela, pintura e entrada do Gecko sobre k_gui_*. */
 #include "SodosWindow.h"
+#include "SodosDragService.h"
 
 #include "mozilla/MouseEvents.h"
 #include "mozilla/StaticMutex.h"
@@ -47,6 +48,7 @@ void* k_dl_sym(int handle, const char* name, const void* caller);
 #define GUI_EV_UP 4
 #define GUI_EV_DRAG 5
 #define GUI_EV_WHEEL 6
+#define GUI_EV_DROP 10  // soltaram um arquivo/pasta; o caminho em k_gui_dnd(3)
 #define GUI_KEY_UP 0x101
 #define GUI_KEY_DOWN 0x102
 #define GUI_KEY_LEFT 0x103
@@ -1149,6 +1151,28 @@ static void HandleEvent(int aSurf, int aType, const int* ev) {
         top->SetFocus(nsIWidget::Raise::Yes, mozilla::dom::CallerType::System);
       }
       Key(aSurf, ev[3], ev[1]);
+      break;
+    }
+    case GUI_EV_DROP: {
+      // Arquivo ou pasta arrastado do Explorer ou do desktop: vai para a
+      // pagina sob o ponto como um arrastar e soltar (SodosDragService.cpp).
+      static int (*dnd)(int, char*, int) =
+          (int (*)(int, char*, int))k_dl_sym(0, "k_gui_dnd", 0);
+      char path[320];
+      path[0] = 0;
+      if (!dnd || dnd(3, path, int(sizeof(path)) - 1) < 0 || !path[0]) {
+        break;
+      }
+      path[sizeof(path) - 1] = 0;
+      sActive = aSurf;
+      sMouse = LayoutDeviceIntPoint(ev[1], ev[2]);
+      nsCOMPtr<nsIWidget> target = MouseTarget(aSurf, sMouse);
+      if (!target || !Known(target) ||
+          target->GetWindowType() == WindowType::Popup) {
+        break;
+      }
+      Raise(target);
+      ::SodosDropFile(target, sMouse - target->WidgetToScreenOffset(), path);
       break;
     }
     case GUI_EV_CLOSE: {
