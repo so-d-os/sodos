@@ -156,6 +156,16 @@ static int fmap_put(char* a) {
  * resto (chunks do GC, nursery) precisa vir zerado. */
 #define MM_NO_ZERO_MIN 0x20000000u
 
+/* Mapa anonimo deste tamanho ou maior so acima de 4 GB. A arena baixa tem
+ * ~1,5 GB para o sistema todo (threads, arquivos, buffers do kernel e do
+ * WINE). Em 15/12/2026 11:39 a memoria do WebAssembly de uma pagina pediu
+ * 2 GiB e depois 1 GiB (a reserva vai diminuindo quando falha); o alto,
+ * picado, nao tinha bloco desse tamanho, o 1 GiB caiu na baixa e sobraram
+ * 80 MB (aviso do MEMAVISO). Recusado, o SpiderMonkey tenta um tamanho
+ * menor ou da "out of memory" so para aquela pagina. Mapas de arquivo
+ * (low = 1) continuam na baixa. */
+#define MM_LOW_MAX 0x4000000u /* 64 MiB */
+
 /* Kernel novo: k_malloc_aligned devolve o bloco ja alinhado, sem a folga de
  * MM_ALIGN que fazia um chunk de 1 MB do GC custar 3 MB (OOM do Nursery no
  * google.com). Procurado em tempo de execucao para rodar em kernel antigo. */
@@ -297,6 +307,14 @@ static void* mmap_impl(void* addr, size_t len, int prot, int flags, int fd, off_
       raw = khm((unsigned long)len, want);
       high = raw != 0;
       al = (uintptr_t)raw;
+      if (!raw && len >= MM_LOW_MAX) {
+        /* Sem lugar acima de 4 GB: falha em vez de tomar a arena baixa. */
+        dbg_txt("[firefox] mmap de ");
+        dbg_hex((unsigned)(len >> 10));
+        dbg_txt(" KB sem bloco acima de 4 GB: recusado (nao vai para a arena baixa)\n");
+        errno = ENOMEM;
+        return MAP_FAILED;
+      }
     }
     if (!raw && len <= 0xF0000000u) { /* k_malloc usa uint32_t */
       if (kmal) {
