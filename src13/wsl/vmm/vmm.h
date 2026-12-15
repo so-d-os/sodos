@@ -3,8 +3,10 @@
  * SODOS-Debian) como disco.
  *
  * O SODOS roda tudo em ring 0 com memoria em identidade, entao o proprio
- * programa executa VMRUN. A VM e um PC ISA bem simples, para nao precisar de
- * ACPI nem de APIC (o kernel sobe com nolapic acpi=off):
+ * programa executa VMRUN. Com uma vCPU (-s 1) a VM e um PC ISA bem simples,
+ * sem ACPI nem APIC (o kernel sobe com nolapic acpi=off). Com -s N (so AMD)
+ * cada vCPU tem um APIC local emulado e o ACPI traz a MADT, sem IOAPIC: os
+ * dispositivos continuam no 8259, pela vCPU 0 (README, "Varias vCPUs"):
  *   - 8259 PIC (mestre/escravo), 8254 PIT (tick do Linux e calibracao do TSC)
  *   - 16550 UART em 0x3F8 (IRQ 4): o console (ttyS0)
  *   - CMOS RTC (hora)
@@ -33,7 +35,8 @@ typedef struct {
    * camada em RAM, e o FLUSH do virtio chama disk_flush. 0 = so leitura. */
   int (*disk_write)(void* ctx, uint64_t off, const void* buf, uint32_t len);
   int (*disk_flush)(void* ctx);
-  int cpu;               /* CPU do SODOS dedicada a VM (-1 = ultima) */
+  int cpu;               /* CPU do SODOS da vCPU 0 (-1 = ultima) */
+  int nvcpu;             /* -s: vCPUs (1..VM_MAX_VCPU); a vCPU i fica na CPU cpu-i */
   uint32_t timeout_s;    /* 0 = sem limite */
   const char* input;     /* digitado no console depois do boot (pode ser 0) */
   const char* input_after; /* espera este texto na saida antes de digitar */
@@ -68,8 +71,12 @@ struct vcpu_regs {
   uint64_t launched;     /* +184: 0 = VMLAUNCH, 1 = VMRESUME */
   uint8_t host_gdtr[16]; /* +192: sgdt do host (a saida deixa o limite em 0xFFFF) */
   uint8_t host_idtr[16]; /* +208 */
+  /* so o AMD-V (svm.S): */
+  volatile uint64_t kick; /* +224: != 0 = nao entra (algo novo para a vCPU); volta 1 */
+  uint64_t hsave_pa;      /* +232: MSR VM_HSAVE_PA desta CPU (gravado a cada entrada) */
 };
-void svm_enter(struct vcpu_regs* r);
+/* 0 = a VM rodou e saiu; 1 = nao entrou (kick) */
+int svm_enter(struct vcpu_regs* r);
 /* 0 = a VM rodou e saiu; 1 = VMLAUNCH/VMRESUME falhou (erro no VMCS) */
 int vmx_enter(struct vcpu_regs* r);
 
@@ -94,6 +101,8 @@ void pic_set_irq(struct vm* vm, int irq, int level);
 
 #define UART_RING 65536
 #define VM_MAX_CHUNKS 1024 /* 64 GB em pedacos de 64 MB */
+#define VM_MAX_VCPU 8      /* KT_CPU_MAX do kernel; a CPU0 e do WIN */
+struct vcpu;
 struct vm {
   /* memoria */
   uint8_t* ram;   /* host (== fisico): o pedaco 0 (gpa 0...) */
@@ -103,10 +112,14 @@ struct vm {
   uint32_t ch_shift, nch;
   uint8_t* chunk[VM_MAX_CHUNKS];
   uint64_t tsc_hz;
-  /* SVM */
-  uint8_t* vmcb;
+  /* VT-x: os registradores da unica vCPU. O AMD-V usa vcpu[] (vmmint.h). */
   struct vcpu_regs regs;
-  int stop;       /* 1 = parar (pedido ou desligou) */
+  int nvcpu;
+  struct vcpu* vcpu[VM_MAX_VCPU];
+  /* Trava dos dispositivos (dev_*, pic_*, chan_*, p9, NAT): 0 livre, 1 presa,
+   * 2 presa com quem espera (futex). So o AMD-V com varias vCPUs disputa. */
+  volatile int devlk;
+  volatile int stop;       /* 1 = parar (pedido ou desligou) */
   int exit_code;
   char stop_why[96];
   int verbose;

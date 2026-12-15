@@ -68,6 +68,7 @@ struct devs {
   struct pic pic[2];
   struct pit_ch pit[3];
   uint8_t p61;
+  uint16_t pm1_en; /* PM1a_EN (0x602) da FADT, so com -s > 1 */
   struct uart u;
   uint8_t cmos_idx;
   uint8_t cmos[128];
@@ -1097,6 +1098,13 @@ uint32_t dev_in(struct vm* vm, uint16_t port, int size) {
   }
   case 0x71: return cmos_read(vm, d->cmos_idx);
   case 0x70: return d->cmos_idx;
+  /* PM1a da FADT (so com -s > 1, vmm.c acpi_build): eventos zerados e
+   * SCI_EN ligado (ja em modo ACPI); o SLP_EN em 0x604 desliga (dev_out) */
+  case 0x600: case 0x601: return 0;
+  case 0x602: return size == 1 ? (d->pm1_en & 0xFF) : d->pm1_en;
+  case 0x603: return d->pm1_en >> 8;
+  case 0x604: return 1;
+  case 0x605: return 0;
   }
   if (vm->verbose && d->warned_ports++ < 16)
     vm_log(vm, "\nWSL: in %x sem dispositivo\n", port);
@@ -1153,7 +1161,12 @@ void dev_out(struct vm* vm, uint16_t port, int size, uint32_t v) {
       vm->stop = 1;
     }
     return;
-  case 0x604: case 0xB004: case 0x4004: /* desligar (QEMU/Bochs) */
+  case 0x600: case 0x601: return; /* PM1a_STS: nada a limpar */
+  case 0x602: /* PM1a_EN: so guarda (o ACPICA confere o que escreveu) */
+    d->pm1_en = size == 1 ? (uint16_t)((d->pm1_en & 0xFF00) | (v & 0xFF)) : (uint16_t)v;
+    return;
+  case 0x603: d->pm1_en = (uint16_t)((d->pm1_en & 0xFF) | ((v & 0xFF) << 8)); return;
+  case 0x604: case 0xB004: case 0x4004: /* desligar (QEMU/Bochs; o PM1a_CNT da FADT) */
     if (v & 0x2000) {
       snprintf(vm->stop_why, sizeof vm->stop_why, "a VM desligou");
       vm->stop = 1;

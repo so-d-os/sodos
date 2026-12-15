@@ -254,7 +254,8 @@ SSD NVMe (cru, só leitura: k_nvme_raw_read)
     da GDT com um TSS de 64 bits (a original volta no fim). O VMX fica ligado
     na CPU depois da VM, como o EFER.SVME no AMD.
   - O kernel sobe pelo protocolo de 64 bits (`boot_params`, e820) com
-    `nolapic acpi=off nokaslr root=/dev/vda`.
+    `nolapic acpi=off nokaslr root=/dev/vda` (com `-s 1`; para `-s N`, veja
+    "Várias vCPUs").
 - **Rede** (`wsl/vmm/nat.c`): um virtio-net (00:02.0, IRQ 11) ligado a um NAT
   para o IP do SODOS, como o NAT do WSL2. Funciona também no WiFi, porque não
   faz ponte com outro MAC. A VM é 10.0.3.15/24 (pelo `ip=` do kernel, sem
@@ -276,16 +277,61 @@ SSD NVMe (cru, só leitura: k_nvme_raw_read)
   `/init` que seja script (`#!`) é usado como está, e `-i /sbin/init` sobe o
   systemd.
 
+### Várias vCPUs (`-s N`)
+
+`WSL run -s N` (ou `SET WSLOPT=-s N` no serviço) dá N vCPUs à VM, cada uma
+numa thread presa a uma CPU do SODOS: a vCPU 0 na do `-p` (ou na última) e a
+vCPU i na CPU `p-i`. A CPU0 é do WIN, então N vai até 7 num PC de 8 CPUs, e
+o `run` recusa um N que chegaria à CPU0. `-s 1`, o padrão, é a VM de sempre,
+com a mesma linha do kernel. Por enquanto só no AMD-V; o VT-x recusa N > 1.
+
+Com N > 1 (`vmm/vmm.c`):
+
+- **APIC local emulado** por vCPU, em xAPIC MMIO (0xFEE00000, decodificado no
+  NPF): timer (one-shot, periódico e TSC-deadline, que o CPUID mostra para o
+  Linux não calibrar o timer), IPIs fixos e de menor prioridade, físicos ou
+  lógicos (flat e cluster), e INIT/SIPI. As APs começam paradas e o SIPI as
+  põe em modo real (o SVM com NPT aceita) no vetor do Linux.
+- **ACPI só para as tabelas**, em 0xF0000: RSDP, XSDT/RSDT, FADT (não
+  "hardware reduced", que tiraria o 8259 e o PIT do Linux), FACS, DSDT com o
+  `PCI0` e o `_S5` (desligar pelo PM1a_CNT em 0x604) e a MADT com um APIC
+  local por vCPU e **sem IOAPIC**. O kernel do WSL não tem a tabela MP
+  (`CONFIG_X86_MPPARSE` desligado), por isso o ACPI.
+- O 8259 continua sendo o controlador dos dispositivos e entra só pela vCPU 0
+  (LINT0 em ExtINT). A linha do kernel troca `nolapic acpi=off nosmp
+  maxcpus=1` por `noapic nr_cpus=N pci=conf1,nomsi,nocrs`. Não dá para usar
+  `acpi=noirq` nem `pci=noacpi`: sem a tabela MP, o `acpi_mps_check()` do
+  Linux desliga o APIC com eles.
+- Os dispositivos (8259, PIT, UART, virtio-blk, `-b`, 9p, rede, canal do
+  serviço) ficam atrás de um mutex da VM (`dev_lock`). A vCPU 0 só tenta pegá-lo
+  (`trylock`) para o `dev_poll`, e quem termina um acesso acorda a vCPU 0 se
+  o 8259 ficou com algo pendente.
+- Uma vCPU parada em `HLT` dorme num futex do SODOS. Para acordá-la dentro da
+  VM, o `WSL.EXE` manda um IPI do host (vetor 0xF3, o mesmo do reschedule do
+  SODOS) à CPU dela. O `svm.S` confere um pedido de "kick" depois do `CLGI`,
+  então um pedido não se perde entre a checagem e o `VMRUN`.
+- O `svm.S` regrava o `VM_HSAVE_PA` a cada entrada, se a CPU tiver outro, e
+  pede um flush do TLB quando troca. Antes ele só mudava ao trocar de CPU,
+  e duas VMs na mesma CPU podiam usar a área de outra.
+- O CPUID mostra o APIC, o HTT e N processadores lógicos; esconde RDTSCP e
+  RDPID (o `TSC_AUX` seria o do host).
+
+Sem NRIP save (o SVM do QEMU TCG não tem), o tamanho das instruções
+interceptadas é fixo (CPUID, HLT, RDMSR/WRMSR, XSETBV, MONITOR/MWAIT) e o IOIO
+usa o EXITINFO2. O XCR0 da VM é relido do hardware a cada saída: o QEMU TCG
+não intercepta o XSETBV.
+
 ### Opções do `run`
 
 | opção | padrão | |
 |---|---|---|
-| `-m MB` | 1024 | RAM da VM (128..3072) |
+| `-m MB` | 1024 | RAM da VM (128..65536, acima de 4 GB no SODOS) |
 | `-w MB` | 512 | teto da camada de escrita em RAM |
 | `-i INIT` | `/bin/bash` | programa init (`/sbin/init` = systemd) |
 | `-k CAMINHO` | o do WSL | kernel: caminho no NTFS ou arquivo `D:\...` |
 | `-c "params"` | | parâmetros extras do kernel |
-| `-p CPU` | a última | CPU do SODOS dedicada à VM |
+| `-p CPU` | a última | CPU do SODOS da vCPU 0 |
+| `-s N` | 1 | vCPUs (1..7, só AMD): a vCPU i fica na CPU `p-i` do SODOS (veja abaixo) |
 | `-t s` | sem limite | encerra depois de s segundos |
 | `-x "texto"` | | digita no console (`\n` = Enter) |
 | `-a "texto"` | | espera este texto na saída antes do `-x` |
@@ -392,8 +438,8 @@ estiver fragmentado, e conta no `SET HIMEM`. Testado com `-m 8192`.
   A leitura costuma funcionar, mas o que mudou depois do último desligamento
   completo pode não aparecer. Se o vhdx avisar "log pendente", o WSL não foi
   fechado direito (`wsl --shutdown` antes de reiniciar resolve).
-- Um processador, rede só IPv4 de saída, sem compartilhamento de arquivos com o
-  SODOS (use `WSL cp`).
+- Até 7 vCPUs (`-s`), só no AMD; os dispositivos entram todos pela vCPU 0
+  (8259, sem IOAPIC nem MSI). Rede só IPv4 de saída.
 
 ## Build e teste (no WSL)
 
@@ -412,6 +458,14 @@ O teste no QEMU usa KVM com SVM ou VMX aninhado (`-cpu host,+svm` ou
 `+vmx`, conforme o host; no Intel, `kvm_intel nested=Y`), o disco de teste
 como NVMe e um `disk.img` copiado. A saída da VM vai para
 `wsl/build/qemu-serial.log`.
+
+Sem KVM (como na VM do serviço, que não tem `/dev/kvm`), o QEMU roda com
+`-accel tcg -cpu max,+svm,+npt` e o SVM emulado, sem NRIP save. Basta para
+testar o `-s N`: um `os.img` do `make`, o D: de teste com o `WSL.EXE`, e
+`VMLINUZ`, `INITRD.IMG` (um init busybox de teste) e um `DEBIAN.IMG` qualquer
+em `/d/\APPS\VM`. Rode `WSL.EXE run -s 3 ...` pela API do SODOS de teste.
+Com o QEMU numa VM de uma vCPU, as vCPUs dele se revezam: o teste mostra se
+funciona, não se fica mais rápido.
 
 O kernel precisa ser o novo, porque `kernel/nvme.c` ganhou a leitura crua do
 SSD inteiro (`nvme_raw_read`, exportada como `k_nvme_raw_read`).

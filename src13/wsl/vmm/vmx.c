@@ -835,7 +835,7 @@ static int handle_ept(struct vm* vm) {
   }
   memset(ib, 0, sizeof ib);
   n = fetch_guest(vm, vr(G_CR0), vr(G_CR3), rip + vr(G_CS_BASE), ib);
-  n = mmio_emulate(vm, gpa, ib, n, rip);
+  n = mmio_emulate(vm, &vm->regs, 0, 0, gpa, ib, n, rip);
   if (n < 0) return -1;
   vw(G_RIP, rip + (uint64_t)n);
   return 0;
@@ -947,7 +947,7 @@ static int vmx_thread(void* arg) {
       break;
     case R_CPUID: {
       uint32_t r[4], leaf = (uint32_t)vm->regs.gpr[0], sub = (uint32_t)vm->regs.gpr[1];
-      do_cpuid(vm, vr(F_CR4_SHADOW), leaf, sub, r);
+      do_cpuid(vm, &vm->regs, 0, vr(F_CR4_SHADOW), leaf, sub, r);
       if (leaf == 7 && sub == 0 && !X.invpcid) r[1] &= ~(1u << 10);
       if (leaf == 0x80000001u && !X.rdtscp) r[3] &= ~(1u << 27);
       vm->regs.gpr[0] = r[0];
@@ -980,7 +980,7 @@ static int vmx_thread(void* arg) {
       } else if (q & 8) {
         uint32_t v = dev_in(vm, port, size);
         if (size == 4) vm->regs.gpr[0] = v;
-        else reg_set_sized(vm, 0, size, 0, v);
+        else reg_set_sized(&vm->regs, 0, size, 0, v);
       } else {
         uint32_t v = (uint32_t)vm->regs.gpr[0];
         if (size == 1) v &= 0xFF;
@@ -1064,5 +1064,5 @@ int vmx_run(struct vm* vm, const vmm_config* cfg, uint64_t entry) {
   vm_log(vm, "WSL: Intel VT-x ok (EPT%s%s), TSC %llu MHz, %s\n", X.vpid ? ", VPID" : "",
          X.unrestricted ? ", unrestricted" : "", (unsigned long long)(vm->tsc_hz / 1000000),
          g_use_xsave ? "XSAVE" : "FXSAVE");
-  return vmm_start(vm, cfg, vmx_thread);
+  return vmm_start(vm, cfg, vmx_thread, 1, 0);
 }

@@ -5,7 +5,7 @@
  * WSL (C:\Program Files\WSL\tools\kernel). Ver wsl/README.md.
  *
  *   WSL list | info | ls /x | cat /x | cp /x D:\DEST
- *   WSL run [-m MB] [-w MB] [-i INIT] [-k KERNEL] [-c "params"] [-t s] [-x "texto"] [-v] [-D PASTA]
+ *   WSL run [-m MB] [-w MB] [-s N] [-i INIT] [-k KERNEL] [-c "params"] [-t s] [-x "texto"] [-v] [-D PASTA]
  *           [-b SSD:PARTICAO[r]]   (particao de outro SSD como /dev/vdb)
  *
  * Sem Windows no PC (notebook so com Linux): a imagem propria em D:\APPS\VM
@@ -896,6 +896,7 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
   const char* kpath = 0;
   const char* extra = "";
   static char cmdline[2048];
+  static char k_apic[48], k_smp[48], k_pci[48];
   uint8_t* kbuf = 0;
   uint64_t ksize = 0;
   int i, rc, nonet = 0;
@@ -958,7 +959,8 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
     else if (!strcmp(a, "-a") && v) cfg.input_after = v, i++;
     else if (!strcmp(a, "-d") && v) which = v, i++;
     else if (!strcmp(a, "-p") && v) cfg.cpu = atoi(v), i++;
-    else if (!strcmp(a, "-v")) cfg.verbose = 1;
+    else if ((!strcmp(a, "-s") || !strcmp(a, "--cpus")) && v) cfg.nvcpu = atoi(v), i++;
+    else if (!strcmp(a, "-v")) cfg.verbose++;
     else if (!strcmp(a, "-n")) nonet = 1;
     else if (!strcmp(a, "--service")) cfg.service = 1;
     else {
@@ -972,6 +974,28 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
       printf("WSL: %s\n", why);
       return 1;
     }
+  }
+  if (cfg.nvcpu < 1 || cfg.nvcpu > VM_MAX_VCPU) {
+    if (cfg.nvcpu) {
+      printf("WSL: -s N: de 1 a %d vCPUs\n", VM_MAX_VCPU);
+      return 1;
+    }
+    cfg.nvcpu = 1;
+  }
+  /* Uma vCPU (o padrao): a linha de sempre, sem APIC nem ACPI. Varias: APIC
+   * local e a MADT, sem IOAPIC (noapic): o 8259 continua entrando pela vCPU 0
+   * (LINT0 em ExtINT). Nada de acpi=noirq nem pci=noacpi (os dois ligam o
+   * acpi_noirq): o kernel do WSL nao tem a tabela MP e o acpi_mps_check()
+   * desliga o APIC. Sem _PRT no DSDT, o IRQ do PCI vem do INTERRUPT_LINE;
+   * sem _CRS no PCI0, pci=nocrs (as janelas de sempre). */
+  if (cfg.nvcpu > 1) {
+    snprintf(k_apic, sizeof k_apic, "noapic");
+    snprintf(k_smp, sizeof k_smp, "nr_cpus=%d", cfg.nvcpu);
+    snprintf(k_pci, sizeof k_pci, "pci=conf1,nomsi,nocrs");
+  } else {
+    snprintf(k_apic, sizeof k_apic, "nolapic noapic acpi=off");
+    snprintf(k_smp, sizeof k_smp, "nosmp maxcpus=1 nr_cpus=1");
+    snprintf(k_pci, sizeof k_pci, "pci=conf1,nomsi");
   }
   if (img_wanted(which)) {
     /* imagem propria: kernel e initrd da pasta, init /sbin/sodos-init (monta
@@ -1028,10 +1052,9 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
       cfg.timeout_s = 0;
     }
     snprintf(cmdline, sizeof cmdline,
-             "console=ttyS0,115200 nolapic noapic acpi=off nokaslr tsc=reliable mitigations=off nosmp "
-             "maxcpus=1 nr_cpus=1 panic=-1 pci=conf1,nomsi root=/dev/vda rw rootfstype=ext4 quiet "
-             "sodos.rows=%d sodos.cols=%d %s%s %s init=%s",
-             rows, cols, ipp, cfg.box ? " sodos.service=1" : "", extra, init ? init : "/sbin/sodos-init");
+             "console=ttyS0,115200 %s nokaslr tsc=reliable mitigations=off %s panic=-1 %s "
+             "root=/dev/vda rw rootfstype=ext4 quiet sodos.rows=%d sodos.cols=%d %s%s %s init=%s",
+             k_apic, k_smp, k_pci, rows, cols, ipp, cfg.box ? " sodos.service=1" : "", extra, init ? init : "/sbin/sodos-init");
     cfg.kernel = kbuf;
     cfg.kernel_len = (uint32_t)ksize;
     cfg.cmdline = cmdline;
@@ -1129,10 +1152,10 @@ static int cmd_run(int argc, char** argv, const wsl_io* disk) {
                "sync;poweroff -ff 2>/dev/null;poweroff -f\"",
                rows, cols);
     snprintf(cmdline, sizeof cmdline,
-             "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nolapic noapic acpi=off "
-             "nokaslr tsc=reliable mitigations=off nosmp maxcpus=1 nr_cpus=1 panic=-1 "
-             "pci=conf1,nomsi root=/dev/vda rw rootfstype=ext4 rootwait %s %s init=%s%s",
-             ipp, extra, init, sh_args);
+             "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 %s "
+             "nokaslr tsc=reliable mitigations=off %s panic=-1 "
+             "%s root=/dev/vda rw rootfstype=ext4 rootwait %s %s init=%s%s",
+             k_apic, k_smp, k_pci, ipp, extra, init, sh_args);
   }
   cfg.kernel = kbuf;
   cfg.kernel_len = (uint32_t)ksize;

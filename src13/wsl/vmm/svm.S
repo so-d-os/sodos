@@ -8,7 +8,17 @@
  * EFER, segmentos basicos). FS/GS/TR/LDTR, KernelGSBase, STAR/LSTAR e
  * SYSENTER vao pelo VMSAVE/VMLOAD numa pagina do host; os registradores
  * gerais da VM ficam em regs->gpr; a FPU/SSE/AVX de cada lado em areas
- * XSAVE proprias (a VM pode ter outro XCR0). */
+ * XSAVE proprias (a VM pode ter outro XCR0).
+ *
+ * Devolve 0 (a VM rodou e saiu) ou 1: regs->kick ja estava ligado depois do
+ * CLGI (outra vCPU pos uma interrupcao para esta) e a VM nem entrou. Com
+ * GIF=0 o IPI que acompanha o kick fica pendente e faz o VMRUN sair na hora,
+ * entao o kick nunca se perde entre o C e o VMRUN.
+ *
+ * O MSR VM_HSAVE_PA e regravado a cada entrada: outro WSL.EXE na mesma CPU
+ * (uma VM de teste e o servico) gravava o dele, e esta VM salvava o host na
+ * pagina do outro, liberada quando ele saia. Se era de outro, o TLB da VM
+ * tambem e limpo (o mesmo ASID com outra NPT). */
 	.text
 	.globl svm_enter
 	.type svm_enter, @function
@@ -21,6 +31,21 @@ svm_enter:
 	push %r15
 	push %rdi
 	clgi
+	cmpq $0, 224(%rdi)
+	jne 9f
+	mov $0xC0010117, %ecx
+	rdmsr
+	shl $32, %rdx
+	or %rdx, %rax
+	cmp 232(%rdi), %rax
+	je 5f
+	mov 232(%rdi), %rax
+	mov %rax, %rdx
+	shr $32, %rdx
+	wrmsr
+	mov 128(%rdi), %rax
+	movb $1, 0x5C(%rax)
+5:
 
 	cmpq $0, 176(%rdi)
 	je 1f
@@ -88,6 +113,14 @@ svm_enter:
 
 	cmpq $0, 176(%rdi)
 	je 3f
+	/* o XCR0 que a VM deixou: o XSETBV dela e interceptado (vmm.c guarda o
+	 * valor em guest_xcr0), mas o SVM do QEMU TCG nao intercepta e o XSAVE
+	 * abaixo com o XCR0 velho deixava o XRSTOR da entrada seguinte em #GP */
+	xor %ecx, %ecx
+	xgetbv
+	shl $32, %rdx
+	or %rdx, %rax
+	mov %rax, 160(%rdi)
 	mov 144(%rdi), %r8
 	mov $-1, %eax
 	mov $-1, %edx
@@ -108,7 +141,8 @@ svm_enter:
 	fxrstor64 (%r8)
 4:
 	stgi
-	pop %rdi
+	xor %eax, %eax
+8:	pop %rdi
 	pop %r15
 	pop %r14
 	pop %r13
@@ -116,5 +150,8 @@ svm_enter:
 	pop %rbp
 	pop %rbx
 	ret
+9:	stgi
+	mov $1, %eax
+	jmp 8b
 	.size svm_enter, .-svm_enter
 	.section .note.GNU-stack,"",@progbits

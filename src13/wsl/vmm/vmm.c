@@ -18,6 +18,14 @@
 #include "term.h"
 #include "vmmint.h"
 
+/* deslocamentos que o svm.S e o vmx.S usam */
+_Static_assert(__builtin_offsetof(struct vcpu_regs, vmcb_pa) == 128, "vcpu_regs");
+_Static_assert(__builtin_offsetof(struct vcpu_regs, use_xsave) == 176, "vcpu_regs");
+_Static_assert(__builtin_offsetof(struct vcpu_regs, host_idtr) == 208, "vcpu_regs");
+_Static_assert(__builtin_offsetof(struct vcpu_regs, kick) == 224, "vcpu_regs");
+_Static_assert(__builtin_offsetof(struct vcpu_regs, hsave_pa) == 232, "vcpu_regs");
+_Static_assert(__builtin_offsetof(struct vcpu, regs) == 0, "vcpu");
+
 /* ---------------- VMCB ---------------- */
 #define C_INTERCEPT_CR 0x000
 #define C_INTERCEPT_EXC 0x008
@@ -114,10 +122,11 @@
 #define MSR_HSAVE 0xC0010117u
 #define EFER_SVME (1ull << 12)
 
-#define V64(vm, o) (*(volatile uint64_t*)((vm)->vmcb + (o)))
-#define V32(vm, o) (*(volatile uint32_t*)((vm)->vmcb + (o)))
-#define V16(vm, o) (*(volatile uint16_t*)((vm)->vmcb + (o)))
-#define V8(vm, o) (*(volatile uint8_t*)((vm)->vmcb + (o)))
+/* v: struct vcpu (vmmint.h), um VMCB por vCPU */
+#define V64(v, o) (*(volatile uint64_t*)((v)->vmcb + (o)))
+#define V32(v, o) (*(volatile uint32_t*)((v)->vmcb + (o)))
+#define V16(v, o) (*(volatile uint16_t*)((v)->vmcb + (o)))
+#define V8(v, o) (*(volatile uint8_t*)((v)->vmcb + (o)))
 
 /* ---------------- CPU ---------------- */
 static inline void cpuid_(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
@@ -205,6 +214,7 @@ static void vm_copy_in(struct vm* vm, uint64_t gpa, const void* src, uint64_t le
 
 /* ---------------- checagem ---------------- */
 static uint32_t g_svm_feat; /* CPUID 8000000A EDX */
+static int g_nrips;         /* NRIP save */
 int g_vmx;                  /* 1 = Intel VT-x (vmx.c), 0 = AMD-V */
 
 int vmm_check(char* why, int max) {
@@ -235,10 +245,9 @@ int vmm_check(char* why, int max) {
     snprintf(why, (size_t)max, "a CPU nao tem paginacao aninhada (NPT)");
     return -1;
   }
-  if (!(r[3] & (1u << 3))) {
-    snprintf(why, (size_t)max, "a CPU nao tem NRIP save");
-    return -1;
-  }
+  /* Sem NRIP save (o QEMU TCG): as instrucoes que saem por ele tem tamanho
+   * fixo (next_rip) e o IOIO traz o proximo RIP no EXITINFO2. */
+  g_nrips = (r[3] & (1u << 3)) != 0;
   return 0;
 }
 
@@ -270,6 +279,136 @@ static void e820_add(uint8_t* bp, uint64_t addr, uint64_t size, uint32_t type) {
   memcpy(e + 8, &size, 8);
   memcpy(e + 16, &type, 4);
   bp[0x1E8] = (uint8_t)(n + 1);
+}
+
+/* ---------------- ACPI (so com -s > 1) ----------------
+ * O kernel do WSL nao tem a tabela MP (CONFIG_X86_MPPARSE desligado): as
+ * vCPUs vao para o Linux pela MADT. Sem IOAPIC na MADT o Linux fica no modo
+ * "virtual wire": SMP com o 8259 entrando pela vCPU 0, como sem ACPI. A FADT
+ * nao e "hardware reduced" (esse modo tira o 8259 e o PIT do Linux): tem o
+ * PM1a em 0x600/0x604 (dev.c; SLP_EN em 0x604 desliga a VM, com o _S5 do
+ * DSDT) e o SCI na IRQ 6, que ninguem usa. O IRQ dos dispositivos continua
+ * pelo 8259: sem IOAPIC na MADT (e noapic na linha do kernel) e sem _PRT no
+ * DSDT, o Linux usa o INTERRUPT_LINE do PCI. acpi=noirq ou pci=noacpi
+ * desligariam o APIC: o kernel do WSL nao tem a tabela MP. */
+static void acpi_sum(uint8_t* t, uint32_t len, uint32_t at) {
+  uint8_t s = 0;
+  uint32_t i;
+  t[at] = 0;
+  for (i = 0; i < len; i++) s = (uint8_t)(s + t[i]);
+  t[at] = (uint8_t)(0 - s);
+}
+
+/* cabecalho de 36 bytes; o checksum vai depois, com a tabela pronta */
+static void acpi_hdr(uint8_t* t, const char* sig, uint32_t len, uint8_t rev) {
+  memcpy(t, sig, 4);
+  memcpy(t + 4, &len, 4);
+  t[8] = rev;
+  memcpy(t + 10, "SODOS ", 6);
+  memcpy(t + 16, "SODOSWSL", 8);
+  t[24] = 1;
+  memcpy(t + 28, "SODO", 4);
+  t[32] = 1;
+}
+
+static void acpi_build(struct vm* vm, uint8_t* bp) {
+  uint8_t* base = vm->ram + G_ACPI;
+  const uint32_t rsdp = G_ACPI, xsdt = G_ACPI + 0x40, rsdt = G_ACPI + 0x80, facs = G_ACPI + 0xC0,
+                 fadt = G_ACPI + 0x100, dsdt = G_ACPI + 0x240, madt = G_ACPI + 0x300;
+  /* DSDT: Scope (\_SB) { Device (PCI0) { _HID PNP0A03, _UID 0 } } e o _S5.
+   * Sem o PCI0 o Linux com ACPI nao varre o barramento PCI (pci_acpi_init).
+   * Sem _CRS: pci=nocrs na linha do kernel (main.c). */
+  static const uint8_t s5[] = {
+      0x10, 0x1D, '\\', '_', 'S', 'B', '_',                         /* Scope (\_SB) */
+      0x5B, 0x82, 0x15, 'P', 'C', 'I', '0',                           /* Device (PCI0) */
+      0x08, '_', 'H', 'I', 'D', 0x0C, 0x41, 0xD0, 0x0A, 0x03,         /* EisaId PNP0A03 */
+      0x08, '_', 'U', 'I', 'D', 0x00,                                 /* _UID 0 */
+      0x08, '_', 'S', '5', '_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00};
+  uint8_t* t;
+  uint32_t len, i, u32;
+  uint64_t u64;
+  int n = vm->nvcpu;
+  memset(base, 0, 0x1000);
+  /* MADT: APIC local em 0xFEE00000, PCAT_COMPAT (ha 8259), um APIC por vCPU */
+  t = vm->ram + madt;
+  len = 44 + 8u * (uint32_t)n;
+  acpi_hdr(t, "APIC", len, 3);
+  u32 = 0xFEE00000u; /* LAPIC_BASE */
+  memcpy(t + 36, &u32, 4);
+  u32 = 1;
+  memcpy(t + 40, &u32, 4);
+  for (i = 0; i < (uint32_t)n; i++) {
+    uint8_t* e = t + 44 + 8 * i;
+    e[0] = 0;          /* APIC local */
+    e[1] = 8;
+    e[2] = (uint8_t)i; /* ACPI processor UID */
+    e[3] = (uint8_t)i; /* APIC id */
+    e[4] = 1;          /* ligada */
+  }
+  acpi_sum(t, len, 9);
+  t = vm->ram + dsdt;
+  len = 36 + (uint32_t)sizeof s5;
+  acpi_hdr(t, "DSDT", len, 2);
+  memcpy(t + 36, s5, sizeof s5);
+  acpi_sum(t, len, 9);
+  /* FACS */
+  t = vm->ram + facs;
+  memcpy(t, "FACS", 4);
+  u32 = 64;
+  memcpy(t + 4, &u32, 4);
+  t[32] = 2; /* versao */
+  /* FADT (revisao 6, 276 bytes) */
+  t = vm->ram + fadt;
+  len = 276;
+  acpi_hdr(t, "FACP", len, 6);
+  memcpy(t + 36, &facs, 4);
+  memcpy(t + 40, &dsdt, 4);
+  t[46] = 6;                       /* SCI_INT */
+  u32 = 0x600;
+  memcpy(t + 56, &u32, 4);         /* PM1a_EVT_BLK */
+  u32 = 0x604;
+  memcpy(t + 64, &u32, 4);         /* PM1a_CNT_BLK */
+  t[88] = 4;                       /* PM1_EVT_LEN */
+  t[89] = 2;                       /* PM1_CNT_LEN */
+  t[108] = 0x32;                   /* CENTURY no CMOS */
+  t[109] = 0x01;                   /* IAPC_BOOT_ARCH: LEGACY_DEVICES */
+  u32 = (1u << 0) | (1u << 4) | (1u << 5); /* WBINVD, sem botao de ligar nem de dormir */
+  memcpy(t + 112, &u32, 4);
+  t[131] = 0;                      /* versao menor */
+  u64 = facs;
+  memcpy(t + 132, &u64, 8);        /* X_FIRMWARE_CTRL */
+  u64 = dsdt;
+  memcpy(t + 140, &u64, 8);        /* X_DSDT */
+  acpi_sum(t, len, 9);
+  /* XSDT e RSDT: FADT e MADT */
+  t = vm->ram + xsdt;
+  len = 36 + 16;
+  acpi_hdr(t, "XSDT", len, 1);
+  u64 = fadt;
+  memcpy(t + 36, &u64, 8);
+  u64 = madt;
+  memcpy(t + 44, &u64, 8);
+  acpi_sum(t, len, 9);
+  t = vm->ram + rsdt;
+  len = 36 + 8;
+  acpi_hdr(t, "RSDT", len, 1);
+  memcpy(t + 36, &fadt, 4);
+  memcpy(t + 40, &madt, 4);
+  acpi_sum(t, len, 9);
+  /* RSDP 2.0 em 0xF0000 (o Linux varre 0xE0000-0xFFFFF) e no boot_params */
+  t = vm->ram + rsdp;
+  memcpy(t, "RSD PTR ", 8);
+  memcpy(t + 9, "SODOS ", 6);
+  t[15] = 2;
+  memcpy(t + 16, &rsdt, 4);
+  u32 = 36;
+  memcpy(t + 20, &u32, 4);
+  u64 = xsdt;
+  memcpy(t + 24, &u64, 8);
+  acpi_sum(t, 20, 8);
+  acpi_sum(t, 36, 32);
+  u64 = rsdp;
+  memcpy(bp + 0x070, &u64, 8); /* acpi_rsdp_addr */
 }
 
 int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
@@ -341,6 +480,7 @@ int load_linux(struct vm* vm, const vmm_config* c, uint64_t* entry) {
   e820_add(bp, 0xF0000, 0x10000, 2);
   e820_add(bp, 0x100000, vm_low_size(vm) - 0x100000, 1);
   if (vm_hi_size(vm)) e820_add(bp, VM_HI_BASE, vm_hi_size(vm), 1);
+  if (vm->nvcpu > 1) acpi_build(vm, bp);
 
   /* GDT: 0x10 codigo 64, 0x18 dados */
   {
@@ -397,11 +537,11 @@ static void msrpm_pass(uint8_t* pm, uint32_t msr) {
   pm[base + msr / 4] &= (uint8_t)~(3u << ((msr % 4) * 2));
 }
 
-static void seg(struct vm* vm, uint32_t off, uint16_t sel, uint16_t attr, uint32_t limit, uint64_t base) {
-  V16(vm, off) = sel;
-  V16(vm, off + 2) = attr;
-  V32(vm, off + 4) = limit;
-  V64(vm, off + 8) = base;
+static void seg(struct vcpu* v, uint32_t off, uint16_t sel, uint16_t attr, uint32_t limit, uint64_t base) {
+  V16(v, off) = sel;
+  V16(v, off + 2) = attr;
+  V32(v, off + 4) = limit;
+  V64(v, off + 8) = base;
 }
 
 /* ---------------- CPUID ---------------- */
@@ -431,10 +571,15 @@ static uint32_t xsave_compacted_for(uint64_t xcr0) {
   return sz;
 }
 
-/* cr4: o CR4 que a VM ve (OSXSAVE/OSPKE) */
-void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+/* cr4: o CR4 que a VM ve (OSXSAVE/OSPKE); apic: o APIC id da vCPU. Com uma
+ * vCPU (o padrao) o CPUID e o de sempre: 1 processador, sem APIC. Com varias,
+ * cada vCPU e um nucleo (CmpLegacy, sem SMT) com APIC id = indice, e o APIC
+ * local tem o timer TSC-deadline (emulado: vale em qualquer CPU). */
+void do_cpuid(struct vm* vm, struct vcpu_regs* rg, int apic, uint64_t cr4, uint32_t leaf, uint32_t sub,
+              uint32_t r[4]) {
   uint32_t m[4];
   uint32_t maxstd, maxext;
+  int nv = vm->nvcpu > 1 ? vm->nvcpu : 1;
   cpuid_(0, 0, m);
   maxstd = m[0] < 0xD ? m[0] : 0xD;
   cpuid_(0x80000000u, 0, m);
@@ -457,6 +602,11 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
     r[2] |= 1u << 31;                                         /* hipervisor */
     r[3] &= ~((1u << 7) | (1u << 9) | (1u << 12) | (1u << 14) | (1u << 18) | (1u << 21) |
               (1u << 22) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31));
+    if (nv > 1) {
+      r[1] |= ((uint32_t)apic << 24) | ((uint32_t)nv << 16);
+      r[2] |= 1u << 24;              /* TSC-deadline */
+      r[3] |= (1u << 9) | (1u << 28); /* APIC, HTT (contagem no EBX[23:16]) */
+    }
     break;
   case 2: case 3:
     break;
@@ -480,6 +630,8 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
       /* EDX 15: hibrido (Intel 12a geracao+): a VM tem 1 nucleo e nao tem a folha 1A */
       r[3] &= ~((1u << 15) | (1u << 20) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31));
       if (!g_use_xsave) r[1] &= ~((1u << 5) | (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31));
+      /* RDPID: le o TSC_AUX, que e o do host (a VM nao o carrega) */
+      if (nv > 1) r[2] &= ~(1u << 22);
     } else if (sub != 1) {
       r[0] = r[1] = r[2] = r[3] = 0;
     }
@@ -490,13 +642,13 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
     } else if (sub == 0) {
       r[0] &= (uint32_t)g_host_xcr0;
       r[3] &= (uint32_t)(g_host_xcr0 >> 32);
-      r[1] = xsave_size_for(vm->regs.guest_xcr0);
+      r[1] = xsave_size_for(rg->guest_xcr0);
       r[2] = xsave_size_for(g_host_xcr0);
     } else if (sub == 1) {
       /* sem XSAVES (nem IA32_XSS); com XSAVEC o Linux usa o formato compactado
        * e confere o tamanho dele no EBX: 0 ali desligava o XSAVE (e o AVX) da VM */
       r[0] &= ~(1u << 3);
-      r[1] = (r[0] & 2) ? xsave_compacted_for(vm->regs.guest_xcr0) : 0;
+      r[1] = (r[0] & 2) ? xsave_compacted_for(rg->guest_xcr0) : 0;
       r[2] = r[3] = 0;
     } else if (sub >= 64 || !(g_host_xcr0 & (1ull << sub))) {
       r[0] = r[1] = r[2] = r[3] = 0;
@@ -510,6 +662,10 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
               (1u << 13) | (1u << 15) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 26) |
               (1u << 27) | (1u << 28) | (1u << 29));
     r[3] &= ~((1u << 7) | (1u << 9) | (1u << 12) | (1u << 14));
+    if (nv > 1) {
+      r[2] |= 1u << 1;   /* CmpLegacy: a contagem do CPUID 1 e de nucleos */
+      r[3] &= ~(1u << 27); /* RDTSCP: o TSC_AUX seria o do host */
+    }
     break;
   case 0x80000002u: case 0x80000003u: case 0x80000004u:
   case 0x80000005u: case 0x80000006u:
@@ -522,6 +678,11 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
     r[1] = 0;
     r[2] = 0; /* 1 nucleo */
     r[3] = 0;
+    if (nv > 1) {
+      uint32_t bits = 0;
+      while ((1u << bits) < (uint32_t)nv) bits++;
+      r[2] = (uint32_t)(nv - 1) | (bits << 12); /* NC, ApicIdCoreIdSize */
+    }
     break;
   default:
     r[0] = r[1] = r[2] = r[3] = 0;
@@ -529,52 +690,74 @@ void do_cpuid(struct vm* vm, uint64_t cr4, uint32_t leaf, uint32_t sub, uint32_t
 }
 
 /* ---------------- MSR ---------------- */
-#define NMSR 64
-static uint32_t g_msr_id[NMSR];
-static uint64_t g_msr_val[NMSR];
-static int g_nmsr;
+static struct msrtab g_msrtab; /* VT-x (uma vCPU) */
 
 /* MSRs sem efeito: a VM le o que gravou (0 se nunca gravou). TSC e o real. */
-uint64_t msr_tab_read(uint32_t m) {
+uint64_t msrtab_read(struct msrtab* t, uint32_t m) {
   int i;
   if (m == 0x10) return rdtsc_();
-  for (i = 0; i < g_nmsr; i++)
-    if (g_msr_id[i] == m) return g_msr_val[i];
+  for (i = 0; i < t->n; i++)
+    if (t->id[i] == m) return t->val[i];
   return 0;
 }
 
-static uint64_t msr_read(struct vm* vm, uint32_t m) {
-  switch (m) {
-  case MSR_EFER: return V64(vm, S_EFER) & ~EFER_SVME;
-  case 0x277: return V64(vm, S_GPAT);
-  }
-  return msr_tab_read(m);
-}
-
-static void msr_write(struct vm* vm, uint32_t m, uint64_t v) {
-  switch (m) {
-  case MSR_EFER: {
-    uint64_t old = V64(vm, S_EFER);
-    V64(vm, S_EFER) = (v & ~(1ull << 10)) | (old & (1ull << 10)) | EFER_SVME;
-    return;
-  }
-  case 0x277: V64(vm, S_GPAT) = v; return;
-  }
-  msr_tab_write(m, v);
-}
-
-void msr_tab_write(uint32_t m, uint64_t v) {
+void msrtab_write(struct msrtab* t, uint32_t m, uint64_t v) {
   int i;
   if (m == 0x10) return;
-  for (i = 0; i < g_nmsr; i++)
-    if (g_msr_id[i] == m) {
-      g_msr_val[i] = v;
+  for (i = 0; i < t->n; i++)
+    if (t->id[i] == m) {
+      t->val[i] = v;
       return;
     }
-  if (g_nmsr < NMSR) {
-    g_msr_id[g_nmsr] = m;
-    g_msr_val[g_nmsr++] = v;
+  if (t->n < NMSR) {
+    t->id[t->n] = m;
+    t->val[t->n++] = v;
   }
+}
+
+uint64_t msr_tab_read(uint32_t m) { return msrtab_read(&g_msrtab, m); }
+void msr_tab_write(uint32_t m, uint64_t v) { msrtab_write(&g_msrtab, m, v); }
+
+static void lapic_timer_mode(struct vcpu* v, uint32_t lvt);
+
+static uint64_t msr_read(struct vcpu* v, uint32_t m) {
+  switch (m) {
+  case MSR_EFER: return V64(v, S_EFER) & ~EFER_SVME;
+  case 0x277: return V64(v, S_GPAT);
+  case 0x1B:
+    if (v->lapic_on) return v->ap.base_msr;
+    break;
+  case 0x6E0:
+    if (v->lapic_on) return v->ap.tsc_deadline;
+    break;
+  }
+  return msrtab_read(&v->msr, m);
+}
+
+static void msr_write(struct vcpu* v, uint32_t m, uint64_t val) {
+  switch (m) {
+  case MSR_EFER: {
+    uint64_t old = V64(v, S_EFER);
+    V64(v, S_EFER) = (val & ~(1ull << 10)) | (old & (1ull << 10)) | EFER_SVME;
+    return;
+  }
+  case 0x277: V64(v, S_GPAT) = val; return;
+  case 0x1B:
+    if (v->lapic_on) {
+      /* so o bit de ligar (11); a base fica em 0xFEE00000, x2APIC nao existe */
+      v->ap.base_msr = (v->ap.base_msr & ~0x800ull) | (val & 0x800);
+      return;
+    }
+    break;
+  case 0x6E0:
+    if (v->lapic_on) {
+      /* TSC-deadline: so vale com o LVT do timer nesse modo */
+      if (((v->ap.lvt[0] >> 17) & 3) == 2) v->ap.tsc_deadline = val;
+      return;
+    }
+    break;
+  }
+  msrtab_write(&v->msr, m, val);
 }
 
 /* ---------------- memoria da VM vista pela VM ---------------- */
@@ -600,16 +783,16 @@ uint64_t gva_to_gpa(struct vm* vm, uint64_t cr0, uint64_t cr3, uint64_t gva) {
   return e | (gva & 0xFFF);
 }
 
-static int fetch_insn(struct vm* vm, uint8_t* out) {
-  int n = V8(vm, C_INSN_LEN) & 0xF, i;
+static int fetch_insn(struct vcpu* v, uint8_t* out) {
+  int n = V8(v, C_INSN_LEN) & 0xF, i;
   uint64_t rip;
   if (n > 0) {
-    for (i = 0; i < n; i++) out[i] = V8(vm, C_INSN + i);
+    for (i = 0; i < n; i++) out[i] = V8(v, C_INSN + i);
     for (; i < 15; i++) out[i] = 0;
     return n;
   }
-  rip = V64(vm, S_RIP) + V64(vm, S_CS + 8);
-  return fetch_guest(vm, V64(vm, S_CR0), V64(vm, S_CR3), rip, out);
+  rip = V64(v, S_RIP) + V64(v, S_CS + 8);
+  return fetch_guest(v->vm, V64(v, S_CR0), V64(v, S_CR3), rip, out);
 }
 
 /* le ate 15 bytes da instrucao em rip (endereco linear da VM) */
@@ -708,10 +891,10 @@ static int decode(const uint8_t* b, int n, struct insn* d) {
   return 0;
 }
 
-static uint64_t reg_get(struct vm* vm, int r) { return vm->regs.gpr[r]; }
+static uint64_t reg_get(struct vcpu_regs* rg, int r) { return rg->gpr[r]; }
 
-void reg_set_sized(struct vm* vm, int r, int size, int hibyte, uint64_t v) {
-  uint64_t* g = &vm->regs.gpr[r];
+void reg_set_sized(struct vcpu_regs* rg, int r, int size, int hibyte, uint64_t v) {
+  uint64_t* g = &rg->gpr[r];
   if (hibyte) *g = (*g & ~0xFF00ull) | ((v & 0xFF) << 8);
   else if (size == 1) *g = (*g & ~0xFFull) | (v & 0xFF);
   else if (size == 2) *g = (*g & ~0xFFFFull) | (v & 0xFFFF);
@@ -719,26 +902,31 @@ void reg_set_sized(struct vm* vm, int r, int size, int hibyte, uint64_t v) {
   else *g = v;
 }
 
-static int handle_npf(struct vm* vm) {
-  uint64_t gpa = V64(vm, C_EXITINFO2);
+static int vcpu_mmio(void* ctx, uint64_t gpa, int size, int write, uint64_t* val);
+
+static int handle_npf(struct vcpu* v) {
+  struct vm* vm = v->vm;
+  uint64_t gpa = V64(v, C_EXITINFO2);
   uint8_t ib[16];
   int n;
   if (gpa_off(vm, gpa) != ~0ull) {
-    vm_log(vm, "WSL: NPF dentro da RAM em %llx (info %llx)\n", (unsigned long long)gpa,
-           (unsigned long long)V64(vm, C_EXITINFO1));
+    vm_log(vm, "WSL: NPF dentro da RAM em %llx (info %llx, vCPU %d)\n", (unsigned long long)gpa,
+           (unsigned long long)V64(v, C_EXITINFO1), v->idx);
     return -1;
   }
   memset(ib, 0, sizeof ib);
-  n = fetch_insn(vm, ib);
-  n = mmio_emulate(vm, gpa, ib, n, V64(vm, S_RIP));
+  n = fetch_insn(v, ib);
+  n = mmio_emulate(vm, &v->regs, vcpu_mmio, v, gpa, ib, n, V64(v, S_RIP));
   if (n < 0) return -1;
-  V64(vm, S_RIP) += (uint64_t)n;
+  V64(v, S_RIP) += (uint64_t)n;
   return 0;
 }
 
-/* Faz o acesso a MMIO da instrucao ib (n bytes) em gpa. Devolve o tamanho da
- * instrucao (o chamador avanca o RIP) ou -1 (ja dito no log). */
-int mmio_emulate(struct vm* vm, uint64_t gpa, const uint8_t* ib, int n, uint64_t rip) {
+/* Faz o acesso a MMIO da instrucao ib (n bytes) em gpa, com os registradores
+ * rg; fn trata o acesso (0 = dev_mmio). Devolve o tamanho da instrucao (o
+ * chamador avanca o RIP) ou -1 (ja dito no log). */
+int mmio_emulate(struct vm* vm, struct vcpu_regs* rg, mmio_fn fn, void* ctx, uint64_t gpa, const uint8_t* ib,
+                 int n, uint64_t rip) {
   struct insn d;
   uint64_t val = 0;
   if (n <= 0 || decode(ib, n, &d)) {
@@ -749,217 +937,674 @@ int mmio_emulate(struct vm* vm, uint64_t gpa, const uint8_t* ib, int n, uint64_t
   if (d.write) {
     uint64_t old = 0;
     if (d.reg >= 0) {
-      val = reg_get(vm, d.reg);
+      val = reg_get(rg, d.reg);
       if (d.hibyte) val >>= 8;
     } else {
       val = d.imm;
     }
     if (d.size < 8) val &= (1ull << (d.size * 8)) - 1;
-    if (d.write == 2) dev_mmio(vm, gpa, d.size, 0, &old); /* xchg: le antes */
-    dev_mmio(vm, gpa, d.size, 1, &val);
-    if (d.write == 2) reg_set_sized(vm, d.reg, d.size, d.hibyte, old);
+    if (d.write == 2) { /* xchg: le antes */
+      if (fn) fn(ctx, gpa, d.size, 0, &old);
+      else dev_mmio(vm, gpa, d.size, 0, &old);
+    }
+    if (fn) fn(ctx, gpa, d.size, 1, &val);
+    else dev_mmio(vm, gpa, d.size, 1, &val);
+    if (d.write == 2) reg_set_sized(rg, d.reg, d.size, d.hibyte, old);
   } else {
-    dev_mmio(vm, gpa, d.size, 0, &val);
+    if (fn) fn(ctx, gpa, d.size, 0, &val);
+    else dev_mmio(vm, gpa, d.size, 0, &val);
     if (d.size < 8) val &= (1ull << (d.size * 8)) - 1;
     if (d.sext) {
       if (d.size == 1) val = (uint64_t)(int64_t)(int8_t)val;
       else val = (uint64_t)(int64_t)(int16_t)val;
     }
-    reg_set_sized(vm, d.reg, d.dsize, d.hibyte, val);
+    reg_set_sized(rg, d.reg, d.dsize, d.hibyte, val);
   }
   return d.len;
 }
 
 /* ---------------- excecoes e interrupcoes ---------------- */
-static void inject_exc(struct vm* vm, int vec, int has_err, uint32_t err) {
+static void inject_exc(struct vcpu* v, int vec, int has_err, uint32_t err) {
   uint64_t e = (uint64_t)vec | (3ull << 8) | (1ull << 31);
   if (has_err) e |= (1ull << 11) | ((uint64_t)err << 32);
-  V64(vm, C_EVENTINJ) = e;
+  V64(v, C_EVENTINJ) = e;
 }
 
-/* Pende interrupcao do PIC; 1 se a VM pode recebe-la agora. */
-static int prepare_irq(struct vm* vm) {
-  uint64_t eii = V64(vm, C_EXITINTINFO);
+/* Proximo RIP de uma instrucao de tamanho fixo. Sem NRIP save (QEMU TCG) o
+ * tamanho e o da instrucao sem prefixos, que e o que o Linux usa. */
+static uint64_t next_rip(struct vcpu* v, int len) {
+  return g_nrips ? V64(v, C_NRIP) : V64(v, S_RIP) + (uint64_t)len;
+}
+
+/* ---------------- trava dos dispositivos ----------------
+ * Os dispositivos (dev.c, chan.c, p9.c, nat.c) rodam na thread da vCPU que
+ * fez o acesso, e o disco e o 9p passam pelo BKL do kernel: a trava gira um
+ * pouco e depois dorme num futex, para uma vCPU nao gastar a CPU enquanto
+ * outra le o disco. A vCPU 0 so tenta (dev_trylock) a cada volta: com a
+ * trava ocupada ela segue sem o 8259 e quem soltar a trava a acorda se o
+ * 8259 tiver algo (dev_done). */
+static int dev_trylock(struct vm* vm) {
+  int z = 0;
+  return __atomic_compare_exchange_n(&vm->devlk, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void dev_lock(struct vm* vm) {
+  int i;
+  for (i = 0; i < 4000; i++) {
+    if (vm->devlk == 0 && dev_trylock(vm)) return;
+    __asm__ volatile("pause");
+  }
+  while (__atomic_exchange_n(&vm->devlk, 2, __ATOMIC_ACQUIRE) != 0) k_futex_wait(&vm->devlk, 2, 5);
+}
+
+static void dev_unlock(struct vm* vm) {
+  if (__atomic_exchange_n(&vm->devlk, 0, __ATOMIC_RELEASE) == 2) k_futex_wake(&vm->devlk, 1);
+}
+
+static void vcpu_kick(struct vcpu* t);
+
+/* Fim de um acesso a dispositivo pela vCPU v (com a trava): solta a trava e
+ * acorda a vCPU 0 se o 8259 ficou com uma interrupcao (a IRQ do virtio que
+ * terminou nesta thread). */
+static void dev_done(struct vcpu* v) {
+  struct vm* vm = v->vm;
+  int irq = v->idx != 0 && pic_pending_vector(vm) >= 0;
+  dev_unlock(vm);
+  if (irq) vcpu_kick(vm->vcpu[0]);
+}
+
+/* ---------------- acordar uma vCPU ---------------- */
+static volatile uint32_t* g_hlapic; /* APIC local do host (xAPIC, em identidade) */
+static int g_hx2apic;
+
+static void host_apic_init(void) {
+  uint64_t b = rdmsr_(0x1B);
+  g_hx2apic = (int)((b >> 10) & 1);
+  g_hlapic = (volatile uint32_t*)(uintptr_t)(b & 0xFFFFF000ull);
+}
+
+/* IPI do host para a CPU de uma vCPU que esta dentro da VM: faz o VMRUN dela
+ * sair (INTR). O vetor e o 0xF3, o reschedule do kernel: no maximo troca de
+ * thread naquela CPU. Interrupcoes desligadas entre as duas escritas no ICR,
+ * para nada nesta CPU mandar outro IPI no meio. */
+static void host_ipi(uint32_t apic) {
+  uint64_t fl;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
+  if (g_hx2apic) {
+    wrmsr_(0x830, ((uint64_t)apic << 32) | 0xF3);
+  } else if (g_hlapic) {
+    int n = 0;
+    while ((g_hlapic[0x300 / 4] & (1u << 12)) && n++ < 100000) __asm__ volatile("pause");
+    g_hlapic[0x310 / 4] = apic << 24;
+    g_hlapic[0x300 / 4] = 0xF3;
+  }
+  if (fl & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
+/* Algo novo para a vCPU t (interrupcao, INIT, SIPI): o kick faz o svm_enter
+ * dela nao entrar (ou o IPI a tira da VM) e o futex a acorda do hlt. */
+static void vcpu_kick(struct vcpu* t) {
+  __atomic_store_n(&t->regs.kick, 1, __ATOMIC_SEQ_CST);
+  if (t->idx == 0) {
+    if (__atomic_load_n(&t->sleeping, __ATOMIC_SEQ_CST)) k_futex_wake(&g_wake, -1);
+  } else {
+    __atomic_add_fetch(&t->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&t->sleeping, __ATOMIC_SEQ_CST)) k_futex_wake(&t->seq, -1);
+  }
+  if (__atomic_load_n(&t->in_guest, __ATOMIC_SEQ_CST) && t->cpu != k_thread_cpu()) host_ipi(t->host_apic);
+}
+
+/* Dorme ate um kick ou ms. A vCPU 0 dorme no g_wake (a caixa de comandos e o
+ * console acordam por ele; um kick perdido custa no maximo ms); as APs no seq
+ * delas, sem perder kick. */
+static void vcpu_wait(struct vcpu* v, int ms) {
+  int s;
+  __atomic_store_n(&v->sleeping, 1, __ATOMIC_SEQ_CST);
+  s = __atomic_load_n(&v->seq, __ATOMIC_SEQ_CST);
+  if (!v->vm->stop && !__atomic_load_n(&v->regs.kick, __ATOMIC_SEQ_CST)) {
+    if (v->idx == 0) k_futex_wait(&g_wake, 0, ms);
+    else k_futex_wait(&v->seq, s, ms);
+  }
+  __atomic_store_n(&v->sleeping, 0, __ATOMIC_SEQ_CST);
+}
+
+/* ---------------- APIC local (so com -s > 1) ----------------
+ * xAPIC em 0xFEE00000 (o NPT nao mapeia: cada acesso sai em NPF e o
+ * decodificador de MMIO chega aqui). O x2APIC nao serve: sem remapeamento de
+ * IRQ e sem assinatura de hipervisor o Linux volta ao xAPIC. Sem IOAPIC: o
+ * 8259 entra pela vCPU 0 (LINT0 em ExtINT, o "virtual wire"). O relogio do
+ * timer e o TSC (dividido pelo TDCR); o Linux usa o modo TSC-deadline (MSR
+ * 0x6E0). IRR e escrito por outras vCPUs (IPI), por isso atomico. */
+#define LAPIC_BASE 0xFEE00000ull
+
+static int vec_hi(const volatile uint32_t* a) {
+  int i;
+  for (i = 7; i >= 0; i--) {
+    uint32_t w = a[i];
+    if (w) return i * 32 + 31 - __builtin_clz(w);
+  }
+  return -1;
+}
+
+static void lapic_reset(struct vcpu* v) {
+  struct lapic* a = &v->ap;
+  uint64_t base = a->base_msr;
+  int i;
+  memset((void*)a, 0, sizeof *a);
+  a->base_msr = base ? base : (LAPIC_BASE | 0x800 | (v->idx == 0 ? 0x100u : 0));
+  a->dfr = 0xFFFFFFFFu;
+  a->svr = 0xFF;
+  for (i = 0; i < 6; i++) a->lvt[i] = 0x10000;
+}
+
+static int lapic_enabled(struct vcpu* v) {
+  return v->lapic_on && (v->ap.base_msr & 0x800) && (v->ap.svr & 0x100);
+}
+
+static uint32_t lapic_ppr(struct vcpu* v) {
+  int isrv = vec_hi(v->ap.isr);
+  uint32_t tpr = v->ap.tpr & 0xFF;
+  if (isrv < 0) isrv = 0;
+  return (tpr >> 4) >= ((uint32_t)isrv >> 4) ? tpr : ((uint32_t)isrv & 0xF0);
+}
+
+/* vetor do APIC pronto para entrar; -1 nenhum */
+static int lapic_pending(struct vcpu* v) {
   int vec;
-  if (V64(vm, C_EVENTINJ) & (1ull << 31)) return 0; /* ja tem algo (excecao) */
+  if (!lapic_enabled(v)) return -1;
+  vec = vec_hi(v->ap.irr);
+  if (vec < 16 || (uint32_t)(vec & 0xF0) <= (lapic_ppr(v) & 0xF0)) return -1;
+  return vec;
+}
+
+static void lapic_accept(struct vcpu* v, int vec) {
+  __atomic_and_fetch(&v->ap.irr[vec >> 5], ~(1u << (vec & 31)), __ATOMIC_SEQ_CST);
+  v->ap.isr[vec >> 5] |= 1u << (vec & 31);
+}
+
+static void lapic_set_irr(struct vcpu* t, int vec) {
+  if (vec < 16) return;
+  __atomic_or_fetch(&t->ap.irr[vec >> 5], 1u << (vec & 31), __ATOMIC_SEQ_CST);
+}
+
+static void lapic_eoi(struct vcpu* v) {
+  int vec = vec_hi(v->ap.isr);
+  if (vec >= 0) v->ap.isr[vec >> 5] &= ~(1u << (vec & 31));
+}
+
+/* O 8259 entra pela vCPU 0: com o APIC desligado (o comeco do boot, e sempre
+ * com -s 1) ou pelo LINT0 desmascarado em ExtINT. */
+static int pic_route(struct vcpu* v) {
+  if (v->idx != 0) return 0;
+  if (!lapic_enabled(v)) return 1;
+  return (v->ap.lvt[3] & 0x10700u) == 0x700u;
+}
+
+static uint64_t lapic_div(struct vcpu* v) {
+  uint32_t d = ((v->ap.tdcr >> 1) & 4) | (v->ap.tdcr & 3);
+  return d == 7 ? 1 : 2ull << d;
+}
+
+static void lapic_timer_poll(struct vcpu* v, uint64_t now) {
+  struct lapic* a = &v->ap;
+  uint32_t mode = (a->lvt[0] >> 17) & 3;
+  int fire = 0;
+  if (mode == 2) {
+    if (a->tsc_deadline && now >= a->tsc_deadline) {
+      a->tsc_deadline = 0;
+      fire = 1;
+    }
+  } else if (a->t_next && now >= a->t_next) {
+    fire = 1;
+    if (mode == 1 && a->t_period) {
+      a->t_next += a->t_period;
+      if (a->t_next <= now) a->t_next = now + a->t_period; /* atrasou: nao acumula */
+    } else {
+      a->t_next = 0;
+    }
+  }
+  if (fire && !(a->lvt[0] & 0x10000)) lapic_set_irr(v, (int)(a->lvt[0] & 0xFF));
+}
+
+static uint64_t lapic_timer_next(struct vcpu* v) {
+  if (!v->lapic_on) return ~0ull;
+  if (((v->ap.lvt[0] >> 17) & 3) == 2) return v->ap.tsc_deadline ? v->ap.tsc_deadline : ~0ull;
+  return v->ap.t_next ? v->ap.t_next : ~0ull;
+}
+
+/* trocar o modo do timer desarma o que estava contando */
+static void lapic_timer_mode(struct vcpu* v, uint32_t lvt) {
+  if (((v->ap.lvt[0] ^ lvt) >> 17) & 3) {
+    v->ap.tsc_deadline = 0;
+    v->ap.t_next = 0;
+  }
+}
+
+static int lapic_match(struct vcpu* t, uint32_t dest, int logical) {
+  uint32_t ldr = t->ap.ldr >> 24;
+  if (!logical) return dest == 0xFF || dest == (uint32_t)t->idx;
+  if ((t->ap.dfr >> 28) == 0xF) return (ldr & dest) != 0;          /* flat */
+  return (dest >> 4) == (ldr >> 4) && (dest & ldr & 0xF) != 0;     /* cluster */
+}
+
+/* ICR: IPI fixo (reschedule, TLB, chamada de funcao), INIT e SIPI (subida
+ * das APs). NMI e SMI ficam de fora. */
+static void lapic_ipi(struct vcpu* v, uint32_t lo, uint32_t hi) {
+  struct vm* vm = v->vm;
+  int mode = (int)((lo >> 8) & 7), sh = (int)((lo >> 18) & 3), logical = (int)((lo >> 11) & 1), i;
+  uint32_t dest = hi >> 24;
+  for (i = 0; i < vm->nvcpu; i++) {
+    struct vcpu* t = vm->vcpu[i];
+    int hit = sh == 0 ? lapic_match(t, dest, logical) : sh == 1 ? t == v : sh == 2 ? 1 : t != v;
+    if (!hit) continue;
+    switch (mode) {
+    case 0:
+    case 1:
+      lapic_set_irr(t, (int)(lo & 0xFF));
+      if (t != v) vcpu_kick(t);
+      break;
+    case 5: /* INIT; o "deassert" (nivel, sem assert) nao faz nada */
+      if ((lo & 0xC000u) == 0x8000u || !t->idx) break;
+      t->state = VC_WAIT_SIPI;
+      t->init = 1;
+      vcpu_kick(t);
+      break;
+    case 6: /* SIPI: a AP comeca em modo real em vetor << 12 */
+      if (t->idx && t->state == VC_WAIT_SIPI && !t->sipi) {
+        t->sipi = 0x100 | (int)(lo & 0xFF);
+        vcpu_kick(t);
+      }
+      break;
+    default: {
+      static int warned;
+      if (!warned++) vm_log(vm, "\nWSL: IPI de modo %d ignorado (vCPU %d)\n", mode, v->idx);
+    }
+    }
+    if (mode == 1) break; /* prioridade mais baixa: uma so */
+  }
+}
+
+static uint32_t lapic_read(struct vcpu* v, uint32_t off) {
+  struct lapic* a = &v->ap;
+  if (off >= 0x100 && off < 0x180) return a->isr[(off - 0x100) >> 4];
+  if (off >= 0x200 && off < 0x280) return a->irr[(off - 0x200) >> 4];
+  if (off >= 0x320 && off < 0x380) return a->lvt[(off - 0x320) >> 4];
+  switch (off) {
+  case 0x20: return (uint32_t)v->idx << 24;
+  case 0x30: return 0x00050014u; /* versao 0x14, 6 LVTs */
+  case 0x80: return a->tpr;
+  case 0xA0: return lapic_ppr(v);
+  case 0xD0: return a->ldr;
+  case 0xE0: return a->dfr;
+  case 0xF0: return a->svr;
+  case 0x280: return a->esr;
+  case 0x300: return a->icr_lo & ~(1u << 12); /* entregue na hora */
+  case 0x310: return a->icr_hi;
+  case 0x380: return a->tmict;
+  case 0x390: {
+    uint64_t now = rdtsc_();
+    if (!a->t_next || ((a->lvt[0] >> 17) & 3) == 2 || now >= a->t_next) return 0;
+    return (uint32_t)((a->t_next - now) / lapic_div(v));
+  }
+  case 0x3E0: return a->tdcr;
+  }
+  return 0;
+}
+
+static void lapic_write(struct vcpu* v, uint32_t off, uint32_t val) {
+  struct lapic* a = &v->ap;
+  if (off >= 0x320 && off < 0x380) {
+    int i = (int)((off - 0x320) >> 4);
+    if (!(a->svr & 0x100)) val |= 0x10000; /* desligado por software: mascarado */
+    if (i == 0) lapic_timer_mode(v, val);
+    a->lvt[i] = val;
+    return;
+  }
+  switch (off) {
+  case 0x80: a->tpr = val & 0xFF; break;
+  case 0xB0: lapic_eoi(v); break;
+  case 0xD0: a->ldr = val & 0xFF000000u; break;
+  case 0xE0: a->dfr = val | 0x0FFFFFFFu; break;
+  case 0xF0: {
+    int i;
+    a->svr = val & 0x3FF;
+    if (!(val & 0x100))
+      for (i = 0; i < 6; i++) a->lvt[i] |= 0x10000;
+    break;
+  }
+  case 0x280: a->esr = 0; break;
+  case 0x300:
+    a->icr_lo = val;
+    lapic_ipi(v, val, a->icr_hi);
+    break;
+  case 0x310: a->icr_hi = val; break;
+  case 0x380:
+    a->tmict = val;
+    if (((a->lvt[0] >> 17) & 3) == 2) break;
+    a->t_period = (uint64_t)val * lapic_div(v);
+    a->t_next = val ? rdtsc_() + a->t_period : 0;
+    break;
+  case 0x3E0: a->tdcr = val & 0xB; break;
+  }
+}
+
+/* MMIO de uma vCPU: o APIC local dela, ou os dispositivos (com a trava) */
+static int vcpu_mmio(void* ctx, uint64_t gpa, int size, int write, uint64_t* val) {
+  struct vcpu* v = (struct vcpu*)ctx;
+  int r;
+  if (v->lapic_on && gpa >= LAPIC_BASE && gpa < LAPIC_BASE + 0x1000) {
+    uint32_t off = (uint32_t)(gpa - LAPIC_BASE) & 0xFF0u;
+    if (write) lapic_write(v, off, (uint32_t)*val);
+    else *val = lapic_read(v, off);
+    return 1;
+  }
+  dev_lock(v->vm);
+  r = dev_mmio(v->vm, gpa, size, write, val);
+  dev_done(v);
+  return r;
+}
+
+/* Pende uma interrupcao: a do APIC local, ou a do 8259 (so a vCPU 0, e so
+ * com a trava dos dispositivos: got). 1 se ela ja entra agora. */
+static int prepare_irq(struct vcpu* v, int got) {
+  uint64_t eii = V64(v, C_EXITINTINFO);
+  int vec, pic = 0;
+  if (V64(v, C_EVENTINJ) & (1ull << 31)) return 0; /* ja tem algo (excecao, ou o kick) */
   if (eii & (1ull << 31)) {
     /* evento que a saida interrompeu: entrega de novo */
-    V64(vm, C_EVENTINJ) = eii;
+    V64(v, C_EVENTINJ) = eii;
     return 0;
   }
-  vec = pic_pending_vector(vm);
+  vec = lapic_pending(v);
+  if (vec < 0 && got && pic_route(v)) {
+    vec = pic_pending_vector(v->vm);
+    pic = 1;
+  }
   if (vec < 0) {
-    V64(vm, C_VINTR) &= ~(1ull << 8);
-    V32(vm, C_INTERCEPT1) &= ~I1_VINTR;
+    V64(v, C_VINTR) &= ~(1ull << 8);
+    V32(v, C_INTERCEPT1) &= ~I1_VINTR;
     return 0;
   }
-  if ((V64(vm, S_RFLAGS) & (1u << 9)) && !(V64(vm, C_INT_STATE) & 1)) {
-    V64(vm, C_EVENTINJ) = (uint64_t)vec | (1ull << 31);
-    pic_ack(vm, vec);
-    V64(vm, C_VINTR) &= ~(1ull << 8);
-    V32(vm, C_INTERCEPT1) &= ~I1_VINTR;
+  if ((V64(v, S_RFLAGS) & (1u << 9)) && !(V64(v, C_INT_STATE) & 1)) {
+    V64(v, C_EVENTINJ) = (uint64_t)vec | (1ull << 31);
+    if (pic) pic_ack(v->vm, vec);
+    else lapic_accept(v, vec);
+    V64(v, C_VINTR) &= ~(1ull << 8);
+    V32(v, C_INTERCEPT1) &= ~I1_VINTR;
     return 1;
   }
   /* janela de interrupcao: V_IRQ + intercepta VINTR */
-  V64(vm, C_VINTR) |= (1ull << 8) | (0xFull << 16) | (1ull << 20);
-  V32(vm, C_INTERCEPT1) |= I1_VINTR;
+  V64(v, C_VINTR) |= (1ull << 8) | (0xFull << 16) | (1ull << 20);
+  V32(v, C_INTERCEPT1) |= I1_VINTR;
   return 0;
+}
+
+/* Tem algo para acordar do hlt? (o 8259 lido sem a trava: so uma olhada) */
+static int vcpu_has_irq(struct vcpu* v) {
+  if (lapic_pending(v) >= 0) return 1;
+  return pic_route(v) && pic_pending_vector(v->vm) >= 0;
+}
+
+/* ---------------- subida das APs ---------------- */
+/* Estado depois do SIPI: modo real, CS:IP = vetor << 8 : 0 */
+static void vcpu_realmode(struct vcpu* v, int vec) {
+  seg(v, S_CS, (uint16_t)(vec << 8), 0x9B, 0xFFFF, (uint64_t)vec << 12);
+  seg(v, S_DS, 0, 0x93, 0xFFFF, 0);
+  seg(v, S_ES, 0, 0x93, 0xFFFF, 0);
+  seg(v, S_SS, 0, 0x93, 0xFFFF, 0);
+  seg(v, S_FS, 0, 0x93, 0xFFFF, 0);
+  seg(v, S_GS, 0, 0x93, 0xFFFF, 0);
+  seg(v, S_GDTR, 0, 0, 0xFFFF, 0);
+  seg(v, S_IDTR, 0, 0, 0xFFFF, 0);
+  seg(v, S_LDTR, 0, 0x82, 0xFFFF, 0);
+  seg(v, S_TR, 0, 0x8B, 0xFFFF, 0);
+  V8(v, S_CPL) = 0;
+  V64(v, S_EFER) = EFER_SVME;
+  V64(v, S_CR0) = 0x10;
+  V64(v, S_CR3) = 0;
+  V64(v, S_CR4) = 0;
+  V64(v, S_DR6) = 0xFFFF0FF0ull;
+  V64(v, S_DR7) = 0x400;
+  V64(v, S_RFLAGS) = 2;
+  V64(v, S_RIP) = 0;
+  V64(v, S_GPAT) = 0x0007040600070406ull;
+  V64(v, C_EVENTINJ) = 0;
+  V64(v, C_EXITINTINFO) = 0;
+  V64(v, C_INT_STATE) = 0;
+  V64(v, C_VINTR) = 1ull << 24;
+  V32(v, C_INTERCEPT1) &= ~I1_VINTR;
+  V8(v, C_TLB_CTL) = 1;
+  memset(v->regs.gpr, 0, sizeof v->regs.gpr);
+  v->regs.guest_xcr0 = 1;
+  memset(v->regs.guest_fpu, 0, 16384);
+  *(uint16_t*)v->regs.guest_fpu = 0x37F;
+  *(uint32_t*)((uint8_t*)v->regs.guest_fpu + 24) = 0x1F80;
+  v->halted = 0;
+}
+
+/* AP fora da VM: INIT, SIPI e a espera por eles. 0 = pode rodar. */
+static int ap_idle(struct vcpu* v) {
+  __atomic_store_n(&v->regs.kick, 0, __ATOMIC_SEQ_CST);
+  if (v->init) {
+    v->init = 0;
+    lapic_reset(v);
+    v->halted = 0;
+  }
+  if (v->state == VC_RUN) return 0;
+  if (v->sipi) {
+    vcpu_realmode(v, v->sipi & 0xFF);
+    v->sipi = 0;
+    v->state = VC_RUN;
+    return 0;
+  }
+  vcpu_wait(v, 50);
+  return 1;
 }
 
 /* ---------------- laco da VM ---------------- */
 volatile int g_wake;
 
+static void vm_stop(struct vm* vm, int code, const char* why) {
+  if (!vm->stop) snprintf(vm->stop_why, sizeof vm->stop_why, "%s", why);
+  if (code) vm->exit_code = code;
+  vm->stop = 1;
+}
+
+/* Uma thread por vCPU, presa a uma CPU do SODOS. A vCPU 0 tambem cuida dos
+ * relogios e da rede (dev_poll) e e a unica que recebe o 8259. */
 static int vcpu_thread(void* arg) {
   struct run_ctx* rc = (struct run_ctx*)arg;
   struct vm* vm = rc->vm;
-  int cur = -1, halted = 0;
+  struct vcpu* v = rc->v;
+  int cur = -1;
   unsigned t0 = k_ms();
-  uint64_t nexits = 0;
+  char why[128];
   while (!vm->stop) {
-    uint64_t code;
-    int c = k_thread_cpu();
+    uint64_t code, now;
+    int c = k_thread_cpu(), got = 0;
     if (c != cur) {
+      struct k_cpu_stat st;
       if (svm_enable_here() < 0) {
-        snprintf(vm->stop_why, sizeof vm->stop_why, "falhou ao ligar SVM na CPU %d", c);
-        vm->exit_code = 1;
-        vm->stop = 1;
+        snprintf(why, sizeof why, "falhou ao ligar SVM na CPU %d", c);
+        vm_stop(vm, 1, why);
         break;
       }
-      if (cur >= 0) V8(vm, C_TLB_CTL) = 1;
+      v->regs.hsave_pa = (uint64_t)(uintptr_t)g_hsave[c];
+      memset(&st, 0, sizeof st);
+      if (k_cpu_stat(c, &st) == 0) v->host_apic = st.id;
+      v->cpu = c;
+      if (cur >= 0) V8(v, C_TLB_CTL) = 1;
       cur = c;
     }
-    if (rc->cfg->timeout_s && k_ms() - t0 > rc->cfg->timeout_s * 1000u) {
-      snprintf(vm->stop_why, sizeof vm->stop_why, "tempo limite (%u s)", rc->cfg->timeout_s);
-      vm->stop = 1;
+    if (v->idx == 0 && rc->cfg->timeout_s && k_ms() - t0 > rc->cfg->timeout_s * 1000u) {
+      snprintf(why, sizeof why, "tempo limite (%u s)", rc->cfg->timeout_s);
+      vm_stop(vm, 0, why);
       break;
     }
-    dev_poll(vm, rdtsc_());
-    if (halted) {
-      if (!(V64(vm, S_RFLAGS) & (1u << 9))) {
-        snprintf(vm->stop_why, sizeof vm->stop_why, "a VM parou (hlt com interrupcoes desligadas)");
-        vm->stop = 1;
-        break;
-      }
-      if (pic_pending_vector(vm) < 0) {
-        uint64_t now = rdtsc_(), next = dev_next_event(vm);
-        /* Dorme 1 ms se o proximo evento esta a mais de 0,25 ms. Antes o
-         * limite era 2 ms, mas com a rede ligada o NAT agenda uma leitura a
-         * cada 1 ms (dev_poll): o proximo evento nunca passava de 1 ms e a
-         * thread girava em pause com o Linux ocioso (CPU da VM a ~91% no
-         * smp, 04/12/2026). Comandos da caixa acordam pelo g_wake. */
-        uint64_t q = vm->tsc_hz / 4000;
-        if (next > now + q) k_futex_wait(&g_wake, 0, 1);
-        else __asm__ volatile("pause");
+    if (v->idx && ap_idle(v)) continue;
+    now = rdtsc_();
+    if (v->lapic_on) lapic_timer_poll(v, now);
+    if (v->idx == 0 && (got = dev_trylock(vm)) != 0) dev_poll(vm, now);
+    if (v->halted) {
+      if (!(V64(v, S_RFLAGS) & (1u << 9))) {
+        if (got) dev_unlock(vm);
+        if (v->idx == 0) {
+          vm_stop(vm, 0, "a VM parou (hlt com interrupcoes desligadas)");
+          break;
+        }
+        /* AP parada de vez (CPU desligada pelo Linux): so um INIT a tira */
+        v->state = VC_WAIT_SIPI;
         continue;
       }
-      halted = 0;
+      __atomic_store_n(&v->regs.kick, 0, __ATOMIC_SEQ_CST);
+      if (!vcpu_has_irq(v)) {
+        uint64_t next = lapic_timer_next(v), q = vm->tsc_hz / 4000;
+        if (v->idx == 0) {
+          uint64_t d = dev_next_event(vm);
+          if (d < next) next = d;
+        }
+        if (got) dev_unlock(vm);
+        /* Dorme se o proximo evento esta a mais de 0,25 ms. A vCPU 0 dorme
+         * 1 ms por vez (antes o limite era 2 ms, mas com a rede ligada o NAT
+         * agenda uma leitura a cada 1 ms e a thread girava em pause com o
+         * Linux ocioso: CPU da VM a ~91%, 04/12/2026). */
+        if (next > now + q) {
+          int ms = 1;
+          if (v->idx) {
+            ms = 20;
+            if (next != ~0ull) {
+              uint64_t t = (next - now) * 1000ull / vm->tsc_hz;
+              if (t < (uint64_t)ms) ms = t ? (int)t : 1;
+            }
+          }
+          vcpu_wait(v, ms);
+        } else {
+          __asm__ volatile("pause");
+        }
+        continue;
+      }
+      v->halted = 0;
     }
-    prepare_irq(vm);
-    V64(vm, S_RAX) = vm->regs.gpr[0];
-    V64(vm, S_RSP) = vm->regs.gpr[4];
-    svm_enter(&vm->regs);
-    vm->regs.gpr[0] = V64(vm, S_RAX);
-    vm->regs.gpr[4] = V64(vm, S_RSP);
-    V8(vm, C_TLB_CTL) = 0;
-    nexits++;
-    code = V64(vm, C_EXITCODE);
+    __atomic_store_n(&v->in_guest, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&v->regs.kick, 0, __ATOMIC_SEQ_CST);
+    prepare_irq(v, got);
+    if (got) dev_unlock(vm);
+    V64(v, S_RAX) = v->regs.gpr[0];
+    V64(v, S_RSP) = v->regs.gpr[4];
+    if (svm_enter(&v->regs)) {
+      /* kick: nem entrou; o evento ja pendido no EVENTINJ fica para a volta */
+      __atomic_store_n(&v->in_guest, 0, __ATOMIC_SEQ_CST);
+      continue;
+    }
+    __atomic_store_n(&v->in_guest, 0, __ATOMIC_SEQ_CST);
+    v->regs.gpr[0] = V64(v, S_RAX);
+    v->regs.gpr[4] = V64(v, S_RSP);
+    V8(v, C_TLB_CTL) = 0;
+    v->nexits++;
+    code = V64(v, C_EXITCODE);
     /* evento injetado foi entregue (ou volta em EXITINTINFO) */
-    V64(vm, C_EVENTINJ) = 0;
+    V64(v, C_EVENTINJ) = 0;
     switch (code) {
     case EX_INTR:
     case EX_NMI:
       break;
     case EX_VINTR:
-      V64(vm, C_VINTR) &= ~(1ull << 8);
-      V32(vm, C_INTERCEPT1) &= ~I1_VINTR;
+      V64(v, C_VINTR) &= ~(1ull << 8);
+      V32(v, C_INTERCEPT1) &= ~I1_VINTR;
       break;
     case EX_CPUID: {
       uint32_t r[4];
-      do_cpuid(vm, V64(vm, S_CR4), (uint32_t)vm->regs.gpr[0], (uint32_t)vm->regs.gpr[1], r);
-      vm->regs.gpr[0] = r[0];
-      vm->regs.gpr[3] = r[1];
-      vm->regs.gpr[1] = r[2];
-      vm->regs.gpr[2] = r[3];
-      V64(vm, S_RIP) = V64(vm, C_NRIP);
+      do_cpuid(vm, &v->regs, v->idx, V64(v, S_CR4), (uint32_t)v->regs.gpr[0], (uint32_t)v->regs.gpr[1], r);
+      v->regs.gpr[0] = r[0];
+      v->regs.gpr[3] = r[1];
+      v->regs.gpr[1] = r[2];
+      v->regs.gpr[2] = r[3];
+      V64(v, S_RIP) = next_rip(v, 2);
       break;
     }
     case EX_HLT:
-      V64(vm, S_RIP) = V64(vm, C_NRIP);
-      halted = 1;
+      V64(v, S_RIP) = next_rip(v, 1);
+      v->halted = 1;
       break;
     case EX_IOIO: {
-      uint64_t i1 = V64(vm, C_EXITINFO1);
+      uint64_t i1 = V64(v, C_EXITINFO1);
       uint16_t port = (uint16_t)(i1 >> 16);
       int size = (i1 & 0x10) ? 1 : (i1 & 0x20) ? 2 : 4;
+      dev_lock(vm);
       if (i1 & 4) {
         static int warned;
         if (!warned++) vm_log(vm, "WSL: I/O de string na porta %x ignorado\n", port);
       } else if (i1 & 1) {
-        uint32_t v = dev_in(vm, port, size);
-        if (size == 4) vm->regs.gpr[0] = v;
-        else reg_set_sized(vm, 0, size, 0, v);
+        uint32_t val = dev_in(vm, port, size);
+        if (size == 4) v->regs.gpr[0] = val;
+        else reg_set_sized(&v->regs, 0, size, 0, val);
       } else {
-        uint32_t v = (uint32_t)vm->regs.gpr[0];
-        if (size == 1) v &= 0xFF;
-        else if (size == 2) v &= 0xFFFF;
-        dev_out(vm, port, size, v);
+        uint32_t val = (uint32_t)v->regs.gpr[0];
+        if (size == 1) val &= 0xFF;
+        else if (size == 2) val &= 0xFFFF;
+        dev_out(vm, port, size, val);
       }
-      V64(vm, S_RIP) = V64(vm, C_EXITINFO2);
+      dev_done(v);
+      V64(v, S_RIP) = V64(v, C_EXITINFO2);
       break;
     }
     case EX_MSR: {
-      uint32_t m = (uint32_t)vm->regs.gpr[1];
-      if (V64(vm, C_EXITINFO1) & 1) {
-        msr_write(vm, m, (vm->regs.gpr[0] & 0xFFFFFFFFull) | (vm->regs.gpr[2] << 32));
+      uint32_t m = (uint32_t)v->regs.gpr[1];
+      if (V64(v, C_EXITINFO1) & 1) {
+        msr_write(v, m, (v->regs.gpr[0] & 0xFFFFFFFFull) | (v->regs.gpr[2] << 32));
       } else {
-        uint64_t v = msr_read(vm, m);
-        vm->regs.gpr[0] = v & 0xFFFFFFFFull;
-        vm->regs.gpr[2] = v >> 32;
+        uint64_t val = msr_read(v, m);
+        v->regs.gpr[0] = val & 0xFFFFFFFFull;
+        v->regs.gpr[2] = val >> 32;
       }
-      V64(vm, S_RIP) = V64(vm, C_NRIP);
+      V64(v, S_RIP) = next_rip(v, 2);
       break;
     }
     case EX_XSETBV: {
-      uint64_t v = (vm->regs.gpr[0] & 0xFFFFFFFFull) | (vm->regs.gpr[2] << 32);
-      if ((uint32_t)vm->regs.gpr[1] != 0 || !(v & 1) || (v & ~g_host_xcr0) ||
-          ((v & 4) && !(v & 2))) {
-        inject_exc(vm, 13, 1, 0);
+      uint64_t val = (v->regs.gpr[0] & 0xFFFFFFFFull) | (v->regs.gpr[2] << 32);
+      if ((uint32_t)v->regs.gpr[1] != 0 || !(val & 1) || (val & ~g_host_xcr0) ||
+          ((val & 4) && !(val & 2))) {
+        inject_exc(v, 13, 1, 0);
       } else {
-        vm->regs.guest_xcr0 = v;
-        V64(vm, S_RIP) = V64(vm, C_NRIP);
+        v->regs.guest_xcr0 = val;
+        V64(v, S_RIP) = next_rip(v, 3);
       }
       break;
     }
     case EX_NPF:
-      if (handle_npf(vm)) {
-        snprintf(vm->stop_why, sizeof vm->stop_why, "acesso a memoria nao tratado em %llx",
-                 (unsigned long long)V64(vm, C_EXITINFO2));
-        vm->exit_code = 1;
-        vm->stop = 1;
+      if (handle_npf(v)) {
+        snprintf(why, sizeof why, "acesso a memoria nao tratado em %llx (vCPU %d)",
+                 (unsigned long long)V64(v, C_EXITINFO2), v->idx);
+        vm_stop(vm, 1, why);
       }
       break;
     case EX_MONITOR:
     case EX_MWAIT:
-      V64(vm, S_RIP) = V64(vm, C_NRIP);
+      V64(v, S_RIP) = next_rip(v, 3);
       break;
     case EX_VMRUN: case EX_VMMCALL: case EX_VMLOAD: case EX_VMSAVE:
     case EX_STGI: case EX_CLGI: case EX_SKINIT: case EX_INVLPGA:
-      inject_exc(vm, 6, 0, 0); /* #UD: sem SVM aninhado */
+      inject_exc(v, 6, 0, 0); /* #UD: sem SVM aninhado */
       break;
     case EX_SHUTDOWN:
-      snprintf(vm->stop_why, sizeof vm->stop_why, "a VM reiniciou (triple fault, rip %llx)",
-               (unsigned long long)V64(vm, S_RIP));
-      vm->stop = 1;
+      snprintf(why, sizeof why, "a VM reiniciou (triple fault na vCPU %d, rip %llx)", v->idx,
+               (unsigned long long)V64(v, S_RIP));
+      vm_stop(vm, 0, why);
       break;
     default:
-      snprintf(vm->stop_why, sizeof vm->stop_why, "saida %llx inesperada (info %llx %llx, rip %llx)",
-               (unsigned long long)code, (unsigned long long)V64(vm, C_EXITINFO1),
-               (unsigned long long)V64(vm, C_EXITINFO2), (unsigned long long)V64(vm, S_RIP));
-      vm->exit_code = 1;
-      vm->stop = 1;
+      snprintf(why, sizeof why, "saida %llx inesperada na vCPU %d (info %llx %llx, rip %llx)",
+               (unsigned long long)code, v->idx, (unsigned long long)V64(v, C_EXITINFO1),
+               (unsigned long long)V64(v, C_EXITINFO2), (unsigned long long)V64(v, S_RIP));
+      vm_stop(vm, 1, why);
     }
   }
-  if (vm->verbose) vm_log(vm, "WSL: %llu saidas da VM\n", (unsigned long long)nexits);
+  /* as outras vCPUs podem estar dormindo: acordam e veem o stop */
+  {
+    int i;
+    for (i = 0; i < vm->nvcpu; i++)
+      if (vm->vcpu[i] != v) vcpu_kick(vm->vcpu[i]);
+  }
+  if (vm->verbose) vm_log(vm, "WSL: vCPU %d: %llu saidas da VM\n", v->idx, (unsigned long long)v->nexits);
   return 0;
 }
 
@@ -1096,13 +1741,76 @@ void console_loop(struct vm* vm, const vmm_config* cfg) {
   if (ln) k_dbg(line, ln);
 }
 
+/* Controles do VMCB (iguais em todas as vCPUs) */
+static void vmcb_controls(struct vcpu* v, uint8_t* iopm, uint8_t* msrpm, uint64_t npt) {
+  V32(v, C_INTERCEPT1) = I1_INTR | I1_NMI | I1_CPUID | I1_HLT | I1_INVLPGA | I1_IOIO | I1_MSR |
+                         I1_SHUTDOWN;
+  V32(v, C_INTERCEPT2) = I2_VMRUN | I2_VMMCALL | I2_VMLOAD | I2_VMSAVE | I2_STGI | I2_CLGI |
+                         I2_SKINIT | I2_MONITOR | I2_MWAIT | I2_XSETBV;
+  V64(v, C_IOPM) = (uint64_t)(uintptr_t)iopm;
+  V64(v, C_MSRPM) = (uint64_t)(uintptr_t)msrpm;
+  V64(v, C_TSC_OFFSET) = 0;
+  V32(v, C_ASID) = 1;
+  V8(v, C_TLB_CTL) = 1;
+  V64(v, C_VINTR) = 1ull << 24; /* V_INTR_MASKING */
+  V64(v, C_NP_ENABLE) = 1;
+  V64(v, C_NCR3) = npt;
+  V32(v, C_CLEAN) = 0;
+}
+
+/* Uma vCPU do AMD-V: VMCB, area do host, FPU. 0 = sem memoria. */
+static struct vcpu* vcpu_new(struct vm* vm, int idx) {
+  struct vcpu* v = (struct vcpu*)halloc(sizeof(struct vcpu), 4096);
+  uint8_t* hs;
+  if (!v) return 0;
+  v->vm = vm;
+  v->idx = idx;
+  v->lapic_on = vm->nvcpu > 1;
+  v->vmcb = (uint8_t*)halloc(4096, 4096);
+  hs = (uint8_t*)halloc(4096, 4096);
+  v->regs.guest_fpu = halloc(16384, 4096);
+  v->regs.host_fpu = halloc(16384, 4096);
+  if (!v->vmcb || !hs || !v->regs.guest_fpu || !v->regs.host_fpu) return 0;
+  v->regs.host_save_pa = (uint64_t)(uintptr_t)hs;
+  v->regs.vmcb_pa = (uint64_t)(uintptr_t)v->vmcb;
+  v->regs.use_xsave = (uint64_t)g_use_xsave;
+  v->regs.host_xcr0 = g_host_xcr0;
+  v->regs.guest_xcr0 = 1;
+  /* FPU da VM no estado inicial: FCW 0x37F, MXCSR 0x1F80 */
+  *(uint16_t*)v->regs.guest_fpu = 0x37F;
+  *(uint32_t*)((uint8_t*)v->regs.guest_fpu + 24) = 0x1F80;
+  lapic_reset(v);
+  v->state = idx ? VC_WAIT_SIPI : VC_RUN;
+  return v;
+}
+
 int vmm_run(const vmm_config* cfg) {
   struct vm* vm;
+  struct vcpu* v;
+  static struct run_ctx rc[VM_MAX_VCPU];
   char why[128];
   uint64_t entry, npt;
   uint8_t *iopm, *msrpm;
+  int nv = cfg->nvcpu > 0 ? cfg->nvcpu : 1, ncpu, base, i;
   if (vmm_check(why, sizeof why)) {
     printf("WSL: %s\n", why);
+    return 1;
+  }
+  if (nv > VM_MAX_VCPU) {
+    printf("WSL: -s vai ate %d\n", VM_MAX_VCPU);
+    return 1;
+  }
+  if (nv > 1 && g_vmx) {
+    printf("WSL: -s maior que 1 ainda so no AMD-V (o VT-x tem uma vCPU)\n");
+    return 1;
+  }
+  /* A vCPU i fica na CPU base-i do SODOS: a vCPU 0 na mesma de sempre (-p
+   * ou a ultima) e as APs abaixo dela. A CPU0 e do WIN (o "mundo"). */
+  ncpu = k_cpu_count();
+  base = cfg->cpu >= 0 && cfg->cpu < ncpu ? cfg->cpu : ncpu - 1;
+  if (nv > 1 && base - (nv - 1) < 1) {
+    printf("WSL: -s %d nao cabe: as vCPUs iriam da CPU %d ate a %d do SODOS, e a CPU0 e do WIN "
+           "(o SODOS tem %d CPUs)\n", nv, base, base - (nv - 1), ncpu);
     return 1;
   }
   vm = (struct vm*)halloc(sizeof *vm, 4096);
@@ -1111,6 +1819,7 @@ int vmm_run(const vmm_config* cfg) {
     return 1;
   }
   vm->verbose = cfg->verbose;
+  vm->nvcpu = nv;
   vm->ram_size = (uint64_t)cfg->ram_mb << 20;
   if (vm->ram_size < (128ull << 20) || vm->ram_size > (64ull << 30)) {
     printf("WSL: RAM da VM deve ficar entre 128 MB e 65536 MB\n");
@@ -1130,40 +1839,39 @@ int vmm_run(const vmm_config* cfg) {
 
   g_use_xsave = (read_cr4() & (1u << 18)) != 0;
   g_host_xcr0 = g_use_xsave ? xgetbv0() : 1;
-  vm->regs.use_xsave = (uint64_t)g_use_xsave;
-  vm->regs.host_xcr0 = g_host_xcr0;
-  vm->regs.guest_xcr0 = 1;
-  vm->regs.guest_fpu = halloc(16384, 4096);
-  vm->regs.host_fpu = halloc(16384, 4096);
-  if (!vm->regs.guest_fpu || !vm->regs.host_fpu) {
-    printf("WSL: sem memoria para a FPU da VM\n");
-    return 1;
-  }
-  /* FPU da VM no estado inicial: FCW 0x37F, MXCSR 0x1F80 */
-  *(uint16_t*)vm->regs.guest_fpu = 0x37F;
-  *(uint32_t*)((uint8_t*)vm->regs.guest_fpu + 24) = 0x1F80;
   if (g_vmx) {
+    vm->regs.use_xsave = (uint64_t)g_use_xsave;
+    vm->regs.host_xcr0 = g_host_xcr0;
+    vm->regs.guest_xcr0 = 1;
+    vm->regs.guest_fpu = halloc(16384, 4096);
+    vm->regs.host_fpu = halloc(16384, 4096);
+    if (!vm->regs.guest_fpu || !vm->regs.host_fpu) {
+      printf("WSL: sem memoria para a FPU da VM\n");
+      return 1;
+    }
+    *(uint16_t*)vm->regs.guest_fpu = 0x37F;
+    *(uint32_t*)((uint8_t*)vm->regs.guest_fpu + 24) = 0x1F80;
     vm->tsc_hz = measure_tsc();
     if (load_linux(vm, cfg, &entry)) return 1;
     return vmx_run(vm, cfg, entry);
   }
-  vm->vmcb = (uint8_t*)halloc(4096, 4096);
-  {
-    uint8_t* hs = (uint8_t*)halloc(4096, 4096);
-    iopm = (uint8_t*)halloc(12288, 4096);
-    msrpm = (uint8_t*)halloc(8192, 4096);
-    if (!vm->vmcb || !hs || !iopm || !msrpm) {
-      printf("WSL: sem memoria para o VMCB\n");
-      return 1;
-    }
-    vm->regs.host_save_pa = (uint64_t)(uintptr_t)hs;
+  iopm = (uint8_t*)halloc(12288, 4096);
+  msrpm = (uint8_t*)halloc(8192, 4096);
+  for (i = 0; i < nv; i++) {
+    if (!(vm->vcpu[i] = vcpu_new(vm, i))) break;
+    vm->vcpu[i]->cpu = base - i;
   }
-  vm->regs.vmcb_pa = (uint64_t)(uintptr_t)vm->vmcb;
+  if (i < nv || !iopm || !msrpm) {
+    printf("WSL: sem memoria para o VMCB\n");
+    return 1;
+  }
+  v = vm->vcpu[0];
+  host_apic_init();
 
   vm->tsc_hz = measure_tsc();
-  vm_log(vm, "WSL: AMD-V ok (decode assists %s), TSC %llu MHz, %s\n",
-         (g_svm_feat & (1u << 7)) ? "sim" : "nao", (unsigned long long)(vm->tsc_hz / 1000000),
-         g_use_xsave ? "XSAVE" : "FXSAVE");
+  vm_log(vm, "WSL: AMD-V ok (decode assists %s, NRIP save %s), TSC %llu MHz, %s\n",
+         (g_svm_feat & (1u << 7)) ? "sim" : "nao", g_nrips ? "sim" : "nao",
+         (unsigned long long)(vm->tsc_hz / 1000000), g_use_xsave ? "XSAVE" : "FXSAVE");
 
   if (load_linux(vm, cfg, &entry)) return 1;
   npt = build_npt(vm);
@@ -1176,56 +1884,50 @@ int vmm_run(const vmm_config* cfg) {
   {
     static const uint32_t pass[] = {0xC0000081u, 0xC0000082u, 0xC0000083u, 0xC0000084u,
                                     0xC0000100u, 0xC0000101u, 0xC0000102u, 0x174, 0x175, 0x176};
-    unsigned i;
-    for (i = 0; i < sizeof pass / sizeof pass[0]; i++) msrpm_pass(msrpm, pass[i]);
+    unsigned k;
+    for (k = 0; k < sizeof pass / sizeof pass[0]; k++) msrpm_pass(msrpm, pass[k]);
   }
+  for (i = 0; i < nv; i++) vmcb_controls(vm->vcpu[i], iopm, msrpm, npt);
 
-  /* controle */
-  V32(vm, C_INTERCEPT1) = I1_INTR | I1_NMI | I1_CPUID | I1_HLT | I1_INVLPGA | I1_IOIO | I1_MSR |
-                          I1_SHUTDOWN;
-  V32(vm, C_INTERCEPT2) = I2_VMRUN | I2_VMMCALL | I2_VMLOAD | I2_VMSAVE | I2_STGI | I2_CLGI |
-                          I2_SKINIT | I2_MONITOR | I2_MWAIT | I2_XSETBV;
-  V64(vm, C_IOPM) = (uint64_t)(uintptr_t)iopm;
-  V64(vm, C_MSRPM) = (uint64_t)(uintptr_t)msrpm;
-  V64(vm, C_TSC_OFFSET) = 0;
-  V32(vm, C_ASID) = 1;
-  V8(vm, C_TLB_CTL) = 1;
-  V64(vm, C_VINTR) = 1ull << 24; /* V_INTR_MASKING */
-  V64(vm, C_NP_ENABLE) = 1;
-  V64(vm, C_NCR3) = npt;
-  V32(vm, C_CLEAN) = 0;
-
-  /* estado da VM: modo longo, paginas em identidade */
-  seg(vm, S_CS, 0x10, 0xA9B, 0xFFFFFFFF, 0);
-  seg(vm, S_DS, 0x18, 0xC93, 0xFFFFFFFF, 0);
-  seg(vm, S_ES, 0x18, 0xC93, 0xFFFFFFFF, 0);
-  seg(vm, S_SS, 0x18, 0xC93, 0xFFFFFFFF, 0);
-  seg(vm, S_FS, 0x18, 0xC93, 0xFFFFFFFF, 0);
-  seg(vm, S_GS, 0x18, 0xC93, 0xFFFFFFFF, 0);
-  seg(vm, S_GDTR, 0, 0, 0x1F, G_GDT);
-  seg(vm, S_IDTR, 0, 0, 0, 0);
-  seg(vm, S_LDTR, 0, 0x82, 0, 0);
-  seg(vm, S_TR, 0, 0x8B, 0x67, 0);
-  V8(vm, S_CPL) = 0;
-  V64(vm, S_EFER) = (1ull << 8) | (1ull << 10) | EFER_SVME;
-  V64(vm, S_CR0) = 0x80000031ull;
-  V64(vm, S_CR3) = G_PML4;
-  V64(vm, S_CR4) = 0x20;
-  V64(vm, S_DR6) = 0xFFFF0FF0ull;
-  V64(vm, S_DR7) = 0x400;
-  V64(vm, S_RFLAGS) = 2;
-  V64(vm, S_RIP) = entry;
-  V64(vm, S_GPAT) = 0x0007040600070406ull;
-  vm->regs.gpr[4] = G_STACK;
-  vm->regs.gpr[6] = G_BOOTP; /* rsi = boot_params */
-  return vmm_start(vm, cfg, vcpu_thread);
+  /* estado da vCPU 0: modo longo, paginas em identidade. As APs esperam o
+   * INIT/SIPI do Linux (vcpu_realmode). */
+  seg(v, S_CS, 0x10, 0xA9B, 0xFFFFFFFF, 0);
+  seg(v, S_DS, 0x18, 0xC93, 0xFFFFFFFF, 0);
+  seg(v, S_ES, 0x18, 0xC93, 0xFFFFFFFF, 0);
+  seg(v, S_SS, 0x18, 0xC93, 0xFFFFFFFF, 0);
+  seg(v, S_FS, 0x18, 0xC93, 0xFFFFFFFF, 0);
+  seg(v, S_GS, 0x18, 0xC93, 0xFFFFFFFF, 0);
+  seg(v, S_GDTR, 0, 0, 0x1F, G_GDT);
+  seg(v, S_IDTR, 0, 0, 0, 0);
+  seg(v, S_LDTR, 0, 0x82, 0, 0);
+  seg(v, S_TR, 0, 0x8B, 0x67, 0);
+  V8(v, S_CPL) = 0;
+  V64(v, S_EFER) = (1ull << 8) | (1ull << 10) | EFER_SVME;
+  V64(v, S_CR0) = 0x80000031ull;
+  V64(v, S_CR3) = G_PML4;
+  V64(v, S_CR4) = 0x20;
+  V64(v, S_DR6) = 0xFFFF0FF0ull;
+  V64(v, S_DR7) = 0x400;
+  V64(v, S_RFLAGS) = 2;
+  V64(v, S_RIP) = entry;
+  V64(v, S_GPAT) = 0x0007040600070406ull;
+  v->regs.gpr[4] = G_STACK;
+  v->regs.gpr[6] = G_BOOTP; /* rsi = boot_params */
+  for (i = 0; i < nv; i++) {
+    rc[i].vm = vm;
+    rc[i].cfg = cfg;
+    rc[i].cpu = vm->vcpu[i]->cpu;
+    rc[i].v = vm->vcpu[i];
+  }
+  return vmm_start(vm, cfg, vcpu_thread, nv, rc);
 }
 
 /* Parte comum aos dois nucleos depois do estado inicial da VM: dispositivos,
- * thread da VM (fn) presa numa CPU do SODOS, console ate a VM parar. */
-int vmm_start(struct vm* vm, const vmm_config* cfg, int (*fn)(void*)) {
-  struct run_ctx rc;
-  int tid, ncpu;
+ * as threads da VM (fn, uma por vCPU) presas cada uma a sua CPU do SODOS,
+ * console ate a VM parar. rc = 0: uma thread so, na CPU do -p (ou a ultima). */
+int vmm_start(struct vm* vm, const vmm_config* cfg, int (*fn)(void*), int n, struct run_ctx* rc) {
+  struct run_ctx one;
+  int tid[VM_MAX_VCPU], ncpu, i;
   vm->blk2_h = -1;
   if (cfg->blk2_disk > 0 && dev_blk2_open(vm, cfg->blk2_disk, cfg->blk2_part, cfg->blk2_ro) != 0) {
     /* No servico o bash do Claude Code depende da VM: sobe sem o /dev/vdb */
@@ -1241,11 +1943,20 @@ int vmm_start(struct vm* vm, const vmm_config* cfg, int (*fn)(void*)) {
   }
 
   ncpu = k_cpu_count();
-  rc.vm = vm;
-  rc.cfg = cfg;
-  rc.cpu = cfg->cpu >= 0 && cfg->cpu < ncpu ? cfg->cpu : ncpu - 1;
-  vm_log(vm, "WSL: VM com %u MB, disco %llu MB, CPU %d do SODOS; Ctrl+] encerra\n", cfg->ram_mb,
-         (unsigned long long)(vm->disk_bytes >> 20), rc.cpu);
+  if (!rc) {
+    one.vm = vm;
+    one.cfg = cfg;
+    one.cpu = cfg->cpu >= 0 && cfg->cpu < ncpu ? cfg->cpu : ncpu - 1;
+    one.v = 0;
+    rc = &one;
+    n = 1;
+  }
+  if (n > 1)
+    vm_log(vm, "WSL: VM com %u MB, disco %llu MB, %d vCPUs nas CPUs %d a %d do SODOS; Ctrl+] encerra\n",
+           cfg->ram_mb, (unsigned long long)(vm->disk_bytes >> 20), n, rc[n - 1].cpu, rc[0].cpu);
+  else
+    vm_log(vm, "WSL: VM com %u MB, disco %llu MB, CPU %d do SODOS; Ctrl+] encerra\n", cfg->ram_mb,
+           (unsigned long long)(vm->disk_bytes >> 20), rc[0].cpu);
   vm_log(vm, "WSL: linha de comando: %s\n", cfg->cmdline);
   if (vm->blk2_h >= 0)
     vm_log(vm, "WSL: /dev/vdb = SSD %d particao %d, %llu MB, %s (grava direto no SSD)\n",
@@ -1259,18 +1970,28 @@ int vmm_start(struct vm* vm, const vmm_config* cfg, int (*fn)(void*)) {
     cfg->box->beat = k_ms();
     cfg->box->alive = 1;
   }
-  tid = k_thread_create(fn, &rc, 1u << 20, 1u << rc.cpu);
-  if (tid <= 0) {
-    printf("WSL: nao consegui criar a thread da VM\n");
-    dev_blk2_close(vm);
-    return 1;
+  for (i = 0; i < n; i++) {
+    tid[i] = k_thread_create(fn, &rc[i], 1u << 20, 1u << rc[i].cpu);
+    if (tid[i] <= 0) {
+      printf("WSL: nao consegui criar a thread da vCPU %d\n", i);
+      vm->stop = 1;
+      while (i > 0) {
+        i--;
+        if (rc[i].v) vcpu_kick(rc[i].v);
+        k_thread_join(tid[i], 0);
+      }
+      dev_blk2_close(vm);
+      return 1;
+    }
   }
   console_loop(vm, cfg);
-  k_thread_join(tid, 0);
+  for (i = 0; i < n; i++) {
+    if (rc[i].v) vcpu_kick(rc[i].v);
+    k_thread_join(tid[i], 0);
+  }
   dev_blk2_close(vm); /* flush e fecha a janela no kernel */
   if (cfg->box) {
     /* quem esperava um comando recebe 255 */
-    int i;
     struct wslbox* b = cfg->box;
     b->alive = 0;
     b->ready = 0;
