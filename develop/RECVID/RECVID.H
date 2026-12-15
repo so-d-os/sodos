@@ -88,6 +88,9 @@ int tela_captura(quadro_t* q);
 int tela_tira(void);
 void tela_converte(quadro_t* q, int y0, int y1);
 void tela_fecha(void);
+/* 1 = desenha a seta do mouse em cada quadro (o k_win_shot nao a traz); depois
+ * do tela_abre. -1 = o kernel nao tem o k_win_seta (antes do build 500). */
+int tela_seta(int on);
 void tela_lista(void);          /* janelas abertas, para /J */
 typedef struct {
   char titulo[64];
@@ -178,6 +181,7 @@ typedef struct {
   int som_pc;              /* 1 = grava o som do PC (loopback); com som_mic, os dois */
   int mic;                 /* 1..n: o microfone n de MIC /L (vira SET MIC); 0 = o do SET MIC */
   int avi;                 /* 1 = AVI em vez de MKV (um nome .AVI tambem vale) */
+  int seta;                /* 1 = grava a seta do mouse (tela e janela) */
   char arquivo[128];       /* "" = D:\TEMP\RChhmmss.MKV (ou .AVI) */
   /* preenchidos por grava_inicia */
   int vw, vh;              /* tamanho do video */

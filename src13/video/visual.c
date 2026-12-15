@@ -3506,6 +3506,29 @@ void mouse_api_pos(int* x, int* y) {
   if (y) *y = sys_my < 0 ? 0 : (int)sys_my;
 }
 
+/* A seta agora, para quem grava a tela (RECVID, k_win_seta): o k_win_shot
+ * le o back buffer, que nunca tem a seta. v[0..6] = x, y (o ponto do mouse
+ * na tela estendida), hx, hy (o ponto dentro da forma), largura e altura da
+ * forma, escala (cada pixel da forma vira escala x escala na tela). forma:
+ * largura * altura caracteres, linha a linha: 'B' preto, 'W' branco, ' '
+ * transparente (max menor que isso: so v). -1 = o WIN nao esta na tela. */
+int win_seta_api(int* v, char* forma, int max) {
+  const char (*rows)[CUR_W + 1] = cur_row;
+  int ry, rx;
+  if (!v || !gfx_live || sys_mx < 0) return -1;
+  v[0] = (int)sys_mx;
+  v[1] = (int)sys_my;
+  v[2] = cur_hx;
+  v[3] = cur_hy;
+  v[4] = CUR_W;
+  v[5] = CUR_H;
+  v[6] = cur_scale();
+  if (forma && max >= CUR_W * CUR_H)
+    for (ry = 0; ry < CUR_H; ry++)
+      for (rx = 0; rx < CUR_W; rx++) forma[ry * CUR_W + rx] = rows[ry][rx];
+  return 0;
+}
+
 int win_screen_size(int* w, int* h) {
   /* Uma tela do DOS rodando ao fundo do WIN nao esta no WIN. */
   if (!gfx_live || !gfx_w || !gfx_h || vt_bg()) return 0;

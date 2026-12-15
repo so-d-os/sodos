@@ -18,6 +18,7 @@ Janela de controle (recvid sem argumentos)
     Microfone  < nome >       o do SET MIC ou outro de MIC /L
     [ ] Som do PC             grava o que a placa toca (tecla P);
                               com o microfone, os dois juntos
+    [x] Cursor do mouse       desenha a seta no video (tecla C)
     [x] Metade do tamanho
     [x] MKV (arquivo pequeno) desmarcado, grava em AVI (tecla K)
   O botao vira PARAR. Enquanto grava, o "mostrar desktop" (canto direito
@@ -58,6 +59,12 @@ Uso (num Command do WIN)
   sempre 48000 Hz estereo, e o AVI fica com essa taxa (com /PC, /HZ e /ST
   nao mudam nada). No MKV a taxa e uma das do Opus: 8, 12, 16, 24 ou 48 kHz
   (outra vira 48000).
+
+  /SETA grava a seta do mouse (tela, janela e ambiente; a tela de texto e a
+  webcam nao tem seta). O k_win_shot nao traz a seta: o RECVID a pede ao
+  kernel (k_win_seta, build 500 em diante) e a desenha em cada quadro, com
+  a forma de agora. Num kernel antigo ele avisa e grava sem a seta. Na
+  janela de controle e a caixa "Cursor do mouse" (tecla C), ja marcada.
 
   Esc ou Q para a gravacao. Sem nome de arquivo: D:\TEMP\RChhmmss.MKV
   (hora UTC).

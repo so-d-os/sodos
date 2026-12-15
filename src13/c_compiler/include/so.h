@@ -627,6 +627,12 @@ typedef struct {
 int k_win_list(k_win_t* out, int max);
 int k_win_thumb(int i, void* rgba, int w, int h);
 int k_win_shot(int x, int y, int w, int h, void* rgba);
+/* A seta do mouse, que o k_win_shot nao traz (build 500 em diante: procure
+ * com k_dl_sym(0, "k_win_seta", 0)). v[0..6] = x, y do mouse na tela, hx, hy
+ * (o ponto do mouse dentro da forma), largura e altura da forma (17 x 17),
+ * escala (1 ou 2 pixels da tela por pixel da forma). forma: largura * altura
+ * caracteres, linha a linha: 'B' preto, 'W' branco, ' ' transparente. 0 ok. */
+int k_win_seta(int* v, char* forma, int max);
 int k_win_activate(int id);
 int k_alttab(int* tabs);
 /* WINTAB residente: espera o proximo Alt+Tab (o contador sair de seq) ate ms.

@@ -29,10 +29,14 @@ static char titulo[64];         /* janela seguida ("" = retangulo fixo) */
 static int texto_vt;            /* 1..6: tela de texto Ctrl+F1..F6 (REC.DLL); 0 = WIN */
 static unsigned ultima_busca;
 static const char* erro = "";
+static int com_seta;            /* 1 = desenha a seta do mouse em cada quadro */
+static int (*k_win_seta_)(int*, char*, int);   /* k_: argumentos em registrador */
+#define SETA_MAX (32 * 32)
 
 const char* tela_erro(void) { return erro; }
 
 static int prepara(int escala_pct, int* pw, int* ph);
+static void poe_seta(void);
 
 /* ---------- janelas pelo comando JANELAS ---------- */
 
@@ -246,6 +250,7 @@ void tela_fecha(void) {
   if (mapa_y) free(mapa_y);
   rgba = 0;
   mapa_x = mapa_y = 0;
+  com_seta = 0;
 }
 
 /* ---------- capturar ---------- */
@@ -276,8 +281,56 @@ int tela_tira(void) {
   } else if (k_win_shot(sx, sy, sw, sh, rgba) != 0) {
     erro = "k_win_shot falhou (o WIN saiu da tela?)";
     return -1;
+  } else if (com_seta) {
+    poe_seta();
   }
   return 0;
+}
+
+/* ---------- seta do mouse ----------
+ * O k_win_shot le o back buffer, que nunca tem a seta (ela vive so na tela,
+ * desenhada por cima). Com a opcao ligada, o k_win_seta (build 500) da a
+ * posicao e a forma de agora, e a seta e desenhada no rgba como o WIN a
+ * desenha: 'B' preto, 'W' branco, cada ponto escala x escala. */
+
+int tela_seta(int on) {
+  com_seta = 0;
+  if (!on) return 0;
+  if (!k_win_seta_) k_win_seta_ = (int (*)(int*, char*, int))k_dl_sym(0, "k_win_seta", 0);
+  if (!k_win_seta_) return -1;
+  com_seta = 1;
+  return 0;
+}
+
+static void poe_seta(void) {
+  static char forma[SETA_MAX];
+  int v[7], fw, fh, e, x0, y0, fx, fy, ox, oy;
+  if (k_win_seta_(v, forma, SETA_MAX) != 0) return;
+  fw = v[4];
+  fh = v[5];
+  e = v[6];
+  if (fw <= 0 || fh <= 0 || fw * fh > SETA_MAX || e < 1 || e > 4) return;
+  x0 = v[0] - v[2] * e - sx;   /* o canto da forma, no rgba */
+  y0 = v[1] - v[3] * e - sy;
+  if (x0 >= sw || y0 >= sh || x0 + fw * e <= 0 || y0 + fh * e <= 0) return;   /* fora do que grava */
+  for (fy = 0; fy < fh; fy++)
+    for (fx = 0; fx < fw; fx++) {
+      char c = forma[fy * fw + fx];
+      unsigned char cor;
+      if (c != 'B' && c != 'W') continue;
+      cor = c == 'W' ? 255 : 0;
+      for (oy = 0; oy < e; oy++) {
+        int y = y0 + fy * e + oy;
+        if (y < 0 || y >= sh) continue;
+        for (ox = 0; ox < e; ox++) {
+          int x = x0 + fx * e + ox;
+          unsigned char* p;
+          if (x < 0 || x >= sw) continue;
+          p = rgba + ((size_t)y * sw + x) * 4;
+          p[0] = p[1] = p[2] = cor;
+        }
+      }
+    }
 }
 
 /* rgba -> YCbCr 4:2:0 nas linhas [y0, y1) do quadro (y0 par). So le o rgba

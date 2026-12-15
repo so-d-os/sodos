@@ -479,6 +479,11 @@ int grava_inicia(const grava_cfg* c) {
     if (audio_abre(&cfg.hz, &cfg.canais, cfg.som_mic, cfg.som_pc) == 0) som = 1;
     if (audio_erro()[0]) sprintf(cfg.aviso, "%s%s", som ? "" : "sem som: ", audio_erro());
   }
+  if (cfg.seta && cfg.origem != ORIGEM_WEBCAM && cfg.origem != ORIGEM_TEXTO && tela_seta(1)) {
+    int n = (int)strlen(cfg.aviso);
+    snprintf(cfg.aviso + n, sizeof(cfg.aviso) - (size_t)n, "%ssem a seta do mouse (kernel antes do build 500)",
+             n ? "; " : "");
+  }
   ba = cfg.canais * 2;
   pedaco_som = cfg.hz / 10 * ba;
   if (pedaco_som > ABUF / 2) pedaco_som = ABUF / 2;

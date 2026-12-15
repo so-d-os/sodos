@@ -1454,6 +1454,8 @@ static int k_win_thumb(int i, void* rgba, int w, int h) {
 static int k_win_shot(int x, int y, int w, int h, void* rgba) {
   return kt_in_thread() ? -1 : win_shot_api(x, y, w, h, rgba);
 }
+/* A seta do mouse (posicao e forma), para desenhar no que o k_win_shot tirou. */
+static int k_win_seta(int* v, char* forma, int max) { return win_seta_api(v, forma, max); }
 static int k_win_activate(int id) { return kt_in_thread() ? -1 : win_activate_api(id); }
 static int k_alttab(int* tabs) { return alttab_api(tabs); }
 static int k_alttab_wait(int seq, int ms) { return kt_in_thread() ? -1 : alttab_wait_api(seq, ms); }
@@ -2357,6 +2359,7 @@ static const struct kexp table[] = {
   EXP(k_win_list),
   EXP(k_win_thumb),
   EXP(k_win_shot),
+  EXP(k_win_seta),
   EXP(k_win_activate),
   EXP(k_alttab),
   EXP(k_win_size),

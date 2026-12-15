@@ -75,10 +75,7 @@ static void FromDos(const nsACString& aPath, nsACString& aOut) {
 /* Texto para um campo do argumento: sem '|' (separa campos) e sem quebra. */
 static void Field(const nsAString& aIn, nsACString& aOut, uint32_t aMax) {
   CopyUTF16toUTF8(aIn, aOut);
-  for (uint32_t i = 0; i < aOut.Length(); i++) {
-    char c = aOut.CharAt(i);
-    if (c == '|' || c == '\r' || c == '\n') aOut.SetCharAt(' ', i);
-  }
+  aOut.ReplaceChar("|\r\n", ' ');
   if (aOut.Length() > aMax) aOut.Truncate(aMax);
 }
 

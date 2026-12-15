@@ -167,6 +167,7 @@ struct k_win_info {
 int win_list_api(struct k_win_info* out, int max);
 int win_thumb_api(int i, void* rgba, int w, int h);
 int win_shot_api(int x, int y, int w, int h, void* rgba);
+int win_seta_api(int* v, char* forma, int max);
 int win_activate_api(int id);
 /* 1 enquanto o Alt do Alt+Tab continua apertado; tabs = Tabs ate agora. */
 int alttab_api(int* tabs);

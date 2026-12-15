@@ -8,6 +8,7 @@
  *    (5) Ambiente texto     [F1] [F2] [F3] [F4] [F5] [F6]
  *    Microfone   <  fifine Microphone  >     (Nenhum e os de MIC /L)
  *    [ ] Som do PC (o que esta tocando)      (o loopback do kernel: /PC)
+ *    [x] Cursor do mouse                     (a seta: k_win_seta, build 500)
  *    [x] Metade do tamanho    [x] MKV (arquivo pequeno)
  *
  *    ( o REC )   status da gravacao
@@ -17,9 +18,9 @@
  * vermelho no "mostrar desktop" da barra (REC.DLL); o mesmo botao vira
  * PARAR. O microfone escolhido vira SET MIC=n ao comecar a gravar ("Nenhum"
  * grava sem som e nao mexe no SET MIC). Teclas: 1..5 escolhem, M troca o
- * microfone, P liga/desliga o som do PC, K troca MKV por AVI, Espaco ou
- * Enter = REC/PARAR, Esc fecha (parando antes, se gravando). Tudo desenhado com k_gui_fill/
- * k_gui_text.
+ * microfone, P liga/desliga o som do PC, C a seta do mouse, K troca MKV
+ * por AVI, Espaco ou Enter = REC/PARAR, Esc fecha (parando antes, se
+ * gravando). Tudo desenhado com k_gui_fill/k_gui_text.
  * "Abrir pasta" abre o EXPLORER na pasta do arquivo, com ele marcado.
  *
  * As telas vem do k_win_size (tela estendida inteira) e do k_win_primary
@@ -65,6 +66,7 @@
 #define A_SOMPC    504
 #define A_METADE   501
 #define A_MKV      505
+#define A_SETA     506
 #define A_REC      600
 #define A_ABRIR    601
 
@@ -83,6 +85,7 @@ static int modo = MODO_TELA, tela_sel, jan_sel, vt_sel = 1;
 static int metade = 1;
 static int em_mkv = 1;        /* 0 = AVI (o RECVID.EXE sem MKV nem mostra a caixa) */
 static int som_pc;            /* 1 = grava o som do PC (loopback), com ou sem microfone */
+static int seta = 1;          /* 1 = grava a seta do mouse (tela e janela) */
 static char mics[MIC_MAX][48];
 static int n_mics, mic_sel;   /* mic_sel: 0 = Nenhum, n = o microfone n de MIC /L */
 static int cw = 8, ch = 16, win_w, win_h;
@@ -247,6 +250,8 @@ static void desenha(void) {
   y += ch + 16;
   caixa(24, y, som_pc, "Som do PC (o que esta tocando)", COR_FUNDO, A_SOMPC);
   y += ch + 6;
+  caixa(24, y, seta, "Cursor do mouse", COR_FUNDO, A_SETA);
+  y += ch + 6;
   caixa(24, y, metade, "Metade do tamanho", COR_FUNDO, A_METADE);
   if (grava_tem_mkv()) caixa(24 + 26 * cw, y, em_mkv, "MKV (arquivo pequeno)", COR_FUNDO, A_MKV);
   y += ch + 22;
@@ -325,6 +330,7 @@ static void comeca(void) {
   c.mic = mic_sel;
   c.escala = metade ? 50 : 100;
   c.avi = !em_mkv;
+  c.seta = seta;
   if (modo == MODO_TELA && n_telas > 0) {
     c.origem = ORIGEM_TELA;
     c.x = telas[tela_sel][0];
@@ -411,6 +417,8 @@ static void escolhe(int id) {
     mic_sel = (mic_sel + n_mics) % (n_mics + 1);
   } else if (id == A_SOMPC) {
     som_pc = !som_pc;
+  } else if (id == A_SETA) {
+    seta = !seta;
   } else if (id == A_METADE) {
     metade = !metade;
   } else if (id == A_MKV) {
@@ -450,6 +458,7 @@ int controle(void) {
       else if (k == ' ' || k == '\r' || k == '\n') alterna();
       else if (!grava_ativa() && (k == 'm' || k == 'M')) escolhe(A_MIC);
       else if (!grava_ativa() && (k == 'p' || k == 'P')) escolhe(A_SOMPC);
+      else if (!grava_ativa() && (k == 'c' || k == 'C')) escolhe(A_SETA);
       else if (!grava_ativa() && grava_tem_mkv() && (k == 'k' || k == 'K')) escolhe(A_MKV);
       else if (!grava_ativa() && k >= '1' && k <= '0' + n_telas + 3) {
         int n = k - '1';

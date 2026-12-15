@@ -42,6 +42,7 @@ static void uso(void) {
   printf("  /T:n          espera n segundos antes de comecar\n");
   printf("  /N            sem microfone;  /HZ:n taxa do som (48000);  /ST estereo\n");
   printf("  /PC           grava tambem o som do PC (o que esta tocando); /N /PC so ele\n");
+  printf("  /SETA         grava a seta do mouse (tela e janela)\n");
   if (grava_tem_mkv())
     printf("  /AVI          grava em AVI (MJPEG + PCM: grande, ate 1,9 GB) em vez de MKV\n");
   printf("  /L            lista janelas, modos da webcam e microfones\n");
@@ -156,6 +157,8 @@ static int le_opcoes(int argc, char** argv, grava_cfg* c, int* espera) {
       c->som_mic = 0;
     } else if (opcao(a, "PC", &v)) {
       c->som_pc = 1;   /* o loopback do kernel, junto com o microfone */
+    } else if (opcao(a, "SETA", &v)) {
+      c->seta = 1;   /* desenha a seta do mouse (k_win_seta) */
     } else if (opcao(a, "HZ", &v)) {
       c->hz = atoi(v);
     } else if (opcao(a, "ST", &v)) {
