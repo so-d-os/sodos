@@ -14,8 +14,13 @@
 #include "net.h"
 #include "irq.h"
 #include "kthread.h"
+#include "idt.h"
+#include "troca.h"
 
-#define SMP_MAX        16  /* o Ryzen 7 5825U tem 8 nucleos e 16 threads (SMT) */
+/* Teto das tabelas; quantas o SODOS liga vem da MADT (todas ate o teto). Ate o
+ * build 526 eram 16 fixas: o Ryzen 9 7900X (24 threads) ficava com 16. */
+#define SMP_MAX        KT_CPU_MAX
+#define AP_STACK       16384u
 #define TRAMP_ADDR     0x8000u
 #define TRAMP_SIZE     0xF80u
 #define LAPIC_DEFAULT  0xFEE00000u
@@ -39,7 +44,9 @@ static volatile uint32_t ap_go;            /* BSP calibrou o timer: APs entram *
 static uint32_t bsp_cr4;
 static uint32_t bsp_xcr0_lo, bsp_xcr0_hi;
 static uint32_t lapic_per_ms;               /* contagens do timer (div 16) por ms */
-static uint8_t ap_stacks[SMP_MAX][16384] __attribute__((aligned(16)));
+/* Pilha de boot de cada AP (vira a da tarefa ociosa dela): alocada no
+ * start_ap, so para as CPUs que existem. */
+static uint8_t* ap_stacks[SMP_MAX];
 
 /* ---------- portas/MSR ---------- */
 static inline uint64_t rdmsr(uint32_t msr) {
@@ -125,6 +132,124 @@ static const uint8_t* acpi_table(const uint8_t* rsdp, const char* sig) {
     }
   }
   return 0;
+}
+
+/* ---------- guarda do ECAM ----------
+ * O espaco de configuracao PCIe (ECAM, do MCFG: 0xE0000000, 256 MB neste PC)
+ * fica na identidade de 4 GB, e tudo roda em ring 0: um ponteiro perdido de
+ * qualquer programa escrevia ali. Nesse espaco estao o Data Fabric (00:18.x)
+ * e o indice/dado do SMN (00:00.0 0x60/0xB8), que alcancam controlador de
+ * memoria e SMU: lixo ali derruba a placa com "sync flood" (S5_RESET_STATUS
+ * bit 27, 16/12/2026 01:58, sem MCA nem BERT que dissessem quem foi). O kernel
+ * nao usa o ECAM (le config pela 0xCF8), entao as paginas de 2 MB dele saem
+ * do mapa: o acesso vira #PF com programa e RIP no log (isr.c). Quem precisa
+ * ler (PCIAER.EXE) desliga a guarda por k_ecam_guard. */
+#define ECAM_MAX_PDE 512
+static uint64_t* ecam_pde[ECAM_MAX_PDE];
+static uint64_t ecam_val[ECAM_MAX_PDE];
+static uint64_t ecam_lo, ecam_hi, ecam_base0;
+static int ecam_n;
+static volatile int ecam_on;
+
+static uint64_t* ecam_pde_of(uint64_t va) {
+  uint64_t* t = (uint64_t*)(uintptr_t)0x1000ull;    /* PML4 global (vspace.h) */
+  uint64_t e = t[(va >> 39) & 511];
+  if (!(e & 1u)) return 0;
+  t = (uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  e = t[(va >> 30) & 511];
+  if (!(e & 1u) || (e & 0x80u)) return 0;            /* pagina de 1 GB: nao mexe */
+  t = (uint64_t*)(uintptr_t)(e & 0x000FFFFFFFFFF000ull);
+  return &t[(va >> 21) & 511];
+}
+
+static void ecam_apply(int on) {
+  int i;
+  for (i = 0; i < ecam_n; i++) *ecam_pde[i] = on ? 0 : ecam_val[i];
+  ecam_on = on;
+}
+
+static void ecam_guard_init(const uint8_t* rsdp) {
+  const uint8_t* m = acpi_table(rsdp, "MCFG");
+  uint32_t len, off;
+  uint64_t cr3;
+  if (!m) {
+    serial_puts("[ecam] sem MCFG: sem guarda\n");
+    return;
+  }
+  len = rd32(m + 4);
+  for (off = 44; off + 16 <= len; off += 16) {
+    uint64_t base = rd64(m + off), lo, hi, va;
+    uint32_t b0 = m[off + 10], b1 = m[off + 11];
+    if (b1 < b0) continue;
+    lo = base + ((uint64_t)b0 << 20);
+    hi = base + (((uint64_t)b1 + 1u) << 20);
+    if (!ecam_base0) ecam_base0 = base;
+    if (hi > 0x100000000ull) hi = 0x100000000ull;    /* so a identidade de 4 GB */
+    for (va = (lo + 0x1FFFFFu) & ~0x1FFFFFull; va + 0x200000u <= hi; va += 0x200000u) {
+      uint64_t* e = ecam_pde_of(va);
+      /* so pagina de 2 MB comum da identidade (P|RW|PS, base = va): um LFB
+       * WC que caia aqui (Bochs no QEMU, 0xE0000000) fica como esta */
+      if (!e || (*e & ~0x160ull) != (va | 0x83u)) continue;
+      if (ecam_n >= ECAM_MAX_PDE) break;
+      ecam_pde[ecam_n] = e;
+      ecam_val[ecam_n++] = *e;
+      if (!ecam_lo || va < ecam_lo) ecam_lo = va;
+      if (va + 0x200000u > ecam_hi) ecam_hi = va + 0x200000u;
+    }
+  }
+  if (!ecam_n) {
+    serial_puts("[ecam] MCFG sem trecho na identidade: sem guarda\n");
+    return;
+  }
+  ecam_apply(1);
+  __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
+  serial_puts("[ecam] guarda ligada: 0x");
+  serial_hex32((uint32_t)ecam_lo);
+  serial_puts("-0x");
+  serial_hex32((uint32_t)(ecam_hi - 1u));
+  serial_puts(" fora do mapa (MB 0x");
+  serial_hex32((uint32_t)((ecam_hi - ecam_lo) >> 20));
+  serial_puts(")\n");
+}
+
+/* k_ecam_guard: 1 liga, 0 desliga, -1 so consulta. Devolve o estado de antes;
+ * -1 se nao ha guarda (sem MCFG). */
+int ecam_guard(int on) {
+  int was = ecam_on;
+  uint64_t cr3;
+  if (!ecam_n) return -1;
+  if (on < 0 || !!on == was) return was;
+  ecam_apply(!!on);
+  __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
+  kt_tlb_shootdown();
+  serial_puts(on ? "[ecam] guarda religada\n" : "[ecam] guarda desligada (k_ecam_guard)\n");
+  return was;
+}
+
+/* #PF em cr2 (isr.c, antes de decidir o destino da falta): se caiu no ECAM
+ * guardado, registra quem foi. Barato fora do trecho. */
+void ecam_guard_fault(uint64_t cr2, uint64_t rip, uint64_t err) {
+  uint64_t r;
+  if (!ecam_on || cr2 < ecam_lo || cr2 >= ecam_hi) return;
+  r = cr2 - ecam_base0;
+  serial_puts(err & 2u ? "[ecam] ESCRITA barrada no espaco PCIe em 0x" : "[ecam] leitura barrada no espaco PCIe em 0x");
+  serial_hex32((uint32_t)cr2);
+  serial_puts(" (bus 0x");
+  serial_hex32((uint32_t)(r >> 20) & 0xFFu);
+  serial_puts(" dev 0x");
+  serial_hex32((uint32_t)(r >> 15) & 0x1Fu);
+  serial_puts(" fn 0x");
+  serial_hex32((uint32_t)(r >> 12) & 7u);
+  serial_puts(" reg 0x");
+  serial_hex32((uint32_t)r & 0xFFFu);
+  serial_puts(") rip=0x");
+  serial_hex32((uint32_t)(rip >> 32));
+  serial_hex32((uint32_t)rip);
+  serial_puts(" cpu=");
+  serial_hex32((uint32_t)kt_cpu_index());
+  serial_puts(" pid=");
+  serial_hex32(kt_cur_pid());
+  serial_puts("\n");
 }
 
 static void add_id(uint32_t id) {
@@ -302,7 +427,7 @@ static void write_params(int cpu) {
   uint64_t cr3;
   struct desc_ptr { uint16_t limit; uint64_t base; } __attribute__((packed));
   struct desc_ptr gdtr, idtr;
-  uintptr_t top = (uintptr_t)ap_stacks[cpu] + sizeof(ap_stacks[cpu]) - 16;
+  uintptr_t top = (uintptr_t)ap_stacks[cpu] + AP_STACK - 16;
   int i;
 
   for (i = 0; i < (int)TRAMP_SIZE; i += 8) {
@@ -326,6 +451,11 @@ static int start_ap(int cpu) {
   uint32_t id = ids[cpu];
   uint32_t base = ap_online;
   int i;
+  if (!ap_stacks[cpu]) ap_stacks[cpu] = (uint8_t*)troca_alloc(AP_STACK);
+  if (!ap_stacks[cpu] || tss_prepare(cpu) != 0) {
+    serial_puts("[smp] sem memoria para as pilhas do ap\n");
+    return -1;
+  }
   write_params(cpu);
   if (ipi(id, 0x00004500) < 0) return -1;   /* INIT (edge, delivery 5) */
   net_delay(10);
@@ -449,6 +579,8 @@ void smp_init(void) {
     serial_puts("[smp] sem ACPI: 1 cpu\n");
     return;
   }
+  /* antes dos APs: eles sobem com estas tabelas, sem shootdown */
+  ecam_guard_init(rsdp);
   madt = acpi_table(rsdp, "APIC");
   if (!madt) {
     serial_puts("[smp] sem MADT: 1 cpu\n");

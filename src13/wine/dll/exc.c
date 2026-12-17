@@ -872,6 +872,24 @@ static int exc_dispatch(struct exc_record* rec, uint8_t* ctx) {
       const uint64_t* o = (const uint64_t*)(uintptr_t)rec->info[1];
       int k;
       for (k = 0; k < 6; k++) wlogx("  obj ", o[k]);
+      { /* texto UTF-16 dentro do objeto (OException do Office guarda a
+         * mensagem nele; 6 palavras cortavam "Failed to retrieve pro...") */
+        const uint16_t* w = (const uint16_t*)o;
+        char txt[132];
+        int n = 0, run = 0;
+        for (k = 0; k < 128 && n < 130; k++) {
+          uint16_t c = w[k];
+          if (c >= 32 && c < 127) {
+            txt[n++] = (char)c;
+            run++;
+          } else if (run && n && txt[n - 1] != '|') {
+            txt[n++] = '|';
+            run = 0;
+          }
+        }
+        txt[n] = 0;
+        if (n > 8) wlog("  texto ", txt);
+      }
     }
     { /* quem lancou: enderecos de modulos na pilha (posicao em palavras) */
       const uint64_t* sp = (const uint64_t*)(uintptr_t)*(const uint64_t*)(ctx + CTX_RSP);

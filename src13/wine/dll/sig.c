@@ -889,10 +889,9 @@ static DWORD put16(const char* s, wchar16* buf, DWORD n) {
   buf[len] = 0;
   return (DWORD)len + 1;
 }
-/* type 4 (SIMPLE_DISPLAY): CN, senao O. type 3 (ATTR): OID em para ("2.5.4.3"...). */
-static WINAPI DWORD CertGetNameStringW(const struct cert_ctx* c, DWORD type, DWORD fl, const void* para, wchar16* buf,
-                                       DWORD n) {
-  char out[200];
+/* type 4 (SIMPLE_DISPLAY): CN, senao O. type 3 (ATTR): OID em para ("2.5.4.3"...).
+ * O nome sai em UTF-8 em out (o W e o A so mudam a forma de devolver). */
+static void cert_name(const struct cert_ctx* c, DWORD type, DWORD fl, const void* para, char* out, int max) {
   const struct blob* name;
   uint8_t which = 3;
   out[0] = 0;
@@ -901,7 +900,7 @@ static WINAPI DWORD CertGetNameStringW(const struct cert_ctx* c, DWORD type, DWO
     wlogx("  flags ", fl);
     if (type == 3 && para) wlog("  oid ", (const char*)para);
   }
-  if (!c || !c->info) return put16("", buf, n);
+  if (!c || !c->info) return;
   name = (fl & 1) ? &c->info->issuer : &c->info->subject; /* CERT_NAME_ISSUER_FLAG */
   if (type == 3 && para) {
     const char* oid = (const char*)para;
@@ -911,13 +910,30 @@ static WINAPI DWORD CertGetNameStringW(const struct cert_ctx* c, DWORD type, DWO
     else if (strcmp(oid, "2.5.4.7") == 0) which = 7;
     else if (strcmp(oid, "2.5.4.8") == 0) which = 8;
   }
-  if (!name_attr(name->pb, name->cb, which, out, (int)sizeof(out)) && type != 3)
-    name_attr(name->pb, name->cb, 10, out, (int)sizeof(out));
-  if (wine_debug) {
-    wlog("  CertGetNameString devolve ", out);
-    wlogx("  buffer (caracteres) ", n);
-  }
+  if (!name_attr(name->pb, name->cb, which, out, max) && type != 3)
+    name_attr(name->pb, name->cb, 10, out, max);
+  if (wine_debug) wlog("  CertGetNameString devolve ", out);
+}
+static WINAPI DWORD CertGetNameStringW(const struct cert_ctx* c, DWORD type, DWORD fl, const void* para, wchar16* buf,
+                                       DWORD n) {
+  char out[200];
+  cert_name(c, type, fl, para, out, (int)sizeof(out));
   return put16(out, buf, n);
+}
+/* A: o SumatraPDF 3.6 chama na partida (assinante do proprio EXE); sem ele o
+ * stub encerrava o processo com 0xC0000139. Os nomes de certificado sao ASCII
+ * na pratica: o texto vai como esta. */
+static WINAPI DWORD CertGetNameStringA(const struct cert_ctx* c, DWORD type, DWORD fl, const void* para, char* buf,
+                                       DWORD n) {
+  char out[200];
+  DWORD len;
+  cert_name(c, type, fl, para, out, (int)sizeof(out));
+  len = (DWORD)strlen(out);
+  if (!buf || !n) return len + 1;
+  if (len + 1 > n) len = n - 1;
+  memcpy(buf, out, len);
+  buf[len] = 0;
+  return len + 1;
 }
 /* "CN=..., O=..., L=..., S=..., C=..." */
 static WINAPI DWORD CertNameToStrW(DWORD enc, const struct blob* name, DWORD type, wchar16* buf, DWORD n) {
@@ -1180,6 +1196,6 @@ bad:
 #define S(n) {#n, (void*)n}
 const struct wine_sym sig_syms[] = {S(CryptQueryObject), S(CryptMsgGetParam), S(CryptMsgClose),
                                     S(CryptMsgOpenToDecode), S(CryptMsgUpdate), S(CryptDecodeObject), S(CertGetEnhancedKeyUsage),
-                                    S(CertFindCertificateInStore), S(CertGetNameStringW), S(CertNameToStrW),
+                                    S(CertFindCertificateInStore), S(CertGetNameStringW), S(CertGetNameStringA), S(CertNameToStrW),
                                     S(WinVerifyTrust), S(WinVerifyTrustEx), S(WTHelperProvDataFromStateData),
                                     S(WTHelperGetProvSignerFromChain), S(WTHelperGetProvCertFromChain), {0, 0}};

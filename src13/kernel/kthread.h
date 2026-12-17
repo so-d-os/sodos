@@ -16,8 +16,25 @@
 #pragma once
 #include <stdint.h>
 
-#define KT_CPU_MAX 16  /* = SMP_MAX do smp.c */
-#define KT_MAX     1024  /* o Firefox cria ~60-100 threads; o Claude (Electron), 6-8 processos com 30-40 cada */
+/* Quantas CPUs o SODOS liga vem da MADT (smp.c), no boot. KT_CPU_MAX e so o
+ * teto das tabelas por CPU e o tamanho da mascara de afinidade (kt_mask_t,
+ * 64 bits: um grupo de processadores do Windows). As pilhas de cada CPU (do
+ * AP e as IST do #DF/#MC) sao alocadas so para as CPUs que existem. Ate o
+ * build 526 eram 16 fixas (ligava 16 das 24 do Ryzen 9 7900X). */
+#define KT_CPU_MAX 64
+typedef uint64_t kt_mask_t;
+#define KT_BIT(i) ((kt_mask_t)1 << (i))
+/* Mascara de 32 bits de um programa (k_thread_create, k_thread_affinity,
+ * k_sched_ctl): o bit 31 vale tambem para as CPUs 32 e acima, entao ~0u e ~1u
+ * continuam querendo dizer "todas" e "todas menos a CPU0". */
+static inline kt_mask_t kt_mask_u32(uint32_t m) { return (kt_mask_t)(int64_t)(int32_t)m; }
+/* o Firefox cria ~60-100 threads; o Claude (Electron), 6-8 processos com 30-40
+ * cada. 1024 acabou em 16/12/2026 com ~10 sessoes do Claude Code, o Discord e
+ * o instalador do Office: k_thread_create devolvia E_AGAIN e derrubava
+ * claude.exe de outras sessoes. Cada vaga custa ~230 bytes (kts[] e ks.*); a
+ * pilha e a area da FPU so existem com a thread viva. Muda o tamanho de
+ * static: nao vai por TROCA KERNEL, so com reboot. */
+#define KT_MAX     4096
 
 /* Uma vez no kmain, antes do sti: CPU0, o mundo, GS base, thunks. */
 void kt_early_init(void);
@@ -48,8 +65,9 @@ void kt_world_kick(void);        /* RIT: entrada chegou, o mundo para de emprest
  * CPUs a cpu fica reservada (as outras threads saem dela). */
 int kt_thread_create_rt(int (*fn)(void*), void* arg, uint32_t stack_size, int cpu, int reserve);
 /* Thread comum do kernel (pid 0: nao e de programa nenhum) nas CPUs de mask. */
-int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask);
-uint32_t kt_rt_mask(void);
+int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, kt_mask_t mask);
+kt_mask_t kt_rt_mask(void);
+kt_mask_t kt_online_mask(void);
 /* Boost do primeiro plano: threads do pid passam na frente por ms. */
 void kt_boost_pid(uint32_t pid, uint32_t ms);
 void* kt_cur_task(void);         /* dono de travas recursivas (xhci.c) */
@@ -82,9 +100,11 @@ void kt_bkl_set_depth(int depth);
 /* IRQ0 no meio do codigo de um programa: tenta pegar o BKL para o mundo. */
 int kt_bkl_try_world(void);
 void kt_bkl_drop_world(void);
+int kt_bkl_out_io(void);          /* thread: solta o BKL para I/O de disco */
+void kt_bkl_in_io(int depth);     /* e retoma (0 = nao tinha soltado) */
 
 /* Threads de programas. */
-int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask);
+int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, kt_mask_t mask);
 int kt_thread_join(int tid, int* code);
 int kt_thread_detach(int tid);
 void kt_thread_exit(int code) __attribute__((noreturn));
@@ -94,7 +114,7 @@ int kt_thread_alive(int tid);
 /* tid de uma thread viva com a pilha em [lo,hi) (a atual pelo rsp de agora,
  * as paradas pelo rsp salvo); -1 = a atual sem tid; 0 = nenhuma. */
 int kt_rsp_in(uint64_t lo, uint64_t hi, uint32_t* pid);
-int kt_thread_affinity(int tid, uint32_t mask);
+int kt_thread_affinity(int tid, kt_mask_t mask);
 void kt_thread_yield(void);
 int kt_thread_tls(uint64_t fs);
 /* TEB do Windows da tarefa corrente = base do GS dela; 0 = nenhum. */

@@ -184,7 +184,7 @@ int cmd_smp(int argc, char** argv) {
       prof_on = 1;
       if (!prof_saver_on && kt_online_count() >= 2) {
         prof_saver_on = 1;
-        if (kt_thread_create(prof_saver, 0, 16384, ~1u) <= 0) prof_saver_on = 0;
+        if (kt_thread_create(prof_saver, 0, 16384, ~(kt_mask_t)1) <= 0) prof_saver_on = 0;
       }
       puts_k("Amostragem ligada: grava sozinha a cada 60 s em D:\\LOG\\PROF0..4.BIN\n");
       puts_k("(smp prof save grava agora em D:\\LOG\\PROF.BIN).\n");

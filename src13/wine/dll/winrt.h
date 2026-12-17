@@ -11,7 +11,8 @@
 
 #define COM_SLOTS 48 /* IMFSample vai ate o slot 46 (mf.c) */
 struct comobj;
-/* slot = indice na vtable; a = ate 6 argumentos depois do this. Devolver
+/* slot = indice na vtable; a = ate 10 argumentos depois do this no x64 (6 no
+ * i386, pelo com_argc). Devolver
  * E_NOTIMPL deixa o tratamento padrao (QI devolve o proprio objeto; metodo
  * desconhecido e registrado na serial). */
 typedef long (*com_handler)(struct comobj* self, int slot, uintptr_t* a);

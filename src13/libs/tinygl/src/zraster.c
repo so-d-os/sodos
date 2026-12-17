@@ -120,6 +120,7 @@ void glopDrawPixels(GLParam* p) {
 	GLint zz = c->rasterpos_zz;
 #if TGL_FEATURE_BLEND_DRAW_PIXELS == 1
 	TGL_BLEND_VARS
+	tgl_alpha = 255;
 #endif
 #if TGL_FEATURE_BLEND == 1
 #if TGL_FEATURE_BLEND_DRAW_PIXELS == 1

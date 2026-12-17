@@ -902,7 +902,10 @@ static void xtra_open(struct wgui* g, struct wwin* w) {
   if (!x) return;
   req_title_of(g, w);
   g->req_w = g->req_h = g->req_estilo = 0; /* 0: o tamanho padrao do WIN */
-  if (xw.open_ex && (win_is_dialog(w) || win_is_form(w))) {
+  /* Sem WS_THICKFRAME o tamanho e o do programa: a janela do jogo do Quake3e
+   * (Urban Terror) pedia 1280x720 e o WIN abria no padrao (80% da tela); o
+   * OpenGL desenhava 1280x720 num canto, lixo no resto e o rato deslocado. */
+  if (xw.open_ex && (win_is_dialog(w) || win_is_form(w) || !(w->style & WS_THICKFRAME_))) {
     g->req_w = w->s.w;
     g->req_h = w->s.h + w->mb;
     g->req_estilo = win_estilo(w);
@@ -952,6 +955,26 @@ static void canvas_update(struct wgui* g) {
   struct wwin* before = g->canvas_main;
   int i;
   if (g->canvas_main && (!g->canvas_main->visible || g->canvas_main->destroyed)) g->canvas_main = 0;
+  if (!n && g->canvas_open && !g->canvas_panel) {
+    /* A principal sumiu e sobrou uma janela a mais de aplicativo: ela passa a
+     * principal. O Quake3e (Urban Terror) mostra o console dele primeiro (a
+     * principal), a janela do jogo nasce ao lado como janela a mais e o console
+     * se esconde no fim do Com_Init. So a principal tem a entrada crua
+     * (k_gui_raw): na janela a mais as teclas chegavam sem scancode e sem
+     * soltar, e nenhuma funcionava no jogo. */
+    for (i = 0; i < 8; i++) {
+      struct wwin* w = g->xtra[i].w;
+      if (w && w->visible && !w->destroyed && !w->parent && !w->owner && !win_popup(w) && w->cls &&
+          w->cls->kind == CK_APP) {
+        xtra_close(g, &g->xtra[i]);
+        world_request(g, 2); /* reabre a principal no tamanho dela */
+        g->canvas_open = 0;
+        n = visible_on(g, 0, v, 32);
+        if (wine_debug) wlog("janela a mais virou a principal", 0);
+        break;
+      }
+    }
+  }
   if (!n) {
     if (g->canvas_open) {
       world_request(g, 2);
@@ -1010,7 +1033,9 @@ static void canvas_update(struct wgui* g) {
     g->canvas_open = 1;
     /* a janela do WIN pode abrir maior que a pedida: a principal ocupa a
      * area toda (antes ficava no meio, com margem embaixo e dos lados) */
-    if (main->s.w != cw || main->s.h + main->mb != ch) top_resize(main, cw, ch, 0);
+    /* Sem WS_THICKFRAME o programa nao espera mudar de tamanho: um jogo pelo
+     * Mesa desenhava no tamanho dele num canto, com lixo no resto. */
+    if ((main->style & WS_THICKFRAME_) && (main->s.w != cw || main->s.h + main->mb != ch)) top_resize(main, cw, ch, 0);
   } else if (main->text) {
     char t[96];
     int k = title_850(main->text, t, (int)sizeof(t) - 1);
@@ -2390,6 +2415,55 @@ static int vk_of(int key, int* ch) {
   return 0;
 }
 
+/* Jogo OpenGL com o quadro escalado (ogl.c, SwapBuffers): ele conta o rato
+ * no tamanho em que desenha (1024x768), e o WIN o da no da janela
+ * (maximizada, 1920x1040). Ponto do cliente de w -> ponto da imagem do jogo.
+ * 0 se w nao e a janela escalada. */
+static int glm_client(struct wgui* g, struct wwin* w, int* x, int* y) {
+  if (!g || !w || g->glm_win != w || g->glm_w <= 0 || g->glm_h <= 0) return 0;
+  *x = (int)((int64_t)(*x - g->glm_ox) * g->glm_sw / g->glm_w);
+  *y = (int)((int64_t)(*y - g->glm_oy) * g->glm_sh / g->glm_h);
+  return 1;
+}
+/* GetCursorPos/SetCursorPos: o mesmo, num ponto de tela, enquanto a janela
+ * escalada e a ativa (com a mira presa o rato de verdade sai dela; a conta
+ * segue valendo do lado de fora, sem salto na borda). */
+static void glm_screen(struct wgui* g, int* px, int* py) {
+  struct wwin* w = g ? g->glm_win : 0;
+  int ax = 0, ay = 0, x, y, gx, gy;
+  if (!w || w != g->active || w->destroyed) return;
+  win_abs_client(w, &ax, &ay);
+  x = gx = *px - w->cx - ax;
+  y = gy = *py - w->cy - ay;
+  if (!glm_client(g, w, &gx, &gy)) return;
+  *px += gx - x;
+  *py += gy - y;
+}
+
+/* O contrario do glm_screen: ponto da tela do jogo -> ponto da tela real. */
+static void glm_unscreen(struct wgui* g, int* px, int* py) {
+  struct wwin* w = g ? g->glm_win : 0;
+  int ax = 0, ay = 0, gx, gy;
+  if (!w || w != g->active || w->destroyed || g->glm_sw <= 0 || g->glm_sh <= 0) return;
+  win_abs_client(w, &ax, &ay);
+  gx = *px - w->cx - ax;
+  gy = *py - w->cy - ay;
+  *px = w->cx + ax + g->glm_ox + (int)((int64_t)gx * g->glm_w / g->glm_sw);
+  *py = w->cy + ay + g->glm_oy + (int)((int64_t)gy * g->glm_h / g->glm_sh);
+}
+
+/* Movimento que o WIN pos na fila antes de um k_gui_warp: ainda vem da base
+ * antiga. Mais perto de P que de C = antigo: leva para a base nova. */
+static void mouse_rebase(struct wgui* g, int* ev) {
+  int64_t dp, dc;
+  if (!g->rb_until || wnow_ms() > g->rb_until) return;
+  dp = (int64_t)(ev[1] - g->rb_px) * (ev[1] - g->rb_px) + (int64_t)(ev[2] - g->rb_py) * (ev[2] - g->rb_py);
+  dc = (int64_t)(ev[1] - g->rb_cx) * (ev[1] - g->rb_cx) + (int64_t)(ev[2] - g->rb_cy) * (ev[2] - g->rb_cy);
+  if (dp >= dc) return;
+  ev[1] += g->rb_cx - g->rb_px;
+  ev[2] += g->rb_cy - g->rb_py;
+}
+
 static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int cxp, int cyp) {
   int title, x, y;
   struct wwin* t;
@@ -2457,6 +2531,7 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
   if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) g->capture = target;
   if (m == WM_LBUTTONUP) g->capture = 0;
   if (sc) q_push(g, target, WM_SETCURSOR, (uintptr_t)target, 1 | (intptr_t)WM_MOUSEMOVE << 16, 0);
+  glm_client(g, target, &x, &y); /* jogo OpenGL escalado: o ponto da imagem dele */
   q_push(g, target, m, (uintptr_t)key, ((intptr_t)(y & 0xFFFF) << 16) | (x & 0xFFFF), 0);
 }
 
@@ -2925,6 +3000,7 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
     t = root ? xw.event(id, ev) : k_gui_event(ev, 0);
     if (t <= 0) break;
     if (t == 1 || t == 2 || t == 6) g->cur_root = root;
+    if (!root && (t == 1 || t == 4 || t == 5 || t == 8)) mouse_rebase(g, ev); /* depois de um k_gui_warp */
     switch (t) {
       case 1: /* DOWN */
         mouse_sx = ev[1];
@@ -3304,6 +3380,7 @@ static WINAPI intptr_t CallWindowProcW(wndproc_fn f, HANDLE h, DWORD m, uintptr_
   return f ? f(h, m, wp_, lp) : 0;
 }
 static DWORD msgwait_in(DWORD n, const HANDLE* hs, DWORD ms, DWORD mask, DWORD fl);
+int wapc_run(void); /* obj.c */
 static WINAPI DWORD MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE* hs, DWORD ms, DWORD mask, DWORD fl) {
   DWORD r;
   if (!ms) return msgwait_in(n, hs, ms, mask, fl);
@@ -3318,12 +3395,16 @@ static DWORD msgwait_in(DWORD n, const HANDLE* hs, DWORD ms, DWORD mask, DWORD f
   struct wproc* p = wp();
   uint64_t t0 = wnow_ms();
   (void)mask;
-  (void)fl;
   for (;;) {
     struct msg m;
     uint64_t until;
     int gen = wine_gen;
     DWORD i;
+    /* MWMO_ALERTABLE: as APCs da thread (QueueUserAPC) rodam aqui e a espera
+     * devolve WAIT_IO_COMPLETION. Sem isso o discord_voice.node mandava
+     * trabalho por APC a uma thread parada aqui, a inicializacao da voz
+     * esperava para sempre e o watchdog reiniciava o Discord (16/12/2026). */
+    if ((fl & 2) && wapc_run()) return 0xC0;
     for (i = 0; i < n; i++) {
       struct wobj* o = wh_get(hs[i], 0);
       if (o && wwait(1, &o, 0, 0) == 0) return i;
@@ -3550,6 +3631,26 @@ static WINAPI DWORD GetDpiForWindow(HANDLE h) {
   (void)h;
   return 96;
 }
+#define DPI_V2 ((HANDLE)(intptr_t)-4) /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+static WINAPI HANDLE GetThreadDpiAwarenessContext(void) { return DPI_V2; }
+static WINAPI HANDLE SetThreadDpiAwarenessContext(HANDLE c) {
+  (void)c;
+  return DPI_V2;
+}
+static WINAPI HANDLE GetWindowDpiAwarenessContext(HANDLE w) {
+  (void)w;
+  return DPI_V2;
+}
+static WINAPI BOOL AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b) {
+  intptr_t x = (intptr_t)a, y = (intptr_t)b;
+  if (x == -3 || x == -4) x = -4;
+  if (y == -3 || y == -4) y = -4;
+  return x == y;
+}
+static WINAPI int GetAwarenessFromDpiAwarenessContext(HANDLE c) {
+  intptr_t x = (intptr_t)c;
+  return x == -1 ? 0 : x == -2 ? 1 : x == -3 || x == -4 ? 2 : -1;
+}
 static WINAPI BOOL SetProcessDPIAware(void) { return 1; }
 /* filtro de mensagens entre niveis de integridade (UIPI): nao ha niveis aqui */
 static WINAPI BOOL ChangeWindowMessageFilterEx(void* w, DWORD msg, DWORD act, void* st) {
@@ -3688,6 +3789,74 @@ static WINAPI BOOL SystemParametersInfoW(DWORD a, DWORD b, void* p, DWORD f) {
     *(uint32_t*)p = 1;
     return 1;
   }
+  if (p) {
+    /* Valores padrao do Windows 10 para o que o WPF (SystemParameters) le:
+     * com FALSE ele lanca Win32Exception (ZLauncher: o ToolTipService caia
+     * no SPI_GETMOUSEHOVERTIME). */
+    uint32_t* u = (uint32_t*)p;
+    switch (a) {
+      case 0x0003: u[0] = 6; u[1] = 10; u[2] = 1; return 1; /* SPI_GETMOUSE */
+      case 0x0005: u[0] = 1; return 1;    /* SPI_GETBORDER */
+      case 0x000A: u[0] = 31; return 1;   /* SPI_GETKEYBOARDSPEED */
+      case 0x000E: u[0] = 600; return 1;  /* SPI_GETSCREENSAVETIMEOUT */
+      case 0x0016: u[0] = 1; return 1;    /* SPI_GETKEYBOARDDELAY */
+      case 0x0019: u[0] = 1; return 1;    /* SPI_GETICONTITLEWRAP */
+      case 0x001B: u[0] = 0; return 1;    /* SPI_GETMENUDROPALIGNMENT */
+      case 0x001F: /* SPI_GETICONTITLELOGFONT: LOGFONTW da fonte de interface */
+        memset(p, 0, 92);
+        {
+          uint8_t tmp[500];
+          memset(tmp, 0, sizeof(tmp));
+          ncm_fonts(tmp, sizeof(tmp));
+          memcpy(p, tmp + 24, 92);
+        }
+        return 1;
+      case 0x0026: u[0] = 1; return 1;    /* SPI_GETDRAGFULLWINDOWS */
+      case 0x002D: /* SPI_GETICONMETRICS */
+        if (u[0] >= 16) {
+          u[1] = 75;
+          u[2] = 75;
+          u[3] = 1;
+        }
+        return 1;
+      case 0x0032: case 0x0034: case 0x0036: case 0x003A: case 0x003C: case 0x003E:
+      case 0x0042: case 0x0048: case 0x002B: case 0x0044:
+        /* FILTERKEYS, TOGGLEKEYS, MOUSEKEYS, STICKYKEYS, ACCESSTIMEOUT,
+         * SERIALKEYS, HIGHCONTRAST, ANIMATION, MINIMIZEDMETRICS (cbSize na
+         * frente): tudo desligado. KEYBOARDPREF (0x44): BOOL */
+        if (a == 0x0044) u[0] = 0;
+        else if (u[0] > 4 && u[0] <= 256) memset(u + 1, 0, u[0] - 4);
+        return 1;
+      case 0x0038: case 0x0046: case 0x005E: case 0x005F: u[0] = 0; return 1; /* SHOWSOUNDS, SCREENREADER, MOUSETRAILS, SNAPTODEFBUTTON */
+      case 0x0064: case 0x0065: u[0] = 4; return 1;   /* SPI_GETMOUSEHOVERWIDTH / HEIGHT */
+      case 0x0066: u[0] = 400; return 1;               /* SPI_GETMOUSEHOVERTIME */
+      case 0x006A: u[0] = 400; return 1;               /* SPI_GETMENUSHOWDELAY */
+      case 0x0070: u[0] = 10; return 1;                /* SPI_GETMOUSESPEED */
+      case 0x2000: u[0] = 200000; return 1; /* SPI_GETFOREGROUNDLOCKTIMEOUT */
+      case 0x2002: u[0] = 0; return 1;      /* SPI_GETACTIVEWNDTRKTIMEOUT */
+      case 0x2004: u[0] = 3; return 1;      /* SPI_GETFOREGROUNDFLASHCOUNT */
+      case 0x2006: case 0x200E: case 0x2010: u[0] = 1; return 1; /* CARETWIDTH, FOCUSBORDERWIDTH/HEIGHT */
+      case 0x2008: u[0] = 1200; return 1;   /* SPI_GETMOUSECLICKLOCKTIME */
+      case 0x2016: u[0] = 5; return 1;      /* SPI_GETMESSAGEDURATION */
+    }
+    if (a >= 0x1000 && a < 0x2000 && !(a & 1)) {
+      /* SPI_GET* de BOOL (efeitos visuais): os ligados no Windows 10 */
+      switch (a) {
+        case 0x1002: case 0x1004: case 0x1006: case 0x1008: case 0x100E: case 0x1012:
+        case 0x1014: case 0x1016: case 0x1018: case 0x101A: case 0x1020: case 0x1024:
+        case 0x103E: case 0x1042: case 0x1048:
+          *(BOOL*)p = 1;
+          break;
+        default:
+          *(BOOL*)p = 0;
+      }
+      return 1;
+    }
+  }
+  {
+    static volatile int nlog;
+    if (__sync_fetch_and_add(&nlog, 1) < 16) wlogx("SystemParametersInfo sem resposta: ", a);
+  }
   if (p) memset(p, 0, 4);
   return 0;
 }
@@ -3713,6 +3882,7 @@ static WINAPI HANDLE LoadIconW(HANDLE inst, const wchar16* name) {
   (void)name;
   return (HANDLE)(uintptr_t)0x10024;
 }
+HANDLE wicon_new(void); /* uimisc.c */
 HANDLE WINAPI wLoadBitmapW(HANDLE inst, const wchar16* name);
 static WINAPI HANDLE LoadImageW(HANDLE inst, const wchar16* name, DWORD type, int cx, int cy, DWORD fl) {
   (void)cx;
@@ -3725,6 +3895,7 @@ static WINAPI HANDLE LoadImageW(HANDLE inst, const wchar16* name, DWORD type, in
     return 0;
   }
   if (type == 2 && !inst && (uintptr_t)name < 0x10000) return cursor_sys((uintptr_t)name); /* OCR_* = IDC_* */
+  if (type == 1 && !(fl & 0x8000)) return wicon_new(); /* icone sem LR_SHARED: um por pedido */
   return (HANDLE)(uintptr_t)(type == 2 ? 0x10020 : 0x10024);
 }
 static WINAPI BOOL DestroyIcon(HANDLE h) {
@@ -3732,7 +3903,8 @@ static WINAPI BOOL DestroyIcon(HANDLE h) {
   return 1;
 }
 static WINAPI HANDLE CopyImage(HANDLE h, DWORD type, int cx, int cy, DWORD fl) {
-  (void)type; (void)cx; (void)cy; (void)fl;
+  (void)cx; (void)cy; (void)fl;
+  if (type == 1 && h) return wicon_new(); /* IMAGE_ICON: handle novo (ver wicon_new) */
   return h;
 }
 static WINAPI BOOL DrawIconEx(HANDLE dc, int x, int y, HANDLE icon, int cx, int cy, DWORD step, HANDLE br, DWORD fl) {
@@ -3741,34 +3913,46 @@ static WINAPI BOOL DrawIconEx(HANDLE dc, int x, int y, HANDLE icon, int cx, int 
 }
 static WINAPI BOOL DrawIcon(HANDLE dc, int x, int y, HANDLE icon) { return DrawIconEx(dc, x, y, icon, 0, 0, 0, 0, 3); }
 /* A forma vai para o WIN (k_gui_cursor, build 497); kernel antigo: nada
- * muda na tela. SetCursor(0) esconderia a seta: aqui fica como esta. */
+ * muda na tela. SetCursor(0) e ShowCursor(FALSE) escondem a seta (SETA_NADA,
+ * build 523; antes vira a seta): a SDL dos jogos com a mira presa esconde e
+ * recentraliza, e a seta do WIN andando solta por cima confundia a mira e
+ * o menu do AssaultCube. O WIN so aplica a forma na janela com foco. */
+#define WSETA_NADA 7
 static HANDLE cur_now = (HANDLE)(uintptr_t)WCUR_SETA;
-HANDLE wset_cursor(HANDLE c) {
+static void cur_send(struct wgui* g, uintptr_t v) {
   typedef int (*kc_fn)(int);
   static kc_fn kc;
-  static int tried, last;
-  HANDLE old = cur_now;
-  uintptr_t v = (uintptr_t)c;
-  int n;
-  if (!c) return old;
-  cur_now = c;
-  n = v > 0x10040u && v <= 0x10046u ? (int)(v - 0x10040u) : 0;
+  static int tried;
+  int n = v > 0x10040u && v <= 0x10046u ? (int)(v - 0x10040u) : 0;
+  if (g && (g->cur_null || g->show_cnt < 0)) n = WSETA_NADA;
   if (!tried) {
-    tried = 1;
     kc = (kc_fn)k_dl_sym(0, "k_gui_cursor", 0);
+    tried = 1;
   }
-  if (kc && n != last) {
-    last = n;
-    kc(n);
+  if (!kc || (g && g->cur_sent == n + 1)) return;
+  /* so guarda o que o kernel aceitou: a SDL esconde a seta antes de a janela
+   * existir (k_gui_cursor -1) e, guardado, o pedido nunca mais ia */
+  {
+    int r = kc(n);
+    if (g && r == 0) g->cur_sent = n + 1;
   }
+}
+HANDLE wset_cursor(HANDLE c) {
+  struct wgui* g = gui_get();
+  HANDLE old = cur_now;
+  if (g) g->cur_null = !c;
+  if (c) cur_now = c;
+  cur_send(g, (uintptr_t)cur_now);
   return old;
 }
 static WINAPI HANDLE SetCursor(HANDLE c) { return wset_cursor(c); }
 static WINAPI HANDLE GetCursor(void) { return cur_now; }
 static WINAPI BOOL GetCursorPos(struct point* p) {
   struct wgui* g = (struct wgui*)wp()->user;
-  p->x = mouse_sx + (g ? g->scr_dx + g->warp_dx : 0);
-  p->y = mouse_sy + (g ? g->scr_dy + g->warp_dy : 0);
+  int x = mouse_sx, y = mouse_sy;
+  glm_screen(g, &x, &y);
+  p->x = x + (g ? g->scr_dx + g->warp_dx : 0);
+  p->y = y + (g ? g->scr_dy + g->warp_dy : 0);
   return 1;
 }
 /* SetCursorPos: o kernel nao move o cursor do WIN, entao o processo guarda
@@ -3778,11 +3962,45 @@ static WINAPI BOOL GetCursorPos(struct point* p) {
  * gera movimento e centraliza com SetCursorPos; sem efeito, cada
  * SDL_PollEvent gerava outro evento e o jogo nunca saia do laco de eventos
  * (travava ao clicar/atirar). */
+/* Com a seta longe do ponto pedido (mais de 1/4 da janela), ela tambem vai
+ * para la de verdade (k_gui_warp, build 523): sem isso a seta do WIN, solta,
+ * chegava a borda da tela e a mira parava de virar. So de vez em quando, nao
+ * a cada SetCursorPos: os movimentos que ja estavam na fila do WIN vem da
+ * posicao antiga (mouse_rebase conserta). */
+static void cur_recenter(struct wgui* g, int x, int y) {
+  typedef int (*kw_fn)(int, int);
+  static kw_fn kw;
+  static int tried;
+  struct wwin* w = g->active;
+  int rx = x - g->scr_dx, ry = y - g->scr_dy, lim;
+  if (!tried) {
+    kw = (kw_fn)k_dl_sym(0, "k_gui_warp", 0);
+    tried = 1;
+  }
+  if (!kw || g->cur_root || !w || w->destroyed || !g->raw_on) return;
+  glm_unscreen(g, &rx, &ry);
+  lim = (w->w < w->h ? w->w : w->h) / 4;
+  if (lim < 16) lim = 16;
+  if (rx - mouse_sx < lim && mouse_sx - rx < lim && ry - mouse_sy < lim && mouse_sy - ry < lim) return;
+  if (kw(rx, ry) != 0) return;
+  g->rb_px = mouse_sx;
+  g->rb_py = mouse_sy;
+  g->rb_cx = rx;
+  g->rb_cy = ry;
+  g->rb_until = wnow_ms() + 150;
+  mouse_sx = rx;
+  mouse_sy = ry;
+}
 static WINAPI BOOL SetCursorPos(int x, int y) {
   struct wgui* g = gui_get();
+  int mx, my;
   if (!g) return 0;
-  g->warp_dx = x - (mouse_sx + g->scr_dx);
-  g->warp_dy = y - (mouse_sy + g->scr_dy);
+  cur_recenter(g, x, y);
+  mx = mouse_sx;
+  my = mouse_sy;
+  glm_screen(g, &mx, &my);
+  g->warp_dx = x - (mx + g->scr_dx);
+  g->warp_dy = y - (my + g->scr_dy);
   return 1;
 }
 /* Janela mais funda no ponto (tela = canvas). O Chromium a pergunta para cada
@@ -3797,7 +4015,14 @@ static WINAPI HANDLE WindowFromPoint(struct point pt) {
   if (title) return t;
   return hit_child(t, pt.x - t->cx, pt.y - t->cy, &x, &y);
 }
-static WINAPI int ShowCursor(BOOL s) { return s ? 1 : 0; }
+/* contador como no Windows: comeca em 0 (com rato), a seta some abaixo de 0 */
+static WINAPI int ShowCursor(BOOL s) {
+  struct wgui* g = gui_get();
+  if (!g) return s ? 1 : 0;
+  g->show_cnt += s ? 1 : -1;
+  cur_send(g, (uintptr_t)cur_now);
+  return g->show_cnt;
+}
 static WINAPI short GetKeyState(int vk) {
   if (vk == 0x10 || vk == 0xA0 || vk == 0xA1) vk = key_down[0x10] ? 0x10 : vk; /* Shift */
   if (vk == 0xA2 || vk == 0xA3) vk = 0x11;                                   /* Ctrl esq/dir */
@@ -4030,7 +4255,7 @@ const struct wine_sym gui_syms[] = {
     S(SendMessageW), S(SendMessageTimeoutW), S(SendNotifyMessageW), S(CallWindowProcW),
     S(MsgWaitForMultipleObjectsEx), S(MsgWaitForMultipleObjects), S(GetQueueStatus), S(BeginPaint), S(EndPaint),
     {"DefWindowProcW", (void*)wDefWindowProcW}, S(SetTimer), S(KillTimer), S(GetSystemMetrics),
-    S(GetSystemMetricsForDpi), S(GetDpiForSystem), S(GetDpiForWindow), S(SetProcessDPIAware), S(ChangeWindowMessageFilterEx), S(ChangeWindowMessageFilter), S(GetCaretBlinkTime),
+    S(GetSystemMetricsForDpi), S(GetDpiForSystem), S(GetDpiForWindow), S(GetThreadDpiAwarenessContext), S(SetThreadDpiAwarenessContext), S(GetWindowDpiAwarenessContext), S(AreDpiAwarenessContextsEqual), S(GetAwarenessFromDpiAwarenessContext), S(SetProcessDPIAware), S(ChangeWindowMessageFilterEx), S(ChangeWindowMessageFilter), S(GetCaretBlinkTime),
     S(SetProcessDpiAwarenessContext), S(SetProcessDpiAwareness), S(AdjustWindowRectEx), S(AdjustWindowRect),
     S(AdjustWindowRectExForDpi), S(IsProcessDPIAware), S(GetWindowInfo),
     S(SystemParametersInfoW), S(LoadCursorW), S(LoadIconW), S(LoadImageW), S(DestroyIcon), S(CopyImage),

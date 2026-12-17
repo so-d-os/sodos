@@ -1972,14 +1972,25 @@ static WINAPI BOOL IsCharAlphaW(wchar16 c) {
 }
 static WINAPI BOOL IsCharAlphaNumericW(wchar16 c) { return IsCharAlphaW(c) || (c >= '0' && c <= '9'); }
 
-/* icones: um handle simbolico por pedido */
+/* icones: um handle simbolico por pedido. Cada icone criado ou copiado ganha
+ * um valor proprio (0x11000..0x1FFFC, fora dos fixos 0x10020..0x10046 e dos
+ * handles de objeto 0x200..0x4200). Antes todos eram 0x10024: o Electron guarda
+ * o icone da bandeja num ScopedHICON(CopyIcon(img)), e a segunda troca do
+ * icone (o Discord muda o da bandeja logo depois do login) dava reset() com o
+ * mesmo handle, CHECK de "self-reset" e abort do processo principal; a janela
+ * ficava preta (16/12/2026). */
+HANDLE wicon_new(void) {
+  static volatile uint32_t n;
+  uint32_t k = __sync_add_and_fetch(&n, 1);
+  return (HANDLE)(uintptr_t)(0x11000u + (k % 0x3C00u) * 4u);
+}
 static WINAPI HANDLE CreateIconIndirect(const void* ii) {
   (void)ii;
-  return (HANDLE)(uintptr_t)0x10024;
+  return wicon_new();
 }
 static WINAPI HANDLE CreateIcon(HANDLE inst, int w, int h, uint8_t pl, uint8_t bpp, const void* a, const void* x) {
   (void)inst; (void)w; (void)h; (void)pl; (void)bpp; (void)a; (void)x;
-  return (HANDLE)(uintptr_t)0x10024;
+  return wicon_new();
 }
 /* Icones ainda sao handles fixos (0x10020/0x10024): o GetIconInfo responde
  * um 32x32 com bitmaps de verdade, que quem chama solta com DeleteObject (o
@@ -2314,7 +2325,7 @@ static WINAPI DWORD ImageList_SetBkColor(HANDLE h, DWORD c) {
 static WINAPI HANDLE ImageList_GetIcon(HANDLE h, int i, DWORD fl) {
   (void)i;
   (void)fl;
-  return il_of(h) ? (HANDLE)(uintptr_t)0x10024 : 0;
+  return il_of(h) ? wicon_new() : 0;
 }
 static WINAPI HANDLE ImageList_Duplicate(HANDLE h) {
   struct imagelist* l = il_of(h);
@@ -2793,6 +2804,40 @@ GP0(GdipDeletePath) GP0(GdipDeletePen) GP0(GdipDrawEllipse) GP0(GdipDrawLine) GP
 GP0(GdipDrawPath) GP0(GdipDrawRectangle) GP0(GdipFillEllipse) GP0(GdipFillPath) GP0(GdipFillPolygon)
 GP0(GdipFillRectangle) GP0(GdipSetPenEndCap) GP0(GdipSetPenLineJoin) GP0(GdipSetPenStartCap)
 GP0(GdipSetSmoothingMode)
+/* As do SumatraPDF 3.6 (texto, caneta e miniatura dos recentes). No stub
+ * generico elas devolviam 0 (Ok) sem preencher a saida, e o Sumatra caia: o
+ * GdipGetImageEncodersSize deixava lixo no tamanho (HeapAlloc de 1,7 GB nulo,
+ * 0xC0000005 logo depois de abrir o PDF). */
+GP0(GdipFillRectangleI) GP0(GdipSetSolidFillColor) GP0(GdipDrawString) GP0(GdipDeleteFont)
+GP0(GdipSetStringFormatFlags) GP0(GdipSetStringFormatLineAlign) GP0(GdipSetStringFormatTrimming)
+GP0(GdipDeleteStringFormat) GP0(GdipSetCompositingMode) GP0(GdipSetCompositingQuality) GP0(GdipSetPageUnit)
+GP0(GdipSetTextRenderingHint) GP0(GdipSaveImageToFile) GP0(GdipMeasureString)
+GPOUT(GdipCreateFontFromLogfontA, 2) GPOUT(GdipCreateFontFromLogfontW, 2) GPOUT(GdipStringFormatGetGenericDefault, 0)
+GPOUT(GdipCloneStringFormat, 1) GPOUT(GdipCreateStringFormat, 2) GPOUT(GdipCreatePen2, 3)
+GPOUT(GdipGetImageGraphicsContext, 1) GPOUT(GdipCreateBitmapFromScan0, 5)
+/* sem codificadores: 0 codificadores, 0 bytes (o Sumatra nao salva a miniatura) */
+static WINAPI int GdipGetImageEncodersSize(DWORD* num, DWORD* size) {
+  if (num) *num = 0;
+  if (size) *size = 0;
+  return GP_FAIL;
+}
+GP0(GdipGetImageEncoders)
+/* shlwapi: le um valor do registro. Sem a funcao, o stub devolvia 0
+ * (ERROR_SUCCESS) sem preencher nada; aqui "nao achou" (o SumatraPDF procura
+ * a instalacao e o leitor padrao). */
+static WINAPI DWORD SHGetValueW(HANDLE key, const wchar16* sub, const wchar16* val, DWORD* type, void* data,
+                               DWORD* cb) {
+  (void)key; (void)sub; (void)val; (void)data;
+  if (type) *type = 0;
+  if (cb) *cb = 0;
+  return 2; /* ERROR_FILE_NOT_FOUND */
+}
+static WINAPI DWORD SHGetValueA(HANDLE key, const char* sub, const char* val, DWORD* type, void* data, DWORD* cb) {
+  (void)key; (void)sub; (void)val; (void)data;
+  if (type) *type = 0;
+  if (cb) *cb = 0;
+  return 2;
+}
 
 /* ---------- GDI+ de imagens: PNG -> bitmap -> HBITMAP ----------
  * O que o WinRAR faz com os icones da barra (PNG nos recursos):
@@ -3124,6 +3169,21 @@ static uint8_t* stream_read_all(void* st, size_t* n) {
   return b;
 }
 
+
+/* wic.c (WindowsCodecs): o mesmo leitor de PNG e a mesma leitura de IStream.
+ * Pixels em B,G,R,A sem pre-multiplicar, de cima para baixo (wheap_free). */
+uint32_t* wpng_decode(const uint8_t* buf, size_t n, int* w, int* h) {
+  struct gpbitmap* b = png_decode(buf, n);
+  uint32_t* px;
+  if (!b) return 0;
+  px = b->px;
+  *w = b->w;
+  *h = b->h;
+  b->magic = 0;
+  wheap_free(b);
+  return px;
+}
+uint8_t* wstream_read_all(void* st, size_t* n) { return stream_read_all(st, n); }
 static WINAPI int gp_hook(uintptr_t* token) {
   if (token) *token = 1;
   return 0;
@@ -3607,7 +3667,14 @@ const struct wine_sym uimisc_syms[] = {
     S(GdipCreatePath), S(GdipCreatePen1), S(GdipCreateSolidFill), S(GdipDeleteBrush), S(GdipDeleteGraphics),
     S(GdipDeletePath), S(GdipDeletePen), S(GdipDrawEllipse), S(GdipDrawLine), S(GdipDrawLineI), S(GdipDrawPath),
     S(GdipDrawRectangle), S(GdipFillEllipse), S(GdipFillPath), S(GdipFillPolygon), S(GdipFillRectangle),
-    S(GdipSetPenEndCap), S(GdipSetPenLineJoin), S(GdipSetPenStartCap), S(GdipSetSmoothingMode), S(MulDiv),
+    S(GdipSetPenEndCap), S(GdipSetPenLineJoin), S(GdipSetPenStartCap), S(GdipSetSmoothingMode),
+    S(GdipFillRectangleI), S(GdipSetSolidFillColor), S(GdipDrawString), S(GdipDeleteFont),
+    S(GdipSetStringFormatFlags), S(GdipSetStringFormatLineAlign), S(GdipSetStringFormatTrimming),
+    S(GdipDeleteStringFormat), S(GdipSetCompositingMode), S(GdipSetCompositingQuality), S(GdipSetPageUnit),
+    S(GdipSetTextRenderingHint), S(GdipSaveImageToFile), S(GdipMeasureString), S(GdipCreateFontFromLogfontA),
+    S(GdipCreateFontFromLogfontW), S(GdipStringFormatGetGenericDefault), S(GdipCloneStringFormat),
+    S(GdipCreateStringFormat), S(GdipCreatePen2), S(GdipGetImageGraphicsContext), S(GdipCreateBitmapFromScan0),
+    S(GdipGetImageEncodersSize), S(GdipGetImageEncoders), S(SHGetValueW), S(SHGetValueA), S(MulDiv),
     S(GlobalSize), S(GetCompressedFileSizeW), S(GetPhysicallyInstalledSystemMemory), S(GetCPInfoExW),
     S(GetActiveProcessorGroupCount), S(GetActiveProcessorCount), S(GetMaximumProcessorGroupCount),
     S(AppPolicyGetProcessTerminationMethod), S(OpenSemaphoreW), S(CreateNamedPipeW), S(ConnectNamedPipe),

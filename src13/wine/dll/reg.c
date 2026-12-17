@@ -31,6 +31,7 @@ struct rkey {
   char* path;       /* "HKLM\SOFTWARE\..." em minusculas */
   struct rval* vals;
   int dirty;        /* mudou neste processo: vai para o disco */
+  int from_file;    /* veio do REGISTRO.DAT (some daqui se sumir de la) */
 };
 const char* wine_dir(const char* rel); /* file.c */
 
@@ -39,7 +40,16 @@ struct wreg {
   char** deleted;   /* chaves apagadas neste processo (e as de baixo) */
   int ndel, capdel;
   int any_dirty;
+  unsigned seen_gen; /* reg_gen da ultima vez que este processo leu o disco */
 };
+/* Conta as gravacoes do REGISTRO.DAT. A variavel e do WINE.DLL, a mesma para
+ * todos os processos desta copia: quem ve o numero mudar rele do disco as
+ * chaves que nao mudou. No Windows o registro e um so; o Office Click-to-Run
+ * guarda em HKLM o estado das tarefas da instalacao (scenario\install\
+ * tasksstate) e o processo principal e o servico ClickToRunSvc leem o que o
+ * outro gravou. Sem isso o servico refazia tarefas ja feitas pelo principal e
+ * a instalacao era cancelada depois do download (16/12/2026). */
+static volatile unsigned reg_gen;
 
 static char* sdup(const char* s) {
   size_t n = strlen(s) + 1;
@@ -141,49 +151,177 @@ static void key_remove_tree(struct wreg* r, const char* path) {
     }
   }
 }
-static void reg_parse(struct wreg* r, const uint8_t* b, int n) {
+/* 1 se o arquivo foi lido ate o fim, sem registro cortado */
+static int reg_parse(struct wreg* r, const uint8_t* b, int n) {
   int i = (int)sizeof(REGF_MAGIC) - 1;
   struct rkey* k = 0;
   char tmp[600];
   while (i < n) {
     uint8_t t = b[i++];
     uint16_t l;
-    if (i + 2 > n) break;
+    if (i + 2 > n) return 0;
     memcpy(&l, b + i, 2);
     i += 2;
-    if (i + l > n || l >= sizeof(tmp)) break;
+    if (i + l > n || l >= sizeof(tmp)) return 0;
     memcpy(tmp, b + i, l);
     tmp[l] = 0;
     i += l;
     if (t == 'K') {
       k = key_make(r, tmp);
+      if (k) k->from_file = 1;
     } else if (t == 'V') {
       DWORD type, size;
-      if (i + 8 > n) break;
+      if (i + 8 > n) return 0;
       memcpy(&type, b + i, 4);
       memcpy(&size, b + i + 4, 4);
       i += 8;
-      if (size > (DWORD)(n - i)) break;
+      if (size > (DWORD)(n - i)) return 0;
       if (k) val_set(k, tmp, type, b + i, size);
       i += (int)size;
     } else {
-      break;
+      return 0;
     }
   }
+  return 1;
 }
-static void reg_load(struct wreg* r) {
+/* 1 = r tem o arquivo inteiro (ou o arquivo nao existe); 0 = nao deu para ler.
+ * Antes o tamanho (k_fsize) e a leitura (k_fread) eram duas chamadas: se outro
+ * processo gravava no meio, ou o k_malloc falhava com a arena baixa cheia, a
+ * leitura saia vazia ou cortada, e o reg_save gravava por cima o registro so
+ * com as chaves daquele processo. Assim o REGISTRO.DAT caiu de 40 KB para
+ * 3 KB e o Office perdeu a configuracao da instalacao (16/12/2026). O k_fload
+ * le o arquivo todo de uma vez, com a trava do disco: se veio menos que o
+ * buffer, e o arquivo inteiro de um instante so. */
+static int reg_load(struct wreg* r) {
   char f[200];
-  int n;
+  int n, got, tries;
   uint8_t* b;
   struct rkey* k;
   reg_file(f);
-  n = k_fsize(f);
-  if (n <= (int)sizeof(REGF_MAGIC) - 1) return;
-  b = (uint8_t*)k_malloc((unsigned)n);
-  if (!b) return;
-  if (k_fread(f, 0, (char*)b, n) == n && !memcmp(b, REGF_MAGIC, sizeof(REGF_MAGIC) - 1)) reg_parse(r, b, n);
-  k_free(b);
-  for (k = r->keys; k; k = k->next) k->dirty = 0;
+  for (tries = 0; tries < 8; tries++) {
+    n = k_fsize(f);
+    if (n < 0) return 1; /* ainda nao existe: registro so com o padrao */
+    if (n <= (int)sizeof(REGF_MAGIC) - 1) return 1;
+    b = (uint8_t*)k_malloc((unsigned)n + 4096);
+    if (!b) return 0;
+    got = k_fload(f, (char*)b, n + 4096);
+    if (got >= n + 4096 - 1) { /* cresceu mais que a folga: de novo */
+      k_free(b);
+      continue;
+    }
+    if (got <= (int)sizeof(REGF_MAGIC) - 1 || memcmp(b, REGF_MAGIC, sizeof(REGF_MAGIC) - 1) ||
+        !reg_parse(r, b, got)) {
+      k_free(b);
+      return 0;
+    }
+    k_free(b);
+    for (k = r->keys; k; k = k->next) k->dirty = 0;
+    return 1;
+  }
+  return 0;
+}
+/* Um reg_save por vez entre os processos desta copia do WINE.DLL (a variavel
+ * e uma so para todos): sem isso dois processos leem o mesmo arquivo, cada um
+ * junta o que mudou e o segundo a gravar apaga o que o primeiro gravou. Dono
+ * que morreu segurando: depois de 3 s segue assim mesmo. */
+static volatile int reg_lock;
+static void reg_lock_take(void) {
+  unsigned t0 = k_ms();
+  while (__sync_lock_test_and_set(&reg_lock, 1)) {
+    if (k_ms() - t0 > 3000) return;
+    k_thread_yield();
+  }
+}
+static void reg_lock_drop(void) { __sync_lock_release(&reg_lock); }
+static int reg_is_deleted(struct wreg* r, const char* path) {
+  int i;
+  for (i = 0; i < r->ndel; i++) {
+    size_t n = strlen(r->deleted[i]);
+    if (!strncmp(path, r->deleted[i], n) && (path[n] == 0 || path[n] == '\\')) return 1;
+  }
+  return 0;
+}
+/* Mesmos valores (nome, tipo e dados), em qualquer ordem? */
+static int vals_equal(struct rkey* a, struct rkey* b) {
+  struct rval* v;
+  int na = 0, nb = 0;
+  for (v = a->vals; v; v = v->next) na++;
+  for (v = b->vals; v; v = v->next) {
+    struct rval* w = val_find(a, v->name);
+    nb++;
+    if (!w || w->type != v->type || w->size != v->size || (v->size && memcmp(w->data, v->data, v->size))) return 0;
+  }
+  return na == nb;
+}
+/* Traz para r o que esta em t (o arquivo), menos as chaves que este processo
+ * mudou ou apagou e ainda nao gravou. Chave que veio do arquivo e sumiu dele
+ * (outro processo apagou) sai tambem. Outras threads deste processo podem
+ * estar lendo as chaves agora (o ClickToRunSvc usa o registro de varias): so
+ * as chaves que mudaram sao trocadas, a lista nova de valores entra de uma
+ * vez e a velha, e a chave tirada da lista, nao sao liberadas (o pouco que
+ * fica e so do que outro processo mudou). Liberar aqui derrubou o instalador
+ * do Office com a memoria trocada embaixo dele (16/12/2026). */
+static void reg_sync_from(struct wreg* r, struct wreg* t) {
+  struct rkey* k;
+  struct rkey** pp;
+  for (k = t->keys; k; k = k->next) {
+    struct rkey* d = key_find(r, k->path);
+    struct rkey tmp;
+    struct rval* v;
+    if (d && d->dirty) continue;
+    if (!d && reg_is_deleted(r, k->path)) continue;
+    if (d && vals_equal(d, k)) {
+      d->from_file = 1;
+      continue;
+    }
+    memset(&tmp, 0, sizeof(tmp));
+    for (v = k->vals; v; v = v->next) val_set(&tmp, v->name, v->type, v->data, v->size);
+    if (!d) {
+      d = (struct rkey*)wzalloc(sizeof(*d));
+      if (!d) continue;
+      d->path = sdup(k->path);
+      d->vals = tmp.vals;
+      d->from_file = 1;
+      d->next = r->keys;
+      __sync_synchronize();
+      r->keys = d;
+      continue;
+    }
+    __sync_synchronize();
+    d->vals = tmp.vals; /* a lista velha fica (pode estar sendo lida) */
+    d->from_file = 1;
+  }
+  pp = &r->keys;
+  while (*pp) {
+    k = *pp;
+    if (k->from_file && !k->dirty && !key_find(t, k->path)) *pp = k->next; /* fica na memoria */
+    else pp = &k->next;
+  }
+}
+static void reg_free_tmp(struct wreg* t) {
+  key_remove_tree(t, "hklm");
+  key_remove_tree(t, "hkcu");
+  key_remove_tree(t, "hkcr");
+  key_remove_tree(t, "hku");
+  while (t->keys) { /* raizes fora dessas quatro */
+    struct rkey* k = t->keys;
+    t->keys = k->next;
+    key_clear(k);
+    k_free(k->path);
+    k_free(k);
+  }
+  k_free(t);
+}
+/* 0 se nao deu para ler o arquivo: r fica como estava (sem isso as chaves que
+ * "sumiram" do arquivo vazio saiam da memoria) */
+static int reg_resync(struct wreg* r) {
+  struct wreg* t = (struct wreg*)wzalloc(sizeof(*t));
+  int ok;
+  if (!t) return 0;
+  ok = reg_load(t);
+  if (ok) reg_sync_from(r, t);
+  reg_free_tmp(t);
+  return ok;
 }
 static void reg_mark(struct wreg* r, struct rkey* k) {
   if (k) k->dirty = 1;
@@ -210,16 +348,22 @@ static void reg_save(struct wreg* r) {
   char f[200];
   uint8_t* b;
   size_t total = sizeof(REGF_MAGIC) - 1, o;
-  int i;
+  int i, saved = 0;
+  unsigned gen;
   if (!r || !r->any_dirty) return;
   t = (struct wreg*)wzalloc(sizeof(*t));
   if (!t) return;
-  reg_load(t);
-  for (i = 0; i < r->ndel; i++) {
-    key_remove_tree(t, r->deleted[i]);
-    k_free(r->deleted[i]);
+  reg_lock_take();
+  gen = reg_gen;
+  if (!reg_load(t)) {
+    /* nao grava um registro que nao conseguiu ler: o que mudou continua
+     * marcado e vai na proxima gravacao (outra chave, RegFlushKey, saida) */
+    reg_lock_drop();
+    reg_free_tmp(t);
+    wlog("registro: nao li o REGISTRO.DAT inteiro, gravacao adiada", "");
+    return;
   }
-  r->ndel = 0;
+  for (i = 0; i < r->ndel; i++) key_remove_tree(t, r->deleted[i]);
   for (k = r->keys; k; k = k->next) {
     struct rkey* d;
     struct rval* v;
@@ -228,9 +372,7 @@ static void reg_save(struct wreg* r) {
     if (!d) continue;
     key_clear(d);
     for (v = k->vals; v; v = v->next) val_set(d, v->name, v->type, v->data, v->size);
-    k->dirty = 0;
   }
-  r->any_dirty = 0;
   for (k = t->keys; k; k = k->next) {
     struct rval* v;
     total += 3 + strlen(k->path);
@@ -260,14 +402,26 @@ static void reg_save(struct wreg* r) {
       }
     }
     reg_file(f);
-    k_fsave(f, (const char*)b, (int)o);
+    saved = k_fsave(f, (const char*)b, (int)o) >= 0;
     k_free(b);
   }
-  key_remove_tree(t, "hklm");
-  key_remove_tree(t, "hkcu");
-  key_remove_tree(t, "hkcr");
-  key_remove_tree(t, "hku");
-  k_free(t);
+  if (saved) {
+    /* gravou: so agora o que mudou deixa de estar pendente (se a gravacao
+     * falhava, as marcas ja tinham sido limpas e a mudanca se perdia) */
+    for (i = 0; i < r->ndel; i++) k_free(r->deleted[i]);
+    r->ndel = 0;
+    for (k = r->keys; k; k = k->next) k->dirty = 0;
+    r->any_dirty = 0;
+    /* o arquivo e t agora: este processo fica igual a ele. Se ninguem gravou
+     * no meio (gen igual), nao precisa reler na proxima chamada */
+    reg_sync_from(r, t);
+    if (__sync_bool_compare_and_swap(&reg_gen, gen, gen + 1)) r->seen_gen = gen + 1;
+    else __sync_fetch_and_add(&reg_gen, 1);
+  } else {
+    wlog("registro: falha ao gravar o REGISTRO.DAT, gravacao adiada", "");
+  }
+  reg_lock_drop();
+  reg_free_tmp(t);
 }
 /* ExitProcess (k32.c) */
 void reg_flush_process(void) {
@@ -279,7 +433,12 @@ static struct wreg* reg_get(void) {
   struct wproc* p = wp();
   struct wreg* r = (struct wreg*)p->reg;
   struct rkey* k;
-  if (r) return r;
+  if (r) {
+    unsigned g = reg_gen;
+    if (r->seen_gen != g && reg_resync(r)) /* outro processo gravou o REGISTRO.DAT */
+      r->seen_gen = g; /* se nao deu para ler, tenta de novo na proxima */
+    return r;
+  }
   r = (struct wreg*)wzalloc(sizeof(*r));
   if (!r) return 0;
   p->reg = r;
@@ -326,6 +485,59 @@ static struct wreg* reg_get(void) {
   }
   key_make(r, "hkcu\\software\\microsoft\\windows\\currentversion");
   {
+    /* .NET Framework 4.8 posto a mao em D:\WINE\Microsoft.NET (o instalador
+     * da Microsoft nao roda): o mscoreei.dll acha o runtime por estas chaves.
+     * Sem redirecao WOW6432Node aqui: o processo de 32 bits le a chave sem
+     * o WOW6432Node, entao o caminho dela depende do WINE (NET_32). */
+#ifdef __i386__
+#define NET_32 1
+#else
+#define NET_32 0
+#endif
+    const char* fw = wine_dir("Microsoft.NET\\Framework\\v4.0.30319\\mscoreei.dll");
+    if (k_fsize(fw) > 0) {
+      static const char* const roots[] = {"hklm\\software\\microsoft\\", "hklm\\software\\wow6432node\\microsoft\\", 0};
+      int i;
+      char kp[120];
+      for (i = 0; roots[i]; i++) {
+        strcpy(kp, roots[i]);
+        strcat(kp, ".netframework");
+        k = key_make(r, kp);
+        if (k) {
+          set_sz(k, "InstallRoot", wine_dir(i || NET_32 ? "Microsoft.NET\\Framework\\" : "Microsoft.NET\\Framework64\\"));
+          set_dw(k, "Enable64Bit", 1);
+          set_sz(k, "DbgManagedDebugger", "");
+        }
+        strcat(kp, "\\policy\\v4.0");
+        k = key_make(r, kp);
+        if (k) set_sz(k, "30319", "30319-30319");
+        strcpy(kp, roots[i]);
+        strcat(kp, "net framework setup\\ndp\\v4\\full");
+        k = key_make(r, kp);
+        if (k) {
+          set_dw(k, "Release", 528040);
+          set_sz(k, "Version", "4.8.04084");
+          set_dw(k, "Install", 1);
+          set_sz(k, "InstallPath", wine_dir(i || NET_32 ? "Microsoft.NET\\Framework\\v4.0.30319\\" : "Microsoft.NET\\Framework64\\v4.0.30319\\"));
+          set_dw(k, "Servicing", 0);
+        }
+        strcpy(kp, roots[i]);
+        strcat(kp, "net framework setup\\ndp\\v4\\client");
+        k = key_make(r, kp);
+        if (k) {
+          set_dw(k, "Release", 528040);
+          set_sz(k, "Version", "4.8.04084");
+          set_dw(k, "Install", 1);
+          /* o WPF (NativeWPFDLLLoader) acha a pasta WPF\ por este */
+          set_sz(k, "InstallPath", wine_dir(i || NET_32 ? "Microsoft.NET\\Framework\\v4.0.30319\\" : "Microsoft.NET\\Framework64\\v4.0.30319\\"));
+        }
+        strcpy(kp, roots[i]);
+        strcat(kp, "net framework setup\\ndp\\v4.0.30319");
+        key_make(r, kp);
+      }
+    }
+  }
+  {
     /* navegador padrao: o Electron confere HKCR\<esquema>\shell\open antes do
      * ShellExecute da URL. O comando e so para constar: quem escolhe o
      * navegador e o LINKEXT do SODOS (LINKEXT.CFG, HTTP,HTTPS=programa; proc.c) */
@@ -349,7 +561,9 @@ static struct wreg* reg_get(void) {
       if (k) set_sz(k, "", "rundll32.exe url.dll,FileProtocolHandler %1");
     }
   }
-  reg_load(r); /* o que os programas gravaram (por cima do padrao) */
+  r->seen_gen = reg_gen;
+  if (!reg_load(r)) /* o que os programas gravaram (por cima do padrao) */
+    r->seen_gen = reg_gen - 1; /* nao deu para ler: o reg_get rele depois */
   return r;
 }
 

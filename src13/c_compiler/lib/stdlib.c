@@ -368,6 +368,16 @@ void free(void* p) {
   M_UNLOCK();
 }
 
+/* Bytes uteis do bloco (glibc/bionic). Classes pequenas: o tamanho da classe,
+ * que o realloc tambem aproveita sem mover. Skia (SkMemory_malloc) usa. */
+size_t malloc_usable_size(void* p) {
+  struct hdr* h;
+  if (!p) return 0;
+  h = (struct hdr*)p - 1;
+  if (h->magic != HDR_MAGIC) return 0;
+  return h->size;
+}
+
 void* calloc(size_t n, size_t sz) {
   size_t t = n * sz;
   void* p;

@@ -1001,6 +1001,24 @@ int wmf_cocreate(const void* clsid, void** out) {
   return *out != 0;
 }
 
+/* A mesma webcam para o DirectShow (dshow.c): modos MJPEG, quadros e o
+ * conserto do JPEG (DHT) daqui. */
+int wcam_modes(unsigned int (*out)[3], int max) {
+  int n = load_modes(), i;
+  for (i = 0; i < n && i < max; i++) {
+    out[i][0] = modes[i][0];
+    out[i][1] = modes[i][1];
+    out[i][2] = modes[i][2];
+  }
+  return i;
+}
+int wcam_open(int w, int h, int* maxlen) { return kc_ready() ? kc_open(1, w, h, maxlen) : -1; }
+int wcam_frame(void* buf, int max, int* seq, int ms) { return kc_frame(buf, max, seq, ms); }
+int wcam_close(void) { return kc_close ? kc_close() : -1; }
+uint32_t wcam_jpeg_fix(uint8_t* dst, const uint8_t* src, uint32_t n) { return jpeg_fix(dst, src, n); }
+const wchar16* wcam_name(void) { return cam_name; }
+const wchar16* wcam_link(void) { return cam_link; }
+
 /* ---------- funcoes ---------- */
 
 static WINAPI long MFStartup(uint32_t version, DWORD flags) {

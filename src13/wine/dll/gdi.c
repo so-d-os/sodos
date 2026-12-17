@@ -145,6 +145,7 @@ struct dibsh {
   uint32_t mask[3];
   uint32_t pal[256]; /* B,G,R,0 */
   size_t size;
+  int sec_bits;      /* bits dentro de uma secao (CreateFileMapping): nao sao do k_malloc */
 };
 static struct dibsh* dib_list;
 /* Com wnokill (wglock): antes uma thread morta com a dib_lk na mao deixava a
@@ -276,15 +277,23 @@ static void dib_down(struct wgdi* b) {
   memcpy(h->snap, h->bits, h->size);
   h->dirty = 0;
 }
+/* O bitmap do DC pode ja ter sido apagado (DeleteObject com ele ainda
+ * selecionado): o SumatraPDF 3.6 faz isso, e o DeleteDC seguinte lia a
+ * memoria solta (0xC0000005 no DeleteDC ao abrir um PDF). gdi_of confere o
+ * magic. */
+static struct wgdi* dc_bitmap(struct wdc* d) {
+  if (d->bitmap && !gdi_of(d->bitmap)) d->bitmap = 0;
+  return d->bitmap;
+}
 /* antes de o GDI usar o bitmap */
 static void dib_sync_up(struct wgdi* b) {
-  if (!b || !b->dsh) return;
+  if (!b || !gdi_of(b) || !b->dsh) return;
   if (memcmp(b->dsh->bits, b->dsh->snap, b->dsh->size) != 0) dib_up(b);
   b->dsh->dirty = 1;
 }
 /* antes de o programa ler os bits */
 static void dib_sync_down(struct wgdi* b) {
-  if (b && b->dsh && b->dsh->dirty) dib_down(b);
+  if (b && gdi_of(b) && b->dsh && b->dsh->dirty) dib_down(b);
 }
 /* util.c (wine_pid_gone): a memoria dos bitmaps do processo ja vai embora */
 void wdib_pid_gone(uint32_t kpid) {
@@ -317,12 +326,16 @@ static void dib_free(struct wgdi* b) {
     }
   dib_unlock();
   b->dsh = 0;
-  k_free(h->bits);
+  if (!h->sec_bits) k_free(h->bits);
   k_free(h->snap);
   k_free(h);
 }
-/* bitmap com bits no formato do BITMAPINFO (bpp != 32); 0 sem memoria */
-static struct dibsh* dib_new(struct wgdi* b, const uint8_t* bmi, int w, int ah, int bpp, DWORD usage) {
+/* bitmap com bits no formato do BITMAPINFO (bpp != 32); 0 sem memoria.
+ * Com sec (CreateDIBSection sobre um CreateFileMapping), os bits ficam na
+ * secao: o SumatraPDF pede assim as paginas que o MuPDF desenha (24 bits) e
+ * antes a criacao falhava (pagina preta). */
+static struct dibsh* dib_new(struct wgdi* b, const uint8_t* bmi, int w, int ah, int bpp, DWORD usage, HANDLE sec,
+                             DWORD off) {
   struct dibsh* h = (struct dibsh*)wzalloc(sizeof(*h));
   DWORD comp = *(const DWORD*)(bmi + 16), used = *(const DWORD*)(bmi + 32), hs = *(const DWORD*)bmi;
   int i;
@@ -330,10 +343,16 @@ static struct dibsh* dib_new(struct wgdi* b, const uint8_t* bmi, int w, int ah, 
   h->bpp = bpp;
   h->stride = ((w * bpp + 31) / 32) * 4;
   h->size = (size_t)h->stride * (size_t)ah;
-  h->bits = (uint8_t*)wzalloc(h->size);
+  if (sec) {
+    uint8_t* wsection_ptr(HANDLE sec, uint64_t off, uint64_t need, void** ref); /* map.c */
+    h->bits = wsection_ptr(sec, off, h->size, &b->sec);
+    h->sec_bits = 1;
+  } else {
+    h->bits = (uint8_t*)wzalloc(h->size);
+  }
   h->snap = (uint8_t*)wzalloc(h->size);
   if (!h->bits || !h->snap) {
-    if (h->bits) k_free(h->bits);
+    if (h->bits && !h->sec_bits) k_free(h->bits);
     if (h->snap) k_free(h->snap);
     k_free(h);
     return 0;
@@ -369,7 +388,7 @@ struct surf* dc_surf(struct wdc* d) {
     struct wwin* t = win_top(d->win);
     return t && t->s.px ? &t->s : 0;
   }
-  if (d->bitmap && d->bitmap->dsh) dib_sync_up(d->bitmap);
+  if (dc_bitmap(d) && d->bitmap->dsh) dib_sync_up(d->bitmap);
   return d->bitmap && d->bitmap->s.px ? &d->bitmap->s : 0;
 }
 
@@ -549,7 +568,7 @@ static WINAPI HANDLE CreateCompatibleDC(HANDLE ref) {
 static WINAPI BOOL DeleteDC(HANDLE dc) {
   struct wdc* d = dc_of(dc);
   if (!d || d->win) return 0;
-  dib_sync_down(d->bitmap);
+  dib_sync_down(dc_bitmap(d));
   dc_saved_free(d);
   d->magic = 0;
   k_free(d);
@@ -703,7 +722,7 @@ HANDLE WINAPI wSelectObject(HANDLE dc, HANDLE obj) {
       break;
     case G_BITMAP:
       if (d->win) return 0;
-      if (d->bitmap != o) dib_sync_down(d->bitmap); /* sai do DC: o programa pode ler os bits */
+      if (dc_bitmap(d) != o) dib_sync_down(d->bitmap); /* sai do DC: o programa pode ler os bits */
       old = d->bitmap ? d->bitmap : &g->stock[20];
       d->bitmap = o == &g->stock[20] ? 0 : o;
       break;
@@ -1775,10 +1794,23 @@ static WINAPI HANDLE CreateDIBSection(HANDLE dc, const uint8_t* bmi, DWORD usage
   int bpp = *(const uint16_t*)(bmi + 14);
   (void)dc;
   if (b) b->isdib = 1;
-  if (b && !sec && w > 0 && h && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24)) {
+  if (b && w > 0 && h && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24)) {
     struct dibsh* nd = 0;
-    if (!surf_alloc(&b->s, w, h < 0 ? -h : h, 0) || !(nd = dib_new(b, bmi, w, h < 0 ? -h : h, bpp, usage))) {
+    if (!surf_alloc(&b->s, w, h < 0 ? -h : h, 0) ||
+        !(nd = dib_new(b, bmi, w, h < 0 ? -h : h, bpp, usage, sec, off))) {
+      static int said;
+      if (!said) {
+        said = 1;
+        wlogx("CreateDIBSection: sem memoria ou secao pequena, bpp ", (uint64_t)bpp);
+        wlogx("  largura<<32|altura ", ((uint64_t)(uint32_t)w << 32) | (uint32_t)h);
+        wlogx("  secao ", (uint64_t)(uintptr_t)sec);
+      }
       if (b->s.px) k_free(b->s.px);
+      if (b->sec) {
+        void wsection_release(void* ref); /* map.c */
+        wsection_release(b->sec);
+        b->sec = 0;
+      }
       b->magic = 0;
       k_free(b);
       if (bits) *bits = 0;
@@ -1792,7 +1824,12 @@ static WINAPI HANDLE CreateDIBSection(HANDLE dc, const uint8_t* bmi, DWORD usage
     return b;
   }
   if (!b || bpp != 32 || w <= 0 || !h) {
-    if (wine_debug) wlogx("CreateDIBSection: formato nao suportado, bpp ", (uint64_t)bpp);
+    static int said;
+    if (wine_debug || !said) {
+      said = 1;
+      wlogx("CreateDIBSection: formato nao suportado, bpp ", (uint64_t)bpp);
+      wlogx("  largura<<32|altura ", ((uint64_t)(uint32_t)w << 32) | (uint32_t)h);
+    }
     if (bits) *bits = 0;
     return 0;
   }

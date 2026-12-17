@@ -30,6 +30,11 @@ int disk_write_sector(uint32_t drive, uint32_t lba, void* buffer);
 /* count setores seguidos (1..256) num so comando; o buffer pode ficar no heap. */
 int disk_read_sectors(uint32_t drive, uint32_t lba, uint32_t count, void* buffer);
 int disk_write_sectors(uint32_t drive, uint32_t lba, uint32_t count, const void* buffer);
+/* Iguais, mas numa thread e no NVMe soltam o BKL durante a transferencia
+ * (kt_bkl_out_io). So para quem guarda o proprio estado noutra trava: os
+ * drivers de sistema de arquivos (fsdrv.c, sob a fs_lock). */
+int disk_read_sectors_io(uint32_t drive, uint32_t lba, uint32_t count, void* buffer);
+int disk_write_sectors_io(uint32_t drive, uint32_t lba, uint32_t count, const void* buffer);
 
 /* Debug ATA: preenchidos em falha (timeout/ERR/DF). Comando dstat imprime. */
 extern uint32_t last_ata_drive;

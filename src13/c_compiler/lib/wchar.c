@@ -40,6 +40,9 @@ int wmemcmp(const wchar_t* a, const wchar_t* b, size_t n) {
 wchar_t* wmemset(wchar_t* s, wchar_t c, size_t n) {
   size_t i; for (i = 0; i < n; i++) s[i] = c; return s;
 }
+wchar_t* wmemchr(const wchar_t* s, wchar_t c, size_t n) {
+  size_t i; for (i = 0; i < n; i++) if (s[i] == c) return (wchar_t*)(s + i); return 0;
+}
 
 static long long wtoi(const wchar_t* s, wchar_t** end, int base) {
   long long v = 0; int neg = 0;

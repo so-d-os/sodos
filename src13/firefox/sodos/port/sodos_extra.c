@@ -94,11 +94,23 @@ int wait_mangled(int* status) __asm__("_Z4waitPi");
 int waitpid_mangled(int pid, int* status, int options) { return waitpid(pid, status, options); }
 int wait_mangled(int* status) { return wait(status); }
 
-#include <setjmp.h>
-void longjmp_mangled(void* b, int v) __asm__("_Z7longjmpPyi");
-int setjmp_mangled(void* b) __asm__("_Z6setjmpPy");
-void longjmp_mangled(void* b, int v) { longjmp(*(jmp_buf*)b, v); }
-int setjmp_mangled(void* b) { return setjmp(*(jmp_buf*)b); }
+/* setjmp/longjmp com nome de C++ (o setjmp.h do port nao tem extern "C").
+ * Tem de ser jmp, nao uma funcao C que chama o setjmp: com o embrulho, o
+ * contexto salvo era o quadro dele, morto no retorno, e o longjmp voltava
+ * para pilha velha (o inliner do gen_snapshot do Dart caia com ponteiro
+ * nulo em CallSiteInliner::TryInliningImpl). */
+__asm__(
+  ".text\n"
+  ".globl _Z6setjmpPy\n"
+  ".type _Z6setjmpPy,@function\n"
+  "_Z6setjmpPy:\n"
+  "  jmp setjmp\n"
+  ".size _Z6setjmpPy, .-_Z6setjmpPy\n"
+  ".globl _Z7longjmpPyi\n"
+  ".type _Z7longjmpPyi,@function\n"
+  "_Z7longjmpPyi:\n"
+  "  jmp longjmp\n"
+  ".size _Z7longjmpPyi, .-_Z7longjmpPyi\n");
 
 #include <dlfcn.h>
 #ifndef SODOS_DYNAMIC

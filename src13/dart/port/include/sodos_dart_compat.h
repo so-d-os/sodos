@@ -9,6 +9,9 @@
  */
 #ifndef SODOS_DART_COMPAT_H
 #define SODOS_DART_COMPAT_H
+/* O wrapper do gcc tambem o inclui nos .S (ffi_trampolines_*): nada aqui
+ * serve ao montador. */
+#ifndef __ASSEMBLER__
 
 /* ---- libc: funcoes *at e *64 -------------------------------------------- */
 /* O namespace padrao do dart:io passa AT_FDCWD; os caminhos vao direto para as
@@ -54,7 +57,7 @@ int sodos_fstatat(int dirfd, const char* path, struct stat* st, int flags);
 int sodos_unlinkat(int dirfd, const char* path, int flags);
 int sodos_mkdirat(int dirfd, const char* path, unsigned int mode);
 int sodos_renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath);
-int sodos_utimensat(int dirfd, const char* path, const struct timespec times[2], int flags);
+int sodos_utimensat(int dirfd, const char* path, const struct timespec* times, int flags);
 long sodos_readlinkat(int dirfd, const char* path, char* buf, unsigned long n);
 int sodos_symlinkat(const char* target, int newdirfd, const char* linkpath);
 struct __so_DIR* sodos_fdopendir(int fd);
@@ -241,4 +244,5 @@ _LIBCPP_END_NAMESPACE_STD
 #endif /* libc++ < 19 */
 #endif /* C++20 */
 
+#endif /* __ASSEMBLER__ */
 #endif

@@ -247,6 +247,7 @@ void glInit(void* zbuffer1) {
 
 	/* blending */
 	c->zb->enable_blend = 0;
+	c->zb->blend_alpha = 255;
 	c->zb->sfactor = GL_ONE;
 	c->zb->dfactor = GL_ZERO;
 	c->zb->blendeq = GL_FUNC_ADD;

@@ -41,6 +41,8 @@ int k_capture_slots(void);
 int k_win_launch_arg(const char* exe, const char* arg);
 void* k_win_lowmem(unsigned addr, unsigned size);
 int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsigned nsize);
+int k_gui_cursor(int forma);
+int k_gui_warp(int x, int y);
 """
 
 # o lado 64 trata (wow64.c): base do FS, argv, ponteiros de 64 bits

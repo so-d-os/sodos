@@ -33,7 +33,8 @@ static int h_read(uint32_t disk, uint32_t lba, uint32_t n, void* buf) {
     if ((uintptr_t)dst < 0x100000u && disk != DISK_USB && disk != DISK_RAM && disk != DISK_NVME &&
         !DISK_IS_NVMEP(disk))
       return -1;
-    if (disk_read_sectors(disk, lba, k, dst) != 0) return -1;
+    /* numa thread, o NVMe le sem o BKL: o estado do driver esta na fs_lock */
+    if (disk_read_sectors_io(disk, lba, k, dst) != 0) return -1;
     dst += k * 512u;
     lba += k;
     n -= k;
@@ -46,7 +47,7 @@ static int h_write(uint32_t disk, uint32_t lba, uint32_t n, const void* buf) {
   while (n > 0) {
     uint32_t k = n > 128u ? 128u : n;
     if ((uintptr_t)src < 0x100000u && disk != DISK_USB && disk != DISK_RAM && disk != DISK_NVME) return -1;
-    if (disk_write_sectors(disk, lba, k, src) != 0) return -1;
+    if (disk_write_sectors_io(disk, lba, k, src) != 0) return -1;
     src += k * 512u;
     lba += k;
     n -= k;

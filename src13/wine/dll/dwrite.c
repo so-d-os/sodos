@@ -48,6 +48,13 @@ struct dfile {             /* um arquivo de fonte carregado */
   wchar16 path[160];
   uint8_t* data;
   uint32_t size;
+  /* veio pelo loader do programa com chave de texto (URI ou caminho, o WPF):
+   * o IDWriteFontFile devolve esse loader e essa chave, como o DirectWrite.
+   * O WPF le a chave como a URI da fonte; com o nosso loader local e
+   * caminho vazio o GlyphTypeface dava "Invalid URI: The URI is empty". */
+  void* fld;
+  uint8_t* fkey;
+  uint32_t fksz;
 };
 struct dfont {             /* uma face */
   struct dfile* file;
@@ -459,12 +466,24 @@ struct dw_file {
 };
 QI_SIMPLE(fi_qi, 0x739d886a, 0xcef5, 0x47dc, 0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0)
 static HRESULT_ WINAPI fi_key(struct dw_file* f, const void** key, DWORD* size) {
+  struct dfile* d = &F.files[f->idx];
+  if (d->fld) {
+    *key = d->fkey;
+    *size = d->fksz;
+    return S_OK_;
+  }
   *key = &f->idx;
   *size = 4;
   return S_OK_;
 }
 static HRESULT_ WINAPI fi_loader(struct dw_file* f, struct dw_obj** out) {
-  (void)f;
+  struct dfile* d = &F.files[f->idx];
+  if (d->fld) {
+    /* AddRef pela vtable do loader do programa (slot 1) */
+    ((DWORD(WINAPI*)(void*))(((void* const*)*(void* const*)d->fld)[1]))(d->fld);
+    *out = (struct dw_obj*)d->fld;
+    return S_OK_;
+  }
   *out = &loader;
   return S_OK_;
 }
@@ -967,6 +986,19 @@ typedef HRESULT_(WINAPI* fsize_fn)(void* self, uint64_t* size);
 typedef DWORD(WINAPI* rel_fn)(void* self);
 #define REL(obj) ((rel_fn)VT(obj, 2))(obj)
 
+/* chave de texto UTF-16 terminada em 0 com ':' ou '\\' (URI ou caminho, a do
+ * WPF). As do Chromium sao binarias e ficam com o nosso loader. */
+static int key_is_text(const void* key, DWORD ksz) {
+  const wchar16* w = (const wchar16*)key;
+  DWORD i, n = ksz / 2;
+  int sep = 0;
+  if (!key || ksz < 8 || (ksz & 1) || ksz > 4096 || w[n - 1] != 0) return 0;
+  for (i = 0; i + 1 < n; i++) {
+    if (w[i] < 0x20) return 0;
+    if (w[i] == ':' || w[i] == '\\' || w[i] == '/') sep = 1;
+  }
+  return sep;
+}
 /* arquivo pelo loader do app (key, ksz) -> indice em F.files; le os bytes uma
  * vez (o mesmo arquivo de novo e reconhecido pelo conteudo) */
 static int foreign_load(void* ld, const void* key, DWORD ksz) {
@@ -998,6 +1030,17 @@ static int foreign_load(void* ld, const void* key, DWORD ksz) {
     r = F.nfiles++;
   }
   ((relfrag_fn)VT(st, 4))(st, ctx);
+  if (r >= 0 && !F.files[r].fld && !F.files[r].path[0] && key_is_text(key, ksz)) {
+    struct dfile* fl = &F.files[r];
+    uint8_t* k = (uint8_t*)wzalloc(ksz);
+    if (k) {
+      memcpy(k, key, ksz);
+      ((DWORD(WINAPI*)(void*))VT(ld, 1))(ld); /* fica ate o fim do processo */
+      fl->fkey = k;
+      fl->fksz = ksz;
+      fl->fld = ld;
+    }
+  }
 out:
   REL(st);
   return r;
@@ -1202,6 +1245,149 @@ static HRESULT_ glyph_analysis(const struct glyph_run* run, float ppd, const str
   dw_note("DirectWrite textura: ", run->face->font, run->em, run->idx, run->n, !(a->r > a->l));
   *out = a;
   return S_OK_;
+}
+
+/* ---------- IDWriteTextAnalyzer ----------
+ * O que o WPF (TextAnalyzer.Itemize e o shaping) pede: uma analise de script
+ * para o texto todo, bidi so pela direcao do paragrafo, sem substituicao de
+ * numeros; glifos 1 para 1 pelo cmap (par de surrogates = um glifo) e
+ * avancos do hmtx, sem kerning nem ligaduras. */
+typedef HRESULT_(WINAPI* src_text_fn)(void* self, DWORD pos, const wchar16** text, DWORD* len);
+typedef int(WINAPI* src_dir_fn)(void* self);
+typedef HRESULT_(WINAPI* sink_script_fn)(void* self, DWORD pos, DWORD len, const void* sa);
+typedef HRESULT_(WINAPI* sink_breaks_fn)(void* self, DWORD pos, DWORD len, const uint8_t* bp);
+typedef HRESULT_(WINAPI* sink_bidi_fn)(void* self, DWORD pos, DWORD len, uint8_t expl, uint8_t res);
+#define AVT(obj, i) (((void* const*)*(void* const*)(obj))[i])
+struct dw_script_analysis {
+  uint16_t script;
+  int shapes; /* DWRITE_SCRIPT_SHAPES_DEFAULT */
+};
+QI_SIMPLE(ta_qi, 0xb7e6163e, 0x7f46, 0x43b4, 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d)
+static HRESULT_ WINAPI ta_script(struct dw_obj* o, void* src, DWORD pos, DWORD len, void* sink) {
+  struct dw_script_analysis sa = {1, 0};
+  (void)o;
+  (void)src;
+  if (!sink) return E_INVALIDARG_;
+  if (!len) return S_OK_;
+  return ((sink_script_fn)AVT(sink, 3))(sink, pos, len, &sa);
+}
+static HRESULT_ WINAPI ta_bidi(struct dw_obj* o, void* src, DWORD pos, DWORD len, void* sink) {
+  uint8_t lvl;
+  (void)o;
+  if (!src || !sink) return E_INVALIDARG_;
+  if (!len) return S_OK_;
+  lvl = ((src_dir_fn)AVT(src, 5))(src) == 1 ? 1 : 0; /* DWRITE_READING_DIRECTION_RIGHT_TO_LEFT */
+  return ((sink_bidi_fn)AVT(sink, 5))(sink, pos, len, lvl, lvl);
+}
+static HRESULT_ WINAPI ta_numsub(struct dw_obj* o, void* src, DWORD pos, DWORD len, void* sink) {
+  (void)o; (void)src; (void)pos; (void)len; (void)sink;
+  return S_OK_;
+}
+/* DWRITE_LINE_BREAKPOINT (1 byte): breakBefore:2, breakAfter:2,
+ * isWhitespace:1, isSoftHyphen:1. 0 = pode quebrar, 1 = nao pode, 2 = deve */
+static HRESULT_ WINAPI ta_breaks(struct dw_obj* o, void* src, DWORD pos, DWORD len, void* sink) {
+  uint8_t* bp;
+  DWORD i = 0;
+  HRESULT_ hr;
+  (void)o;
+  if (!src || !sink) return E_INVALIDARG_;
+  if (!len) return S_OK_;
+  bp = (uint8_t*)wzalloc(len);
+  if (!bp) return E_OUTOFMEMORY_;
+  while (i < len) {
+    const wchar16* t = 0;
+    DWORD n = 0, k;
+    if (((src_text_fn)AVT(src, 3))(src, pos + i, &t, &n) < 0 || !t || !n) break;
+    if (n > len - i) n = len - i;
+    for (k = 0; k < n; k++) {
+      wchar16 c = t[k];
+      int ws = c == ' ' || c == '\t' || c == 0x3000;
+      int nl = c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029;
+      uint8_t b = 1 | (1 << 2); /* antes e depois: nao quebra */
+      if (ws) b = (uint8_t)(1 | (0 << 2) | 0x10);
+      if (nl) b = (uint8_t)(1 | (2 << 2) | 0x10);
+      bp[i + k] = b;
+    }
+    i += n;
+  }
+  /* quebra antes de cada caractere que segue um espaco */
+  for (i = 1; i < len; i++)
+    if (((bp[i - 1] >> 2) & 3) != 1) bp[i] = (uint8_t)((bp[i] & ~3) | ((bp[i - 1] >> 2) & 3));
+  hr = ((sink_breaks_fn)AVT(sink, 4))(sink, pos, len, bp);
+  k_free(bp);
+  return hr;
+}
+static struct dw_face* ta_face(void* f) {
+  return f && *(void* const*)f == (const void*)fc_vtbl ? (struct dw_face*)f : 0;
+}
+static HRESULT_ WINAPI ta_glyphs(struct dw_obj* o, const wchar16* text, DWORD len, void* face, BOOL sideways, BOOL rtl,
+                                 const void* sa, const wchar16* loc, void* numsub, const void* const* feats,
+                                 const DWORD* featlens, DWORD nfeat, DWORD maxg, uint16_t* cmap, uint16_t* tprops,
+                                 uint16_t* gidx, uint16_t* gprops, DWORD* ng) {
+  struct dw_face* f = ta_face(face);
+  DWORD i, g = 0;
+  (void)o; (void)sideways; (void)rtl; (void)sa; (void)loc; (void)numsub; (void)feats; (void)featlens; (void)nfeat;
+  if (!text || !cmap || !tprops || !gidx || !gprops || !ng) return E_INVALIDARG_;
+  if (!f) return E_INVALIDARG_;
+  for (i = 0; i < len; i++) {
+    uint32_t cp = text[i];
+    tprops[i] = 0;
+    if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < len && text[i + 1] >= 0xDC00 && text[i + 1] < 0xE000) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (text[i + 1] - 0xDC00u);
+      if (g >= maxg) return (HRESULT_)0x8007007A; /* E_NOT_SUFFICIENT_BUFFER */
+      cmap[i] = cmap[i + 1] = (uint16_t)g;
+      tprops[i + 1] = 0;
+      i++;
+    } else {
+      if (g >= maxg) return (HRESULT_)0x8007007A;
+      cmap[i] = (uint16_t)g;
+    }
+    gidx[g] = (uint16_t)ttf_glyph(&F.fonts[f->font].tt, cp);
+    gprops[g] = 0x10; /* isClusterStart */
+    g++;
+  }
+  *ng = g;
+  return S_OK_;
+}
+static HRESULT_ WINAPI ta_place(struct dw_obj* o, const wchar16* text, const uint16_t* cmap, uint16_t* tprops, DWORD len,
+                                const uint16_t* gidx, const uint16_t* gprops, DWORD ng, void* face, float em,
+                                BOOL sideways, BOOL rtl, const void* sa, const wchar16* loc, const void* const* feats,
+                                const DWORD* featlens, DWORD nfeat, float* adv, float* offs) {
+  struct dw_face* f = ta_face(face);
+  const struct ttfont* t;
+  DWORD i;
+  (void)o; (void)text; (void)cmap; (void)tprops; (void)len; (void)gprops; (void)sideways; (void)rtl; (void)sa;
+  (void)loc; (void)feats; (void)featlens; (void)nfeat;
+  if (!f || !gidx || !adv) return E_INVALIDARG_;
+  t = &F.fonts[f->font].tt;
+  for (i = 0; i < ng; i++) {
+    adv[i] = t->upem ? (float)ttf_advance(t, gidx[i]) * em / (float)t->upem : 0;
+    if (offs) offs[2 * i] = offs[2 * i + 1] = 0;
+  }
+  return S_OK_;
+}
+static HRESULT_ WINAPI ta_gdiplace(struct dw_obj* o, const wchar16* text, const uint16_t* cmap, uint16_t* tprops,
+                                   DWORD len, const uint16_t* gidx, const uint16_t* gprops, DWORD ng, void* face, float em,
+                                   float ppd, const void* xf, BOOL natural, BOOL sideways, BOOL rtl, const void* sa,
+                                   const wchar16* loc, const void* const* feats, const DWORD* featlens, DWORD nfeat,
+                                   float* adv, float* offs) {
+  HRESULT_ hr;
+  DWORD i;
+  (void)xf;
+  (void)natural;
+  hr = ta_place(o, text, cmap, tprops, len, gidx, gprops, ng, face, em, sideways, rtl, sa, loc, feats, featlens, nfeat,
+                adv, offs);
+  if (hr >= 0 && ppd > 0)
+    for (i = 0; i < ng; i++) adv[i] = (float)(int)(adv[i] * ppd + 0.5f) / ppd; /* pixels inteiros, como o GDI */
+  return hr;
+}
+static const void* const ta_vtbl[] = {ta_qi,   o_addref,  o_release, ta_script, ta_bidi,
+                                      ta_numsub, ta_breaks, ta_glyphs, ta_place, ta_gdiplace};
+static HRESULT_ WINAPI fa_analyzer(struct dw_obj* o, void** out) {
+  (void)o;
+  if (!out) return E_INVALIDARG_;
+  *out = o_new(ta_vtbl, sizeof(struct dw_obj));
+  return *out ? S_OK_ : E_OUTOFMEMORY_;
 }
 
 /* ---------- IDWriteFactory ---------- */
@@ -1546,7 +1732,7 @@ static const void* const fa_vtbl[] = {
     fa_ok /* RegisterFontFileLoader */, fa_ok /* UnregisterFontFileLoader */,
     fa_notimpl /* CreateTextFormat */, fa_notimpl /* CreateTypography */, fa_gdiinterop,
     fa_notimpl /* CreateTextLayout */, fa_notimpl /* CreateGdiCompatibleTextLayout */,
-    fa_notimpl /* CreateEllipsisTrimmingSign */, fa_notimpl /* CreateTextAnalyzer */,
+    fa_notimpl /* CreateEllipsisTrimmingSign */, fa_analyzer /* CreateTextAnalyzer */,
     fa_numsubst, fa_analysis,
     /* IDWriteFactory1 */ fa_eudc, fa_customparams1,
     /* IDWriteFactory2 */ fa_sysfallback, fa_fbbuilder, fa_colorrun, fa_customparams2, fa_analysis2,

@@ -1,0 +1,68 @@
+SODOS: acelerador AMD-V do SODOS (-accel sodosvm, target/i386/sodosvm) e o
+emulador x86 do QEMU 11.1 (target/i386/emulate), copiados de sodos/accel e
+sodos/emulate pelo configure-qemu.sh. block.c aceita caminhos com letra de
+unidade (D:...) como no Windows: os extents do VMDK ficam no D:.
+
+diff -ru a/block.c b/block.c
+--- a/block.c	2026-12-16 16:21:59.489182372 +0000
++++ b/block.c	2026-12-16 16:22:00.109182379 +0000
+@@ -113,7 +113,7 @@
+ /* If non-zero, use only whitelisted block drivers */
+ static int use_bdrv_whitelist;
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SODOS__) /* SODOS: caminhos com letra de unidade */
+ static int is_windows_drive_prefix(const char *filename)
+ {
+     return (((filename[0] >= 'a' && filename[0] <= 'z') ||
+@@ -160,7 +160,7 @@
+ {
+     const char *p;
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SODOS__)
+     if (is_windows_drive(path) ||
+         is_windows_drive_prefix(path)) {
+         return 0;
+@@ -175,7 +175,7 @@
+ 
+ int path_is_absolute(const char *path)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SODOS__)
+     /* specific case for names like: "\\.\d:" */
+     if (is_windows_drive(path) || is_windows_drive_prefix(path)) {
+         return 1;
+@@ -209,7 +209,7 @@
+     p = protocol_stripped ?: base_path;
+ 
+     p1 = strrchr(base_path, '/');
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SODOS__)
+     {
+         const char *p2;
+         p2 = strrchr(base_path, '\\');
+diff -ru a/target/i386/cpu.h b/target/i386/cpu.h
+--- a/target/i386/cpu.h	2026-12-16 16:21:59.489182372 +0000
++++ b/target/i386/cpu.h	2026-12-16 16:21:59.799182376 +0000
+@@ -2028,6 +2028,8 @@
+     HVFX86LazyFlags hvf_lflags;
+     void *hvf_mmio_buf;
+ #endif
++    /* SODOS: buffer do emulador x86 (target/i386/emulate, accel sodosvm) */
++    void *emu_mmio_buf;
+ 
+     uint64_t mcg_cap;
+     uint64_t mcg_ctl;
+diff -ru a/target/i386/meson.build b/target/i386/meson.build
+--- a/target/i386/meson.build	2026-12-16 16:21:59.469182372 +0000
++++ b/target/i386/meson.build	2026-12-16 16:21:59.799182376 +0000
+@@ -30,6 +30,8 @@
+ subdir('nvmm')
+ subdir('hvf')
+ subdir('tcg')
++subdir('emulate')
++subdir('sodosvm')
+ 
+ target_arch += {'i386': i386_ss}
+ target_system_arch += {'i386': i386_system_ss}

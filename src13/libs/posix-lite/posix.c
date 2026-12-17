@@ -67,6 +67,12 @@ static inline void px_guard_end_(int* p) {
  * que le paginas soltas e fica mais rapido com o banco na memoria).
  * DIRECT_CAP: offsets e tamanhos sao int aqui. */
 #define DIRECT_MIN (64 * 1024 * 1024)
+/* O_DIRECT (valor do Linux): modo direto ja na abertura, de qualquer tamanho.
+ * O QEMU pede assim com cache=none: os pedacos do VMDK crescem aos poucos e
+ * sem isso ficariam inteiros na memoria (ate DIRECT_RDWR cada um). */
+#ifndef O_DIRECT
+#define O_DIRECT 0x4000
+#endif
 #define DIRECT_RDWR (256 * 1024 * 1024)
 #define DIRECT_CAP 0x7FF00000
 #define WB_CAP (8 * 1024 * 1024) /* buffer de escrita em sequencia */
@@ -920,7 +926,8 @@ __export int open(const char* path, int flags, ...) {
     /* Grande: modo direto, sem carregar. So para ler serve qualquer unidade
      * (k_fread); para gravar, so a que grava trecho no lugar. */
     int acc = flags & (O_WRONLY | O_RDWR);
-    int big = sz > ((acc & O_RDWR) ? DIRECT_RDWR : DIRECT_MIN) || sz > FILE_CAP;
+    int big = (flags & O_DIRECT) || sz > ((acc & O_RDWR) ? DIRECT_RDWR : DIRECT_MIN) ||
+              sz > FILE_CAP;
     if (big && sz <= DIRECT_CAP && (!acc || dir_can_write(full, sz))) {
       o->direct = 1;
       o->size = o->disk_size = sz;

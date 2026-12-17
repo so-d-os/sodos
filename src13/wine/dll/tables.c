@@ -19,6 +19,10 @@ static const char* const known[] = {
     "vcruntime140", "vcruntime140_1", "msvcp140", "dwrite", "dxgi", "d3d11", "dcomp", "oleacc", "uiautomationcore", "propsys", "mpr", "ncrypt", "wevtapi",
     /* fontconfig do Inkscape: LoadLibrary("shfolder.dll") + SHGetFolderPathA */
     "shfolder", "mscms", "comdlg32",
+    /* .NET Framework: o mscoree repassa ao mscoreei.dll real (pe.c) */
+    "mscoree",
+    /* WIC (wic.c): as imagens do WPF e de quem usa o WindowsCodecs */
+    "windowscodecs", "windowscodecsext",
     /* RichEdit: o Inno Setup 5 faz LoadLibrary("RICHED20.DLL") antes de criar
      * o quadro da licenca; sem ela a pagina nao era montada (sem texto e sem
      * "I accept"). A classe RichEdit20W ja vira um Edit (user.c). */
@@ -28,6 +32,8 @@ static const char* const known[] = {
     /* carga atrasada do Claude Code (claude.exe/Bun): sem estas o LoadLibrary
      * falhava e o delay-load lancava 0xC06D007E logo na partida */
     "wsock32", "dbghelp", "tdh", "fwpuclnt",
+    /* Restart Manager (fill.c): o ClickToRun do Office */
+    "rstrtmgr",
     /* Media Foundation da webcam (mf.c): o Chrome so usa a camera se estas carregam */
     "mf", "mfplat", "mfreadwrite", "mfcaptureengine",
     /* IE embutido (mshtml.c): o wxWebView liga recursos do IE pelo urlmon */
@@ -37,7 +43,8 @@ static const char* const known[] = {
     /* OpenGL por software (ogl.c, TinyGL) */
     "opengl32", "glu32", "dsound",
     /* Compression API (cabinet.c): o C8x_clinica.exe descompacta o app com LZMS */
-    /* ninput, bcp47langs, xmllite, windowscodecs, rometadata, d3dcompiler_47:
+    /* ninput, bcp47langs, xmllite, rometadata, d3dcompiler_47 (o windowscodecs
+     * agora e o wic.c, acima):
      * nao sao nucleo do Windows, viram DLLs PE em /d//WINE//SYSTEM32 (sysdll/) */
     "cabinet",
     /* Windows Installer sem produtos (fill.c): o OfficeSetup.exe pede por
@@ -47,19 +54,27 @@ static const char* const known[] = {
     "webservices",
     /* Windows Overlay Filter (fill.c): o servico do Office (repoman.dll) pergunta
      * se comprime os binarios; sem a DLL a instalacao parava no "streaming" */
-    "wofutil", 0};
+    "wofutil",
+    /* Direct3D 10 (fill.c, "sem suporte"): a janela de progresso do Office
+     * (OfficeC2RClient.exe) pega o D3D10CreateDevice1 por carga atrasada; o
+     * modulo vazio devolvia 0 = S_OK sem dispositivo e ela caia */
+    "d3d10_1", "d3d10", 0};
 
 /* sec_syms primeiro: substitui os stubs antigos de seguranca (sys, shell, compat) */
 extern const struct wine_sym ntio_syms[]; /* ntio.c */
+extern const struct wine_sym sspi_syms[]; /* sspi.c */
 static const struct wine_sym* const tables[] = {
 #ifndef __i386__
                                                 ntio_syms, /* ntio.c: E/S assincrona pela ntdll */
+                                                sspi_syms, /* sspi.c: SChannel (TLS do secur32) */
                                                 wrpc_syms, wsvc_syms, /* RPC local e servicos */
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif
                                                 picker_syms, sec_syms, map_syms, nt_syms, pipe_syms, k32_syms, vm_syms,  obj_syms, exc_syms, file_syms, cabinet_syms, winhttp_syms, wcab_syms,
-                                                crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, mf_syms, mshtml_syms, ogl_syms, ogl_gen_syms, oglu_syms,
+                                                crt_syms, sys_syms, reg_syms, net_syms, gui_syms, misc_syms, crypt_syms, winrt_syms, proc_syms, sig_syms, compat_syms, gdi_syms, dlg_syms, shell_syms, uimisc_syms, procmisc_syms, safearray_syms, dwrite_syms, fill_syms, wic_syms, mf_syms, mshtml_syms, ogl_syms, ogl_gen_syms, oglu_syms,
 #ifdef __i386__
+                                                dotnet_syms, /* dotnet.c: o CLR do .NET Framework 4.8 (32) */
+                                                winapp_syms, /* winapp.c: threadpool (o WPF do .NET Framework) */
                                                 api32_syms, /* api32.c: so o WINE32 */
                                                 api64_syms, /* e o que estava so no x64 (RegisterClassA, LoadCursorA...):
                                                              * o firebird.tmp ANSI parava em "Error creating window class" */

@@ -395,11 +395,118 @@ static WINAPI DWORD DhcpCApiInitialize(DWORD* ver) {
   return 0;
 }
 static WINAPI DWORD DhcpRequestParams(void) { return 50; /* ERROR_NOT_SUPPORTED */ }
-/* urlmon.dll: zonas de seguranca do IE (downloads) */
+/* urlmon.dll: zonas de seguranca do IE. Um IInternetSecurityManager unico:
+ * arquivo local (ou sem esquema) = URLZONE_LOCAL_MACHINE, http/https/ftp =
+ * URLZONE_INTERNET, toda acao permitida. O WPF (BitmapImage, recursos)
+ * chama MapUrlToZone para cada URI; com E_NOTIMPL o ZLauncher registrava
+ * uma excecao por imagem. */
+struct ism {
+  void** vt;
+};
+static const uint8_t IID_IUnknown_ism[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+/* {79eac9ee-baf9-11ce-8c82-00aa004ba90b} */
+static const uint8_t IID_ISM[16] = {0xee, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9, 0x0b};
+static int url_scheme_is(const wchar16* u, const char* sch) {
+  size_t i, n = strlen(sch);
+  for (i = 0; i < n; i++) {
+    wchar16 c = u[i];
+    if (c >= 'A' && c <= 'Z') c = (wchar16)(c + 32);
+    if (c != (wchar16)sch[i]) return 0;
+  }
+  return 1;
+}
+static DWORD url_zone(const wchar16* u) {
+  if (!u) return 0;
+  if (url_scheme_is(u, "http:") || url_scheme_is(u, "https:") || url_scheme_is(u, "ftp:")) return 3;
+  return 0; /* file:, caminho, pack:... */
+}
+static WINAPI long ism_qi(struct ism* o, const uint8_t* iid, void** out) {
+  if (!out) return (long)0x80004003;
+  if (iid && (!memcmp(iid, IID_IUnknown_ism, 16) || !memcmp(iid, IID_ISM, 16))) {
+    *out = o;
+    return 0;
+  }
+  *out = 0;
+  return (long)0x80004002;
+}
+static WINAPI DWORD ism_addref(struct ism* o) {
+  (void)o;
+  return 2;
+}
+static WINAPI DWORD ism_release(struct ism* o) {
+  (void)o;
+  return 1;
+}
+static WINAPI long ism_setsite(struct ism* o, void* site) {
+  (void)o; (void)site;
+  return 0;
+}
+static WINAPI long ism_getsite(struct ism* o, void** site) {
+  (void)o;
+  if (site) *site = 0;
+  return 0;
+}
+static WINAPI long ism_map(struct ism* o, const wchar16* url, DWORD* zone, DWORD fl) {
+  (void)o; (void)fl;
+  if (!url || !zone) return (long)0x80070057;
+  *zone = url_zone(url);
+  return 0;
+}
+/* "esquema:host" + a zona em 4 bytes, como o urlmon */
+static WINAPI long ism_secid(struct ism* o, const wchar16* url, uint8_t* id, DWORD* n, uintptr_t res) {
+  char b[256];
+  size_t k = 0, i = 0;
+  DWORD z;
+  (void)o; (void)res;
+  if (!url || !n) return (long)0x80070057;
+  while (url[i] && url[i] != ':' && k < 200) b[k++] = (char)(url[i++] | 0);
+  if (url[i] == ':') {
+    b[k++] = ':';
+    i++;
+    while (url[i] == '/') i++;
+    while (url[i] && url[i] != '/' && url[i] != '\\' && k < 250) b[k++] = (char)url[i++];
+  }
+  z = url_zone(url);
+  if (!id || *n < k + 4) {
+    *n = (DWORD)(k + 4);
+    return (long)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
+  }
+  memcpy(id, b, k);
+  memcpy(id + k, &z, 4);
+  *n = (DWORD)(k + 4);
+  return 0;
+}
+static WINAPI long ism_action(struct ism* o, const wchar16* url, DWORD act, uint8_t* pol, DWORD npol, uint8_t* ctx,
+                              DWORD nctx, DWORD fl, DWORD res) {
+  (void)o; (void)url; (void)act; (void)ctx; (void)nctx; (void)fl; (void)res;
+  if (pol && npol >= 4) memset(pol, 0, 4); /* URLPOLICY_ALLOW */
+  return 0;
+}
+static WINAPI long ism_custom(struct ism* o, const wchar16* url, const void* key, uint8_t** pol, DWORD* npol,
+                              uint8_t* ctx, DWORD nctx, DWORD res) {
+  (void)o; (void)url; (void)key; (void)ctx; (void)nctx; (void)res;
+  if (pol) *pol = 0;
+  if (npol) *npol = 0;
+  return (long)0x800C0011; /* INET_E_DEFAULT_ACTION */
+}
+static WINAPI long ism_setmap(struct ism* o, DWORD zone, const wchar16* pat, DWORD fl) {
+  (void)o; (void)zone; (void)pat; (void)fl;
+  return 0;
+}
+static WINAPI long ism_getmaps(struct ism* o, DWORD zone, void** en, DWORD fl) {
+  (void)o; (void)zone; (void)fl;
+  if (en) *en = 0;
+  return (long)0x80004001;
+}
+static void* ism_vt[] = {(void*)ism_qi,     (void*)ism_addref, (void*)ism_release, (void*)ism_setsite,
+                         (void*)ism_getsite, (void*)ism_map,    (void*)ism_secid,   (void*)ism_action,
+                         (void*)ism_custom,  (void*)ism_setmap, (void*)ism_getmaps};
+static struct ism the_ism = {ism_vt};
 static WINAPI long CoInternetCreateSecurityManager(void* sp, void** sm, DWORD res) {
   (void)sp; (void)res;
-  if (sm) *sm = 0;
-  return (long)0x80004001L; /* E_NOTIMPL */
+  if (!sm) return (long)0x80004003;
+  *sm = &the_ism;
+  return 0;
 }
 static WINAPI long NtQueryInformationProcess(HANDLE h, int cls, void* buf, DWORD len, DWORD* ret) {
   (void)h;

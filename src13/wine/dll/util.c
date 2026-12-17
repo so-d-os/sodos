@@ -110,9 +110,22 @@ static void cunlock(struct wproc* p) { __sync_lock_release(&p->clk); }
 
 /* Da tarefa principal: direto. De uma thread do Windows: fica no buffer e a
  * tarefa principal escreve (wcon_flush), na mesma ordem. */
+/* SET WINE_SAIDA=Discord.exe: a saida (stdout/stderr) so desse programa vai
+ * tambem para a serial. O WINEDEBUG=2 faz o mesmo, mas em todos os processos
+ * (o SET e global e ligava o log no Claude). Serve para ler o erro fatal de
+ * um programa aberto pelo WIN, que nao tem console a vista. */
+int wsaida_wanted(struct wproc* p) {
+  char want[64];
+  const char *b, *q;
+  if (!p || !p->exe || !p->exe->path[0]) return 0;
+  if (k_getenv("WINE_SAIDA", want, (int)sizeof(want)) <= 0 || !want[0]) return 0;
+  for (b = q = p->exe->path; *q; q++)
+    if (*q == '\\' || *q == '/' || *q == ':') b = q + 1;
+  return wstreq(b, want);
+}
 void wcon_write(const char* s, size_t n) {
   struct wproc* p = wp();
-  if (wine_debug >= 2 && n) { /* copia na serial: a saida de um processo que cai cedo se perde */
+  if (n && (wine_debug >= 2 || wsaida_wanted(p))) { /* copia na serial: a saida de um processo que cai cedo se perde */
     char line[240];
     size_t k = n < sizeof(line) - 1 ? n : sizeof(line) - 1, i;
     for (i = 0; i < k; i++) line[i] = (s[i] == 10 || s[i] == 13) ? ' ' : s[i];
@@ -1081,7 +1094,10 @@ void wine_dump(void) {
       if (w->owner) {
         o = dcat(o, end, " dono ");
         for (j = 0; j < WTRK_MAX; j++)
-          if (wtrk[j].used && (uint64_t)(uintptr_t)wtrk[j].teb == w->owner) break;
+          /* dono por TEB (SRW) ou por tid do mesmo processo (secao critica) */
+          if (wtrk[j].used && ((uint64_t)(uintptr_t)wtrk[j].teb == w->owner ||
+                               (wtrk[j].p == w->p && (uint64_t)wtrk[j].tid == w->owner)))
+            break;
         if (j < WTRK_MAX) {
           o = dcat(o, end, "pid ");
           o = ddec(o, end, wtrk[j].pid);

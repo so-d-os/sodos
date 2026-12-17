@@ -1051,6 +1051,14 @@ isr_ret_t isr_dispatch(isr_frame_t* f) {
   /* Falta dentro de uma chamada protegida do kernel (kguard_call): volta
    * para quem chamou. Antes da entrada de falhas: o processo cujo pid esta
    * corrente nao e quem falhou. */
+  /* #PF no ECAM guardado (smp.c): so registra quem foi; o destino da falta
+   * segue igual (programa, thread ou tela azul). */
+  if (f->int_no == 14) {
+    void ecam_guard_fault(uint64_t cr2, uint64_t rip, uint64_t err);
+    uint64_t a;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(a));
+    ecam_guard_fault(a, f->eip, f->err_code);
+  }
   if (f->int_no < 32 && kguard_hit(f)) {
     isr_ret_t r;
     __asm__ volatile ("mov %%cr2, %0" : "=r"(r.cr2));

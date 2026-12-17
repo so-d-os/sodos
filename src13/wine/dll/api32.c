@@ -1153,6 +1153,53 @@ static WCDECL int wsprintfW(wchar16* buf, const wchar16* fmt, ...) {
   return r;
 }
 
+/* ---------- rpcrt4: UUID em texto (o x64 tem a W no winui.c) ----------
+ * O extrator do .NET 4.6.2 (ndp462-web) monta a pasta temporaria com o
+ * UuidToStringW; o stub "devolve 0" deixava o texto vazio e ele saia com 112
+ * (ERROR_DISK_FULL, "not enough disk space"). */
+static void uuid_text(const uint8_t* g, char* s) {
+  static const char hx[] = "0123456789abcdef";
+  static const int order[] = {3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15};
+  int i, o = 0;
+  for (i = 0; i < (int)(sizeof(order) / sizeof(order[0])); i++) {
+    if (order[i] < 0) {
+      s[o++] = '-';
+    } else {
+      s[o++] = hx[g[order[i]] >> 4];
+      s[o++] = hx[g[order[i]] & 15];
+    }
+  }
+  s[o] = 0;
+}
+static WINAPI long UuidToStringW(const uint8_t* g, wchar16** out) {
+  char t[40];
+  wchar16* s;
+  int i;
+  if (!g || !out) return 87;
+  s = (wchar16*)wheap_alloc(37 * 2);
+  if (!s) return 14; /* RPC_S_OUT_OF_MEMORY */
+  uuid_text(g, t);
+  for (i = 0; i <= 36; i++) s[i] = (wchar16)(uint8_t)t[i];
+  *out = s;
+  return 0;
+}
+static WINAPI long UuidToStringA(const uint8_t* g, char** out) {
+  char* s;
+  if (!g || !out) return 87;
+  s = (char*)wheap_alloc(37);
+  if (!s) return 14;
+  uuid_text(g, s);
+  *out = s;
+  return 0;
+}
+static WINAPI long RpcStringFreeW(void** s) {
+  if (s && *s) {
+    wheap_free(*s);
+    *s = 0;
+  }
+  return 0;
+}
+
 /* ---------- o que os instaladores NSIS (x64) importam ---------- */
 static WINAPI wchar16* CharPrevW(const wchar16* start, const wchar16* p) {
   return (wchar16*)(p && start && p > start ? p - 1 : start);
@@ -2090,6 +2137,110 @@ static WINAPI BOOL SetupDiGetDevicePropertyW(HANDLE set, void* d, const void* ke
   set_err(1168); /* ERROR_NOT_FOUND */
   return 0;
 }
+/* O resto da setupapi e da cfgmgr32, tambem "nenhum dispositivo". No x64 um
+ * import que faltava aqui virava o stub que encerra o processo: o renderer do
+ * Discord (procura de HID/USB do Chromium) saia com 0xC0000139 na partida e
+ * a janela principal ficava so com a cor de fundo (16/12/2026). O conjunto
+ * vazio e um handle de mentira, para quem compara com INVALID_HANDLE_VALUE
+ * seguir para a enumeracao, que nao acha nada. */
+#define DEVSET_EMPTY ((HANDLE)(uintptr_t)0x5E7D0)
+static WINAPI HANDLE SetupDiGetClassDevsW(const void* guid, const void* en, HANDLE w, DWORD fl) {
+  (void)guid; (void)en; (void)w; (void)fl;
+  return DEVSET_EMPTY;
+}
+static WINAPI HANDLE SetupDiGetClassDevsExW(const void* guid, const void* en, HANDLE w, DWORD fl, HANDLE set,
+                                            const void* mach, void* res) {
+  (void)guid; (void)en; (void)w; (void)fl; (void)set; (void)mach; (void)res;
+  return DEVSET_EMPTY;
+}
+static WINAPI HANDLE SetupDiCreateDeviceInfoList(const void* guid, HANDLE w) {
+  (void)guid; (void)w;
+  return DEVSET_EMPTY;
+}
+static WINAPI BOOL SetupDiEnumDeviceInterfaces(HANDLE set, void* d, const void* guid, DWORD i, void* data) {
+  (void)set; (void)d; (void)guid; (void)i; (void)data;
+  set_err(259); /* ERROR_NO_MORE_ITEMS */
+  return 0;
+}
+static WINAPI BOOL SetupDiGetDeviceInterfaceDetailW(HANDLE set, void* ifd, void* det, DWORD size, DWORD* req,
+                                                    void* d) {
+  (void)set; (void)ifd; (void)det; (void)size; (void)d;
+  if (req) *req = 0;
+  set_err(0xE000020Bu); /* ERROR_NO_SUCH_DEVINST */
+  return 0;
+}
+static WINAPI BOOL SetupDiGetDeviceInterfaceDetailA(HANDLE set, void* ifd, void* det, DWORD size, DWORD* req,
+                                                    void* d) {
+  return SetupDiGetDeviceInterfaceDetailW(set, ifd, det, size, req, d);
+}
+static WINAPI BOOL SetupDiGetDeviceRegistryPropertyW(HANDLE set, void* d, DWORD prop, DWORD* type, void* buf,
+                                                     DWORD size, DWORD* req) {
+  (void)set; (void)d; (void)prop; (void)type; (void)buf; (void)size; (void)req;
+  set_err(0xE000020Bu);
+  return 0;
+}
+static WINAPI BOOL SetupDiGetDeviceRegistryPropertyA(HANDLE set, void* d, DWORD prop, DWORD* type, void* buf,
+                                                     DWORD size, DWORD* req) {
+  return SetupDiGetDeviceRegistryPropertyW(set, d, prop, type, buf, size, req);
+}
+static WINAPI BOOL SetupDiOpenDeviceInfoW(HANDLE set, const void* id, HANDLE w, DWORD fl, void* d) {
+  (void)set; (void)id; (void)w; (void)fl; (void)d;
+  set_err(0xE000020Bu);
+  return 0;
+}
+static WINAPI BOOL SetupDiOpenDeviceInterfaceW(HANDLE set, const void* path, DWORD fl, void* ifd) {
+  (void)set; (void)path; (void)fl; (void)ifd;
+  set_err(0xE000020Bu);
+  return 0;
+}
+static WINAPI HANDLE SetupDiOpenDevRegKey(HANDLE set, void* d, DWORD scope, DWORD prof, DWORD kt, DWORD sam) {
+  (void)set; (void)d; (void)scope; (void)prof; (void)kt; (void)sam;
+  set_err(0xE000020Bu);
+  return (HANDLE)(intptr_t)-1;
+}
+/* shell32: estado de notificacao do usuario. O Discord pergunta antes de
+ * mostrar uma notificacao; sem a funcao o processo saia com 0xC0000139.
+ * QUNS_ACCEPTS_NOTIFICATIONS = 5. */
+static WINAPI long SHQueryUserNotificationState(DWORD* st) {
+  if (!st) return (long)0x80070057; /* E_INVALIDARG */
+  *st = 5;
+  return 0;
+}
+/* cfgmgr32 (CONFIGRET): lista de IDs vazia, nenhum no de dispositivo */
+#define CR_SUCCESS_ 0u
+#define CR_NO_SUCH_DEVNODE_ 0x0Du
+#define CR_NO_SUCH_VALUE_ 0x25u
+static WINAPI DWORD CM_Get_Device_ID_List_SizeW(DWORD* len, const void* filter, DWORD fl) {
+  (void)filter; (void)fl;
+  if (len) *len = 1; /* so o 0 que fecha a lista */
+  return CR_SUCCESS_;
+}
+static WINAPI DWORD CM_Get_Device_ID_ListW(const void* filter, uint16_t* buf, DWORD len, DWORD fl) {
+  (void)filter; (void)fl;
+  if (buf && len) buf[0] = 0;
+  return CR_SUCCESS_;
+}
+static WINAPI DWORD CM_Locate_DevNodeW(DWORD* dn, const void* id, DWORD fl) {
+  (void)id; (void)fl;
+  if (dn) *dn = 0;
+  return CR_NO_SUCH_DEVNODE_;
+}
+static WINAPI DWORD CM_Get_Parent(DWORD* dn, DWORD child, DWORD fl) {
+  (void)child; (void)fl;
+  if (dn) *dn = 0;
+  return CR_NO_SUCH_DEVNODE_;
+}
+static WINAPI DWORD CM_Get_DevNode_PropertyW(DWORD dn, const void* key, DWORD* type, void* buf, DWORD* size,
+                                             DWORD fl) {
+  (void)dn; (void)key; (void)type; (void)buf; (void)fl;
+  if (size) *size = 0;
+  return CR_NO_SUCH_DEVNODE_;
+}
+static WINAPI DWORD CM_Get_Device_IDW(DWORD dn, uint16_t* buf, DWORD len, DWORD fl) {
+  (void)dn; (void)fl;
+  if (buf && len) buf[0] = 0;
+  return CR_NO_SUCH_DEVNODE_;
+}
 static WINAPI unsigned RegisterClipboardFormatA(const char* name) {
   typedef unsigned(WINAPI * fn)(const wchar16*);
   fn f = W("RegisterClipboardFormatW", fn);
@@ -2681,7 +2832,7 @@ const struct wine_sym api32_syms[] = {
     S(GetTimeFormatA), S(GetDateFormatA), S(EnumSystemLocalesA), S(RegQueryValueExA), S(CryptAcquireContextA),
     S(GetNamedSecurityInfoA), S(SetNamedSecurityInfoA), S(SetEntriesInAclA), S(WNetGetUniversalNameA),
     S(WNetOpenEnumA), S(WNetEnumResourceA), {"CharLowerBuffA", (void*)CharLowerBuffA_}, S(wsprintfA),
-    S(wsprintfW), {"_encode_pointer", (void*)ms_encode_pointer}, {"_decode_pointer", (void*)ms_encode_pointer},
+    S(wsprintfW), S(UuidToStringW), S(UuidToStringA), S(RpcStringFreeW), {"RpcStringFreeA", (void*)RpcStringFreeW}, {"_encode_pointer", (void*)ms_encode_pointer}, {"_decode_pointer", (void*)ms_encode_pointer},
     {"_encoded_null", (void*)ms_encoded_null}, {"__iob_func", (void*)ms_iob_func}, {"_malloc_crt", (void*)ms_malloc_crt},
     {"_crt_debugger_hook", (void*)ms_nop}, {"__clean_type_info_names_internal", (void*)ms_nop},
     {"__CppXcptFilter", (void*)ms_cppxcptfilter}, {"_except_handler4_common", (void*)ms_except_handler4_common},
@@ -2717,6 +2868,11 @@ const struct wine_sym api64_syms[] = {
     S(CharLowerBuffW), S(wsprintfA), S(wsprintfW), S(wvsprintfA), S(wvsprintfW), S(RegEnumKeyW),
     S(MessageBoxIndirectW), S(SHCLSIDFromString), S(SearchPathW), S(SetupDiGetClassDevsA),
     S(SetupDiEnumDeviceInfo), S(SetupDiDestroyDeviceInfoList), S(SetupDiGetDevicePropertyW),
+    S(SetupDiGetClassDevsW), S(SetupDiGetClassDevsExW), S(SetupDiCreateDeviceInfoList), S(SetupDiEnumDeviceInterfaces),
+    S(SetupDiGetDeviceInterfaceDetailW), S(SetupDiGetDeviceInterfaceDetailA), S(SetupDiGetDeviceRegistryPropertyW),
+    S(SetupDiGetDeviceRegistryPropertyA), S(SetupDiOpenDeviceInfoW), S(SetupDiOpenDeviceInterfaceW), S(SetupDiOpenDevRegKey),
+    S(CM_Get_Device_ID_List_SizeW), S(CM_Get_Device_ID_ListW), S(CM_Locate_DevNodeW), S(CM_Get_Parent),
+    S(CM_Get_DevNode_PropertyW), S(CM_Get_Device_IDW), S(SHQueryUserNotificationState),
     S(RegisterClipboardFormatA), S(GetKeyboardLayoutNameA), S(GetProcessDpiAwareness), S(Module32FirstW),
     {"Module32NextW", (void*)Module32FirstW}, S(GetLocaleInfoA), S(ActivateKeyboardLayout), S(GetSystemWindowsDirectoryA),
     S(SHGetFolderPathA), S(GetFileAttributesExA), S(GetLongPathNameA), S(ExtractIconExW), S(ExtractIconExA),

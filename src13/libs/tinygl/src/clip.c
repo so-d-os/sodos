@@ -86,6 +86,9 @@ static void gl_add_select1(GLint z1, GLint z2, GLint z3) {
 #endif
 void gl_draw_point(GLVertex* p0) {
 	GLContext* c = gl_get_context();
+	c->zb->blend_alpha = (GLint)(p0->color.v[3] * 255.0f + 0.5f);
+	if (c->zb->blend_alpha < 0) c->zb->blend_alpha = 0;
+	if (c->zb->blend_alpha > 255) c->zb->blend_alpha = 255;
 	if (p0->clip_code == 0) {
 #if TGL_FEATURE_ALT_RENDERMODES == 1
 		if (c->render_mode == GL_SELECT) {
@@ -143,6 +146,9 @@ static GLint ClipLine1(GLfloat denom, GLfloat num, GLfloat* tmin, GLfloat* tmax)
 }
 void gl_draw_line(GLVertex* p1, GLVertex* p2) {
 	GLContext* c = gl_get_context();
+	c->zb->blend_alpha = (GLint)(p1->color.v[3] * 255.0f + 0.5f);
+	if (c->zb->blend_alpha < 0) c->zb->blend_alpha = 0;
+	if (c->zb->blend_alpha > 255) c->zb->blend_alpha = 255;
 	GLfloat dx, dy, dz, dw, x1, y1, z1, w1;
 
 	GLVertex q1, q2;
@@ -398,6 +404,9 @@ int count_triangles, count_triangles_textured, count_pixels;
 /* see vertex.c to see how the draw functions are assigned.*/
 void gl_draw_triangle_fill(GLVertex* p0, GLVertex* p1, GLVertex* p2) { 
 	GLContext* c = gl_get_context();
+	c->zb->blend_alpha = (GLint)(p0->color.v[3] * 255.0f + 0.5f);
+	if (c->zb->blend_alpha < 0) c->zb->blend_alpha = 0;
+	if (c->zb->blend_alpha > 255) c->zb->blend_alpha = 255;
 	if (c->texture_2d_enabled) {
 		/* if(c->current_texture)*/
 #if TGL_FEATURE_LIT_TEXTURES == 1
@@ -412,7 +421,27 @@ void gl_draw_triangle_fill(GLVertex* p0, GLVertex* p1, GLVertex* p2) {
 		}
 #endif
 
-		ZB_setTexture(c->zb, c->current_texture->images[0].pixmap);
+		{
+			/* SODOS: textura reduzida na tela (letras): o nivel cuja media cobre o
+			 * passo de texel por pixel, senao um texel a cada 3 e a borda serrilha */
+			GLTexture* tx = c->current_texture;
+			PIXEL* pm = tx->images[0].pixmap;
+			if (tx->sodos_mip[0]) {
+				GLfloat ta = (p1->tex_coord.X - p0->tex_coord.X) * (p2->tex_coord.Y - p0->tex_coord.Y) -
+				             (p2->tex_coord.X - p0->tex_coord.X) * (p1->tex_coord.Y - p0->tex_coord.Y);
+				GLfloat sa = (GLfloat)(p1->zp.x - p0->zp.x) * (GLfloat)(p2->zp.y - p0->zp.y) -
+				             (GLfloat)(p2->zp.x - p0->zp.x) * (GLfloat)(p1->zp.y - p0->zp.y);
+				if (ta < 0) ta = -ta;
+				if (sa < 0) sa = -sa;
+				if (sa >= 1.0f) {
+					GLfloat r2 = ta * (GLfloat)(TGL_FEATURE_TEXTURE_DIM * TGL_FEATURE_TEXTURE_DIM) / sa;
+					GLint lv = r2 >= 32.0f ? 3 : r2 >= 8.0f ? 2 : r2 >= 2.0f ? 1 : 0;
+					while (lv > 0 && !tx->sodos_mip[lv - 1]) lv--;
+					if (lv > 0) pm = tx->sodos_mip[lv - 1];
+				}
+			}
+			ZB_setTexture(c->zb, pm);
+		}
 #if TGL_FEATURE_BLEND == 1
 		if (c->zb->enable_blend)
 			ZB_fillTriangleMappingPerspective(c->zb, &p0->zp, &p1->zp, &p2->zp);

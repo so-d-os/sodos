@@ -439,7 +439,13 @@ static WINAPI BOOL SwapBuffers(HANDLE dc) {
     BOOL(WINAPI * f)(HANDLE) = (BOOL(WINAPI*)(HANDLE))mesa_fn("wglSwapBuffers");
     if (f) {
       /* o Mesa apresenta por StretchDIBits no DC; o quadro vai ao WIN como o do TinyGL */
-      BOOL r = f(dc);
+      BOOL r;
+      /* jogo pelo Mesa: o wglMakeCurrent e o do opengl32 do disco, nao o
+       * nosso (linha do wgui_want_raw do TinyGL). Sem o modo cru cada tecla
+       * chega sem scancode no lParam, e o Quake3e (Urban Terror) le a tecla
+       * por ele: nenhuma tecla respondia. */
+      wgui_want_raw();
+      r = f(dc);
       win_canvas_redraw(gui_get());
       wsignal_global();
       return r;
@@ -480,6 +486,21 @@ static WINAPI BOOL SwapBuffers(HANDLE dc) {
     if (h < 1) h = 1;
     ox = (cw - w) / 2;
     oy = (ch - h) / 2;
+    {
+      /* o rato do jogo nas coordenadas da imagem dele (user.c glm_client):
+       * sem isto o menu do AssaultCube marcava o item errado na janela
+       * maximizada (1024x768 esticado para 1920x1040) */
+      struct wgui* gg = gui_get();
+      if (gg) {
+        gg->glm_ox = ox;
+        gg->glm_oy = oy;
+        gg->glm_w = w;
+        gg->glm_h = h;
+        gg->glm_sw = sw;
+        gg->glm_sh = sh;
+        gg->glm_win = (w != sw || h != sh || ox || oy) ? d->win : 0;
+      }
+    }
     if (c->xmap_w != w || c->xmap_src != sw || c->xmap_x0 != vx) {
       k_free(c->xmap);
       c->xmap = (int*)k_malloc((unsigned)(w * sizeof(int)));
@@ -788,14 +809,72 @@ static int to_rgba(const uint8_t* src, int w, int h, unsigned fmt, unsigned type
 }
 
 /* RGBA -> RGB do TinyGL; alfa < 128 vira 0xFF00FF (nao desenhado) */
+/* Textura maior que a do TinyGL (TGL_FEATURE_TEXTURE_DIM, 256): ele a reduz
+ * pegando um texel e pulando os outros, e a fonte do AssaultCube (512x512, letras
+ * de 64 pixels) saia com os tracos falhados. Aqui cada texel de 256x256 e a media
+ * do bloco que ele cobre, com a cor pesada pelo alfa (a borda transparente nao
+ * escurece a letra) e o alfa medio decidindo a chave. 16/12/26. */
+static uint8_t* tex_box(const struct otex* t, int dw, int dh) {
+  uint8_t* o = (uint8_t*)k_malloc((unsigned)(dw * dh * 4));
+  int dx, dy;
+  if (!o) return 0;
+  for (dy = 0; dy < dh; dy++) {
+    int y0 = (int)((long)dy * t->h / dh), y1 = (int)((long)(dy + 1) * t->h / dh);
+    if (y1 <= y0) y1 = y0 + 1;
+    for (dx = 0; dx < dw; dx++) {
+      int x0 = (int)((long)dx * t->w / dw), x1 = (int)((long)(dx + 1) * t->w / dw), x, y;
+      uint32_t sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
+      uint8_t* d = o + ((size_t)dy * dw + dx) * 4;
+      if (x1 <= x0) x1 = x0 + 1;
+      for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) {
+          const uint8_t* p = t->rgba + ((size_t)y * t->w + x) * 4;
+          sr += (uint32_t)p[0] * p[3];
+          sg += (uint32_t)p[1] * p[3];
+          sb += (uint32_t)p[2] * p[3];
+          sa += p[3];
+          cnt++;
+        }
+      if (sa) {
+        d[0] = (uint8_t)(sr / sa);
+        d[1] = (uint8_t)(sg / sa);
+        d[2] = (uint8_t)(sb / sa);
+      } else {
+        d[0] = d[1] = d[2] = 0;
+      }
+      d[3] = (uint8_t)(sa / cnt);
+    }
+  }
+  return o;
+}
+
+#define OGL_MIP_MAX 16
+static int ogl_mip_n;   /* texturas com niveis de media (upload) */
+
 static void upload(struct otex* t) {
-  int n = t->w * t->h, i;
-  uint8_t* rgb = (uint8_t*)k_malloc((unsigned)(n * 3));
-  if (!rgb) return;
+  int tw = t->w, th = t->h, n, i;
+  uint8_t* rgb;
+  uint8_t* box = 0;
+  const uint8_t* src = t->rgba;
+  /* sempre no tamanho do TinyGL: assim o texel i daqui e o i do pixmap dele
+   * (o alfa vai para la no fim) */
+  if (tw != TGL_FEATURE_TEXTURE_DIM || th != TGL_FEATURE_TEXTURE_DIM) {
+    box = tex_box(t, TGL_FEATURE_TEXTURE_DIM, TGL_FEATURE_TEXTURE_DIM);
+    if (box) {
+      src = box;
+      tw = th = TGL_FEATURE_TEXTURE_DIM;
+    }
+  }
+  n = tw * th;
+  rgb = (uint8_t*)k_malloc((unsigned)(n * 3));
+  if (!rgb) {
+    if (box) k_free(box);
+    return;
+  }
   for (i = 0; i < n; i++) {
-    const uint8_t* s = t->rgba + i * 4;
+    const uint8_t* s = src + i * 4;
     uint8_t* d = rgb + i * 3;
-    if (s[3] < 128) {
+    if (s[3] < 8) { /* so o transparente de todo; o resto mistura pelo alfa */
       d[0] = 255; d[1] = 0; d[2] = 255;
     } else {
       d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
@@ -803,8 +882,73 @@ static void upload(struct otex* t) {
       if (d[0] == 255 && d[1] == 0 && d[2] == 255) d[2] = 254;
     }
   }
-  glTexImage2D(W_GL_TEXTURE_2D, 0, 3, t->w, t->h, 0, W_GL_RGB, W_GL_UBYTE, rgb);
+  glTexImage2D(W_GL_TEXTURE_2D, 0, 3, tw, th, 0, W_GL_RGB, W_GL_UBYTE, rgb);
   k_free(rgb);
+#if TGL_FEATURE_RENDER_BITS == 32
+  /* alfa no byte de cima do texel, como 255 - alfa (0 = opaco, o que os outros
+   * programas do TinyGL ja tem): a mistura (zbuffer.h tgl_bmul) e o teste de
+   * alfa sem mistura (ztriangle.c) o usam. Letras e bordas com meio-tom. */
+  {
+    GLContext* gc = gl_get_context();
+    if (gc && gc->current_texture && tw == TGL_FEATURE_TEXTURE_DIM && th == TGL_FEATURE_TEXTURE_DIM) {
+      GLTexture* tx = gc->current_texture;
+      PIXEL* pm = tx->images[0].pixmap;
+      int meio = 0, k;
+      for (i = 0; i < n; i++) {
+        unsigned a = src[i * 4 + 3];
+        pm[i] = (pm[i] & 0xFFFFFFu) | ((a < 8 ? 0u : 255u - a) << 24);
+        if (a >= 8 && a < 248) meio = 1;
+      }
+      /* niveis de media (clip.c escolhe): so com meio-tom de alfa e no maximo
+       * OGL_MIP_MAX texturas (768 KB cada): com todas as do mapa o WINE32 ficava
+       * sem memoria (GL_OUT_OF_MEMORY e queda no gl_resizeImage). As fontes
+       * carregam primeiro e entram. */
+      if (meio && !tx->sodos_mip[0]) {
+        if (ogl_mip_n >= OGL_MIP_MAX) meio = 0;
+        else if (++ogl_mip_n == OGL_MIP_MAX) wlog("opengl: niveis de media no teto (16 texturas com alfa)", 0);
+      } else if (!meio && tx->sodos_mip[0] && ogl_mip_n > 0) {
+        ogl_mip_n--;
+      }
+      for (k = 0; k < TGL_SODOS_MIPS; k++) {
+        int b = 2 << k, D = TGL_FEATURE_TEXTURE_DIM, bx, by, x, y;
+        PIXEL* m = tx->sodos_mip[k];
+        if (!meio) {
+          if (m) gl_free(m);
+          tx->sodos_mip[k] = 0;
+          continue;
+        }
+        if (!m) m = tx->sodos_mip[k] = (PIXEL*)gl_malloc(D * D * (int)sizeof(PIXEL));
+        if (!m) break;
+        for (by = 0; by < D; by += b)
+          for (bx = 0; bx < D; bx += b) {
+            uint32_t sr = 0, sg = 0, sb = 0, sa = 0, v;
+            uint32_t ar, ag, ab, aa;
+            for (y = by; y < by + b; y++)
+              for (x = bx; x < bx + b; x++) {
+                const uint8_t* q = src + ((size_t)y * D + x) * 4;
+                uint32_t a = q[3] < 8 ? 0 : q[3];
+                sr += q[0] * a;
+                sg += q[1] * a;
+                sb += q[2] * a;
+                sa += a;
+              }
+            aa = sa / (uint32_t)(b * b);
+            ar = sa ? sr / sa : 0;
+            ag = sa ? sg / sa : 0;
+            ab = sa ? sb / sa : 0;
+            if (aa < 8) v = 0xFF00FFu; /* chave: nao desenha */
+            else {
+              if (ar == 255 && ag == 0 && ab == 255) ab = 254;
+              v = (ar << 16) | (ag << 8) | ab | ((255u - aa) << 24);
+            }
+            for (y = by; y < by + b; y++)
+              for (x = bx; x < bx + b; x++) m[(size_t)y * D + x] = v;
+          }
+      }
+    }
+  }
+#endif
+  if (box) k_free(box);
 }
 
 static WINAPI void w_glTexImage2D(unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt,

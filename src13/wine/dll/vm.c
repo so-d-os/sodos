@@ -525,13 +525,48 @@ static void prot_set(uintptr_t lo, uintptr_t hi, DWORD prot) {
 /* pe.c: protecao de cada secao da imagem, pelas caracteristicas do PE */
 void vm_image_prot(uint8_t* a, size_t n, DWORD characteristics) {
   int x = (characteristics & 0x20000000u) != 0, w = (characteristics & 0x80000000u) != 0;
-  DWORD prot = x ? (w ? 0x40u : 0x20u) : (w ? 0x04u : 0x02u);
+  /* secao com escrita: copia na escrita, como o Windows mapeia uma imagem
+   * (PAGE_EXECUTE_WRITECOPY / PAGE_WRITECOPY). O anti-tamper do ConfuserEx
+   * desiste se a protecao antiga ja for 0x40 (image_prot). */
+  DWORD prot = x ? (w ? 0x80u : 0x20u) : (w ? 0x08u : 0x02u);
   uintptr_t lo = (uintptr_t)a & ~(uintptr_t)(PG - 1);
   uintptr_t hi = ((uintptr_t)a + n + PG - 1) & ~(uintptr_t)(PG - 1);
   if (hi <= lo) return;
   wlock();
   prot_set(lo, hi, prot);
   wunlock();
+}
+
+/* Protecao de uma pagina de imagem como o Windows a mapeia, pelas flags da
+ * secao: escrita = copia na escrita (0x08/0x80), codigo = 0x20, so leitura =
+ * 0x02 (cabecalho tambem). O anti-tamper do ConfuserEx (ZLauncher) so decifra
+ * os metodos se a protecao antiga da secao dele NAO for 0x40: antes tudo
+ * respondia 0x40 e o IL ficava cifrado (InvalidProgramException). */
+static DWORD image_prot(const uint8_t* base, size_t size, uintptr_t a) {
+  uint32_t pe, i, off = (uint32_t)(a - (uintptr_t)base);
+  uint16_t nsec, osz;
+  if (size < 0x200 || base[0] != 'M' || base[1] != 'Z') return 0x40;
+  memcpy(&pe, base + 0x3C, 4);
+  if (pe > 0x800 || memcmp(base + pe, "PE\0\0", 4) != 0) return 0x40;
+  memcpy(&nsec, base + pe + 6, 2);
+  memcpy(&osz, base + pe + 20, 2);
+  for (i = 0; i < nsec; i++) {
+    const uint8_t* sh = base + pe + 24 + osz + i * 40;
+    uint32_t vs, va, raw, ch;
+    memcpy(&vs, sh + 8, 4);
+    memcpy(&va, sh + 12, 4);
+    memcpy(&raw, sh + 16, 4);
+    memcpy(&ch, sh + 36, 4);
+    if (!vs) vs = raw;
+    vs = (vs + PG - 1) & ~(uint32_t)(PG - 1);
+    if (off >= va && off < va + vs) {
+      int x = (ch & 0x20000000u) != 0, r = (ch & 0x40000000u) != 0, w = (ch & 0x80000000u) != 0;
+      if (w) return x ? 0x80u : 0x08u;
+      if (x) return r ? 0x20u : 0x10u;
+      return r ? 0x02u : 0x01u;
+    }
+  }
+  return 0x02u; /* cabecalho */
 }
 
 static WINAPI BOOL VirtualProtect(void* a, size_t n, DWORD prot, DWORD* old) {
@@ -548,6 +583,10 @@ static WINAPI BOOL VirtualProtect(void* a, size_t n, DWORD prot, DWORD* old) {
       return 0;
     }
     if (old) *old = prot_w(o);
+    if (wine_debug >= 1 && prot == 0x40) {
+      wlogx("VirtualProtect (virt) RWX em ", (uint64_t)(uintptr_t)a);
+      wlogx("  antiga ", (uint64_t)prot_w(o));
+    }
     return 1;
   }
   /* RAM em identidade: sem protecao por pagina; so lembra o pedido */
@@ -557,9 +596,14 @@ static WINAPI BOOL VirtualProtect(void* a, size_t n, DWORD prot, DWORD* old) {
     int k;
     wlock();
     k = prot_find((uintptr_t)a, 0, 0);
-    if (old) *old = k >= 0 ? prot_tab[k].prot : (r && r->kind == VM_IMAGE ? 0x40u : 4u);
+    if (old) *old = k >= 0 ? prot_tab[k].prot : (r && r->kind == VM_IMAGE ? image_prot(r->base, r->size, (uintptr_t)a) : 4u);
     if (hi > lo) prot_set(lo, hi, prot);
     wunlock();
+    if (wine_debug >= 1 && prot == 0x40 && old) {
+      wlogx("VirtualProtect RWX em ", (uint64_t)(uintptr_t)a);
+      wlogx("  antiga ", (uint64_t)*old);
+      wlogx("  regiao imagem ", (uint64_t)(r && r->kind == VM_IMAGE));
+    }
   }
   return 1;
 }

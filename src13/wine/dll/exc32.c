@@ -663,6 +663,31 @@ static WINAPI BOOL DeactivateActCtx(DWORD fl, uintptr_t cookie) {
   return 1;
 }
 
+/* O clr.dll do .NET Framework guarda o contexto atual (AddRef) e pergunta a
+ * ele pela classe 1: "sem contexto" (handle NULL), como no x64 (winapp.c). */
+static WINAPI BOOL GetCurrentActCtx(HANDLE* h) {
+  if (h) *h = 0;
+  return 1;
+}
+static WINAPI void AddRefActCtx(HANDLE h) { (void)h; }
+static WINAPI BOOL QueryActCtxW(DWORD fl, HANDLE ctx, void* sub, DWORD cls, void* buf, size_t n, size_t* ret) {
+  (void)fl;
+  (void)ctx;
+  (void)sub;
+  if (cls == 1) {
+    if (ret) *ret = 2 * sizeof(void*);
+    if (!buf || n < 2 * sizeof(void*)) {
+      wset_lasterr(122u); /* ERROR_INSUFFICIENT_BUFFER */
+      return 0;
+    }
+    memset(buf, 0, 2 * sizeof(void*));
+    return 1;
+  }
+  if (ret) *ret = 0;
+  wset_lasterr(87u);
+  return 0;
+}
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym exc_syms[] = {
     S(AddVectoredExceptionHandler), S(AddVectoredContinueHandler), S(RemoveVectoredExceptionHandler),
@@ -671,4 +696,5 @@ const struct wine_sym exc_syms[] = {
     S(NtContinue), {"RtlCaptureContext", (void*)wow_RtlCaptureContext}, S(RtlUnwind), S(WerSetFlags),
     S(WerGetFlags), S(SetErrorMode), S(GetErrorMode), S(FindActCtxSectionStringA), S(CreateActCtxA),
     S(CreateActCtxW), S(ReleaseActCtx), S(ActivateActCtx), S(DeactivateActCtx),
+    S(GetCurrentActCtx), S(AddRefActCtx), S(QueryActCtxW),
     {0, 0}};

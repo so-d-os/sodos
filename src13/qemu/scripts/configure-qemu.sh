@@ -24,6 +24,11 @@ export QEMU_EXTRA_MACHINE_FILE="$S/sodos/cross-sodos.ini"
 cp "$S/sodos/devices/$T-sodos.mak" "$Q/configs/devices/$T-softmmu/sodos.mak"
 # Tela de texto no console do SODOS (-display curses): patches/0003 liga no build.
 cp "$S/sodos/ui/sodos.c" "$Q/ui/sodos.c"
+# Acelerador AMD-V (-accel sodosvm) e o emulador x86 do QEMU 11.1 que ele usa
+# para MMIO: patches/0004 liga os dois no build (so no x86_64).
+mkdir -p "$Q/target/i386/sodosvm" "$Q/target/i386/emulate"
+cp "$S"/sodos/accel/* "$Q/target/i386/sodosvm/"
+cp "$S"/sodos/emulate/* "$Q/target/i386/emulate/"
 mkdir -p "$B"
 cd "$B"
 # ucontext: sodos_ucontext.c; o backend sigaltstack precisaria de sinais.
@@ -42,6 +47,7 @@ cd "$B"
   --disable-guest-agent \
   --disable-werror \
   --enable-tcg \
+  --enable-vmdk \
   --disable-install-blobs \
   --with-coroutine=ucontext \
   --with-devices-$T=sodos \

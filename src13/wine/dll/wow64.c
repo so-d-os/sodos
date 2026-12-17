@@ -75,9 +75,10 @@ static void segs_load(void) {
 }
 
 static volatile int cpus_ok;
+static volatile uint32_t cpus_mask; /* bit i = a thread da CPU i carregou a GDT */
 static int gdt_cpu(void* arg) {
-  (void)arg;
   segs_load();
+  __sync_fetch_and_or(&cpus_mask, 1u << (uint32_t)(uintptr_t)arg);
   __sync_fetch_and_add(&cpus_ok, 1);
   k_futex_wake((volatile int*)&cpus_ok, -1);
   return 0;
@@ -90,7 +91,7 @@ static int gdt_setup(void) {
   struct dtr g;
   volatile uint64_t* d;
   int i, started = 0;
-  uint32_t t0;
+  uint32_t t0, want = 0;
   if (gdt_done) return gdt_done > 0;
   __asm__ volatile("sgdt %0" : "=m"(g));
   d = (volatile uint64_t*)(uintptr_t)g.base;
@@ -119,18 +120,27 @@ static int gdt_setup(void) {
   segs_load(); /* esta CPU */
   /* as outras: uma thread presa a cada CPU que existir */
   cpus_ok = 0;
+  cpus_mask = 0;
   for (i = 0; i < 32; i++) {
-    int tid = k_thread_create(gdt_cpu, 0, 0x4000, 1u << i);
+    int tid = k_thread_create(gdt_cpu, (void*)(uintptr_t)i, 0x4000, 1u << i);
     if (tid > 0) {
       k_thread_detach(tid);
       started++;
+      want |= 1u << i;
     }
   }
+  /* 15 s: com o desktop ocupado a thread presa a CPU dele demorava mais de 3 s,
+   * e a copia do WINE.DLL ficava recusando todo EXE de 32 bits (17/12) */
   t0 = k_ms();
-  while (cpus_ok < started && k_ms() - t0 < 3000) k_futex_wait((volatile int*)&cpus_ok, cpus_ok, 50);
+  while (cpus_ok < started && k_ms() - t0 < 15000) k_futex_wait((volatile int*)&cpus_ok, cpus_ok, 50);
   if (cpus_ok < started) {
-    say("GDT: nem todas as CPUs responderam; EXE de 32 bits recusado", 0);
-    gdt_done = -1;
+    char m[16];
+    uint32_t miss = want & ~cpus_mask;
+    int k;
+    for (k = 0; k < 8; k++) m[k] = "0123456789abcdef"[(miss >> (28 - 4 * k)) & 15];
+    m[8] = 0;
+    say("GDT: nem todas as CPUs responderam; EXE de 32 bits recusado. Faltaram (mascara) 0x", m);
+    /* sem marcar falha: o proximo EXE de 32 bits tenta de novo */
     return 0;
   }
   /* 0x4018 em diante (inclusive o GDTR do boot em 0x4100) e memoria que o

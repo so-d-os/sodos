@@ -687,4 +687,51 @@ float nearbyintf(float x) { return x; }
 
 float scalbnf(float x, int n) { return (float)scalbn(x, n); }
 
+int ilogbf(float x) { return ilogb(x); }
+long long llroundf(float x) { return llround(x); }
+
+/* ---------- erf / erfc ---------- */
+/* |x| < 2,5: serie de Taylor (2/sqrt(pi)) sum (-1)^n x^(2n+1) / (n! (2n+1)).
+ * x >= 2,5: fracao continua de erfc,
+ *   erfc(x) = exp(-x^2)/sqrt(pi) / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...)))),
+ * avaliada de tras para frente. Erro relativo abaixo de 1e-14. */
+static double erf_serie(double x) {
+  double x2 = x * x, termo = x, soma = x;
+  int n;
+  for (n = 1; n < 80; n++) {
+    double t;
+    termo *= -x2 / n;
+    t = termo / (2 * n + 1);
+    soma += t;
+    if (fabs(t) < 1e-17 * fabs(soma)) break;
+  }
+  return soma * 1.1283791670955126; /* 2/sqrt(pi) */
+}
+
+static double erfc_fracao(double x) { /* x >= 2,5 */
+  double f = x;
+  int k;
+  for (k = 80; k >= 1; k--) f = x + (k * 0.5) / f;
+  return exp(-x * x) / (f * 1.7724538509055160); /* sqrt(pi) */
+}
+
+double erf(double x) {
+  double a = fabs(x), r;
+  if (x != x) return x;
+  if (a < 2.5) return erf_serie(x);
+  r = a > 6.0 ? 1.0 : 1.0 - erfc_fracao(a);
+  return x < 0 ? -r : r;
+}
+
+double erfc(double x) {
+  if (x != x) return x;
+  if (x < 0) return 2.0 - erfc(-x);
+  if (x < 2.5) return 1.0 - erf_serie(x);
+  if (x > 27.0) return 0.0;
+  return erfc_fracao(x);
+}
+
+float erff(float x) { return (float)erf(x); }
+float erfcf(float x) { return (float)erfc(x); }
+
 #endif

@@ -24,7 +24,17 @@
 #include "wine_int.h"
 
 typedef char* msva;
+/* va_list da ABI MS: no x64 cada argumento ocupa 8 bytes; no i386 (WINE32)
+ * ocupa o proprio tamanho arredondado a 4 (int/ponteiro 4, int64/double 8).
+ * MSINT: inteiro do printf (64 bits so com ll/I64/z/j/t; no x64 sempre 8). */
+#ifdef __i386__
+#define MSSLOT(t) ((sizeof(t) + 3) & ~(size_t)3)
+#define MSARG(ap, t) (*(t*)(((ap) += MSSLOT(t)) - MSSLOT(t)))
+#define MSINT(ap, big) ((big) ? MSARG(ap, int64_t) : (int64_t)MSARG(ap, int32_t))
+#else
 #define MSARG(ap, t) (*(t*)(((ap) += 8) - 8))
+#define MSINT(ap, big) MSARG(ap, int64_t)
+#endif
 #define W(name, type) ((type)builtin_lookup(name))
 #define CACHE(var, name, type)               \
   static type var;                           \

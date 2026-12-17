@@ -24,5 +24,7 @@ void idt_init(void);
  * BSP depois do idt_init e antes do smp_init; tss_load(cpu) em cada AP. */
 void tss_init(void);
 void tss_load(int cpu);
+/* Pilhas IST de um AP, antes de acorda-lo (smp.c). 0 ok, -1 sem memoria. */
+int tss_prepare(int cpu);
 
 #endif

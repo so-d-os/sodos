@@ -165,11 +165,57 @@ static HANDLE section_handle(struct section* s) {
   return h;
 }
 
+/* SEC_IMAGE: a secao e o PE montado como na carga (cabecalho e cada secao
+ * no seu RVA, SizeOfImage bytes), nao o arquivo cru. O CLR do .NET Framework
+ * mapeia assim o mscorlib.dll e os outros assemblies e le as secoes pelo RVA.
+ * Devolve o SizeOfImage (0 = nao e um PE: fica o mapeamento comum). */
+#define SEC_IMAGE_ 0x01000000u
+static uint64_t image_size(struct wobj* fo, int64_t fsz) {
+  uint8_t h[1024];
+  uint32_t pe;
+  if (fsz < 0x200) return 0;
+  file_io(fo, 0, 0, h, sizeof(h) < (uint64_t)fsz ? sizeof(h) : (uint64_t)fsz);
+  if (h[0] != 'M' || h[1] != 'Z') return 0;
+  memcpy(&pe, h + 0x3C, 4);
+  if (pe > sizeof(h) - 0x60 || memcmp(h + pe, "PE\0\0", 4) != 0) return 0;
+  {
+    uint32_t soi;
+    memcpy(&soi, h + pe + 24 + 56, 4);
+    return ((uint64_t)soi + 0xFFF) & ~(uint64_t)0xFFF;
+  }
+}
+static void image_load(struct wobj* fo, int64_t fsz, uint8_t* mem, uint64_t size) {
+  uint8_t* h = mem;
+  uint32_t pe, soh, i;
+  uint16_t nsec, osz;
+  file_io(fo, 0, 0, mem, (uint64_t)fsz < 0x1000 ? (uint64_t)fsz : 0x1000);
+  memcpy(&pe, h + 0x3C, 4);
+  memcpy(&nsec, h + pe + 6, 2);
+  memcpy(&osz, h + pe + 20, 2);
+  memcpy(&soh, h + pe + 24 + 60, 4);
+  if (soh > 0x1000 && soh < size) file_io(fo, 0, 0, mem, (uint64_t)fsz < soh ? (uint64_t)fsz : soh);
+  for (i = 0; i < nsec; i++) {
+    const uint8_t* sh = h + pe + 24 + osz + i * 40;
+    uint32_t va, raw, ptr;
+    uint64_t n;
+    if ((uint64_t)(sh + 40 - h) > size) break;
+    memcpy(&va, sh + 12, 4);
+    memcpy(&raw, sh + 16, 4);
+    memcpy(&ptr, sh + 20, 4);
+    if (!raw || va >= size || (int64_t)ptr >= fsz) continue;
+    n = raw;
+    if (va + n > size) n = size - va;
+    if ((int64_t)(ptr + n) > fsz) n = (uint64_t)(fsz - ptr);
+    file_io(fo, 0, ptr, mem + va, n);
+  }
+}
+
 static WINAPI HANDLE CreateFileMappingW(HANDLE f, void* sa, DWORD prot, DWORD hi, DWORD lo, const wchar16* name) {
   va_fn va = (va_fn)builtin_lookup("VirtualAlloc");
   struct section* s;
   struct wobj* fo = 0;
   uint64_t size = ((uint64_t)hi << 32) | lo;
+  uint64_t img = 0;
   HANDLE h;
   (void)sa;
   if (wine_debug) wlogx("CreateFileMapping prot ", prot);
@@ -197,6 +243,7 @@ static WINAPI HANDLE CreateFileMappingW(HANDLE f, void* sa, DWORD prot, DWORD hi
       wset_lasterr(ERROR_INVALID_HANDLE);
       return 0;
     }
+    if ((prot & SEC_IMAGE_) && (img = image_size(fo, fsz)) != 0) size = img;
     if (!size) size = (uint64_t)fsz;
     if (!size) {
       wset_lasterr(1006); /* ERROR_FILE_INVALID: arquivo vazio */
@@ -251,7 +298,12 @@ static WINAPI HANDLE CreateFileMappingW(HANDLE f, void* sa, DWORD prot, DWORD hi
     wunlock();
     s->file = fo;
     s->writable = (prot & 0xFF) == PAGE_READWRITE || (prot & 0xFF) == PAGE_EXECUTE_READWRITE;
-    file_io(fo, 0, 0, s->mem, (uint64_t)fsz < size ? (uint64_t)fsz : size);
+    if (img) {
+      s->writable = 0; /* imagem: nunca grava de volta */
+      image_load(fo, fsz, s->mem, size);
+    } else {
+      file_io(fo, 0, 0, s->mem, (uint64_t)fsz < size ? (uint64_t)fsz : size);
+    }
   }
   if (name && *name) {
     const wchar16* b = name_base(name);

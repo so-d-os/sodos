@@ -1,0 +1,62 @@
+diff --git a/src/ports/SkOSFile_posix.cpp b/src/ports/SkOSFile_posix.cpp
+index 2ec6b25..997dd8e 100644
+--- a/src/ports/SkOSFile_posix.cpp
++++ b/src/ports/SkOSFile_posix.cpp
+@@ -116,6 +116,21 @@ void* sk_fmmap(FILE* f, size_t* size) {
+     return sk_fdmmap(fd, size);
+ }
+ 
++#if defined(__SODOS__)
++#include <mutex>
++// SODOS: o fileno() da libc so existe para stdin/stdout/stderr (os arquivos
++// sao handles do kernel), entao o pread abaixo falhava e toda leitura de
++// arquivo da Skia (as fontes de D:\SODOS\FONTS) voltava vazia. Le pelo
++// stdio; a trava substitui a atomicidade do pread.
++size_t sk_qread(FILE* file, void* buffer, size_t count, size_t offset) {
++    static std::mutex mu;
++    std::lock_guard<std::mutex> lock(mu);
++    if (fseek(file, (long)offset, SEEK_SET) != 0) {
++        return SIZE_MAX;
++    }
++    return fread(buffer, 1, count, file);
++}
++#else
+ size_t sk_qread(FILE* file, void* buffer, size_t count, size_t offset) {
+     int fd = sk_fileno(file);
+     if (fd < 0) {
+@@ -127,6 +142,7 @@ size_t sk_qread(FILE* file, void* buffer, size_t count, size_t offset) {
+     }
+     return bytesRead;
+ }
++#endif
+ 
+ ////////////////////////////////////////////////////////////////////////////
+ 
+@@ -179,8 +195,27 @@ static bool issuffixfor(const SkString& suffix, const char str[]) {
+     size_t  suffixLen = suffix.size();
+     size_t  strLen = strlen(str);
+ 
++#if defined(__SODOS__)
++    // SODOS: o FAT devolve os nomes em maiusculas (ROBOTO.TTF); a extensao
++    // pedida (".ttf") compara sem diferenciar maiusculas.
++    if (strLen < suffixLen) {
++        return false;
++    }
++    const char* a = suffix.c_str();
++    const char* b = str + strLen - suffixLen;
++    for (size_t i = 0; i < suffixLen; i++) {
++        char x = a[i], y = b[i];
++        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
++        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
++        if (x != y) {
++            return false;
++        }
++    }
++    return true;
++#else
+     return  strLen >= suffixLen &&
+             memcmp(suffix.c_str(), str + strLen - suffixLen, suffixLen) == 0;
++#endif
+ }
+ 
+ bool SkOSFile::Iter::next(SkString* name, bool getDir) {

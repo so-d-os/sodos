@@ -8,25 +8,41 @@
 #define CH (ROWS - 3)
 #define CW (COLS - 2)
 #define ATUALIZA 500
-#define CPU_MAX 16  /* = KT_CPU_MAX do kernel */
 
 static const char* const rotulos[10] = {
   "Ajuda", "", "Temp", "", "Atualiz", "", "", "", "", "Sair"
 };
 
-static struct k_cpu_stat c[CPU_MAX];
-static struct k_cpu_stat ant[CPU_MAX]; /* leitura anterior: o uso e a diferenca */
-static int n, tem_ant;
+/* Quantas o kernel ligou (k_cpu_count), sem teto aqui: os vetores crescem. */
+static struct k_cpu_stat* c;
+static struct k_cpu_stat* ant; /* leitura anterior: o uso e a diferenca */
+static int n, cap, tem_ant;
 
 static void le(void) {
-  int i;
-  if (n > 0) {
-    memcpy(ant, c, sizeof c);
+  int i, novo = k_cpu_count();
+  if (novo < 0) novo = 0;
+  if (novo > cap) {
+    struct k_cpu_stat* nc = (struct k_cpu_stat*)malloc(sizeof(*c) * (unsigned)novo);
+    struct k_cpu_stat* na = (struct k_cpu_stat*)malloc(sizeof(*c) * (unsigned)novo);
+    if (!nc || !na) {
+      free(nc);
+      free(na);
+      novo = cap;
+    } else {
+      free(c);
+      free(ant);
+      c = nc;
+      ant = na;
+      cap = novo;
+      n = 0;
+      tem_ant = 0;
+    }
+  }
+  if (n > 0 && n == novo) {
+    memcpy(ant, c, sizeof(*c) * (unsigned)n);
     tem_ant = 1;
   }
-  n = k_cpu_count();
-  if (n < 0) n = 0;
-  if (n > CPU_MAX) n = CPU_MAX;
+  n = novo;
   for (i = 0; i < n; i++) {
     memset(&c[i], 0, sizeof c[i]);
     k_cpu_stat(i, &c[i]);
@@ -85,30 +101,37 @@ static void desenha(void) {
   separador(CR + 2, CC, CW);
   textow(CR + 3, CC + 2, "CPU  PAPEL  ESTADO   USO (0-100%)                 TEMPO", CW - 4, C_CABECA);
 
-  /* Mais CPUs que linhas livres (16 no Ryzen, 25 linhas): duas colunas
-   * compactas, sem PAPEL e TEMPO. */
-  if (n > CH - 11 && CW >= 78) {
-    int lin = (n + 1) / 2, cw2 = (CW - 4) / 2;
-    textow(CR + 3, CC + 2, "CPU   ESTADO   USO (0-100%)", cw2, C_CABECA);
-    textow(CR + 3, CC + 2 + cw2, "CPU   ESTADO   USO (0-100%)", cw2, C_CABECA);
+  /* Mais CPUs que linhas livres: varias colunas compactas, sem PAPEL e TEMPO,
+   * quantas a quantidade de CPUs pedir (24 no Ryzen 9 7900X: 2 ou 3). Com a
+   * coluna estreita sai o ESTADO e depois a barra. */
+  if (n > CH - 11) {
+    int livres = CH - 11, cols = (n + livres - 1) / livres, lin, cw, bw, k;
+    if (cols < 2) cols = 2;
+    lin = (n + cols - 1) / cols;
+    cw = (CW - 4) / cols;
+    bw = cw - 6 - 8 - 6;                     /* CPUnn ESTADO [barra] nnn% */
+    for (k = 0; k < cols; k++)
+      textow(CR + 3, CC + 2 + k * cw, bw >= 4 ? "CPU   ESTADO  USO" : "CPU   USO", cw - 1, C_CABECA);
     for (i = 0; i < n; i++) {
       unsigned p = pct(i);
-      int x = CC + 2 + (i / lin) * cw2;
+      int x = CC + 2 + (i / lin) * cw;
       r = CR + 4 + i % lin;
       sprintf(b, "CPU%d", i);
       textow(r, x, b, 6, C_FORTE);
-      textow(r, x + 6, estado(&c[i]), 8, c[i].online ? C_FORTE : C_FRACO);
-      barra(r, x + 15, 14, p, 100);
-      sprintf(b, "%3u%%", p);
-      textow(r, x + 30, b, 4, C_FORTE);
+      if (bw >= 4) {
+        textow(r, x + 6, estado(&c[i]), 7, c[i].online ? C_FORTE : C_FRACO);
+        barra(r, x + 14, bw, p, 100);
+        sprintf(b, "%3u%%", p);
+        textow(r, x + 15 + bw, b, 4, C_FORTE);
+      } else if (cw >= 13) {
+        barra(r, x + 6, cw - 12, p, 100);
+        sprintf(b, "%3u%%", p);
+        textow(r, x + cw - 5, b, 4, C_FORTE);
+      } else {
+        sprintf(b, "%3u%%", p);
+        textow(r, x + 6, b, 4, C_FORTE);
+      }
     }
-    sprintf(b, "APIC ids:");
-    for (i = 0; i < n; i++) {
-      char id[16];
-      sprintf(id, " %u", c[i].id);
-      strcat(b, id);
-    }
-    textow(CR + 4 + lin, CC + 2, b, CW - 4, C_FRACO);
     duas = 1;
   }
 
@@ -129,7 +152,7 @@ static void desenha(void) {
 
   if (n == 0) {
     textow(CR + 4, CC + 2, "Nenhuma CPU informada pelo kernel.", CW - 4, C_FRACO);
-  } else if (!duas) {
+  } else if (!duas && n <= 16) {
     sprintf(b, "APIC ids:");
     for (i = 0; i < n; i++) {
       char id[16];

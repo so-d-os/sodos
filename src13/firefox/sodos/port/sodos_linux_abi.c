@@ -1072,6 +1072,7 @@ static void z_profile_check(void) {
  * FIREFOX_WORKSPACE serve de sinonimo (vale se nao houver o WORKFOLDER).
  * Aceita "D:\PASTA", "D:/PASTA" ou "/D/PASTA". 1 se ficou valendo. */
 int k_getenv(const char* name, char* out, int max);
+void* k_dl_sym(int handle, const char* name, const void* caller);
 int k_mkdir(const char* path);
 static int ff_workfolder(void) {
   char v[264], dos[280], px[280], t[300];
@@ -1153,7 +1154,24 @@ static int ff_workfolder(void) {
   } else {
     setenv("TMPDIR", px, 1);
   }
-  fprintf(stderr, "[sodos] %s: perfil e cache em %s\n", var, i == 2 ? "raiz" : dos);
+  /* Com SET PRODUCTION=1 o aviso vai so para o log do Ctrl+F12 (k_syslog,
+   * build 518), mesmo com o programa num Command (RECVID, FIREFOX por BAT).
+   * Kernel sem k_syslog: nada. Sem PRODUCTION, no console como antes.
+   * Mesma leitura do syslog_production do kernel (vt.c). */
+  {
+    char pr[8];
+    char m[360];
+    char c = 0;
+    void (*ksys)(const char*);
+    if (k_getenv("PRODUCTION", pr, (int)sizeof pr) > 0) c = (char)(pr[0] | 0x20);
+    snprintf(m, sizeof m, "[sodos] %s: perfil e cache em %s\n", var, i == 2 ? "raiz" : dos);
+    if (c == '1' || c == 'o' || c == 's' || c == 'y' || c == 't' || c == 'p') {
+      ksys = (void (*)(const char*))k_dl_sym(0, "k_syslog", 0);
+      if (ksys) ksys(m);
+    } else {
+      fputs(m, stderr);
+    }
+  }
   return 1;
 }
 int k_exe_drive(void);

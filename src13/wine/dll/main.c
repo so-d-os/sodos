@@ -99,7 +99,11 @@ static void build_params(struct wproc* p, const char* image) {
   *(uint64_t*)(p->peb + PEB_PARAMS) = (uint64_t)(uintptr_t)pp;
   /* OSMajorVersion 0x118, Minor 0x11C, Build 0x120 (Windows 10 22H2) */
   /* PEB.LoaderLock: CRITICAL_SECTION sem dono (o Chromium confere OwningThread) */
-  *(uint64_t*)(p->peb + 0x110) = (uint64_t)(uintptr_t)wzalloc(48);
+  {
+    uint8_t* ll = (uint8_t*)wzalloc(48);
+    if (ll) *(int32_t*)(ll + 8) = -1; /* LockCount: livre */
+    *(uint64_t*)(p->peb + 0x110) = (uint64_t)(uintptr_t)ll;
+  }
   *(uint32_t*)(p->peb + 0x118) = 10;
   *(uint32_t*)(p->peb + 0x11C) = 0;
   *(uint16_t*)(p->peb + 0x120) = 19045;
@@ -196,8 +200,19 @@ static int start(int argc, char** argv) {
       }
     }
     /* so no processo de cima: o Chromium repassa aos filhos o que precisa e o
-     * crashpad-handler recusa opcoes que nao conhece */
-    int apply = ne > 0 && !is_child;
+     * crashpad-handler recusa opcoes que nao conhece. Um filho sem --type= e
+     * o proprio programa relancado (o atualizador do Discord abre a versao
+     * nova pelo updater_launcher.exe): esse recebe as opcoes, senao o
+     * Discord 1.0.9274 subia com sandbox e parava no CreateProcessAsUserW. */
+    int apply = ne > 0;
+    if (apply && is_child)
+      for (i = 1; i < argc; i++)
+        if (!strncmp(argv[i], "--type=", 7)) {
+          apply = 0;
+          break;
+        }
+    if (apply && is_child && !(k_getenv("WINE_ARGS_EXE", only, (int)sizeof(only)) > 0 && only[0]))
+      apply = 0; /* filho so com o nome em WINE_ARGS_EXE (o git do Claude nao) */
     if (apply && k_getenv("WINE_ARGS_EXE", only, (int)sizeof(only)) > 0 && only[0]) {
       const char* b = argv[0];
       const char* q;

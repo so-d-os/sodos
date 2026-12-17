@@ -330,6 +330,69 @@ static WINAPI BOOL AddAce(struct acl* a, DWORD rev, DWORD start, const void* lis
   a->count = (uint16_t)(a->count + n);
   return 1;
 }
+static WINAPI BOOL DeleteAce(struct acl* a, DWORD i) {
+  uint8_t* p;
+  uint16_t used, sz;
+  DWORD k;
+  if (!a || i >= a->count) {
+    wset_lasterr(87);
+    return 0;
+  }
+  used = acl_used(a);
+  p = (uint8_t*)(a + 1);
+  for (k = 0; k < i; k++) p += *(const uint16_t*)(p + 2);
+  sz = *(const uint16_t*)(p + 2);
+  memmove(p, p + sz, (size_t)(((uint8_t*)a + used) - (p + sz)));
+  a->count--;
+  return 1;
+}
+
+/* Namespace privado (CreateBoundaryDescriptor/CreatePrivateNamespace): o CLR
+ * do .NET Framework poe o bloco de IPC dele num namespace assim e desiste
+ * (CLR error 80070078) se a chamada falha. Como no Wine: o descritor e um
+ * bloco qualquer e o namespace um handle que so precisa nao ser NULL; os
+ * objetos com nome criados "dentro" dele usam o nome inteiro. */
+static WINAPI HANDLE CreateBoundaryDescriptorW(const wchar16* name, DWORD flags) {
+  (void)name;
+  (void)flags;
+  return (HANDLE)wzalloc(16);
+}
+static WINAPI HANDLE CreateBoundaryDescriptorA(const char* name, DWORD flags) {
+  return CreateBoundaryDescriptorW((const wchar16*)name, flags);
+}
+static WINAPI BOOL AddSIDToBoundaryDescriptor(HANDLE* bd, void* sid) {
+  (void)sid;
+  return bd && *bd;
+}
+static WINAPI BOOL AddIntegrityLabelToBoundaryDescriptor(HANDLE* bd, void* sid) {
+  (void)sid;
+  return bd && *bd;
+}
+static WINAPI void DeleteBoundaryDescriptor(HANDLE bd) {
+  if (bd) k_free(bd);
+}
+static WINAPI HANDLE CreatePrivateNamespaceW(void* sa, void* bd, const wchar16* prefix) {
+  (void)sa;
+  (void)bd;
+  (void)prefix;
+  return (HANDLE)(uintptr_t)1;
+}
+static WINAPI HANDLE CreatePrivateNamespaceA(void* sa, void* bd, const char* prefix) {
+  return CreatePrivateNamespaceW(sa, bd, (const wchar16*)prefix);
+}
+static WINAPI HANDLE OpenPrivateNamespaceW(void* bd, const wchar16* prefix) {
+  (void)bd;
+  (void)prefix;
+  return (HANDLE)(uintptr_t)1;
+}
+static WINAPI HANDLE OpenPrivateNamespaceA(void* bd, const char* prefix) {
+  return OpenPrivateNamespaceW(bd, (const wchar16*)prefix);
+}
+static WINAPI BOOL ClosePrivateNamespace(HANDLE h, DWORD flags) {
+  (void)h;
+  (void)flags;
+  return 1;
+}
 static BOOL add_ace(struct acl* a, uint8_t type, uint8_t flags, DWORD mask, const uint8_t* sid) {
   uint8_t ace[8 + 68];
   DWORD sl = sid_len(sid);
@@ -1134,6 +1197,9 @@ const struct wine_sym sec_syms[] = {
     S(FreeSid), S(InitializeSid), S(GetSidSubAuthority), S(GetSidSubAuthorityCount), S(GetSidIdentifierAuthority),
     S(CreateWellKnownSid), S(IsWellKnownSid), S(GetWindowsAccountDomainSid), S(ConvertStringSidToSidW),
     S(ConvertSidToStringSidW), S(LookupAccountSidW), S(InitializeAcl), S(IsValidAcl), S(GetAce), S(AddAce),
+    S(DeleteAce), S(CreateBoundaryDescriptorW), S(CreateBoundaryDescriptorA), S(AddSIDToBoundaryDescriptor),
+    S(AddIntegrityLabelToBoundaryDescriptor), S(DeleteBoundaryDescriptor), S(CreatePrivateNamespaceW),
+    S(CreatePrivateNamespaceA), S(OpenPrivateNamespaceW), S(OpenPrivateNamespaceA), S(ClosePrivateNamespace),
     S(AddAccessAllowedAce), S(AddAccessAllowedAceEx), S(AddAccessDeniedAce), S(AddAccessDeniedAceEx),
     S(AddMandatoryAce), S(GetAclInformation), S(SetEntriesInAclW), S(GetExplicitEntriesFromAclW),
     S(InitializeSecurityDescriptor), S(IsValidSecurityDescriptor), S(GetSecurityDescriptorControl),

@@ -81,6 +81,7 @@ struct xdoc {
   volatile int total;
   struct xnode* all;
   char* selns; /* setProperty SelectionNamespaces */
+  short xslpat; /* SelectionLanguage XSLPattern (padrao do 3.0): nome sem prefixo casa pelo nome qualificado */
   char* url;
   short async_, validate, resolve, preserve;
   int err, line, col, pos; /* parseError */
@@ -1004,6 +1005,7 @@ struct xtest {
   char* name;
   char* uri; /* 0 = qualquer (prefixo:* ou sem prefixo usam "") */
   int any_ns;
+  int qname; /* XSLPattern: compara o nome qualificado, sem olhar o namespace */
 };
 static int test_node(const struct xtest* t, const struct xnode* n, int attr_axis) {
   if (t->kind == 2) return 1;
@@ -1011,6 +1013,7 @@ static int test_node(const struct xtest* t, const struct xnode* n, int attr_axis
   if (t->kind == 4) return n->type == T_COMMENT;
   if (t->kind == 5) return n->type == T_PI;
   if (n->type != (attr_axis ? T_ATTR : T_ELEM)) return 0;
+  if (t->kind == 0 && t->qname) return !strcmp(xs(n->name), t->name);
   if (t->kind == 0 && strcmp(local_name(n), t->name)) return 0;
   if (t->any_ns) return 1;
   return !strcmp(ns_of(n), xs(t->uri));
@@ -1135,6 +1138,9 @@ static void xp_step(struct xpe* e, struct xval* set, int deep) {
       } else {
         t.name = xdupn(e->p, n);
         e->p += n;
+        /* MSXML 3 (XSLPattern): "Language" acha <Language xmlns="...">; o
+         * Setup do .NET 4.6.2 consulta //Setup/LocalizedData/Language assim */
+        if (e->doc && e->doc->xslpat) t.qname = 1;
       }
     }
   }
@@ -2081,6 +2087,10 @@ static hr do_select(struct xnode* n, const wchar16* expr, struct xval* v) {
   int ok;
   if (!s) return X_NOMEM;
   ok = xp_select(n, s, v);
+  if (wine_debug) {
+    wlog("msxml: select ", s);
+    wlogx("msxml:   nos achados ", ok ? (uint64_t)v->n : (uint64_t)-1);
+  }
   k_free(s);
   return ok ? X_OK : X_FAIL;
 }
@@ -2457,13 +2467,16 @@ static WINAPI hr dc_setproperty(struct xdoc* d, const wchar16* name, struct xvar
   if (n && !strcmp(n, "SelectionNamespaces") && (s = xvar_text(&v)) != 0) {
     if (d->selns) k_free(d->selns);
     d->selns = s;
+  } else if (n && !strcmp(n, "SelectionLanguage") && (s = xvar_text(&v)) != 0) {
+    d->xslpat = !strcmp(s, "XSLPattern");
+    k_free(s);
   } else if (n && wine_debug) wlog("msxml: setProperty ", n);
   if (n) k_free(n);
   return X_OK;
 }
 static WINAPI hr dc_getproperty(struct xdoc* d, const wchar16* name, struct xvar* v) {
   char* n = xfromw(name);
-  const char* s = !n ? 0 : !strcmp(n, "SelectionNamespaces") ? xs(d->selns) : !strcmp(n, "SelectionLanguage") ? "XPath" : 0;
+  const char* s = !n ? 0 : !strcmp(n, "SelectionNamespaces") ? xs(d->selns) : !strcmp(n, "SelectionLanguage") ? (d->xslpat ? "XSLPattern" : "XPath") : 0;
   hr r = s ? out_var(v, s) : X_FAIL;
   if (n) k_free(n);
   return r;
@@ -2526,6 +2539,11 @@ int wxml_cocreate(const void* clsid, const void* iid, void** out, int* res) {
   d->n.refs = 1;
   d->total = 1;
   d->async_ = -1;
+  {
+    DWORD a;
+    memcpy(&a, clsid, 4);
+    d->xslpat = !(a == 0x88D96A05u || a == 0x88D96A06u);
+  }
   *res = n_qi(&d->n, (const uint8_t*)iid, out);
   n_release(&d->n);
   return 1;

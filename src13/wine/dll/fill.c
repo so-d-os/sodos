@@ -5,6 +5,7 @@
  * espera e trata (sem servico, sem suporte).
  */
 #include <so.h>
+#include <stdio.h>
 #include <string.h>
 #include "wine_int.h"
 #define PROPVAR_SZ (sizeof(void*) == 8 ? 24u : 16u) /* PROPVARIANT do Windows */
@@ -497,7 +498,13 @@ static WINAPI BOOL EnumThreadWindows(DWORD tid, void* fn, intptr_t lp) {
   (void)tid; (void)fn; (void)lp;
   return 1;
 }
-static WINAPI HANDLE CopyIcon(HANDLE h) { return h; }
+HANDLE wicon_new(void); /* uimisc.c */
+/* um handle novo, como no Windows (ver wicon_new); cursor copiado fica com a forma */
+static WINAPI HANDLE CopyIcon(HANDLE h) {
+  uintptr_t v = (uintptr_t)h;
+  if (!h) return 0;
+  return v >= 0x10020u && v <= 0x10046u && v != 0x10024u ? h : wicon_new();
+}
 static WINAPI BOOL GetCursorInfo(DWORD* ci) {
   gcp_fn f = LOOKF(gcp_fn, "GetCursorPos");
   if (!ci) return 0;
@@ -752,14 +759,156 @@ static WINAPI BOOL WTSUnRegisterSessionNotification(HANDLE w) {
   (void)w;
   return 1;
 }
+/* Token do usuario da sessao (so ha a 1, a do console). O servico do Office
+ * (ClickToRunSvc) pede o token para aplicar a configuracao em nome do usuario;
+ * com o stub devolvendo 0 a tarefa APPLYCONFIGURATION falhava (erro 0x57) e a
+ * instalacao saia com 17004. O token e um objeto como o do OpenProcessToken. */
+static WINAPI BOOL WTSQueryUserToken(DWORD sess, HANDLE* tok) {
+  struct wobj* o;
+  if (!tok) {
+    wset_lasterr(87); /* ERROR_INVALID_PARAMETER */
+    return 0;
+  }
+  *tok = 0;
+  if (sess != 1 && sess != 0xFFFFFFFFu) {
+    wset_lasterr(7022); /* ERROR_NO_TOKEN: sessao sem usuario */
+    return 0;
+  }
+  o = wobj_new(OBJ_MISC);
+  *tok = o ? wh_new(o) : 0;
+  if (!*tok) wset_lasterr(8);
+  return *tok != 0;
+}
+/* Terminal Services: o SODOS tem uma sessao so, a 1 ("Console", ativa,
+ * usuario "sodos", como WTSGetActiveConsoleSessionId e GetUserNameW). O
+ * ClickToRunSvc enumera as sessoes no fim da instalacao do Office para achar
+ * o usuario da area de trabalho; o stub devolvia falha (16/12/2026). */
+static wchar16* wts_str(const char* s, DWORD* n) {
+  int i, l = (int)strlen(s);
+  wchar16* w = (wchar16*)wzalloc((size_t)(l + 1) * 2);
+  if (!w) return 0;
+  for (i = 0; i < l; i++) w[i] = (wchar16)(unsigned char)s[i];
+  if (n) *n = (DWORD)(l + 1) * 2;
+  return w;
+}
 static WINAPI BOOL WTSQuerySessionInformationW(HANDLE s, DWORD id, int cls, wchar16** buf, DWORD* n) {
-  (void)s; (void)id; (void)cls;
-  if (buf) *buf = 0;
-  if (n) *n = 0;
-  wset_lasterr(50);
+  const char* txt = 0;
+  (void)s;
+  if (!buf || !n) {
+    wset_lasterr(87);
+    return 0;
+  }
+  *buf = 0;
+  *n = 0;
+  if (id != 1 && id != 0xFFFFFFFFu) { /* WTS_CURRENT_SESSION = -1 */
+    wset_lasterr(7022); /* ERROR_CTX_WINSTATION_NOT_FOUND */
+    return 0;
+  }
+  switch (cls) {
+    case 5: txt = "sodos"; break;   /* WTSUserName */
+    case 6: txt = "Console"; break; /* WTSWinStationName */
+    case 7: txt = "SODOS"; break;   /* WTSDomainName */
+    case 0: case 1: case 2: case 3: case 10: txt = ""; break; /* programa, pasta... */
+    case 4: case 8: case 16: {      /* WTSSessionId, WTSConnectState, WTSClientProtocolType */
+      DWORD* v = (DWORD*)wzalloc(4);
+      if (!v) break;
+      *v = cls == 4 ? 1u : 0u;      /* WTSActive = 0; protocolo 0 = console */
+      *buf = (wchar16*)v;
+      *n = cls == 16 ? 2 : 4;
+      return 1;
+    }
+  }
+  if (!txt) {
+    wset_lasterr(50);
+    return 0;
+  }
+  *buf = wts_str(txt, n);
+  return *buf != 0;
+}
+struct wts_session_w {
+  DWORD id;
+  wchar16* name;
+  int state;
+};
+static WINAPI BOOL WTSEnumerateSessionsW(HANDLE s, DWORD res, DWORD ver, struct wts_session_w** out, DWORD* count) {
+  struct wts_session_w* e;
+  (void)s; (void)res; (void)ver;
+  if (!out || !count) {
+    wset_lasterr(87);
+    return 0;
+  }
+  e = (struct wts_session_w*)wzalloc(sizeof(*e) + 16);
+  if (!e) {
+    wset_lasterr(8);
+    return 0;
+  }
+  {
+    wchar16* nm = (wchar16*)(e + 1);
+    const char* c = "Console";
+    int i;
+    for (i = 0; c[i]; i++) nm[i] = (wchar16)c[i];
+    e->name = nm;
+  }
+  e->id = 1;
+  e->state = 0; /* WTSActive */
+  *out = e;
+  *count = 1;
+  return 1;
+}
+static WINAPI void WTSFreeMemory(void* p) {
+  if (p) k_free(p);
+}
+
+/* ---------- rstrtmgr (Restart Manager) ----------
+ * Sem a DLL a carga atrasada dava stubs que devolvem 0 (ERROR_SUCCESS) sem
+ * tocar nas saidas: o RmGetList "dava certo" com a contagem de processos em
+ * lixo da pilha. O ClickToRunSvc do Office chama RmStartSession no STREAM e
+ * caia logo depois com uma excecao C++ (abort, 16/12/2026). Aqui a sessao
+ * abre e nenhum processo usa os arquivos: nada a fechar nem a reiniciar. */
+static WINAPI DWORD RmStartSession(DWORD* h, DWORD fl, wchar16* key) {
+  static const char hx[] = "0123456789abcdef";
+  static volatile DWORD next = 1;
+  DWORD id = __sync_fetch_and_add(&next, 1);
+  int i;
+  (void)fl;
+  if (!h) return 87; /* ERROR_INVALID_PARAMETER */
+  *h = id;
+  if (key) { /* CCH_RM_SESSION_KEY: 32 hex + o zero */
+    for (i = 0; i < 32; i++) key[i] = (wchar16)hx[(i < 8 ? id >> (28 - 4 * i) : (DWORD)(i * 7 + 3)) & 15];
+    key[32] = 0;
+  }
   return 0;
 }
-static WINAPI void WTSFreeMemory(void* p) { (void)p; }
+static WINAPI DWORD RmJoinSession(DWORD* h, const wchar16* key) {
+  (void)key;
+  if (!h) return 87;
+  *h = 0x100;
+  return 0;
+}
+static WINAPI DWORD RmEndSession(DWORD h) {
+  (void)h;
+  return 0;
+}
+static WINAPI DWORD RmRegisterResources(DWORD h, DWORD nf, const wchar16** f, DWORD na, void* a, DWORD ns,
+                                        const wchar16** sv) {
+  (void)h; (void)nf; (void)f; (void)na; (void)a; (void)ns; (void)sv;
+  return 0;
+}
+static WINAPI DWORD RmGetList(DWORD h, DWORD* needed, DWORD* n, void* info, DWORD* reasons) {
+  (void)h; (void)info;
+  if (needed) *needed = 0;
+  if (n) *n = 0;
+  if (reasons) *reasons = 0; /* RmRebootReasonNone */
+  return 0;
+}
+static WINAPI DWORD RmShutdown(DWORD h, DWORD fl, void* cb) {
+  (void)h; (void)fl; (void)cb;
+  return 0;
+}
+static WINAPI DWORD RmRestart(DWORD h, DWORD res, void* cb) {
+  (void)h; (void)res; (void)cb;
+  return 0;
+}
 
 /* ---------- ole32 / shell32 / shlwapi ---------- */
 /* shlwapi #437 (o Chrome pede por ordinal, delay-load: sem ele, int3 na
@@ -1210,6 +1359,147 @@ static WINAPI int StrCmpNIW(const wchar16* a, const wchar16* b, int n) {
   }
   return 0;
 }
+/* StrCmpW/StrCmpIW/StrCmpNW (shlwapi): o clr.dll do .NET Framework compara
+ * nomes de versao com elas; sem implementacao davam 0 ("iguais") */
+static WINAPI int StrCmpNW(const wchar16* a, const wchar16* b, int n) {
+  int i;
+  for (i = 0; i < n; i++) {
+    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    if (!a[i]) break;
+  }
+  return 0;
+}
+static WINAPI wchar16* StrChrW(const wchar16* s, wchar16 c) {
+  if (!s) return 0;
+  for (; *s; s++)
+    if (*s == c) return (wchar16*)s;
+  return 0;
+}
+static WINAPI wchar16* StrRChrW(const wchar16* s, const wchar16* end, wchar16 c) {
+  const wchar16* r = 0;
+  if (!s) return 0;
+  for (; *s && (!end || s < end); s++)
+    if (*s == c) r = s;
+  return (wchar16*)r;
+}
+static WINAPI int StrToIntW(const wchar16* s) {
+  int v = 0, neg = 0;
+  if (!s) return 0;
+  if (*s == '-') {
+    neg = 1;
+    s++;
+  } else if (*s == '+') {
+    s++;
+  }
+  while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+  return neg ? -v : v;
+}
+/* FindNLSStringEx: busca ordinal (com ou sem maiusculas). O String.IndexOf
+ * OrdinalIgnoreCase do .NET Framework passa por ela; no WINE32 o stub
+ * devolvia 0 ("achou no inicio") e o RegistryKey.OpenSubKey estourava. */
+static WINAPI int FindNLSStringEx(const wchar16* loc, DWORD fl, const wchar16* src, int ns, const wchar16* val, int nv,
+                                  int* found, void* ver, void* res, intptr_t h) {
+  int i, k, ic = (fl & 0x11u) != 0; /* NORM_IGNORECASE / LINGUISTIC_IGNORECASE */
+  int from_end = (fl & 0x00800000u) != 0, starts = (fl & 0x00100000u) != 0, ends = (fl & 0x00200000u) != 0;
+  (void)loc; (void)ver; (void)res; (void)h;
+  if (!src || !val) return -1;
+  if (ns < 0) ns = (int)wstrlen16(src);
+  if (nv < 0) nv = (int)wstrlen16(val);
+  for (k = 0; k <= ns - nv; k++) {
+    int at = from_end || ends ? ns - nv - k : k;
+    if (starts && at != 0) break;
+    if (ends && at != ns - nv) break;
+    for (i = 0; i < nv; i++) {
+      wchar16 a = src[at + i], b = val[i];
+      if (ic) {
+        a = wlow(a);
+        b = wlow(b);
+      }
+      if (a != b) break;
+    }
+    if (i == nv) {
+      if (found) *found = nv;
+      return at;
+    }
+  }
+  return -1;
+}
+
+/* ---------- RTL_BITMAP (ntdll) ----------
+ * O wpfgfx_v0400.dll (WPF) marca slots livres com elas. */
+struct rtl_bitmap {
+  DWORD size; /* em bits */
+  DWORD* buf;
+};
+static int bm_get(const struct rtl_bitmap* b, DWORD i) { return (b->buf[i >> 5] >> (i & 31)) & 1; }
+static void bm_put(struct rtl_bitmap* b, DWORD i, int v) {
+  if (v) b->buf[i >> 5] |= 1u << (i & 31);
+  else b->buf[i >> 5] &= ~(1u << (i & 31));
+}
+static WINAPI void RtlInitializeBitMap(struct rtl_bitmap* b, DWORD* buf, DWORD size) {
+  b->size = size;
+  b->buf = buf;
+}
+static WINAPI void RtlSetBits(struct rtl_bitmap* b, DWORD start, DWORD n) {
+  DWORD i;
+  for (i = start; i < start + n && i < b->size; i++) bm_put(b, i, 1);
+}
+static WINAPI void RtlClearBits(struct rtl_bitmap* b, DWORD start, DWORD n) {
+  DWORD i;
+  for (i = start; i < start + n && i < b->size; i++) bm_put(b, i, 0);
+}
+static WINAPI void RtlSetAllBits(struct rtl_bitmap* b) { memset(b->buf, 0xFF, ((b->size + 31) / 32) * 4); }
+static WINAPI void RtlClearAllBits(struct rtl_bitmap* b) { memset(b->buf, 0, ((b->size + 31) / 32) * 4); }
+static WINAPI BOOL RtlAreBitsSet(const struct rtl_bitmap* b, DWORD start, DWORD n) {
+  DWORD i;
+  if (start + n > b->size || start + n < start) return 0;
+  for (i = start; i < start + n; i++)
+    if (!bm_get(b, i)) return 0;
+  return 1;
+}
+static WINAPI BOOL RtlAreBitsClear(const struct rtl_bitmap* b, DWORD start, DWORD n) {
+  DWORD i;
+  if (start + n > b->size || start + n < start) return 0;
+  for (i = start; i < start + n; i++)
+    if (bm_get(b, i)) return 0;
+  return 1;
+}
+static WINAPI BOOL RtlCheckBit(const struct rtl_bitmap* b, DWORD i) { return i < b->size && bm_get(b, i); }
+/* primeira sequencia de n bits com o valor v, a partir de hint (dando a volta) */
+static DWORD bm_find(const struct rtl_bitmap* b, DWORD n, DWORD hint, int v) {
+  DWORD k, i, j;
+  if (!n || n > b->size) return 0xFFFFFFFFu;
+  if (hint >= b->size) hint = 0;
+  for (k = 0; k < b->size; k++) {
+    i = (hint + k) % b->size;
+    if (i + n > b->size) continue;
+    for (j = 0; j < n && bm_get(b, i + j) == v; j++) {
+    }
+    if (j == n) return i;
+  }
+  return 0xFFFFFFFFu;
+}
+static WINAPI DWORD RtlFindClearBits(const struct rtl_bitmap* b, DWORD n, DWORD hint) { return bm_find(b, n, hint, 0); }
+static WINAPI DWORD RtlFindSetBits(const struct rtl_bitmap* b, DWORD n, DWORD hint) { return bm_find(b, n, hint, 1); }
+static WINAPI DWORD RtlFindClearBitsAndSet(struct rtl_bitmap* b, DWORD n, DWORD hint) {
+  DWORD i = bm_find(b, n, hint, 0);
+  if (i != 0xFFFFFFFFu) RtlSetBits(b, i, n);
+  return i;
+}
+static WINAPI DWORD RtlFindSetBitsAndClear(struct rtl_bitmap* b, DWORD n, DWORD hint) {
+  DWORD i = bm_find(b, n, hint, 1);
+  if (i != 0xFFFFFFFFu) RtlClearBits(b, i, n);
+  return i;
+}
+static WINAPI DWORD RtlNumberOfSetBits(const struct rtl_bitmap* b) {
+  DWORD i, c = 0;
+  for (i = 0; i < b->size; i++) c += (DWORD)bm_get(b, i);
+  return c;
+}
+static WINAPI DWORD RtlNumberOfClearBits(const struct rtl_bitmap* b) { return b->size - RtlNumberOfSetBits(b); }
+
+static WINAPI int StrCmpW(const wchar16* a, const wchar16* b) { return StrCmpNW(a, b, 0x7FFFFFFF); }
+static WINAPI int StrCmpIW(const wchar16* a, const wchar16* b) { return StrCmpNIW(a, b, 0x7FFFFFFF); }
 static int hexv(wchar16 c) {
   return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
@@ -1245,6 +1535,357 @@ static WINAPI long UrlUnescapeW(wchar16* url, wchar16* out, DWORD* outlen, DWORD
   memcpy(out, t, (wl16(t) + 1) * sizeof(wchar16));
   *outlen = (DWORD)wl16(t);
   return 0;
+}
+/* ---------- URL do shlwapi (file:) ----------
+ * O carregador de assemblies do .NET Framework (fusion, no clr.dll) leva o
+ * caminho do EXE e dos assemblies para "file:///D:/..." e volta. Cobre o que
+ * ele usa: caminho DOS ou UNC <-> URL file:, "." e ".." e o %xx. */
+#define URL_MAXC 2048
+static long url_out(const wchar16* t, wchar16* out, DWORD* n) {
+  DWORD len = (DWORD)wl16(t);
+  if (!n) return (long)0x80070057; /* E_INVALIDARG */
+  if (!out || *n <= len) {
+    *n = len + 1;
+    return (long)0x80004003; /* E_POINTER */
+  }
+  memcpy(out, t, (len + 1) * sizeof(wchar16));
+  *n = len;
+  return 0;
+}
+static int url_is_dos(const wchar16* p) {
+  return p && (((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z' && p[1] == ':' && (p[2] == '\\' || p[2] == '/' || !p[2])) ||
+               (p[0] == '\\' && p[1] == '\\'));
+}
+static int url_is_file(const wchar16* p) {
+  return p && wlow(p[0]) == 'f' && wlow(p[1]) == 'i' && wlow(p[2]) == 'l' && wlow(p[3]) == 'e' && p[4] == ':';
+}
+/* tira "." e ".." do caminho a partir de "from" (separador sep) */
+static void url_simplify(wchar16* s, size_t from, wchar16 sep) {
+  wchar16 t[URL_MAXC];
+  size_t o, i = from, root = from;
+  memcpy(t, s, from * sizeof(wchar16));
+  o = from;
+  /* "D:/" fica fixo: o ".." nao sobe dele */
+  if (s[i] && s[i + 1] == ':' && s[i + 2] == sep) {
+    t[o++] = s[i++];
+    t[o++] = s[i++];
+    t[o++] = s[i++];
+    root = o;
+  }
+  while (s[i] && o < URL_MAXC - 1) {
+    if (s[i] == '?' || s[i] == '#') {
+      while (s[i] && o < URL_MAXC - 1) t[o++] = s[i++];
+      break;
+    }
+    if ((o == root || t[o - 1] == sep) && s[i] == '.' && (s[i + 1] == sep || !s[i + 1])) {
+      i += s[i + 1] ? 2 : 1;
+      continue;
+    }
+    if ((o == root || t[o - 1] == sep) && s[i] == '.' && s[i + 1] == '.' && (s[i + 2] == sep || !s[i + 2])) {
+      i += s[i + 2] ? 3 : 2;
+      if (o > root) {
+        o--; /* a barra */
+        while (o > root && t[o - 1] != sep) o--;
+      }
+      continue;
+    }
+    t[o++] = s[i++];
+  }
+  t[o] = 0;
+  memcpy(s, t, (o + 1) * sizeof(wchar16));
+}
+/* caminho DOS/UNC -> "file:///D:/x" (ou "file://D:\x" com URL_FILE_USE_PATHURL) */
+static void url_from_dos(const wchar16* p, wchar16* t, int pathurl) {
+  size_t o = 0, i = 0;
+  int unc = p[0] == '\\' && p[1] == '\\';
+  const char* pre = pathurl || unc ? "file://" : "file:///";
+  while (*pre) t[o++] = (wchar16)*pre++;
+  if (unc) i = 2;
+  for (; p[i] && o < URL_MAXC - 4; i++) {
+    wchar16 c = p[i];
+    if (!pathurl && c == '\\') c = '/';
+    if (!pathurl && c == ' ') {
+      t[o++] = '%';
+      t[o++] = '2';
+      t[o++] = '0';
+      continue;
+    }
+    t[o++] = c;
+  }
+  t[o] = 0;
+}
+static WINAPI long UrlCanonicalizeW(const wchar16* url, wchar16* out, DWORD* n, DWORD fl) {
+  wchar16 t[URL_MAXC];
+  int pathurl = (fl & 0x00010000u) != 0; /* URL_FILE_USE_PATHURL */
+  if (!url || !n) return (long)0x80070057;
+  if (url_is_dos(url)) {
+    url_from_dos(url, t, pathurl);
+  } else {
+    size_t l = wl16(url);
+    if (l >= URL_MAXC) l = URL_MAXC - 1;
+    memcpy(t, url, l * sizeof(wchar16));
+    t[l] = 0;
+    if (url_is_file(t) && !pathurl) {
+      size_t i;
+      for (i = 5; t[i]; i++)
+        if (t[i] == '\\') t[i] = '/';
+    }
+  }
+  if (fl & 0x10000000u) { /* URL_UNESCAPE */
+    wchar16 u[URL_MAXC];
+    DWORD un = URL_MAXC;
+    if (UrlUnescapeW(t, u, &un, 0) == 0) memcpy(t, u, (un + 1) * sizeof(wchar16));
+  }
+  if (!(fl & 0x08000000u)) { /* sem URL_DONT_SIMPLIFY */
+    size_t from = 0;
+    wchar16 sep = '/';
+    while (t[from] && t[from] != ':') from++;
+    if (t[from] == ':' && from > 1) {
+      int file = url_is_file(t);
+      from++;
+      if (t[from] == '/' && t[from + 1] == '/') {
+        from += 2;
+        if (file) {
+          if (t[from] == '/') from++;
+          if (pathurl) sep = '\\';
+        } else {
+          while (t[from] && t[from] != '/') from++; /* servidor */
+          if (t[from] == '/') from++;
+        }
+      }
+      url_simplify(t, from, sep);
+    }
+  }
+  return url_out(t, out, n);
+}
+static WINAPI long PathCreateFromUrlW(const wchar16* url, wchar16* path, DWORD* n, DWORD r) {
+  wchar16 t[URL_MAXC], u[URL_MAXC];
+  DWORD un = URL_MAXC;
+  const wchar16* s;
+  size_t o = 0;
+  (void)r;
+  if (!url || !n || !url_is_file(url)) return (long)0x80070057;
+  s = url + 5;
+  if (s[0] == '/' && s[1] == '/') {
+    s += 2;
+    if (s[0] == '/') {
+      s++; /* file:///D:/x */
+    } else if (!(((s[0] | 32) >= 'a' && (s[0] | 32) <= 'z') && (s[1] == ':' || s[1] == '|'))) {
+      static const char lh[] = "localhost/";
+      size_t k = 0;
+      while (lh[k] && wlow(s[k]) == (wchar16)lh[k]) k++;
+      if (!lh[k]) {
+        s += k;
+      } else {
+        t[o++] = '\\'; /* file://servidor/pasta -> \\servidor\pasta */
+        t[o++] = '\\';
+      }
+    }
+  }
+  for (; *s && o < URL_MAXC - 1; s++) {
+    if (*s == '?' || *s == '#') break;
+    wchar16 c = *s == '/' ? '\\' : (*s == '|' && o == 1 ? ':' : *s);
+    t[o++] = c;
+  }
+  t[o] = 0;
+  if (UrlUnescapeW(t, u, &un, 0) != 0) return (long)0x80070057;
+  return url_out(u, path, n);
+}
+static WINAPI long PathCreateFromUrlAlloc(const wchar16* url, wchar16** out, DWORD r) {
+  wchar16 t[URL_MAXC];
+  DWORD n = URL_MAXC;
+  long hr;
+  if (!out) return (long)0x80070057;
+  *out = 0;
+  hr = PathCreateFromUrlW(url, t, &n, r);
+  if (hr) return hr;
+  *out = (wchar16*)wheap_alloc((n + 1) * sizeof(wchar16));
+  if (!*out) return (long)0x8007000E;
+  memcpy(*out, t, (n + 1) * sizeof(wchar16));
+  return 0;
+}
+static WINAPI long UrlCreateFromPathW(const wchar16* path, wchar16* url, DWORD* n, DWORD r) {
+  wchar16 t[URL_MAXC];
+  long hr;
+  (void)r;
+  if (!path || !n) return (long)0x80070057;
+  if (PathIsURLW(path)) {
+    hr = url_out(path, url, n);
+    return hr ? hr : 1; /* S_FALSE: ja era URL */
+  }
+  url_from_dos(path, t, 0);
+  return url_out(t, url, n);
+}
+static WINAPI BOOL UrlIsW(const wchar16* url, int what) {
+  size_t l, i;
+  if (!url) return 0;
+  l = wl16(url);
+  switch (what) {
+    case 0: return PathIsURLW(url);  /* URLIS_URL */
+    case 3: return url_is_file(url); /* URLIS_FILEURL */
+    case 5: return l && (url[l - 1] == '/' || url[l - 1] == '\\'); /* URLIS_DIRECTORY */
+    case 6: /* URLIS_HASQUERY */
+      for (i = 0; i < l; i++)
+        if (url[i] == '?') return 1;
+      return 0;
+    case 1: /* URLIS_OPAQUE: "mailto:x", "javascript:x" (sem // depois do esquema) */
+      if (!PathIsURLW(url) || url_is_file(url)) return 0;
+      for (i = 0; url[i] != ':'; i++) {
+      }
+      return url[i + 1] != '/';
+    default: return 0;
+  }
+}
+/* UrlEscapeW: %xx nos caracteres inseguros. Flags: URL_ESCAPE_SPACES_ONLY
+ * 0x04000000, URL_ESCAPE_PERCENT 0x1000, URL_ESCAPE_SEGMENT_ONLY 0x2000,
+ * URL_DONT_ESCAPE_EXTRA_INFO 0x02000000, URL_ESCAPE_AS_UTF8 0x40000. O fusion
+ * do clr.dll passa por ela o caminho do EXE e dos assemblies. */
+static WINAPI long UrlEscapeW(const wchar16* url, wchar16* out, DWORD* n, DWORD fl) {
+  static const char hx[] = "0123456789ABCDEF";
+  wchar16 t[URL_MAXC];
+  size_t o = 0, i;
+  int extra = 0; /* ja passou do ? ou # */
+  int file;
+  if (!url || !n) return (long)0x80070057;
+  file = url_is_file(url);
+  for (i = 0; url[i] && o < URL_MAXC - 13; i++) {
+    wchar16 c = url[i];
+    int esc;
+    if ((c == '?' || c == '#') && !(fl & 0x2000u)) extra = 1;
+    if (fl & 0x04000000u) {
+      esc = c == ' ';
+    } else if (extra && (fl & 0x02000000u)) {
+      esc = 0;
+    } else if (c >= 0x80) {
+      esc = (fl & 0x40000u) != 0;
+    } else if (c <= 0x20 || c == 0x7F) {
+      esc = 1;
+    } else if (c == '%') {
+      esc = (fl & 0x1000u) != 0;
+    } else if (c == '/' || c == '\\' || c == '?' || c == '#') {
+      esc = (fl & 0x2000u) != 0 && !file;
+    } else {
+      esc = c == '"' || c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' ||
+            ((c == '[' || c == ']') && !file);
+    }
+    if (!esc) {
+      t[o++] = c;
+    } else if (c < 0x80) {
+      t[o++] = '%';
+      t[o++] = (wchar16)hx[(c >> 4) & 15];
+      t[o++] = (wchar16)hx[c & 15];
+    } else {
+      char b[8];
+      wchar16 one[3] = {c, 0, 0};
+      int k, m;
+      if (c >= 0xD800 && c < 0xDC00 && url[i + 1] >= 0xDC00 && url[i + 1] < 0xE000) one[1] = url[++i];
+      m = wutf16_to_8(one, one[1] ? 2 : 1, b, (int)sizeof(b));
+      for (k = 0; k < m; k++) {
+        t[o++] = '%';
+        t[o++] = (wchar16)hx[((uint8_t)b[k] >> 4) & 15];
+        t[o++] = (wchar16)hx[(uint8_t)b[k] & 15];
+      }
+    }
+  }
+  t[o] = 0;
+  return url_out(t, out, n);
+}
+/* UrlGetPartW: URL_PART_SCHEME 1, HOSTNAME 2, USERNAME 3, PASSWORD 4, PORT 5,
+ * QUERY 6; URL_PARTFLAG_KEEPSCHEME 1. Parte vazia: S_FALSE e "" (file:///D:/x
+ * nao tem servidor). O fusion do clr.dll pergunta o esquema ao carregar o
+ * PresentationFramework do GAC. */
+static WINAPI long UrlGetPartW(const wchar16* url, wchar16* out, DWORD* n, DWORD part, DWORD fl) {
+  wchar16 t[URL_MAXC];
+  size_t sl = 0, a0, a1, i, o = 0;
+  const wchar16 *p0 = 0, *p1 = 0;
+  if (!url || !n || !out || !*n || part < 1 || part > 6) return (long)0x80070057;
+  while (url[sl] && url[sl] != ':') sl++;
+  if (url[sl] != ':' || sl < 2) return (long)0x80004005; /* E_FAIL: nao e URL */
+  if (part == 1) {
+    p0 = url;
+    p1 = url + sl;
+  } else {
+    a0 = sl + 1;
+    if (url[a0] == '/' && url[a0 + 1] == '/') {
+      a0 += 2;
+      a1 = a0;
+      while (url[a1] && url[a1] != '/' && url[a1] != '\\' && url[a1] != '?' && url[a1] != '#') a1++;
+    } else {
+      a1 = a0; /* sem servidor (mailto:, file:D:/x) */
+    }
+    if (part == 6) {
+      for (i = a1; url[i] && url[i] != '?' && url[i] != '#'; i++) {
+      }
+      if (url[i] == '?') {
+        p0 = url + i + 1;
+        for (p1 = p0; *p1 && *p1 != '#'; p1++) {
+        }
+      }
+    } else {
+      size_t at = a0, h0, h1, k;
+      for (k = a0; k < a1; k++)
+        if (url[k] == '@') at = k + 1;
+      h0 = at;
+      h1 = a1;
+      for (k = h0; k < h1; k++)
+        if (url[k] == ':') {
+          h1 = k;
+          break;
+        }
+      if (part == 2) {
+        p0 = url + h0;
+        p1 = url + h1;
+      } else if (part == 5) {
+        if (h1 < a1) {
+          p0 = url + h1 + 1;
+          p1 = url + a1;
+        }
+      } else if (at > a0) { /* usuario[:senha]@ */
+        size_t c = a0;
+        while (c < at - 1 && url[c] != ':') c++;
+        if (part == 3) {
+          p0 = url + a0;
+          p1 = url + c;
+        } else if (c < at - 1) {
+          p0 = url + c + 1;
+          p1 = url + at - 1;
+        }
+      }
+    }
+  }
+  if ((fl & 1) && part != 1 && p0 && p1 > p0) { /* KEEPSCHEME: "esquema:parte" */
+    for (i = 0; i < sl && o < URL_MAXC - 2; i++) t[o++] = url[i];
+    t[o++] = ':';
+  }
+  if (p0)
+    for (; p0 < p1 && o < URL_MAXC - 1; p0++) t[o++] = *p0;
+  t[o] = 0;
+  if (!o) {
+    out[0] = 0;
+    *n = 0;
+    return 1; /* S_FALSE */
+  }
+  return url_out(t, out, n);
+}
+static WINAPI long UrlCombineW(const wchar16* base, const wchar16* rel, wchar16* out, DWORD* n, DWORD fl) {
+  wchar16 t[URL_MAXC];
+  size_t l, k;
+  if (!base || !rel || !n) return (long)0x80070057;
+  if (PathIsURLW(rel) || url_is_dos(rel) || !*base) return UrlCanonicalizeW(rel, out, n, fl);
+  l = wl16(base);
+  if (l >= URL_MAXC) l = URL_MAXC - 1;
+  memcpy(t, base, l * sizeof(wchar16));
+  t[l] = 0;
+  if (url_is_dos(t)) {
+    wchar16 c[URL_MAXC];
+    url_from_dos(t, c, 0);
+    memcpy(t, c, (wl16(c) + 1) * sizeof(wchar16));
+    l = wl16(t);
+  }
+  while (l && t[l - 1] != '/' && t[l - 1] != '\\') l--; /* tira o ultimo nome */
+  for (k = 0; rel[k] && l < URL_MAXC - 1; k++) t[l++] = rel[k] == '\\' ? '/' : rel[k];
+  t[l] = 0;
+  return UrlCanonicalizeW(t, out, n, fl);
 }
 static WINAPI DWORD ExpandEnvironmentStringsA(const char* src, char* dst, DWORD n) {
   typedef DWORD(WINAPI * fn)(const wchar16*, wchar16*, DWORD);
@@ -1391,6 +2032,19 @@ static WINAPI long D3D11CreateDevice(void* ad, int type, HANDLE sw, DWORD fl, co
   if (dev) *dev = 0;
   if (got) *got = 0;
   if (ctx) *ctx = 0;
+  return DXGI_ERROR_UNSUPPORTED;
+}
+/* d3d10_1.dll: o OfficeC2RClient.exe (janela de progresso do Office) tenta o
+ * D3D10.1 antes do GDI; o stub generico devolvia 0 = S_OK sem dispositivo e
+ * ele caia com a excecao 0x010833c0 (16/12/2026). */
+static WINAPI long D3D10CreateDevice1(void* ad, int type, HANDLE sw, DWORD fl, int lvl, DWORD sdk, void** dev) {
+  (void)ad; (void)type; (void)sw; (void)fl; (void)lvl; (void)sdk;
+  if (dev) *dev = 0;
+  return DXGI_ERROR_UNSUPPORTED;
+}
+static WINAPI long D3D10CreateDevice(void* ad, int type, HANDLE sw, DWORD fl, DWORD sdk, void** dev) {
+  (void)ad; (void)type; (void)sw; (void)fl; (void)sdk;
+  if (dev) *dev = 0;
   return DXGI_ERROR_UNSUPPORTED;
 }
 static WINAPI long DCompositionCreateDevice(void* dx, const void* iid, void** out) {
@@ -1636,13 +2290,79 @@ static WINAPI long UiaRaiseStructureChangedEvent(void* p, int t, int* rid, int n
   (void)p; (void)t; (void)rid; (void)n;
   return 0;
 }
+/* Sentinelas do UIA: dois IUnknown fixos (o WPF so compara o ponteiro).
+ * Com E_NOTIMPL o TextPatternIdentifiers do WPF lancava excecao no cctor e
+ * o ZLauncher caia no primeiro foco de teclado. */
+static WINAPI long uia_qi(void* o, const void* iid, void** out) {
+  static const uint8_t unk[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  if (!out) return (long)0x80004003;
+  /* so IUnknown: o marshaler do CLR pede IManagedObject, IInspectable... e
+   * chamava metodos que esta vtable de 3 entradas nao tem */
+  if (iid && !memcmp(iid, unk, 16)) {
+    *out = o;
+    return 0;
+  }
+  *out = 0;
+  return (long)0x80004002;
+}
+static WINAPI DWORD uia_ref(void* o) {
+  (void)o;
+  return 1;
+}
+static void* uia_vt[] = {(void*)uia_qi, (void*)uia_ref, (void*)uia_ref};
+static void* uia_mixed[] = {uia_vt};
+static void* uia_notsup[] = {uia_vt};
 static WINAPI long UiaGetReservedMixedAttributeValue(void** out) {
-  if (out) *out = 0;
-  return E_NOTIMPL_;
+  if (!out) return (long)0x80070057;
+  *out = uia_mixed;
+  return 0;
 }
 static WINAPI long UiaGetReservedNotSupportedValue(void** out) {
-  if (out) *out = 0;
-  return E_NOTIMPL_;
+  if (!out) return (long)0x80070057;
+  *out = uia_notsup;
+  return 0;
+}
+static WINAPI BOOL UiaClientsAreListening(void) { return 0; }
+/* Um id estavel por GUID, numa faixa acima dos ids do Windows de cada tipo
+ * (propriedade 30000, padrao 10000, evento 20000, tipo de controle 50000,
+ * atributo de texto 40000...): 0 fazia o WPF registrar identificadores nulos. */
+#define UIA_IDS 1024
+static struct {
+  uint8_t g[16];
+  int type, id;
+} uia_ids[UIA_IDS];
+static volatile int uia_nids, uia_lock;
+static WINAPI int UiaLookupId(int type, const void* guid) {
+  static const int base[] = {30000, 10000, 20000, 50000, 40000, 80000, 60000, 90000, 70000};
+  int i, id = 0, n;
+  if (!guid || type < 0 || type > 8) return 0;
+  while (__sync_lock_test_and_set(&uia_lock, 1)) {
+  }
+  n = uia_nids;
+  for (i = 0; i < n; i++)
+    if (uia_ids[i].type == type && !memcmp(uia_ids[i].g, guid, 16)) {
+      id = uia_ids[i].id;
+      break;
+    }
+  if (!id && n < UIA_IDS) {
+    int k = 0;
+    for (i = 0; i < n; i++)
+      if (uia_ids[i].type == type) k++;
+    memcpy(uia_ids[n].g, guid, 16);
+    uia_ids[n].type = type;
+    uia_ids[n].id = id = base[type] + 1000 + k;
+    uia_nids = n + 1;
+  }
+  __sync_lock_release(&uia_lock);
+  return id;
+}
+static WINAPI long UiaRaiseNotificationEvent(void* p, int k, int pr, void* a, void* b) {
+  (void)p; (void)k; (void)pr; (void)a; (void)b;
+  return 0;
+}
+static WINAPI long UiaRaiseTextEditTextChangedEvent(void* p, int t, void* a) {
+  (void)p; (void)t; (void)a;
+  return 0;
 }
 static WINAPI long InitPropVariantFromCLSID(const void* clsid, uint8_t* pv) {
   (void)clsid;
@@ -1805,6 +2525,24 @@ static int oa_name2(const uint8_t* oa, wchar16* name, int cap, HANDLE* pipe_end,
 }
 static int oa_name(const uint8_t* oa, wchar16* name, int cap) { return oa_name2(oa, name, cap, 0, 0); }
 HANDLE wpipe_open_end(HANDLE server, DWORD flags); /* pipe.c */
+HANDLE wafd_open(void);                             /* net.c */
+/* o nome e \Device\Afd ou \Device\Afd\<algo> (o mio do Rust abre \Device\Afd\Mio) */
+static int oa_is_afd(const uint8_t* oa) {
+  static const char afd[] = "\\DEVICE\\AFD";
+  const uint8_t* u = *(const uint8_t* const*)(oa + 16);
+  const wchar16* b;
+  int n, i;
+  if (!u || *(HANDLE const*)(oa + 8)) return 0;
+  n = *(const uint16_t*)u / 2;
+  b = *(const wchar16* const*)(u + 8);
+  if (!b || n < (int)sizeof(afd) - 1) return 0;
+  for (i = 0; i < (int)sizeof(afd) - 1; i++) {
+    unsigned c = b[i];
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c != (unsigned)(uint8_t)afd[i]) return 0;
+  }
+  return n == i || b[i] == '\\';
+}
 static WINAPI long NtCreateFile(HANDLE* out, DWORD access, const uint8_t* oa, struct ntiosb* io, void* alloc,
                                 DWORD attrs, DWORD share, DWORD disp, DWORD opts, void* ea, DWORD ealen) {
   static const DWORD map[6] = {2, 3, 1, 4, 5, 2};
@@ -1815,6 +2553,13 @@ static WINAPI long NtCreateFile(HANDLE* out, DWORD access, const uint8_t* oa, st
   int nproot;
   (void)alloc; (void)ea; (void)ealen;
   if (!out || !oa || !cf) return (long)0xC000000D;
+  if (oa_is_afd(oa)) {
+    h = wafd_open();
+    if (!h) return (long)0xC0000017; /* NO_MEMORY */
+    *out = h;
+    if (io) { io->status = 0; io->info = 1; }
+    return 0;
+  }
   if (oa_name2(oa, name, 400, &pend, &nproot) < 0)
     return *(const uint8_t* const*)(oa + 16) ? (long)0xC0000106 /* NAME_TOO_LONG */ : (long)0xC000000D;
   if (opts & 1) fl |= 0x02000000; /* FILE_DIRECTORY_FILE -> BACKUP_SEMANTICS */
@@ -2132,7 +2877,85 @@ static WINAPI DWORD PowerReadDCValueIndex(void* r, const void* s, const void* sg
   return 2;
 }
 #define E_NOTIMPL_ ((long)0x80004001)
-static WINAPI long PropVariantToBSTR(const void* pv, void** b) { (void)pv; if (b) *b = 0; return E_NOTIMPL_; }
+/* PROPVARIANT: vt em +0, valor em +8. O Discord (win_audio_device, Rust) le o
+ * nome de cada aparelho do WASAPI com PropVariantToBSTR; com E_NOTIMPL a
+ * lista de som ficava vazia (16/12/2026). */
+static WINAPI long PropVariantToBSTR(const void* pv, void** b) {
+  typedef void*(WINAPI * sas_fn)(const wchar16*);
+  sas_fn sas = (sas_fn)builtin_lookup("SysAllocString");
+  const uint8_t* v = (const uint8_t*)pv;
+  wchar16 tmp[24];
+  const wchar16* src = tmp;
+  uint16_t vt;
+  if (!b || !v || !sas) return (long)0x80070057;
+  *b = 0;
+  vt = *(const uint16_t*)v;
+  tmp[0] = 0;
+  if (vt == 31 || vt == 8) { /* VT_LPWSTR, VT_BSTR */
+    src = *(wchar16* const*)(v + 8);
+    if (!src) src = tmp;
+  } else if (vt == 30) { /* VT_LPSTR */
+    const char* a = *(char* const*)(v + 8);
+    wchar16* w = a ? wdup8to16(a) : 0;
+    *b = sas(w ? w : tmp);
+    k_free(w);
+    return *b ? 0 : (long)0x8007000E;
+  } else if (vt == 19 || vt == 3 || vt == 18 || vt == 2 || vt == 17 || vt == 16 || vt == 11) {
+    /* VT_UI4, VT_I4, VT_UI2, VT_I2, VT_UI1, VT_I1, VT_BOOL */
+    int64_t x = vt == 19 ? (int64_t) * (const uint32_t*)(v + 8) : vt == 3 ? *(const int32_t*)(v + 8)
+              : vt == 18 ? *(const uint16_t*)(v + 8) : vt == 2 || vt == 11 ? *(const int16_t*)(v + 8)
+              : vt == 17 ? *(const uint8_t*)(v + 8) : *(const int8_t*)(v + 8);
+    char d[24];
+    int i = 0, k = 0, neg = x < 0;
+    uint64_t u = neg ? (uint64_t)(-x) : (uint64_t)x;
+    do d[i++] = (char)('0' + u % 10); while ((u /= 10) && i < 22);
+    if (neg) tmp[k++] = '-';
+    while (i) tmp[k++] = (wchar16)d[--i];
+    tmp[k] = 0;
+  } else if (vt != 0 && vt != 1) { /* VT_EMPTY e VT_NULL viram texto vazio */
+    return (long)0x80020005; /* DISP_E_TYPEMISMATCH */
+  }
+  *b = sas(src);
+  return *b ? 0 : (long)0x8007000E;
+}
+/* avrt.dll (MMCSS): o SODOS nao tem classes de tarefa multimidia; devolve um
+ * handle de mentira para a thread de audio do WebRTC seguir (Discord). */
+static WINAPI HANDLE AvSetMmThreadCharacteristicsW(const void* task, DWORD* index) {
+  (void)task;
+  if (index) *index = 1;
+  return (HANDLE)(uintptr_t)0x4d4d4353;
+}
+static WINAPI HANDLE AvSetMmThreadCharacteristicsA(const char* task, DWORD* index) {
+  return AvSetMmThreadCharacteristicsW(task, index);
+}
+static WINAPI int AvRevertMmThreadCharacteristics(HANDLE h) {
+  (void)h;
+  return 1;
+}
+static WINAPI int AvSetMmThreadPriority(HANDLE h, int prio) {
+  (void)h;
+  (void)prio;
+  return 1;
+}
+
+static WINAPI long PropVariantToUInt32(const void* pv, uint32_t* out) {
+  const uint8_t* v = (const uint8_t*)pv;
+  uint16_t vt;
+  if (!v || !out) return (long)0x80070057;
+  *out = 0;
+  vt = *(const uint16_t*)v;
+  switch (vt) {
+    case 19: case 3: case 23: case 22: *out = *(const uint32_t*)(v + 8); break; /* UI4 I4 UINT INT */
+    case 18: *out = *(const uint16_t*)(v + 8); break;
+    case 2: case 11: *out = (uint32_t)(int32_t) * (const int16_t*)(v + 8); break;
+    case 17: *out = *(const uint8_t*)(v + 8); break;
+    case 16: *out = (uint32_t)(int32_t) * (const int8_t*)(v + 8); break;
+    case 21: case 20: *out = (uint32_t) * (const uint64_t*)(v + 8); break;
+    case 0: return (long)0x80070490; /* VT_EMPTY: E_NOTFOUND... o Windows da TYPE_E_... */
+    default: return (long)0x80020005;
+  }
+  return 0;
+}
 static WINAPI long VariantToBoolean(const void* v, BOOL* b) { (void)v; if (b) *b = 0; return E_NOTIMPL_; }
 static WINAPI long VariantToPropVariant(const void* v, void* pv) { (void)v; (void)pv; return E_NOTIMPL_; }
 static WINAPI long SHGetKnownFolderItem(const void* id, DWORD fl, HANDLE tok, const void* iid, void** out) {
@@ -2331,6 +3154,135 @@ static WINAPI unsigned MsiOpenPackageW(const wchar16* path, DWORD* h) {
 static WINAPI unsigned MsiInstallProductW(const wchar16* path, const wchar16* cmd) {
   (void)path; (void)cmd;
   return 1619u;
+}
+
+/* MsiGetFileVersionW: versao "a.b.c.d" e idiomas ("1033,1046") do recurso
+ * de versao do arquivo. O Setup.exe do .NET 4.6.2 (ndp462-web) chama pelo
+ * ordinal 195 logo ao abrir; sem ela saia com 0xC0000139. */
+static unsigned msi_put(const char* t, wchar16* buf, DWORD* pcch) {
+  DWORD n = (DWORD)strlen(t), cap, i;
+  unsigned r = 0;
+  if (!pcch) return buf ? 87u : 0u;
+  cap = *pcch;
+  if (buf) {
+    if (cap > n) {
+      for (i = 0; i <= n; i++) buf[i] = (wchar16)(uint8_t)t[i];
+    } else {
+      if (cap) {
+        for (i = 0; i + 1 < cap; i++) buf[i] = (wchar16)(uint8_t)t[i];
+        buf[cap - 1] = 0;
+      }
+      r = 234u; /* ERROR_MORE_DATA */
+    }
+  }
+  *pcch = n;
+  return r;
+}
+static WINAPI unsigned MsiGetFileVersionW(const wchar16* path, wchar16* ver, DWORD* pcv, wchar16* lang, DWORD* pcl) {
+  typedef DWORD(WINAPI * gsz_fn)(const wchar16*, DWORD*);
+  typedef BOOL(WINAPI * gvi_fn)(const wchar16*, DWORD, DWORD, void*);
+  typedef BOOL(WINAPI * vq_fn)(const void*, const wchar16*, void**, DWORD*);
+  typedef DWORD(WINAPI * gfa_fn)(const wchar16*);
+  static const wchar16 root[] = {'\\', 0};
+  static const wchar16 tr[] = {'\\', 'V', 'a', 'r', 'F', 'i', 'l', 'e', 'I', 'n', 'f', 'o', '\\',
+                               'T', 'r', 'a', 'n', 's', 'l', 'a', 't', 'i', 'o', 'n', 0};
+  gsz_fn gsz = LOOKF(gsz_fn, "GetFileVersionInfoSizeW");
+  gvi_fn gvi = LOOKF(gvi_fn, "GetFileVersionInfoW");
+  vq_fn vq = LOOKF(vq_fn, "VerQueryValueW");
+  gfa_fn gfa = LOOKF(gfa_fn, "GetFileAttributesW");
+  DWORD sz, h = 0, n = 0;
+  uint8_t* blk;
+  void* p = 0;
+  char t[128];
+  unsigned r = 0, r2;
+  if (!path) return 87u;
+  if (!gsz || !gvi || !vq) return 1006u;
+  /* a versao primeiro: as DLLs embutidas (msi.dll, que o Setup do .NET
+   * consulta em system32 para exigir o Windows Installer 3.1) nao existem no
+   * disco, mas o GetFileVersionInfo responde por elas */
+  sz = gsz(path, &h);
+  if (!sz) return gfa && gfa(path) == 0xFFFFFFFFu ? 2u /* ERROR_FILE_NOT_FOUND */ : 1006u /* sem versao */;
+  blk = (uint8_t*)k_malloc(sz + 16);
+  if (!blk) return 8u;
+  memset(blk, 0, sz + 16);
+  if (!gvi(path, 0, sz, blk)) {
+    k_free(blk);
+    return 1006u;
+  }
+  if (pcv) {
+    if (vq(blk, root, &p, &n) && p && n >= 52) {
+      const DWORD* ff = (const DWORD*)p; /* VS_FIXEDFILEINFO: MS em [2], LS em [3] */
+      snprintf(t, sizeof(t), "%u.%u.%u.%u", (unsigned)(ff[2] >> 16), (unsigned)(ff[2] & 0xFFFF),
+               (unsigned)(ff[3] >> 16), (unsigned)(ff[3] & 0xFFFF));
+    } else {
+      t[0] = 0;
+    }
+    r = msi_put(t, ver, pcv);
+  }
+  if (pcl) {
+    int o = 0;
+    p = 0;
+    n = 0;
+    t[0] = 0;
+    if (vq(blk, tr, &p, &n) && p) {
+      const uint16_t* w = (const uint16_t*)p;
+      DWORD i;
+      for (i = 0; i + 4 <= n && o < (int)sizeof(t) - 8; i += 4)
+        o += snprintf(t + o, sizeof(t) - (size_t)o, "%s%u", o ? "," : "", (unsigned)w[i / 2]);
+    }
+    r2 = msi_put(t, lang, pcl);
+    if (!r) r = r2;
+  }
+  k_free(blk);
+  return r;
+}
+/* Interface externa do Windows Installer. Nada instala por aqui, entao os
+ * handlers so ficam guardados. O Setup do .NET 4.6.2 procura o
+ * MsiSetExternalUIRecord para saber se ha o Windows Installer 3.1; sem ele
+ * parava com "Windows Installer version is less than 3.1" (StopBlock 5100). */
+static void* msi_ui_handler;
+static void* msi_ui_record;
+static WINAPI void* MsiSetExternalUIW(void* h, DWORD filter, void* ctx) {
+  void* old = msi_ui_handler;
+  (void)filter;
+  (void)ctx;
+  msi_ui_handler = h;
+  return old;
+}
+static WINAPI unsigned MsiSetExternalUIRecord(void* h, DWORD filter, void* ctx, void** prev) {
+  (void)filter;
+  (void)ctx;
+  if (prev) *prev = msi_ui_record;
+  msi_ui_record = h;
+  return 0;
+}
+static WINAPI unsigned MsiGetFileVersionA(const char* path, char* ver, DWORD* pcv, char* lang, DWORD* pcl) {
+  wchar16 wp[520], wv[64], wl[64];
+  DWORD cv = pcv ? 64 : 0, cl = pcl ? 64 : 0, i;
+  unsigned r;
+  if (!path) return 87u;
+  for (i = 0; path[i] && i < 519; i++) wp[i] = (wchar16)(uint8_t)path[i];
+  wp[i] = 0;
+  r = MsiGetFileVersionW(wp, pcv ? wv : 0, pcv ? &cv : 0, pcl ? wl : 0, pcl ? &cl : 0);
+  if (r && r != 234u) return r;
+  r = 0;
+  if (pcv) {
+    if (ver && *pcv > cv) {
+      for (i = 0; i <= cv; i++) ver[i] = (char)wv[i];
+    } else if (ver) {
+      r = 234u;
+    }
+    *pcv = cv;
+  }
+  if (pcl) {
+    if (lang && *pcl > cl) {
+      for (i = 0; i <= cl; i++) lang[i] = (char)wl[i];
+    } else if (lang) {
+      r = 234u;
+    }
+    *pcl = cl;
+  }
+  return r;
 }
 
 /* ---------- Windows Overlay Filter (wofutil.dll) ----------
@@ -2787,7 +3739,8 @@ const struct wine_sym fill_syms[] = {
     S(MsiGetProductInfoExW), S(MsiQueryProductStateW), S(MsiQueryProductStateA), S(MsiLocateComponentW),
     S(MsiGetComponentPathW), S(MsiSetInternalUI), S(MsiConfigureProductExW), S(MsiConfigureProductW),
     S(MsiProvideQualifiedComponentExW), S(MsiProvideQualifiedComponentW), S(MsiOpenDatabaseW), S(MsiOpenPackageW),
-    S(MsiInstallProductW),
+    S(MsiInstallProductW), S(MsiGetFileVersionW), S(MsiGetFileVersionA), S(MsiSetExternalUIW),
+    {"MsiSetExternalUIA", (void*)MsiSetExternalUIW}, S(MsiSetExternalUIRecord),
     S(NtCreateFile), {"ZwCreateFile", (void*)NtCreateFile}, S(NtReadFile), {"ZwReadFile", (void*)NtReadFile},
     S(NtWriteFile), {"ZwWriteFile", (void*)NtWriteFile},
     S(NtOpenFile), {"ZwOpenFile", (void*)NtOpenFile}, S(NtQueryAttributesFile), S(NtClose), {"ZwClose", (void*)NtClose},
@@ -2797,7 +3750,8 @@ const struct wine_sym fill_syms[] = {
     S(GetExtendedTcpTable), S(WNetOpenEnumW), S(WNetEnumResourceW), S(WNetCloseEnum), S(NCryptOpenStorageProvider),
     S(NCryptOpenKey), S(NCryptCreatePersistedKey), S(NCryptFinalizeKey), S(NCryptExportKey), S(NCryptSignHash),
     S(NCryptFreeObject), S(GetPwrCapabilities), S(PowerGetActiveScheme), S(PowerReadACValueIndex),
-    S(PowerReadDCValueIndex), S(PropVariantToBSTR), S(VariantToBoolean), S(VariantToPropVariant),
+    S(PowerReadDCValueIndex), S(PropVariantToBSTR), S(PropVariantToUInt32), S(AvSetMmThreadCharacteristicsW), S(AvSetMmThreadCharacteristicsA),
+    S(AvRevertMmThreadCharacteristics), S(AvSetMmThreadPriority), S(VariantToBoolean), S(VariantToPropVariant),
     S(SHGetKnownFolderItem), S(AssocCreate), S(CLSIDFromProgID), S(CoIncrementMTAUsage), S(GetGUIThreadInfo),
     S(VkKeyScanExW), S(EvtQuery), S(EvtNext), S(EvtRender), S(EvtClose),
     S(WTHelperGetProvSignerFromChain), S(WTHelperGetProvCertFromChain),
@@ -2830,7 +3784,8 @@ const struct wine_sym fill_syms[] = {
     S(GetDpiForMonitor), S(GetScaleFactorForMonitor), S(DwmDefWindowProc), S(DwmExtendFrameIntoClientArea),
     S(DwmGetCompositionTimingInfo), S(QueryUnbiasedInterruptTimePrecise), S(CompareObjectHandles),
     S(CallNtPowerInformation), S(PowerDeterminePlatformRoleEx), S(WTSRegisterSessionNotification),
-    S(WTSUnRegisterSessionNotification), S(WTSQuerySessionInformationW), S(WTSFreeMemory),
+    S(WTSUnRegisterSessionNotification), S(WTSQueryUserToken), S(WTSQuerySessionInformationW), S(WTSEnumerateSessionsW), S(WTSFreeMemory),
+    S(RmStartSession), S(RmJoinSession), S(RmEndSession), S(RmRegisterResources), S(RmGetList), S(RmShutdown), S(RmRestart),
     S(PropVariantClear), S(PropVariantCopy), S(CoRegisterInitializeSpy), S(CoRevokeInitializeSpy),
     S(RoGetAgileReference), S(SetCurrentProcessExplicitAppUserModelID), S(GetCurrentProcessExplicitAppUserModelID),
     S(SHGetPropertyStoreForWindow), S(PathFindFileNameW), S(PathFindExtensionW), S(PathRemoveExtensionW),
@@ -2842,16 +3797,16 @@ const struct wine_sym fill_syms[] = {
     S(PathRemoveFileSpecA), S(PathAddBackslashA), S(PathRemoveBackslashA), S(PathFindFileNameA),
     S(PathFindExtensionA), S(PathStripPathA), S(PathIsRelativeA), S(PathUnquoteSpacesA),
     S(PathRenameExtensionA), S(PathRemoveExtensionA), S(PathIsURLW), S(PathIsPrefixW), S(PathIsNetworkPathW),
-    S(StrStrIA), S(StrCmpNIW), S(UrlUnescapeW), S(ExpandEnvironmentStringsA), S(GetPrivateProfileIntA),
+    S(StrStrIA), S(StrCmpNIW), S(StrCmpNW), S(StrToIntW), S(StrChrW), S(StrRChrW), S(StrCmpW), S(StrCmpIW), S(FindNLSStringEx), S(RtlInitializeBitMap), S(RtlSetBits), S(RtlClearBits), S(RtlSetAllBits), S(RtlClearAllBits), S(RtlAreBitsSet), S(RtlAreBitsClear), S(RtlCheckBit), S(RtlFindClearBits), S(RtlFindSetBits), S(RtlFindClearBitsAndSet), S(RtlFindSetBitsAndClear), S(RtlNumberOfSetBits), S(RtlNumberOfClearBits), S(UrlUnescapeW), S(UrlCanonicalizeW), S(PathCreateFromUrlW), S(PathCreateFromUrlAlloc), S(UrlCreateFromPathW), S(UrlIsW), S(UrlCombineW), S(UrlEscapeW), S(UrlGetPartW), S(ExpandEnvironmentStringsA), S(GetPrivateProfileIntA),
     S(RegCreateKeyA), S(GetProcessImageFileNameW), {"K32GetProcessImageFileNameW", (void*)GetProcessImageFileNameW},
     S(K32GetModuleFileNameExW), S(IsBadStringPtrW), S(CoInitializeSecurity), S(GetBinaryTypeA), S(QueryDosDeviceW), S(CreateEnvironmentBlock), S(DestroyEnvironmentBlock),
     S(CreateDXGIFactory), S(CreateDXGIFactory1), S(CreateDXGIFactory2), S(DXGIGetDebugInterface1),
-    S(D3D11CreateDevice), S(DCompositionCreateDevice), S(DCompositionCreateDevice2), S(DCompositionCreateDevice3),
+    S(D3D11CreateDevice), S(D3D10CreateDevice1), S(D3D10CreateDevice), S(DCompositionCreateDevice), S(DCompositionCreateDevice2), S(DCompositionCreateDevice3),
     S(DCompositionCreateSurfaceHandle), S(ReadProcessMemory), S(WriteProcessMemory), S(AccessibleObjectFromWindow), S(AccessibleChildren),
     S(CreateStdAccessibleObject), S(LresultFromObject), S(WindowFromAccessibleObject), S(UiaReturnRawElementProvider),
     S(UiaHostProviderFromHwnd), S(UiaDisconnectProvider), S(UiaDisconnectAllProviders), S(UiaRaiseAutomationEvent),
     S(UiaRaiseAutomationPropertyChangedEvent), S(UiaRaiseStructureChangedEvent), S(UiaGetReservedMixedAttributeValue),
-    S(UiaGetReservedNotSupportedValue), S(InitPropVariantFromCLSID), S(PSCreateMemoryPropertyStore), S(VariantCompare), S(CertAddStoreToCollection), S(CertControlStore),
+    S(UiaGetReservedNotSupportedValue), S(UiaClientsAreListening), S(UiaLookupId), S(UiaRaiseNotificationEvent), S(UiaRaiseTextEditTextChangedEvent), S(InitPropVariantFromCLSID), S(PSCreateMemoryPropertyStore), S(VariantCompare), S(CertAddStoreToCollection), S(CertControlStore),
     S(CertAddEncodedCertificateToStore), S(CertCompareCertificateName), S(CertFindChainInStore),
     S(CertGetCertificateContextProperty), S(CertGetIntendedKeyUsage),
     S(CertVerifyTimeValidity), S(CryptAcquireCertificatePrivateKey), S(CryptVerifyCertificateSignatureEx), S(NtQueryObject), {"ZwQueryObject", (void*)NtQueryObject}, S(DisableThreadLibraryCalls), S(HeapQueryInformation), S(UuidCreate),

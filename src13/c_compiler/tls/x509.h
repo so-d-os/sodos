@@ -16,4 +16,5 @@ int x509_tls12_check(const char* host, const u8* cert_msg, int cert_msg_len,
                      int scheme, const u8* sig, int sig_len, const u8* signed_data,
                      int signed_len, const x509_store* roots, char* why, int why_max);
 
+int x509_rsa_public(const u8* n, int nlen, u32 e, const u8* in, int inlen, u8* out);
 #endif

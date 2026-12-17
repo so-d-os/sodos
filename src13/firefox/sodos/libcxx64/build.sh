@@ -15,13 +15,16 @@ mkdir -p "$O" "$T"
 # libc e crt0 64-bit (alvo do c_compiler)
 make -C "$C" hello64c >/dev/null
 
-SRCS="string.cpp algorithm.cpp stdexcept.cpp exception.cpp verbose_abort.cpp \
+SRCS="string.cpp algorithm.cpp stdexcept.cpp verbose_abort.cpp \
 new.cpp new_handler.cpp new_helpers.cpp typeinfo.cpp memory.cpp functional.cpp \
 hash.cpp vector.cpp optional.cpp any.cpp system_error.cpp error_category.cpp \
 thread.cpp mutex.cpp mutex_destructor.cpp condition_variable.cpp \
 condition_variable_destructor.cpp call_once.cpp shared_mutex.cpp future.cpp \
 locale.cpp ios.cpp ios.instantiations.cpp iostream.cpp ostream.cpp \
-fstream.cpp chrono.cpp regex.cpp"
+fstream.cpp chrono.cpp regex.cpp \
+charconv.cpp ryu/d2s.cpp ryu/f2s.cpp ryu/d2fixed.cpp filesystem/path.cpp"
+# charconv/ryu (to_chars de ponto flutuante) e filesystem::path: engine do
+# Flutter (flutter/scripts). Fonte em subpasta vira ryu_d2s.o etc.
 
 CFLAGS="-std=c++20 -O2 -g -D_LIBCPP_BUILDING_LIBRARY \
  -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS -fno-exceptions -I$L/src \
@@ -32,12 +35,20 @@ rm -rf "$O"
 mkdir -p "$O"
 echo "libc++64: compilando $(echo $SRCS | wc -w) fontes..."
 for f in $SRCS; do
-  if ! $CC $CFLAGS -c "$L/src/$f" -o "$O/${f%.cpp}.o" >>"$LOG" 2>&1; then
+  o=$(echo "${f%.cpp}" | tr / _)
+  if ! $CC $CFLAGS -c "$L/src/$f" -o "$O/$o.o" >>"$LOG" 2>&1; then
     echo "ERRO compilando $f:" >&2
     grep -E "error:" "$LOG" | head -8 >&2
     exit 1
   fi
 done
+# exception.o: no lugar do src/exception.cpp, cujo exception_ptr aborta no
+# destrutor (todo std::promise/std::future guarda um); ver exception_sodos.cpp.
+if ! $CC $CFLAGS -c "$S/sodos/libcxx64/exception_sodos.cpp" -o "$O/exception.o" >>"$LOG" 2>&1; then
+  echo "ERRO compilando exception_sodos.cpp:" >&2
+  grep -E "error:" "$LOG" | head -8 >&2
+  exit 1
+fi
 
 if ! $CC -std=c++20 -O2 -g -Wall -c "$S/sodos/libcxx64/t_stl64.cpp" -o "$T/t_stl64.o" >>"$LOG" 2>&1; then
   echo "ERRO compilando t_stl64.cpp" >&2

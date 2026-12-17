@@ -78,6 +78,11 @@ static void free_texture(GLContext* c, GLint h) {
 	if (t->next != NULL)
 		t->next->prev = t->prev;
 
+	{
+		GLint k;
+		for (k = 0; k < TGL_SODOS_MIPS; k++)
+			if (t->sodos_mip[k]) gl_free(t->sodos_mip[k]);
+	}
 	gl_free(t);
 }
 

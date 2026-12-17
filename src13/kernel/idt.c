@@ -2,6 +2,7 @@
 #include "idt.h"
 #include "troca.h"
 #include "serial.h"
+#include "kthread.h"
 
 #define IDT_SEL_CODE 0x08
 #define IDT_FLAGS    0x8E  /* present, ring0, interrupt gate (long mode) */
@@ -136,9 +137,16 @@ void idt_init(void) {
  * do boot (0x4000), poe o codigo e os dados de 32 bits do WINE32 em 0x18 e
  * 0x20 (o wow64.c do WINE.DLL acha os dois e reaproveita a tabela) e os TSS
  * a partir de 0x28, 16 bytes por CPU. Os APs pegam a GDT pelo sgdt do
- * smp.c (write_params) e carregam o TR no ap_main. */
-#define TSS_CPUS    16u           /* = SMP_MAX do smp.c */
+ * smp.c (write_params) e carregam o TR no ap_main.
+ *
+ * A GDT e os TSS tem vaga para KT_CPU_MAX CPUs (64: 0x28 + 16*64 = 1064
+ * bytes de GDT e 64*104 de TSS, no cabecalho de 12 KB). As pilhas IST, 24 KB
+ * por CPU, so existem para as CPUs que a MADT anuncia: a da CPU0 vem com o
+ * bloco, as dos APs do tss_prepare (smp.c, antes de acordar cada um). */
+#define TSS_CPUS    ((uint32_t)KT_CPU_MAX)
 #define TSS_SEL0    0x28u
+#define TSS_TAB     2048u          /* TSS[] dentro do bloco, depois da GDT */
+#define TSS_HDR     12288u         /* GDT + TSS[]; a pilha IST da CPU0 vem depois */
 #define IST_DF_SZ   16384u
 #define IST_MC_SZ   8192u
 #define DESC_CODE32 0x00CF9B000000FFFFull
@@ -153,8 +161,32 @@ struct tss64 {
   uint16_t r3;
   uint16_t iomap;
 } __attribute__((packed));
+_Static_assert(TSS_SEL0 + 16u * TSS_CPUS <= TSS_TAB, "GDT passa do TSS_TAB");
+_Static_assert(TSS_TAB + TSS_CPUS * sizeof(struct tss64) <= TSS_HDR, "TSS[] passa do TSS_HDR");
 
 static uint64_t* tss_gdt;          /* 0 = sem TSS (o boot segue como antes) */
+
+static void tss_stacks(uint32_t cpu, uint8_t* pilha) {
+  struct tss64* t = (struct tss64*)((uint8_t*)tss_gdt + TSS_TAB) + cpu;
+  t->ist[0] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ);              /* IST1: #DF */
+  t->ist[1] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ + IST_MC_SZ);  /* IST2: #MC */
+}
+
+/* Pilhas IST da CPU cpu (BSP, antes de acordar o AP). 0 = pronta; -1 = sem
+ * memoria: o AP nao pode subir (um #DF dele cairia sem pilha). Sem TSS
+ * (tss_init falhou) nao ha IST na IDT, e o AP sobe como antes. */
+int tss_prepare(int cpu) {
+  struct tss64* t;
+  uint8_t* pilha;
+  if (!tss_gdt) return 0;
+  if (cpu < 0 || (uint32_t)cpu >= TSS_CPUS) return -1;
+  t = (struct tss64*)((uint8_t*)tss_gdt + TSS_TAB) + cpu;
+  if (t->ist[0]) return 0;
+  pilha = (uint8_t*)troca_alloc(IST_DF_SZ + IST_MC_SZ);
+  if (!pilha) return -1;
+  tss_stacks((uint32_t)cpu, pilha);
+  return 0;
+}
 
 void tss_load(int cpu) {
   uint32_t sel;
@@ -177,13 +209,13 @@ void tss_init(void) {
     serial_puts("[idt] GDT do boot diferente da esperada (3 entradas): sem TSS\n");
     return;
   }
-  blk = (uint8_t*)troca_alloc(4096u + TSS_CPUS * (IST_DF_SZ + IST_MC_SZ));
+  blk = (uint8_t*)troca_alloc(TSS_HDR + IST_DF_SZ + IST_MC_SZ);
   if (!blk) {
     serial_puts("[idt] sem memoria para o TSS: #DF continua sem pilha propria\n");
     return;
   }
   old = (const uint64_t*)(uintptr_t)g.base;
-  tab = (struct tss64*)(blk + 512);  /* a GDT usa 0x28 + 16*16 = 296 bytes */
+  tab = (struct tss64*)(blk + TSS_TAB);
   ((uint64_t*)blk)[0] = old[0];
   ((uint64_t*)blk)[1] = old[1];
   ((uint64_t*)blk)[2] = old[2];
@@ -191,11 +223,8 @@ void tss_init(void) {
   ((uint64_t*)blk)[4] = DESC_DATA32;
   for (i = 0; i < TSS_CPUS; i++) {
     struct tss64* t = &tab[i];
-    uint8_t* pilha = blk + 4096u + i * (IST_DF_SZ + IST_MC_SZ);
     uint64_t base = (uint64_t)(uintptr_t)t;
     uint64_t lim = (uint64_t)sizeof(struct tss64) - 1u;
-    t->ist[0] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ);              /* IST1: #DF */
-    t->ist[1] = (uint64_t)(uintptr_t)(pilha + IST_DF_SZ + IST_MC_SZ);  /* IST2: #MC */
     t->iomap = (uint16_t)sizeof(struct tss64);                           /* sem mapa de I/O */
     ((uint64_t*)blk)[5 + 2 * i] = (lim & 0xFFFFu) | ((base & 0xFFFFFFull) << 16) | (0x89ull << 40) |
                                   (((lim >> 16) & 0xFu) << 48) | (((base >> 24) & 0xFFu) << 56);
@@ -205,6 +234,7 @@ void tss_init(void) {
   g.base = (uint64_t)(uintptr_t)blk;
   __asm__ volatile ("lgdt %0" : : "m"(g) : "memory");
   tss_gdt = (uint64_t*)blk;
+  tss_stacks(0, blk + TSS_HDR);
   tss_load(0);
   /* so agora: um #DF com IST e sem TR carregado tambem derrubaria a CPU */
   idt[8].ist = 1;

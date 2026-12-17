@@ -24,6 +24,7 @@ extern "C" {
 #define AT_SYMLINK_NOFOLLOW 0x100
 int faccessat(int dirfd, const char* path, int mode, int flags);
 #define O_DIRECTORY 0x10000
+#define O_DIRECT 0x4000 /* posix-lite: modo direto (sem copia na memoria) */
 ssize_t readahead(int fd, long off, size_t n);
 #define O_CLOEXEC 0x80000
 #define O_BINARY 0

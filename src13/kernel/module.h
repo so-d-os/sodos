@@ -116,6 +116,8 @@ uint32_t mod_root_pid(uint32_t pid);
 int mod_chain_has(uint32_t pid, uint32_t want);
 int mod_pid_vivo(uint32_t pid);   /* 1 = o programa ainda roda */
 int mod_kill(uint32_t pid);
+int mod_kill_tree(uint32_t pid, int (*skip)(uint32_t)); /* pid, os aninhados abaixo dele e a cadeia de cima */
+int mod_kill_one(uint32_t pid);   /* so o pid (sem tarefa no WIN) */
 /* KILL <nome>: pids vivos de EXE do SODOS com esse nome; e se o pid e PE. */
 int mod_pids_named(const char* name, uint32_t* out, int max);
 int mod_pid_is_pe(uint32_t pid);

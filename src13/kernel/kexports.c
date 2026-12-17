@@ -189,6 +189,15 @@ static void k_dbg(const char* s, int n) {
   for (i = 0; i < n; i++) serial_putc(s[i]);
 }
 
+/* Linha no log do sistema (Ctrl+F12), com a hora, sem passar pelo console
+ * do programa: avisos que com SET PRODUCTION=1 nao devem aparecer no Command.
+ * Programas procuram com k_dl_sym(0, "k_syslog", 0) (build 518 ou mais novo). */
+static void k_syslog(const char* s) {
+  if (!s) return;
+  syslog_stamp();
+  syslog_puts(s);
+}
+
 static void k_puts(const char* s) {
   if (s && con_alheio()) {
     while (*s) serial_putc(*s++);
@@ -415,6 +424,8 @@ static int k_fwrite_at(const char* path, uint32_t off, const char* data, int len
   if (rc == 0) win_desk_touch(path);
   return rc;
 }
+int ecam_guard(int on);
+static int k_ecam_guard(int on) { return ecam_guard(on); }
 static int k_drive(void) { return drives_current(); }
 static int k_set_drive(int letter) { return drives_set_current((char)letter); }
 /* Unidade do .EXE em execucao (para achar D:\LOG, D:\omni.ja, ...). */
@@ -1288,6 +1299,15 @@ static int k_gui_cursor(int forma) {
   gui_thread_leave(g);
   return r;
 }
+/* Seta em (x, y) do cliente da janela do programa com foco (SetCursorPos do
+ * WINE). 0 ok, -1 sem foco ou fora. Build 523 em diante: k_dl_sym(0,
+ * "k_gui_warp", 0). */
+static int k_gui_warp(int x, int y) {
+  int g = gui_thread_enter();
+  int r = gui_warp_set(x, y);
+  gui_thread_leave(g);
+  return r;
+}
 static int k_gui_clip(int on) {
   int g = gui_thread_enter();
   int r = gui_clip_set(on);
@@ -1461,6 +1481,10 @@ static int k_alttab(int* tabs) { return alttab_api(tabs); }
 static int k_alttab_wait(int seq, int ms) { return kt_in_thread() ? -1 : alttab_wait_api(seq, ms); }
 /* Tecla Win (WINMENU.EXE) e janela transparente (k_gui_transp). */
 static int k_winmenu(int op, int arg) { return kt_in_thread() ? -1 : winmenu_api(op, arg); }
+/* Botao SODOS com [Launcher] no WIN.CFG (LAUNCHER.EXE) e abrir um documento
+ * como o duplo clique do desktop (Recentes do launcher). */
+static int k_winlauncher(int op, int arg) { return kt_in_thread() ? -1 : winlauncher_api(op, arg); }
+static int k_win_open_doc(const char* path) { return kt_in_thread() ? -1 : win_open_doc(path); }
 static int k_gui_transp(int on) { return gui_transp_set(on); }
 /* Ampliar/restaurar a janela do programa (Ctrl+Enter fora de campo no WINE). */
 static int k_gui_max(int op) {
@@ -2033,14 +2057,14 @@ static int k_memmap(uint32_t* kb, int cells, uint32_t* cell_kb, uint32_t pid) {
  * (0 = todas). stack_size 0 = 256 KB. A thread herda a base do FS (TLS) de
  * quem cria; k_thread_tls troca. Devolve tid > 0 ou erro < 0. */
 static int k_thread_create(int (*fn)(void*), void* arg, unsigned stack_size, unsigned cpu_mask) {
-  return kt_thread_create(fn, arg, stack_size, cpu_mask);
+  return kt_thread_create(fn, arg, stack_size, kt_mask_u32(cpu_mask));
 }
 static int k_thread_join(int tid, int* code) { return kt_thread_join(tid, code); }
 static int k_thread_detach(int tid) { return kt_thread_detach(tid); }
 static void k_thread_exit(int code) { kt_thread_exit(code); }
 static int k_thread_self(void) { return kt_thread_self(); }
 static int k_thread_cpu(void) { return kt_cpu_index(); }
-static int k_thread_affinity(int tid, unsigned mask) { return kt_thread_affinity(tid, mask); }
+static int k_thread_affinity(int tid, unsigned mask) { return kt_thread_affinity(tid, kt_mask_u32(mask)); }
 /* yield e futex_wait: a thread solta o BKL logo em seguida, entao o thunk
  * nao o pega (EXP_NOLOCK); so o mundo precisa dele. */
 static void k_thread_yield(void) {
@@ -2307,6 +2331,7 @@ static const struct kexp table[] = {
   EXP(k_gui_hover),
   EXP(k_gui_dnd),
   EXP(k_gui_cursor),
+  EXP(k_gui_warp),
   EXP(k_gui_clip),
   EXP(k_gui_pixels),
   EXP(k_gui_quality),
@@ -2398,8 +2423,12 @@ static const struct kexp table[] = {
   EXP(k_mic_state),
   /* console com cor ANSI? (git status colorido) */
   EXP(k_con_color),
+  /* linha no log do Ctrl+F12 (build 518) */
+  EXP(k_syslog),
   /* tecla Win (WINMENU.EXE) e janela transparente */
   EXP(k_winmenu),
+  EXP(k_winlauncher),
+  EXP(k_win_open_doc),
   EXP(k_gui_transp),
   /* ampliar/restaurar a janela do programa (build 76) */
   EXP(k_gui_max),
@@ -2423,6 +2452,8 @@ static const struct kexp table[] = {
   EXP(k_gui_min),
   /* Shift/Ctrl/Alt apertados (Ctrl+clique no Explorer) */
   EXP_NOLOCK(k_kbd_mods),
+  /* guarda do ECAM (smp.c): 1 liga, 0 desliga, -1 consulta (PCIAER.EXE) */
+  EXP(k_ecam_guard),
 };
 
 #define NEXP (sizeof(table) / sizeof(table[0]))

@@ -54,7 +54,7 @@
 /* ---- de outros arquivos ---- */
 uint64_t kt_ms_robust(void);
 void kt_bkl_steal(void);
-uint32_t kt_online_mask(void);
+kt_mask_t kt_online_mask(void);
 int kt_hang_text(char* out, int max);
 uint64_t kt_world_saved_rsp(void);
 int kt_bkl_owner_tid(void);
@@ -213,7 +213,8 @@ int hang_nmi(isr_frame_t* f) {
 /* Uma rodada: NMI nas outras CPUs e espera cada uma responder (ate 50 ms).
  * mode 2 = elas ficam paradas no NMI. Devolve quantas responderam. */
 static int nmi_round(int mode, int me) {
-  uint32_t mask = kt_online_mask(), before[KT_CPU_MAX];
+  kt_mask_t mask = kt_online_mask();
+  uint32_t before[KT_CPU_MAX];
   uint64_t t0;
   int i, want = 0, got = 0;
   for (i = 0; i < KT_CPU_MAX; i++) before[i] = hc[i].seq;
@@ -224,7 +225,7 @@ static int nmi_round(int mode, int me) {
   for (;;) {
     want = got = 0;
     for (i = 0; i < KT_CPU_MAX; i++) {
-      if (!(mask & (1u << i)) || i == me) continue;
+      if (!(mask & KT_BIT(i)) || i == me) continue;
       want++;
       if (hc[i].seq != before[i]) got++;
     }
@@ -447,7 +448,8 @@ static void t_saved_stack(const char* who, uint64_t rsp) {
 
 static void build_text(const char* why, int shots_ok) {
   struct mod_info m;
-  uint32_t mask = kt_online_mask(), idle = ps2in_world_idle_ms();
+  kt_mask_t mask = kt_online_mask();
+  uint32_t idle = ps2in_world_idle_ms();
   int d = rtc_date(), t = rtc_time(), i, owner, depth, fg = vt_fg_index(), cur = vt_cur_index();
   uint32_t pid = mod_current_pid();
   hn = 0;
@@ -554,7 +556,7 @@ static void build_text(const char* why, int shots_ok) {
     tnl();
     ts("CPUs (NMI, fotos com ~20 ms entre elas):\r\n");
     for (i = 0; i < KT_CPU_MAX; i++) {
-      if (!(mask & (1u << i))) continue;
+      if (!(mask & KT_BIT(i))) continue;
       t_cpu(i);
     }
   } else {
@@ -662,7 +664,7 @@ static int write_log(int panic) {
 static void panic_save_reboot(const char* why, const char* boot_why, int have_shots) {
   uint64_t fl;
   int me, i, want = 0, got = 0;
-  uint32_t mask = kt_online_mask();
+  kt_mask_t mask = kt_online_mask();
   serial_puts("[hang] ");
   serial_puts(why);
   serial_puts(": gravando o HANG.LOG e reiniciando\n");
@@ -679,7 +681,7 @@ static void panic_save_reboot(const char* why, const char* boot_why, int have_sh
     for (;;) {
       want = got = 0;
       for (i = 0; i < KT_CPU_MAX; i++) {
-        if (!(mask & (1u << i)) || i == me) continue;
+        if (!(mask & KT_BIT(i)) || i == me) continue;
         want++;
         if (hc[i].held) got++;
       }

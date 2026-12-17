@@ -279,6 +279,46 @@ static WINAPI int GetTimeFormatEx(const wchar16* loc, DWORD fl, const struct sys
   (void)loc;
   return GetTimeFormatW(0, fl, st, fmt, buf, n);
 }
+/* Enum{Date,Time}Formats*: os formatos do en-US (a localidade que o SODOS
+ * anuncia, 0x409). O renderer do Discord caia com 0xC0000139 ao abrir uma
+ * conversa, sem o EnumDateFormatsExEx (16/12/2026). Modos de chamada: 0 =
+ * cb(fmt), 1 = cb(fmt, calid), 2 = cb(fmt, calid, lp), 3 = cb(fmt, lp). */
+static int enum_fmts(void* cb, int mode, DWORD fl, intptr_t lp, int time) {
+  static const char* sd[] = {"M/d/yyyy", "M/d/yy", "MM/dd/yy", "MM/dd/yyyy", "yy/MM/dd", "yyyy-MM-dd", "dd-MMM-yy", 0};
+  static const char* ld[] = {"dddd, MMMM d, yyyy", "MMMM d, yyyy", "dddd, d MMMM, yyyy", "d MMMM, yyyy", 0};
+  static const char* ym[] = {"MMMM yyyy", "MMMM, yyyy", 0};
+  static const char* md[] = {"MMMM d", 0};
+  static const char* tf[] = {"h:mm:ss tt", "hh:mm:ss tt", "H:mm:ss", "HH:mm:ss", 0};
+  static const char* tn[] = {"h:mm tt", "hh:mm tt", "H:mm", "HH:mm", 0};
+  const char** l;
+  wchar16 w[40];
+  if (!cb) {
+    wset_lasterr(87);
+    return 0;
+  }
+  if (time) l = (fl & 2) ? tn : tf;
+  else if (fl & 2) l = ld;
+  else if (fl & 8) l = ym;
+  else if (fl & 0x80) l = md;
+  else l = sd;
+  for (; *l; l++) {
+    BOOL go;
+    put16(*l, w, 40);
+    switch (mode) {
+      case 0: go = ((BOOL(WINAPI*)(wchar16*))cb)(w); break;
+      case 1: go = ((BOOL(WINAPI*)(wchar16*, DWORD))cb)(w, 1); break;
+      case 2: go = ((BOOL(WINAPI*)(wchar16*, DWORD, intptr_t))cb)(w, 1, lp); break;
+      default: go = ((BOOL(WINAPI*)(wchar16*, intptr_t))cb)(w, lp); break;
+    }
+    if (!go) break;
+  }
+  return 1;
+}
+static WINAPI BOOL EnumDateFormatsW(void* cb, DWORD lcid, DWORD fl) { (void)lcid; return enum_fmts(cb, 0, fl, 0, 0); }
+static WINAPI BOOL EnumDateFormatsExW(void* cb, DWORD lcid, DWORD fl) { (void)lcid; return enum_fmts(cb, 1, fl, 0, 0); }
+static WINAPI BOOL EnumDateFormatsExEx(void* cb, const wchar16* loc, DWORD fl, intptr_t lp) { (void)loc; return enum_fmts(cb, 2, fl, lp, 0); }
+static WINAPI BOOL EnumTimeFormatsW(void* cb, DWORD lcid, DWORD fl) { (void)lcid; return enum_fmts(cb, 0, fl, 0, 1); }
+static WINAPI BOOL EnumTimeFormatsEx(void* cb, const wchar16* loc, DWORD fl, intptr_t lp) { (void)loc; return enum_fmts(cb, 3, fl, lp, 1); }
 static WINAPI int GetNumberFormatW(DWORD lcid, DWORD fl, const wchar16* v, const void* fmt, wchar16* buf, int n) {
   int len = (int)wstrlen16(v);
   (void)lcid;
@@ -1256,7 +1296,7 @@ const struct wine_sym shell_syms[] = {
     S(GetStringTypeW), S(GetStringTypeExW), S(GetCPInfo), S(IsDBCSLeadByte), S(IsDBCSLeadByteEx), S(GetLocaleInfoW),
     S(GetLocaleInfoEx), S(GetThreadLocale), S(GetSystemDefaultLCID), S(GetSystemDefaultLangID),
     S(GetUserDefaultLangID), S(GetSystemDefaultUILanguage), S(IsValidLocale), S(GetDateFormatW), S(GetTimeFormatW),
-    S(GetDateFormatEx), S(GetTimeFormatEx), S(GetNumberFormatW), S(SystemTimeToTzSpecificLocalTime),
+    S(GetDateFormatEx), S(GetTimeFormatEx), S(EnumDateFormatsW), S(EnumDateFormatsExW), S(EnumDateFormatsExEx), S(EnumTimeFormatsW), S(EnumTimeFormatsEx), S(GetNumberFormatW), S(SystemTimeToTzSpecificLocalTime),
     S(TzSpecificLocalTimeToSystemTime), S(InitializeConditionVariable), S(WakeConditionVariable),
     S(WakeAllConditionVariable), S(SleepConditionVariableSRW), S(SleepConditionVariableCS), S(AcquireSRWLockShared),
     S(ReleaseSRWLockShared), S(TryAcquireSRWLockExclusive), S(InitOnceExecuteOnce), S(RtlPcToFileHeader),

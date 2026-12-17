@@ -143,9 +143,79 @@ static WINAPI uint64_t VerSetConditionMask(uint64_t cond, DWORD type, uint8_t op
     if (type & (1u << i)) cond |= (uint64_t)(op & 7) << (i * 3);
   return cond;
 }
+/* Compara de verdade com o Windows 10.0.19045 NT workstation, SP 0. Antes
+ * respondia sempre "sim": o curl 8.6 (discord_dispatch.node) pergunta "e o
+ * NT 4.0?" (VER_EQUAL), achava que sim, carregava security.dll em vez de
+ * secur32.dll, o curl_global_init falhava e o Rust abortava (16/12/2026).
+ * Como no Windows, major/minor/SP sao comparados juntos com a condicao do
+ * primeiro campo pedido. Devolve 0 (bate), -1 (nao bate) ou -2 (parametro). */
+static int ver_cmp(long a, long b, int op) {
+  switch (op) {
+    case 1: return a == b;
+    case 2: return a > b;
+    case 3: return a >= b;
+    case 4: return a < b;
+    case 5: return a <= b;
+  }
+  return 0;
+}
+static int ver_check(const uint8_t* v, DWORD type, uint64_t cond) {
+  static const long mine[4] = {10, 0, 0, 0}; /* major, minor, SP major, SP minor */
+  static const DWORD bits[4] = {2, 1, 0x20, 0x10};
+  long want[4];
+  int i, op = 0;
+  if (!v || !type) return -2;
+  want[0] = *(const DWORD*)(v + 4);
+  want[1] = *(const DWORD*)(v + 8);
+  want[2] = *(const uint16_t*)(v + 276);
+  want[3] = *(const uint16_t*)(v + 278);
+  for (i = 0; i < 4; i++)
+    if (type & bits[i]) {
+      int b = __builtin_ctz(bits[i]);
+      op = (int)((cond >> (b * 3)) & 7);
+      break;
+    }
+  if (op) {
+    for (i = 0; i < 4; i++) {
+      if (!(type & bits[i])) continue;
+      if (mine[i] != want[i]) {
+        if (!ver_cmp(mine[i], want[i], op)) return -1;
+        op = -1; /* decidido */
+        break;
+      }
+    }
+    if (op > 0 && !ver_cmp(0, 0, op)) return -1; /* todos iguais */
+  }
+  if ((type & 4) && !ver_cmp(19045, (long)*(const DWORD*)(v + 12), (int)((cond >> 6) & 7))) return -1;
+  if ((type & 8) && !ver_cmp(2, (long)*(const DWORD*)(v + 16), (int)((cond >> 9) & 7))) return -1;
+  if ((type & 0x80) && !ver_cmp(1, (long)v[282], (int)((cond >> 21) & 7))) return -1;
+  if (type & 0x40) {
+    uint16_t want_s = *(const uint16_t*)(v + 280), mine_s = 0x100; /* VER_SUITE_SINGLEUSERTS */
+    int sop = (int)((cond >> 18) & 7);
+    if (sop == 6 && (mine_s & want_s) != want_s) return -1;
+    if (sop == 7 && want_s && !(mine_s & want_s)) return -1;
+  }
+  return 0;
+}
 static WINAPI BOOL VerifyVersionInfoW(void* info, DWORD type, uint64_t cond) {
-  (void)info; (void)type; (void)cond;
-  return 1; /* os pedidos tipicos sao "pelo menos Windows 7/8/10" */
+  int r = ver_check((const uint8_t*)info, type, cond);
+  if (r == 0) return 1;
+  wset_lasterr(r == -2 ? 87 : 1150); /* ERROR_INVALID_PARAMETER / ERROR_OLD_WIN_VERSION */
+  return 0;
+}
+static WINAPI BOOL VerifyVersionInfoA(void* info, DWORD type, uint64_t cond) {
+  /* OSVERSIONINFOEXA: szCSDVersion tem 128 bytes; o resto vem 128 antes */
+  uint8_t w[284];
+  const uint8_t* a = (const uint8_t*)info;
+  if (!a) return VerifyVersionInfoW(0, type, cond);
+  memset(w, 0, sizeof(w));
+  memcpy(w, a, 20);
+  memcpy(w + 276, a + 148, 7);
+  return VerifyVersionInfoW(w, type, cond);
+}
+static WINAPI long RtlVerifyVersionInfo(void* info, DWORD type, uint64_t cond) {
+  int r = ver_check((const uint8_t*)info, type, cond);
+  return r == 0 ? 0 : r == -2 ? (long)0xC000000Du : (long)0xC0000059u; /* INVALID_PARAMETER / REVISION_MISMATCH */
 }
 
 /* ---------- InitOnce em dois passos ---------- */
@@ -188,6 +258,19 @@ static WINAPI long RtlRunOnceBeginInitialize(volatile uintptr_t* once, DWORD fl,
 static WINAPI long RtlRunOnceComplete(volatile uintptr_t* once, DWORD fl, void* ctx) {
   InitOnceComplete(once, fl, ctx);
   return 0;
+}
+/* SECURITY_DESCRIPTOR_RELATIVE (20 bytes): rev, sbz, control (SE_SELF_RELATIVE
+ * 0x8000), deslocamentos de owner, group, sacl, dacl. O ClickToRunSvc pede
+ * por GetProcAddress ao gravar o registro do Office (16/12/2026). */
+static WINAPI BOOL RtlValidRelativeSecurityDescriptor(const uint8_t* sd, DWORD len, DWORD req) {
+  DWORD i;
+  (void)req;
+  if (!sd || len < 20 || sd[0] != 1 || !(sd[3] & 0x80)) return 0;
+  for (i = 0; i < 4; i++) {
+    DWORD off = (DWORD)sd[4 + i * 4] | (DWORD)sd[5 + i * 4] << 8 | (DWORD)sd[6 + i * 4] << 16 | (DWORD)sd[7 + i * 4] << 24;
+    if (off && (off < 20 || off >= len)) return 0;
+  }
+  return 1;
 }
 static WINAPI void RtlInitializeSRWLock(void** l) { *l = 0; }
 /* RTL_BITMAP: ULONG SizeOfBitMap; PULONG Buffer (x64: em +8) */
@@ -1358,8 +1441,8 @@ const struct wine_sym procmisc_syms[] = {
     S(GetProcessHandleCount), S(GetThreadPriorityBoost), S(SetThreadPriorityBoost), S(GetThreadGroupAffinity),
     S(IsThreadAFiber), S(CheckRemoteDebuggerPresent), S(OpenThread), S(SetProcessShutdownParameters),
     S(RegisterApplicationRestart), S(WerRegisterRuntimeExceptionModule), S(RtlGetLastNtStatus),
-    S(RtlCaptureStackBackTrace), S(VerSetConditionMask), S(VerifyVersionInfoW),
-    S(InitOnceBeginInitialize), S(InitOnceComplete), S(RtlRunOnceBeginInitialize), S(RtlRunOnceComplete),
+    S(RtlCaptureStackBackTrace), S(VerSetConditionMask), S(VerifyVersionInfoW), S(VerifyVersionInfoA), S(RtlVerifyVersionInfo),
+    S(InitOnceBeginInitialize), S(InitOnceComplete), S(RtlRunOnceBeginInitialize), S(RtlRunOnceComplete), S(RtlValidRelativeSecurityDescriptor),
     S(RtlInitializeSRWLock), S(RtlNumberOfSetBits), S(RtlFindNextForwardRunClear), S(TryAcquireSRWLockShared), S(CreateJobObjectW),
     S(AssignProcessToJobObject), S(SetInformationJobObject), S(QueryInformationJobObject), S(TerminateJobObject),
     S(CreateJobObjectA),

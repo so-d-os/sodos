@@ -1008,6 +1008,7 @@ static int apc_run(void) {
     ran = 1;
   }
 }
+int wapc_run(void) { return apc_run(); } /* user.c: MsgWaitForMultipleObjectsEx alertavel */
 /* thread que acabou: as APCs dela nao rodam mais */
 static void apc_drop(struct wobj* t) {
   int i, j = 0;
@@ -1311,6 +1312,11 @@ static WINAPI BOOL SetWaitableTimer(HANDLE h, const int64_t* due, int period, vo
   wunlock();
   wsignal_obj(o);
   return 1;
+}
+static WINAPI BOOL SetWaitableTimerEx(HANDLE h, const int64_t* due, int period, void* fn, void* arg, void* ctx, DWORD tol) {
+  (void)ctx;
+  (void)tol;
+  return SetWaitableTimer(h, due, period, fn, arg, 0);
 }
 static WINAPI BOOL CancelWaitableTimer(HANDLE h) {
   struct wobj* o = wh_get(h, OBJ_TIMER);
@@ -1795,7 +1801,7 @@ const struct wine_sym obj_syms[] = {
     S(RtlWakeAddressAll), S(RtlFillMemory), S(RtlExitUserProcess), S(CreateEventA), S(CreateEventW), S(CreateEventExW),
     S(SetEvent), S(ResetEvent), S(CreateMutexW), S(CreateMutexA), S(CreateMutexExW), S(OpenMutexW),
     S(ReleaseMutex), S(CreateSemaphoreW), S(CreateSemaphoreA), S(CreateSemaphoreExW),
-    S(ReleaseSemaphore), S(CreateWaitableTimerExW), S(CreateWaitableTimerW), S(SetWaitableTimer),
+    S(ReleaseSemaphore), S(CreateWaitableTimerExW), S(CreateWaitableTimerW), S(SetWaitableTimer), S(SetWaitableTimerEx),
     S(CancelWaitableTimer), S(CreateIoCompletionPort), S(PostQueuedCompletionStatus),
     S(GetQueuedCompletionStatusEx), S(GetQueuedCompletionStatus), S(CreateThread), S(CreateRemoteThread), S(CreateRemoteThreadEx), S(ExitThread),
     S(GetExitCodeThread), S(ResumeThread), S(SuspendThread), S(GetThreadContext), S(SetThreadContext),

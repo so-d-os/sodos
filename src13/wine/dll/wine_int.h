@@ -506,7 +506,7 @@ const uint8_t* pe_find_resource(struct wmod* m, uintptr_t type, uintptr_t name, 
 
 /* ---------- tabelas embutidas ---------- */
 extern const struct wine_sym k32_syms[], crt_syms[], vm_syms[], obj_syms[], exc_syms[], file_syms[],
-    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[], ogl_syms[], ogl_gen_syms[], oglu_syms[], dotnet_syms[], winapp_syms[], winui_syms[], alpc_syms[];
+    sys_syms[], gui_syms[], reg_syms[], net_syms[], misc_syms[], crypt_syms[], winrt_syms[], proc_syms[], sig_syms[], compat_syms[], gdi_syms[], dlg_syms[], shell_syms[], uimisc_syms[], procmisc_syms[], sec_syms[], map_syms[], safearray_syms[], dwrite_syms[], nt_syms[], pipe_syms[], fill_syms[], picker_syms[], mf_syms[], ogl_syms[], ogl_gen_syms[], oglu_syms[], dotnet_syms[], winapp_syms[], winui_syms[], alpc_syms[], wic_syms[];
 /* pipe.c */
 HANDLE wpipe_open(const wchar16* name, DWORD flags);
 int wpipe_read(struct wobj* o, void* buf, DWORD len, DWORD* done, void* ov);
@@ -679,6 +679,7 @@ void wpick_world_service(void); /* picker.c: abre o Explorer no modo selecionar 
 int wpick_folder(const char* title, const char* init, char* out, int max);
 int wpicker_create(const void* clsid, void** out); /* CLSID_FileOpenDialog */
 int wie_cocreate(const void* clsid, const void* iid, void** out); /* mshtml.c: CLSID_WebBrowser */
+int wwic_cocreate(const void* clsid, const void* iid, void** out, int* hr); /* wic.c: CLSID_WICImagingFactory */
 extern const struct wine_sym mshtml_syms[]; /* mshtml.c: OleRun... */
 void wurl_world_service(void); /* proc.c: abre o navegador pedido por ShellExecute */
 /* proc.c: mostrar no Explorer do SODOS (de qualquer thread). Pasta: abre

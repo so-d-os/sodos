@@ -37,23 +37,45 @@ struct k_sched_thr { unsigned tid, pid, cpu, state, mask, run_ms; int prio; unsi
 struct k_sched_pid { unsigned pid, mask; int prio; unsigned threads, thr_ms, world_ms, cpus, pad; };
 struct k_sched_cpu { int pref; unsigned owner, flags, queue, cur_pid, cur_tid, busy_ms, idle_ms; };
 #endif
+#if !defined(K_SCHED_VER) || K_SCHED_VER < 2
+#define K_USE_PROG 0
+#define K_USE_WIN 1
+#define K_USE_BKL 2
+#define K_USE_KTHR 3
+#define K_USE_IDLE 4
+#define K_USE_N 5
+struct k_sched_use { unsigned ms[K_USE_N]; unsigned pad[3]; };
+#define K_PID_WIN 0xFFFFFFFFu
+struct k_sched_bkl { unsigned pid, run_ms, wait_ms, blame_ms; };
+#endif
 
 /* k_: o cc so passa argumentos em registrador para nomes k_* */
 static int (*k_sched)(int, unsigned, unsigned, void*, int);
 
 #define MAXP 96
 #define MAXT 1024
-#define MAXC 16  /* = KT_CPU_MAX do kernel */
+/* Quantas CPUs existem vem do k_cpu_count; MAXC e o teto do kernel
+ * (KT_CPU_MAX). A mascara de afinidade da API (k_sched_ctl) e de 32 bits:
+ * os menus e a caixa de afinidade vao ate a CPU 31 (CB), e "todas" manda 0. */
+#define MAXC 64
+#define MAXC_AFF 32
+#define CB(i) ((unsigned)(i) < 32u ? 1u << (i) : 0u)
 
 struct prow {
   char name[32];
   unsigned pid, mem_kb, mask, threads, ms, resv;
   int prio, pm;      /* pm: milesimos do total das CPUs */
+  unsigned wait_ms, blame_ms;   /* BKL (kernel versao 2, op 9) */
+  int wpm, bpm;      /* espera e "prende" o BKL, milesimos de UMA CPU (como o TOP):
+                      * 900 = a CPU 0 parada 90% esperando; com o total das 16 CPUs
+                      * isso virava 5,6% e nao dizia nada (16/12/2026) */
 };
 struct crow {
   struct k_cpu_stat s;
   struct k_sched_cpu k;
   int pm;
+  int upm[K_USE_N];  /* para onde foi o tempo, milesimos desta CPU (versao 2) */
+  int uok;
 };
 struct trow {
   struct k_sched_thr t;
@@ -69,7 +91,12 @@ static int g_nt;
 static unsigned g_online;
 
 /* leitura anterior, para o uso */
-static unsigned pv_pid[MAXP], pv_ms[MAXP];
+static unsigned pv_pid[MAXP], pv_ms[MAXP], pv_wait[MAXP], pv_blame[MAXP];
+static unsigned pv_use[MAXC][K_USE_N];
+/* kernel com as ops 8 e 9 (k_sched_ctl versao 2): o tempo do laco do WIN e o
+ * da espera do BKL aparecem; antes a CPU0 a 100% girando no BKL deixava a
+ * lista quase vazia (16/12/2026) */
+static int g_v2;
 static int pv_n;
 static unsigned pv_busy[MAXC], pv_idle[MAXC];
 static unsigned pv_tid[MAXT], pv_run[MAXT];
@@ -124,14 +151,18 @@ static void load(void) {
   static struct k_sched_pid kp[160];
   static struct k_sched_thr kt[MAXT];
   static struct k_sched_cpu kc[MAXC];
+  static struct k_sched_use ku[MAXC];
+  static struct k_sched_bkl kb[161];
   unsigned now = k_ms(), dt = now - pv_time;
-  int n, i, j, nk = 0, nkc = 0, ncpu_on = 0;
+  int n, i, j, nk = 0, nkc = 0, nku = 0, ncpu_on = 0;
 
   /* CPUs */
   n = k_cpu_count();
   if (n < 1) n = 1;
   if (n > MAXC) n = MAXC;
   if (k_sched) nkc = k_sched(7, 0, 0, kc, MAXC);
+  if (g_v2) nku = k_sched(8, 0, 0, ku, MAXC);
+  if (nku < 0) nku = 0;
   g_online = 0;
   g_total_pm = 0;
   for (i = 0; i < n; i++) {
@@ -141,7 +172,7 @@ static void load(void) {
     k_cpu_stat(i, &c->s);
     if (i < nkc) c->k = kc[i];
     if (c->s.online) {
-      g_online |= 1u << i;
+      g_online |= CB(i);
       ncpu_on++;
     }
     b = c->s.busy_ms - pv_busy[i];
@@ -151,6 +182,18 @@ static void load(void) {
       c->pm = (int)((unsigned long long)c->s.busy_ms * 1000u / (c->s.busy_ms + c->s.idle_ms));
     pv_busy[i] = c->s.busy_ms;
     pv_idle[i] = c->s.idle_ms;
+    if (i < nku) {
+      unsigned du[K_USE_N], sum = 0;
+      int k;
+      for (k = 0; k < K_USE_N; k++) {
+        du[k] = pv_ok ? ku[i].ms[k] - pv_use[i][k] : ku[i].ms[k];
+        if (du[k] >= 0x40000000u) du[k] = 0;
+        sum += du[k];
+        pv_use[i][k] = ku[i].ms[k];
+      }
+      for (k = 0; k < K_USE_N && sum; k++) c->upm[k] = (int)((unsigned long long)du[k] * 1000u / sum);
+      c->uok = sum > 0;
+    }
     if (c->s.online) g_total_pm += c->pm;
   }
   g_nc = n;
@@ -188,26 +231,51 @@ static void load(void) {
     p->threads = kp[j].threads;
     p->ms = kp[j].thr_ms + kp[j].world_ms;
   }
+  n = g_v2 ? k_sched(9, 0, 0, kb, 161) : 0;
+  for (j = 0; j < n; j++) {
+    struct prow* p = pid_row(kb[j].pid);
+    if (!p && kb[j].pid == K_PID_WIN && g_np < MAXP) {
+      p = &g_p[g_np++];
+      memset(p, 0, sizeof(*p));
+      scopy(p->name, "La\x87o do WIN (desktop)", (int)sizeof(p->name));
+      p->pid = K_PID_WIN;
+    }
+    if (!p) continue;
+    if (kb[j].pid == K_PID_WIN) p->ms = kb[j].run_ms;
+    p->wait_ms = kb[j].wait_ms;
+    p->blame_ms = kb[j].blame_ms;
+  }
   for (i = 0; i < g_np; i++) {
     struct prow* p = &g_p[i];
     unsigned d = 0;
     int found = 0;
+    unsigned dw = 0, db = 0;
     for (j = 0; j < pv_n; j++)
       if (pv_pid[j] == p->pid) {
         d = p->ms - pv_ms[j];
+        dw = p->wait_ms - pv_wait[j];
+        db = p->blame_ms - pv_blame[j];
         found = 1;
         break;
       }
-    if (pv_ok && found && dt > 0 && dt < 60000u && d < 0x40000000u)
-      p->pm = (int)((unsigned long long)d * 1000u / ((unsigned long long)dt * (unsigned)ncpu_on));
+    if (pv_ok && found && dt > 0 && dt < 60000u) {
+      unsigned long long den = (unsigned long long)dt * (unsigned)ncpu_on;
+      if (d < 0x40000000u) p->pm = (int)((unsigned long long)d * 1000u / den);
+      if (dw < 0x40000000u) p->wpm = (int)((unsigned long long)dw * 1000u / dt);
+      if (db < 0x40000000u) p->bpm = (int)((unsigned long long)db * 1000u / dt);
+    }
     if (p->pm > 1000) p->pm = 1000;
+    if (p->wpm > 1000 * ncpu_on) p->wpm = 1000 * ncpu_on;
+    if (p->bpm > 1000 * ncpu_on) p->bpm = 1000 * ncpu_on;
     for (j = 1; j < g_nc; j++)
-      if (g_c[j].k.owner && g_c[j].k.owner == p->pid) p->resv |= 1u << j;
+      if (g_c[j].k.owner && g_c[j].k.owner == p->pid) p->resv |= CB(j);
   }
   pv_n = g_np;
   for (i = 0; i < g_np; i++) {
     pv_pid[i] = g_p[i].pid;
     pv_ms[i] = g_p[i].ms;
+    pv_wait[i] = g_p[i].wait_ms;
+    pv_blame[i] = g_p[i].blame_ms;
   }
 
   /* threads */
@@ -265,7 +333,7 @@ static void mask_txt(unsigned m, char* out, int max) {
     return;
   }
   out[0] = 0;
-  for (i = 0; i < MAXC && o < max - 4; i++)
+  for (i = 0; i < MAXC_AFF && o < max - 4; i++)
     if ((m >> i) & 1u) o += snprintf(out + o, (size_t)(max - o), o ? ", %d" : "%d", i);
 }
 
@@ -290,12 +358,13 @@ struct col {
   int w, right, key;
 };
 static const struct col cols_proc[] = {
-  {"Nome", 0, 0, 0}, {"PID", 64, 1, 1}, {"CPU", 76, 1, 2}, {"Threads", 80, 1, 3},
-  {"Afinidade (CPUs)", 176, 0, 4}, {"Prioridade", 100, 0, 5}, {"Mem\xc3\xb3ria", 100, 1, 6}};
+  {"Nome", 0, 0, 0}, {"PID", 64, 1, 1}, {"CPU", 76, 1, 2}, {"Espera BKL", 104, 1, 7},
+  {"Prende BKL", 104, 1, 8}, {"Threads", 80, 1, 3}, {"Afinidade (CPUs)", 160, 0, 4},
+  {"Prioridade", 100, 0, 5}, {"Mem\xc3\xb3ria", 100, 1, 6}};
 static const struct col cols_cpus[] = {
   {"Processador", 0, 0, 10}, {"Uso", 190, 0, 11}, {"Fila", 60, 1, 12}, {"Threads", 80, 1, 13},
-  {"Prefer\xc3\xaancia", 110, 0, 14}, {"Reservada a", 170, 0, 15}, {"Rodando agora", 170, 0, 17},
-  {"Estado", 130, 0, 16}};
+  {"Para onde vai", 330, 0, 18}, {"Prefer\xc3\xaancia", 110, 0, 14}, {"Reservada a", 150, 0, 15},
+  {"Rodando agora", 150, 0, 17}, {"Estado", 130, 0, 16}};
 static const struct col cols_thr[] = {
   {"Programa", 0, 0, 20}, {"TID", 70, 1, 21}, {"PID", 60, 1, 22}, {"CPU", 56, 1, 23}, {"Estado", 104, 0, 24},
   {"Afinidade", 130, 0, 25}, {"Prioridade", 100, 0, 26}, {"Uso", 70, 1, 27}, {"Tempo de CPU", 116, 1, 28}};
@@ -305,10 +374,10 @@ static int g_ncol, g_colx[10];
 static void cols_pick(void) {
   if (g_view == V_PROC) {
     g_cols = cols_proc;
-    g_ncol = 7;
+    g_ncol = 9;
   } else if (g_view == V_CPUS) {
     g_cols = cols_cpus;
-    g_ncol = 8;
+    g_ncol = 9;
   } else {
     g_cols = cols_thr;
     g_ncol = 9;
@@ -332,6 +401,43 @@ static const char* cpu_state(int i) {
   return c->s.state ? "ativa" : "parada";
 }
 
+/* "esperando o BKL 80% \xc2\xb7 programas 12% \xc2\xb7 WIN 3%": o maior primeiro,
+ * sem o que ficou abaixo de 0,5%; "parada" so quando nao sobra nada */
+static void use_txt(const struct crow* c, char* out, int max) {
+  static const char* nm[K_USE_N] = {"programas", "WIN", "esperando o BKL", "kernel", "parada"};
+  int done[K_USE_N] = {0}, k, o = 0, first = 1;
+  out[0] = 0;
+  if (!g_v2 || !c->s.online || !c->uok) {
+    scopy(out, "-", max);
+    return;
+  }
+  for (;;) {
+    int best = -1;
+    for (k = 0; k < K_USE_IDLE; k++)
+      if (!done[k] && c->upm[k] >= 5 && (best < 0 || c->upm[k] > c->upm[best])) best = k;
+    if (best < 0) break;
+    done[best] = 1;
+    o += snprintf(out + o, (size_t)(max - o), "%s%s %d%%", first ? "" : " \xc2\xb7 ", nm[best], (c->upm[best] + 5) / 10);
+    first = 0;
+    if (o >= max - 1) break;
+  }
+  if (first) scopy(out, nm[K_USE_IDLE], max);
+}
+
+/* Barra de status: a CPU 0 girando no BKL e quem o prende */
+static void bkl_note(char* b, int max) {
+  int i, best = -1, o = (int)strlen(b);
+  char u[80];
+  if (!g_v2 || !g_c[0].uok || g_c[0].upm[K_USE_BKL] < 100) return;
+  for (i = 0; i < g_np; i++)
+    if (g_p[i].bpm > 0 && (best < 0 || g_p[i].bpm > g_p[best].bpm)) best = i;
+  o += snprintf(b + o, (size_t)(max - o), "  \xc2\xb7  CPU 0: %d%% esperando o BKL", (g_c[0].upm[K_USE_BKL] + 5) / 10);
+  if (best >= 0 && o < max - 1) {
+    cp_to_u8(g_p[best].name, u, (int)sizeof(u));
+    snprintf(b + o, (size_t)(max - o), " (prende: %s)", u);
+  }
+}
+
 /* texto da celula (UTF-8) */
 static void cell(int row, int key, char* out, int max) {
   out[0] = 0;
@@ -339,7 +445,15 @@ static void cell(int row, int key, char* out, int max) {
     const struct prow* p = &g_p[row];
     switch (key) {
       case 0: cp_to_u8(p->name, out, max); break;
-      case 1: snprintf(out, (size_t)max, "%u", p->pid); break;
+      case 1:
+        if (p->pid == K_PID_WIN) scopy(out, "-", max);
+        else snprintf(out, (size_t)max, "%u", p->pid);
+        break;
+      case 7:
+      case 8:
+        if (g_v2) fmt_pm(key == 7 ? p->wpm : p->bpm, out, max);
+        else scopy(out, "-", max);
+        break;
       case 2:
         if (k_sched) fmt_pm(p->pm, out, max);
         else scopy(out, "-", max);
@@ -367,7 +481,7 @@ static void cell(int row, int key, char* out, int max) {
           scopy(out, m, max);
         break;
       }
-      case 5: scopy(out, k_sched ? prio_name(p->prio) : "-", max); break;
+      case 5: scopy(out, k_sched && p->pid != K_PID_WIN ? prio_name(p->prio) : "-", max); break;
       case 6: fmt_mem(p->mem_kb, out, max); break;
     }
   } else if (key < 20) {
@@ -387,6 +501,7 @@ static void cell(int row, int key, char* out, int max) {
           scopy(out, row == 0 ? "sistema" : "-", max);
         break;
       case 16: scopy(out, cpu_state(row), max); break;
+      case 18: use_txt(c, out, max); break;
       case 17:
         if (c->k.cur_tid) cp_to_u8(pid_name(c->k.cur_pid), out, max);
         else scopy(out, row == 0 && c->s.state ? "mundo" : "-", max);
@@ -424,12 +539,15 @@ static long long cell_num(int row, int key, int* txt) {
     case 4: return g_p[row].mask ? (long long)g_p[row].mask : 0x1000;
     case 5: return g_p[row].prio;
     case 6: return g_p[row].mem_kb;
+    case 7: return g_p[row].wpm;
+    case 8: return g_p[row].bpm;
     case 10: return -row;
     case 11: return g_c[row].pm;
     case 12: return g_c[row].k.queue;
     case 13: return g_c[row].s.pad[0];
     case 14: return g_c[row].k.pref;
     case 15: return g_c[row].k.owner;
+    case 18: return g_c[row].upm[K_USE_BKL];
     case 21: return g_t[row].t.tid;
     case 22: return g_t[row].t.pid;
     case 23: return -(long long)g_t[row].t.cpu;
@@ -566,7 +684,13 @@ static void open_sel(void) {
     set_status("este kernel n\xc3\xa3o lista as threads (sem k_sched_ctl)");
     return;
   }
-  if (g_view == V_PROC) view_go(V_THR, (int)g_p[g_vis[g_sel]].pid, -1, 1);
+  if (g_view == V_PROC) {
+    if (g_p[g_vis[g_sel]].pid == K_PID_WIN) {
+      set_status("o la\xc3\xa7o do WIN roda no mundo (CPU 0), sem threads");
+      return;
+    }
+    view_go(V_THR, (int)g_p[g_vis[g_sel]].pid, -1, 1);
+  }
   else if (g_view == V_CPUS) view_go(V_THR, -1, g_vis[g_sel], 1);
 }
 
@@ -754,11 +878,11 @@ static int hover(int x, int y, int w, int h) {
 #define ID_AFF_CPU 110   /* + cpu */
 #define ID_PRIO 200      /* + prio + 2 */
 #define ID_RESV 300      /* + cpu */
-#define ID_RESV_NONE 330
+#define ID_RESV_NONE 390   /* depois de ID_RESV + MAXC */
 #define ID_PREF 400      /* + pref + 1 */
 static int mn_kind;
-static struct mi mn_items[24];   /* afinidade: 16 CPUs + 4 */
-static char mn_txt[24][64];
+static struct mi mn_items[MAXC_AFF + 8];   /* afinidade: ate 32 CPUs + 4 */
+static char mn_txt[MAXC_AFF + 8][64];
 static int mn_x, mn_y, mn_hot = -1;
 static unsigned mn_pid;      /* o programa do menu */
 static int mn_cpu;
@@ -775,7 +899,7 @@ static int mi_enabled(int id) {
 static int mi_checked(int id) {
   const struct prow* p = pid_row(mn_pid);
   if (id == ID_AFF_ALL) return p && !(p->mask & g_online);
-  if (id >= ID_AFF_CPU && id < ID_AFF_CPU + MAXC) return p && (p->mask & g_online) == (1u << (id - ID_AFF_CPU));
+  if (id >= ID_AFF_CPU && id < ID_AFF_CPU + MAXC) return p && (p->mask & g_online) == CB(id - ID_AFF_CPU);
   if (id >= ID_PRIO && id <= ID_PRIO + 4) return p && p->prio == id - ID_PRIO - 2;
   if (id >= ID_RESV && id < ID_RESV + MAXC) return g_c[id - ID_RESV].k.owner == mn_pid && mn_pid;
   if (id >= ID_PREF && id <= ID_PREF + 2) return mn_cpu >= 0 && g_c[mn_cpu].k.pref == id - ID_PREF - 1;
@@ -783,7 +907,7 @@ static int mi_checked(int id) {
 }
 
 static void mn_add(int* n, const char* t, const char* k, int id) {
-  if (*n >= 23) return;
+  if (*n >= MAXC_AFF + 7) return;
   scopy(mn_txt[*n], t, 64);
   mn_items[*n].t = mn_txt[*n];
   mn_items[*n].k = k;
@@ -800,7 +924,7 @@ static void menu_open(int kind, int x, int y) {
   if (kind == MN_AFF) {
     mn_add(&n, "Todas as CPUs", "", ID_AFF_ALL);
     mn_add(&n, "-", 0, 0);
-    for (i = 0; i < g_nc; i++) {
+    for (i = 0; i < g_nc && i < MAXC_AFF; i++) {
       if (!g_c[i].s.online) continue;
       snprintf(b, sizeof(b), i == 0 ? "Somente a CPU 0 (a do WIN)" : "Somente a CPU %d", i);
       mn_add(&n, b, "", ID_AFF_CPU + i);
@@ -810,7 +934,7 @@ static void menu_open(int kind, int x, int y) {
   } else if (kind == MN_PRIO) {
     for (i = 2; i >= -2; i--) mn_add(&n, prio_name(i), i == 0 ? "padr\xc3\xa3o" : "", ID_PRIO + i + 2);
   } else if (kind == MN_RESV) {
-    for (i = 1; i < g_nc; i++) {
+    for (i = 1; i < g_nc && i < MAXC_AFF; i++) {
       if (!g_c[i].s.online) continue;
       if (g_c[i].k.flags & 2u) snprintf(b, sizeof(b), "CPU %d (tempo real)", i);
       else if (g_c[i].k.owner && g_c[i].k.owner != mn_pid) snprintf(b, sizeof(b), "CPU %d (de outro programa)", i);
@@ -897,7 +1021,8 @@ static void dk_answer(int yes) {
       dk_open(DK_MSG, "Afinidade", "Escolha pelo menos uma CPU.");
       return;
     }
-    do_aff(dk_pid, dk_mask);
+    /* todas marcadas = 0: vale tambem para as CPUs acima da 31 */
+    do_aff(dk_pid, (dk_mask & g_online) == g_online ? 0 : dk_mask);
   }
 }
 
@@ -949,7 +1074,7 @@ static void cmd_run(int id, int x, int y) {
   }
   if (id == ID_AFF_ALL) do_aff(mn_pid, 0);
   else if (id == ID_AFF_DLG) ask_aff(mn_pid);
-  else if (id >= ID_AFF_CPU && id < ID_AFF_CPU + MAXC) do_aff(mn_pid, 1u << (id - ID_AFF_CPU));
+  else if (id >= ID_AFF_CPU && id < ID_AFF_CPU + MAXC) do_aff(mn_pid, CB(id - ID_AFF_CPU));
   else if (id >= ID_PRIO && id <= ID_PRIO + 4) do_prio(mn_pid, id - ID_PRIO - 2);
   else if (id == ID_RESV_NONE) {
     int i;
@@ -1082,7 +1207,7 @@ static void draw_cmdbar(void) {
 }
 
 /* lugares do painel: tipo 0 cabecalho, 1 programas, 2 threads, 3 CPUs, 4 CPU arg */
-#define NPL 24   /* 5 + uma por CPU (MAXC) */
+#define NPL (5 + MAXC)   /* 5 + uma por CPU */
 static char pl_lab[NPL][32];
 static int pl_kind[NPL], pl_arg[NPL];
 static int npl;
@@ -1186,7 +1311,7 @@ static void draw_list(void) {
       if (P.dark == 0) frame(x + 2, iy, iw - 4, row_h, mixc(P.list_sel, P.focus, 70));
     } else if (hover(x + 2, iy, iw - 4, row_h))
       fill(x + 2, iy, iw - 4, row_h, P.list_hot);
-    if (g_view == V_PROC) ico_app(x + 10, iy + row_h / 2 - 8, 16, g_p[row].pid == 0);
+    if (g_view == V_PROC) ico_app(x + 10, iy + row_h / 2 - 8, 16, g_p[row].pid == 0 || g_p[row].pid == K_PID_WIN);
     else if (g_view == V_CPUS) ico_chip(x + 10, iy + row_h / 2 - 8, 16, g_c[row].s.online ? 0x2F78D0 : P.dis);
     else ico_thread(x + 10, iy + row_h / 2 - 8, 16, g_t[row].t.state == 1 ? 0x3AA55A : P.dim);
     for (k = 0; k < g_ncol; k++) {
@@ -1196,8 +1321,16 @@ static void draw_list(void) {
       else if (key == 11) {
         use_bar(x0, iy + row_h / 2 - 5, 110, 10, g_c[row].pm);
         text_draw(&f_ui, x0 + 118, ty, b, P.text);
-      } else if (g_cols[k].right) text_draw(&f_ui, x1 - 14 - text_w(&f_ui, b), ty, b, P.dim);
-      else {
+      } else if (g_cols[k].right) {
+        unsigned c = P.dim;
+        /* BKL: 20% de uma CPU ja trava o WIN; 50%, vermelho */
+        if (key == 7 || key == 8) {
+          int v = key == 7 ? g_p[row].wpm : g_p[row].bpm;
+          if (v >= 500) c = 0xD04A4A;
+          else if (v >= 200) c = 0xE0A92C;
+        }
+        text_draw(&f_ui, x1 - 14 - text_w(&f_ui, b), ty, b, c);
+      } else {
         unsigned c = P.dim;
         /* ajustes fora do padrao chamam a atencao */
         if ((key == 5 && g_p[row].prio) || (key == 4 && (g_p[row].mask || g_p[row].resv)) ||
@@ -1237,6 +1370,7 @@ static void draw_status(void) {
   w = text_draw(&f_ui, 12, y + (stat_h - f_ui.h) / 2, b, P.text);
   fill(12 + w + 12, y + 5, 1, stat_h - 10, P.stat_line);
   snprintf(b, sizeof(b), "Uso das CPUs %d%%", (g_total_pm + 5) / 10);
+  bkl_note(b, (int)sizeof(b));
   w += 24 + text_draw(&f_ui, 12 + w + 24, y + (stat_h - f_ui.h) / 2, b, P.text);
   if (!k_sched) scopy(b, "kernel sem k_sched_ctl: s\xc3\xb3 ver e encerrar", (int)sizeof(b));
   else scopy(b, g_status, (int)sizeof(b));
@@ -1249,7 +1383,7 @@ static void draw_status(void) {
 
 static void draw_dialog(void) {
   int nl = 1, mw = 0, k, w, h, x, y, th = f_ui.h + 14, by, bw = 96, bh = f_ui.h + 14;
-  int box_h = dk == DK_AFF ? (g_nc + 3) / 4 * (f_ui.h + 14) + 8 : 0;   /* 4 CPUs por linha */
+  int box_h = dk == DK_AFF ? ((g_nc < MAXC_AFF ? g_nc : MAXC_AFF) + 3) / 4 * (f_ui.h + 14) + 8 : 0;   /* 4 CPUs por linha */
   char line[200];
   int j, n = 0;
   if (!dk) return;
@@ -1300,7 +1434,7 @@ static void draw_dialog(void) {
     if (dk == DK_AFF) {
       /* caixas de marcar: 4 CPUs por linha */
       int c, col = 0, bx = x + 24, byy = ly2 + 8, cw = (w - 48) / 4, s = f_ui.h + 2;
-      for (c = 0; c < g_nc; c++) {
+      for (c = 0; c < g_nc && c < MAXC_AFF; c++) {
         char t[24];
         int on;
         if (!g_c[c].s.online) continue;
@@ -1424,7 +1558,7 @@ static void on_down(int x, int y, int button) {
   if (dk) {
     if (id == H_DYES) dk_answer(1);
     else if (id == H_DNO || id == H_DCLOSE) dk_answer(0);
-    else if (id == H_DBOX) dk_mask ^= 1u << arg;
+    else if (id == H_DBOX) dk_mask ^= CB(arg);
     return;
   }
   if (button == 2) {
@@ -1432,7 +1566,7 @@ static void on_down(int x, int y, int button) {
       sel_set(arg);
       mn_pid = sel_pid() > 0 ? (unsigned)sel_pid() : 0;
       mn_cpu = sel_cpu();
-      if (g_view != V_CPUS && sel_pid() == 0) return;   /* threads do kernel */
+      if (g_view != V_CPUS && sel_pid() <= 0) return;   /* threads do kernel, laco do WIN */
       menu_open(MN_CTX, x, y);
     }
     return;
@@ -1509,9 +1643,9 @@ static int on_key(int k, int mods) {
   if (dk) {
     if (k == 27 || ((k == 'n' || k == 'N') && dk == DK_KILL)) dk_answer(dk == DK_MSG);
     else if (k == '\r' || k == '\n' || ((k == 's' || k == 'S') && dk == DK_KILL)) dk_answer(1);
-    else if (dk == DK_AFF) {          /* 0-9 e A-F: CPU 0 a 15 */
-      int c = k >= '0' && k <= '9' ? k - '0' : k >= 'a' && k <= 'f' ? k - 'a' + 10 : k >= 'A' && k <= 'F' ? k - 'A' + 10 : -1;
-      if (c >= 0 && c < g_nc && g_c[c].s.online) dk_mask ^= 1u << c;
+    else if (dk == DK_AFF) {          /* 0-9 e A-V: CPU 0 a 31 */
+      int c = k >= '0' && k <= '9' ? k - '0' : k >= 'a' && k <= 'v' ? k - 'a' + 10 : k >= 'A' && k <= 'V' ? k - 'A' + 10 : -1;
+      if (c >= 0 && c < g_nc && c < MAXC_AFF && g_c[c].s.online) dk_mask ^= CB(c);
     }
     return 0;
   }
@@ -1579,6 +1713,7 @@ int main(void) {
   if (k_hov) k_hov(1);
   k_sched = (int (*)(int, unsigned, unsigned, void*, int))k_dl_sym(0, "k_sched_ctl", 0);
   if (k_sched && k_sched(0, 0, 0, 0, 0) < 1) k_sched = 0;
+  g_v2 = k_sched && k_sched(0, 0, 0, 0, 0) >= 2;
   k_win_size(&scr_w, &scr_h);
   pal_sync();
   ui_font_init(scr_h >= 1000 ? 16 : scr_h >= 700 ? 15 : 13);

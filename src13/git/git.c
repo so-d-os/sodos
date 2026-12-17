@@ -2,6 +2,8 @@
  *   git clone https://github.com/dono/projeto [pasta]
  *   git clone git@github.com:dono/projeto.git [pasta]   (SSH, veja ssh.c)
  *   git pull [pasta]       busca o commit novo e atualiza os arquivos
+ *   git pull origin ramo   troca de ramo (o STATE.TXT passa a seguir esse)
+ *   git clone -b ramo url  clona esse ramo e nao o padrao do servidor
  *   git pull --rebase [--autostash]   refaz os commits daqui por cima do servidor
  *   git status [pasta]     o que mudou (staged, nao staged, nao rastreado)
  *   git add -u | -A | arquivo...   prepara o proximo commit
@@ -104,6 +106,13 @@
  *           refs\heads\<ramo> ficava no commit velho e todo comando depois
  *           avisava "foi para ... por outro git". O fim do comando poe em dia
  *           o repositorio que o comando gravou, nao o da pasta atual.
+ *   1.0.22  Ramo diferente do padrao do servidor. O git pull seguia sempre
+ *           o HEAD do servidor (o ramo padrao do GitHub), mesmo com outro
+ *           ramo no STATE.TXT, e o "git pull origin develop" ignorava o
+ *           ramo. Agora o pull segue o ramo do STATE.TXT (o servidor sem
+ *           ele e erro, nao troca sozinho); git pull origin <ramo> troca
+ *           de ramo e grava no STATE.TXT, e o push vai para ele; git clone
+ *           -b <ramo> (--branch) clona esse ramo.
  *
  * Repositorio no formato padrao, em .git:
  *   HEAD, config, refs\heads\<ramo>, refs\remotes\origin\<ramo>, logs\HEAD
@@ -125,7 +134,7 @@
  * O que e so do git do SODOS (estado, lista de nomes, o que vai no
  * commit) fica em .git\sodos. Repositorios antigos (_GIT) sao migrados
  * sozinhos no primeiro comando. */
-#define GIT_SODOS_VER "1.0.21"
+#define GIT_SODOS_VER "1.0.22"
 #define GITDIR ".git\\sodos"
 #define OLDDIR "_GIT"
 #define PATHMAX 260
@@ -293,14 +302,18 @@ static void url_clean(char* u) {
   while (n > 0 && u[n - 1] == '/') u[--n] = 0;
 }
 
-/* push = 0: info/refs do upload-pack, acha HEAD e o ramo dele.
+/* push = 0: info/refs do upload-pack. Com r->ref = refs/heads/<ramo> (o do
+ * STATE.TXT ou o do git pull origin <ramo>), segue esse ramo; o servidor sem
+ * ele e erro. Com r->ref vazio (clone sem -b) ou "HEAD": acha HEAD e o ramo dele.
  * push = 1: info/refs do receive-pack, r->head = sha de r->ref (zeros se nao existe). */
 static int get_refs(struct remote* r, int push) {
-  char url[400];
+  char url[400], want[160];
   char* body;
-  int len, st, p = 0, have = 0;
-  unsigned char main_sha[20];
+  int len, st, p = 0, have = 0, have_want = 0, nrefs = 0;
+  unsigned char main_sha[20], want_sha[20];
   int have_main = 0;
+  want[0] = 0;
+  if (!push && strncmp(r->ref, "refs/heads/", 11) == 0) strcpy(want, r->ref);
   sprintf(url, "%s/info/refs?service=%s", r->url, push ? "git-receive-pack" : "git-upload-pack");
   printf("buscando refs de %s\n", r->url);
   st = http_req(url, 0, 0, 0, &body, &len, err);
@@ -364,6 +377,11 @@ static int get_refs(struct remote* r, int push) {
         if (strcmp(name, r->ref) == 0) hex_sha(line, r->head);
         continue;
       }
+      if (strncmp(name, "refs/heads/", 11) == 0) nrefs++;
+      if (want[0] && strcmp(name, want) == 0) {
+        hex_sha(line, want_sha);
+        have_want = 1;
+      }
       if (strcmp(name, "HEAD") == 0) {
         hex_sha(line, r->head);
         have = 1;
@@ -385,6 +403,17 @@ static int get_refs(struct remote* r, int push) {
   }
   free(body);
   if (push) return 0;
+  if (have_want) {
+    memcpy(r->head, want_sha, 20);
+    strcpy(r->ref, want);
+    return 0;
+  }
+  if (want[0] && (have || nrefs)) {
+    sprintf(err, "o servidor nao tem o ramo %s (git pull origin <ramo> troca de ramo)", want + 11);
+    strcpy(r->ref, want);
+    return -1;
+  }
+  if (want[0]) strcpy(r->ref, want); /* servidor vazio: o push cria o ramo daqui */
   if (!have && have_main) {
     memcpy(r->head, main_sha, 20);
     have = 1;
@@ -1829,17 +1858,36 @@ static int cmd_clone(int argc, char** argv) {
   char root[PATHMAX], name[PATHMAX], fixed[256], cwd[PATHMAX];
   const char* p;
   const char* last;
-  int n;
-  if (argc < 3) {
-    printf("uso: git clone https://servidor/dono/projeto [pasta]\n");
-    printf("     git clone git@servidor:dono/projeto.git [pasta]   (SSH)\n");
+  const char* pos[2] = {0, 0};
+  const char* ramo = 0;
+  int n, i, npos = 0;
+  /* git clone [-b|--branch ramo] url [pasta]; --depth N e outras opcoes: ignoradas */
+  for (i = 2; i < argc; i++) {
+    const char* a = argv[i];
+    if ((strcmp(a, "-b") == 0 || strcmp(a, "--branch") == 0) && i + 1 < argc) ramo = argv[++i];
+    else if (strncmp(a, "--branch=", 9) == 0) ramo = a + 9;
+    else if ((strcmp(a, "--depth") == 0 || strcmp(a, "-o") == 0 || strcmp(a, "--origin") == 0) && i + 1 < argc) i++;
+    else if (a[0] == '-') continue;
+    else if (npos < 2) pos[npos++] = a;
+  }
+  if (!pos[0]) {
+    printf("uso: git clone [-b ramo] https://servidor/dono/projeto [pasta]\n");
+    printf("     git clone [-b ramo] git@servidor:dono/projeto.git [pasta]   (SSH)\n");
     return 1;
   }
   memset(&r, 0, sizeof(r));
-  strncpy(r.url, argv[2], sizeof(r.url) - 1);
+  strncpy(r.url, pos[0], sizeof(r.url) - 1);
   url_clean(r.url);
-  if (argc > 3) {
-    strncpy(name, argv[3], sizeof(name) - 1);
+  if (ramo) {
+    if (strncmp(ramo, "refs/heads/", 11) == 0) ramo += 11;
+    if (strlen(ramo) + 12 > sizeof(r.ref)) {
+      printf("nome de ramo longo demais: %s\n", ramo);
+      return 1;
+    }
+    sprintf(r.ref, "refs/heads/%s", ramo);
+  }
+  if (pos[1]) {
+    strncpy(name, pos[1], sizeof(name) - 1);
     name[sizeof(name) - 1] = 0;
     if (!strchr(name, ':') && !strchr(name, '\\') && !long_ok(name)) {
       disk_name(name, 0, 0, 0, 0, fixed);
@@ -1911,6 +1959,7 @@ static int cmd_clone(int argc, char** argv) {
 }
 
 static const char* path_arg(int argc, char** argv);
+static const char* branch_of(const struct remote* r);
 static int want_color(const char* root, int argc, char** argv);
 static int count_ahead(const char* root, const unsigned char* cur, const unsigned char* base);
 static int pull_rebase(const char* root, struct remote* r, const unsigned char* cur, const unsigned char* base,
@@ -1929,12 +1978,19 @@ static int cfg_on(const char* root, const char* key) {
  * 1.0.17; --no-rebase ou git config pull.rebase false: nada muda). */
 static int cmd_pull(int argc, char** argv) {
   struct remote r;
-  char root[PATHMAX], hex[41];
+  char root[PATHMAX], hex[41], old[160];
   unsigned char cur[20], base[20];
-  int gr, i, rebase = -1, ffonly = 0, autostash = -1;
+  int gr, i, rebase = -1, ffonly = 0, autostash = -1, troca = 0;
+  const char* ramo = 0;
+  const char* pasta = path_arg(argc, argv);
   for (i = 2; i < argc; i++) {
     const char* a = argv[i];
-    if (strcmp(a, "--rebase") == 0 || strcmp(a, "-r") == 0) rebase = 1;
+    if (a[0] != '-' && strcmp(a, "origin") != 0 && a != pasta) {
+      /* git pull origin develop (origin/develop e refs/heads/develop tambem) */
+      if (strncmp(a, "origin/", 7) == 0) a += 7;
+      if (strncmp(a, "refs/heads/", 11) == 0) a += 11;
+      ramo = a;
+    } else if (strcmp(a, "--rebase") == 0 || strcmp(a, "-r") == 0) rebase = 1;
     else if (strncmp(a, "--rebase=", 9) == 0) rebase = !(strcmp(a + 9, "false") == 0 || strcmp(a + 9, "no") == 0);
     else if (strcmp(a, "--no-rebase") == 0) rebase = 0;
     else if (strcmp(a, "--ff-only") == 0) ffonly = 1;
@@ -1942,13 +1998,25 @@ static int cmd_pull(int argc, char** argv) {
     else if (strcmp(a, "--no-autostash") == 0) autostash = 0;
     /* -q, -v, --ff, --no-ff, --prune, --tags...: ignorados */
   }
-  if (find_root(path_arg(argc, argv), root) != 0) {
+  if (find_root(pasta, root) != 0) {
     printf("%s\n", err);
     return 1;
   }
   if (state_read(root, &r, cur, base) != 0) {
     printf("%s\\%s\\STATE.TXT invalido\n", root, GITDIR);
     return 1;
+  }
+  if (ramo && strlen(ramo) + 12 > sizeof(r.ref)) {
+    printf("nome de ramo longo demais: %s\n", ramo);
+    return 1;
+  }
+  if (ramo && strcmp(ramo, branch_of(&r)) != 0) {
+    /* troca de ramo: o STATE.TXT passa a seguir o novo, e os proximos git
+     * pull e git push vao nele. Os commits daqui (se houver) sao refeitos
+     * por cima dele, como no git pull --rebase origin <ramo>. */
+    strcpy(old, branch_of(&r));
+    sprintf(r.ref, "refs/heads/%s", ramo);
+    troca = 1;
   }
   if (rebase < 0) {
     /* este git nao faz commit de merge: refazer os commits daqui por cima
@@ -1975,14 +2043,16 @@ static int cmd_pull(int argc, char** argv) {
     printf("erro: %s\n", err);
     return 1;
   }
+  if (troca) printf("trocando de ramo: %s -> %s\n", old, branch_of(&r));
   if (memcmp(cur, r.head, 20) == 0) {
     /* os commits daqui ja estao no servidor (push de outro jeito) */
-    if (memcmp(base, cur, 20) != 0) state_write(root, &r, cur, cur);
+    if (troca || memcmp(base, cur, 20) != 0) state_write(root, &r, cur, cur);
     sha_hex(cur, hex);
     printf("Ja esta atualizado (%.12s).\n", hex);
     return 0;
   }
   if (memcmp(base, r.head, 20) == 0) {
+    if (troca) state_write(root, &r, cur, base);
     sha_hex(cur, hex);
     printf("Ja esta atualizado: o servidor nao mudou (%.12s). %d commit(s) daqui para o git push.\n", hex,
            count_ahead(root, cur, base));
@@ -5753,7 +5823,8 @@ static int cmd_branch(int argc, char** argv) {
     }
     if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--all") == 0 || strcmp(argv[i], "-r") == 0) all = 1;
     else if (argv[i][0] != '-' && strcmp(argv[i], "--list") != 0) {
-      printf("fatal: o git do SODOS nao cria ramos (so o ramo do clone: %s)\n", branch_of(&r));
+      printf("fatal: o git do SODOS nao cria ramos (esta em %s; para seguir outro do servidor: git pull origin <ramo>)\n",
+             branch_of(&r));
       return 128;
     }
   }
@@ -5975,6 +6046,8 @@ static void usage(void) {
   printf("  git pull [pasta]        atualiza para o ultimo commit\n");
   printf("  git pull                com commits daqui, refaz por cima dos do servidor\n");
   printf("  git pull --rebase       (o mesmo; --no-rebase nao junta)\n");
+  printf("  git pull origin ramo    passa a seguir esse ramo (pull e push vao nele)\n");
+  printf("  git clone -b ramo url [pasta]   clona esse ramo, nao o padrao do servidor\n");
   printf("        [--autostash]     junta tambem as mudancas sem commit\n");
   printf("  git status [pasta]      o que mudou\n");
   printf("  git add -u              poe no commit os rastreados mudados/apagados\n");

@@ -1136,6 +1136,15 @@ static WINAPI uintptr_t ms_socket(int af, int type, int proto) {
   (void)proto;
   return new_socket(af, type);
 }
+/* \Device\Afd\Mio (NtCreateFile, fill.c): o mio do Rust (tokio, reqwest) abre o
+ * AFD direto e faz dele o auxiliar do IOCTL_AFD_POLL, o papel do soquete extra
+ * do Bun. Aqui vira um soquete TCP sem conexao, que so leva a porta de
+ * conclusao e os pedidos. O atualizador do Discord dava "Failed to open
+ * \Device\Afd\Mio" em todo HTTPS (16/12/2026). */
+HANDLE wafd_open(void) {
+  uintptr_t h = new_socket(2, 1);
+  return h == (uintptr_t)-1 ? 0 : (HANDLE)h;
+}
 
 void wsock_close(struct wobj* o) {
   struct wnet* n = (struct wnet*)wp()->net;
@@ -1742,12 +1751,14 @@ static WINAPI int WSAIoctl(uintptr_t s, DWORD code, const DWORD* in, DWORD inlen
                            DWORD* ret, void* ov, void* fn) {
   NTR("WSAIoctl", s);
   (void)ov; (void)fn;
-  if (code == 0xC8000006u && in && out && outlen >= 8) { /* SIO_GET_EXTENSION_FUNCTION_POINTER */
+  /* tamanho do ponteiro da plataforma: o .NET de 32 bits passa outlen 4 e
+   * ficava sem ConnectEx (TcpClient: SocketException 10045) */
+  if (code == 0xC8000006u && in && out && outlen >= sizeof(void*)) { /* SIO_GET_EXTENSION_FUNCTION_POINTER */
     *(void**)out = in[0] == 0x25A207B9u   ? (void*)ConnectEx
                    : in[0] == 0xB5367DF1u ? (void*)AcceptEx
                    : in[0] == 0xB5367DF2u ? (void*)GetAcceptExSockaddrs
                                           : (void*)AcceptEx_stub;
-    if (ret) *ret = 8;
+    if (ret) *ret = sizeof(void*);
     return 0;
   }
   if (ret) *ret = 0;
@@ -1764,9 +1775,10 @@ static WINAPI int WSAIoctl(uintptr_t s, DWORD code, const DWORD* in, DWORD inlen
     if (ret) *ret = 4;
     return r;
   }
-  if (code == 0x48000022u && out && outlen >= 8) { /* SIO_BASE_HANDLE: o proprio */
-    *(uint64_t*)out = (uint64_t)s;
-    if (ret) *ret = 8;
+  /* SIO_BASE_HANDLE e SIO_BSP_HANDLE(_SELECT, _POLL): o proprio (sem LSP) */
+  if ((code == 0x48000022u || (code >= 0x4800001Bu && code <= 0x4800001Du)) && out && outlen >= sizeof(uintptr_t)) {
+    *(uintptr_t*)out = s;
+    if (ret) *ret = sizeof(uintptr_t);
     return 0;
   }
   if (wine_debug) wlogx("WSAIoctl sem suporte, codigo ", code);
@@ -1958,11 +1970,65 @@ static WINAPI int ms_gethostname(char* buf, int len) {
 static WINAPI uint16_t ms_htons(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
 static WINAPI uint32_t ms_htonl(uint32_t v) { return __builtin_bswap32(v); }
 
+/* iphlpapi: FIXED_INFO com o nome da maquina e sem DNS conhecido. O
+ * IPGlobalProperties do .NET (HostName, DomainName) le daqui. */
+struct ip_addr_string {
+  struct ip_addr_string* next;
+  char addr[16];
+  char mask[16];
+  DWORD ctx;
+};
+struct fixed_info {
+  char host[132];
+  char domain[132];
+  struct ip_addr_string* cur_dns;
+  struct ip_addr_string dns;
+  DWORD node_type;
+  char scope[260];
+  DWORD routing, proxy, dns_on;
+};
+static WINAPI DWORD GetNetworkParams(struct fixed_info* fi, DWORD* len) {
+  if (!len) return 87; /* ERROR_INVALID_PARAMETER */
+  if (!fi || *len < sizeof(*fi)) {
+    *len = sizeof(*fi);
+    return 111; /* ERROR_BUFFER_OVERFLOW */
+  }
+  memset(fi, 0, sizeof(*fi));
+  strcpy(fi->host, "SODOS");
+  strcpy(fi->dns.addr, "127.0.0.1");
+  strcpy(fi->dns.mask, "255.255.255.255");
+  fi->node_type = 1; /* BROADCAST_NODETYPE */
+  return 0;
+}
 /* iphlpapi: sem adaptadores para listar (o Go so usa para net.Interfaces). */
 static WINAPI DWORD GetAdaptersAddresses(DWORD fam, DWORD fl, void* r, void* buf, DWORD* len) {
   (void)fam; (void)fl; (void)r; (void)buf;
   if (len) *len = 0;
   return 232; /* ERROR_NO_DATA */
+}
+
+/* iphlpapi: tabela de IPs com so o 127.0.0.1. O Quake3e (Urban Terror) chama
+ * ao subir a rede para mostrar os IPs locais; sem ela o processo caia em
+ * "funcao nao implementada: IPHLPAPI.DLL!GetIpAddrTable" (0xC0000139).
+ * MIB_IPADDRTABLE: dwNumEntries + MIB_IPADDRROW de 24 bytes (enderecos na
+ * ordem da rede). */
+static WINAPI DWORD GetIpAddrTable(void* tab, DWORD* size, BOOL order) {
+  uint32_t* t = (uint32_t*)tab;
+  (void)order;
+  if (!size) return 87;                 /* ERROR_INVALID_PARAMETER */
+  if (!tab || *size < 28) {
+    *size = 28;
+    return 122;                         /* ERROR_INSUFFICIENT_BUFFER */
+  }
+  t[0] = 1;                             /* dwNumEntries */
+  t[1] = 0x0100007Fu;                   /* dwAddr 127.0.0.1 */
+  t[2] = 1;                             /* dwIndex */
+  t[3] = 0x000000FFu;                   /* dwMask 255.0.0.0 */
+  t[4] = 1;                             /* dwBCastAddr */
+  t[5] = 65535;                         /* dwReasmSize */
+  t[6] = 0x00010000u;                   /* unused1 = 0, wType = MIB_IPADDR_PRIMARY */
+  *size = 28;
+  return 0;
 }
 
 
@@ -2269,6 +2335,6 @@ const struct wine_sym net_syms[] = {
     S(WSAIoctl), S(WSAEnumProtocolsW), S(WSAEnumProtocolsA),S(GetAddrInfoW), S(FreeAddrInfoW),
     {"gethostname", (void*)ms_gethostname}, {"htons", (void*)ms_htons},
     {"ntohs", (void*)ms_htons}, {"htonl", (void*)ms_htonl}, {"ntohl", (void*)ms_htonl},
-    S(GetAdaptersAddresses), {"listen", (void*)ms_listen}, {"accept", (void*)ms_accept}, S(WSAAccept),
+    S(GetAdaptersAddresses), S(GetNetworkParams), S(GetIpAddrTable), {"listen", (void*)ms_listen}, {"accept", (void*)ms_accept}, S(WSAAccept),
     {"__WSAFDIsSet", (void*)ms_WSAFDIsSet}, {"getservbyname", (void*)ms_getservbyname},
     {0, 0}};

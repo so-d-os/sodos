@@ -95,12 +95,35 @@ O `SET` do SODOS vale para o sistema todo: os `.BAT` deixam
   `WINEAPPSAVE` (antes o jogo regravava os 48 MB do perfil do Claude a cada
   minuto).
 
-## Limites e pendências
+## Som, menu e mira (16/12)
 
-- Sem som (falta um backend de áudio no winmm/dsound).
-- O mouse "preso" do jogo (mira) não funciona bem: a SDL centraliza o cursor
-  com `SetCursorPos` e lê o deslocamento. Nos menus, use o teclado (setas e
-  Enter).
+- **Som:** o OpenAL Soft do jogo só toca pelo DirectSound. O `dsound.c`
+  (WINE e WINE32) implementa `IDirectSound8`, `IDirectSoundBuffer8` e
+  `IDirectSoundNotify` com uma thread de mistura por aparelho: lê cada buffer
+  tocando a partir do cursor de reprodução, converte para 48 kHz, soma com
+  volume e pan e manda ao `k_audio_write` (como o `wasapi.c`). O console do
+  jogo mostra `Sound: DirectSound Software / OpenAL Soft`.
+- **Rato no quadro escalado:** com a janela maior que a imagem do jogo
+  (1024x768 esticado para 1920x1040) o `SwapBuffers` guarda a escala na
+  `wgui` (`glm_*`), e o `user.c` converte as mensagens do rato, o
+  `GetCursorPos` e o `SetCursorPos` para as coordenadas do jogo.
+- **Seta do WIN por cima do jogo:** a SDL esconde o cursor
+  (`SetCursor(NULL)`) e o recentraliza. O `SetCursor(NULL)`/`ShowCursor(FALSE)`
+  pedem `SETA_NADA` ao WIN, e o `SetCursorPos` leva a seta de verdade de volta
+  ao centro quando ela se afasta mais de 1/4 da janela (`k_gui_warp`). Os dois
+  precisam do kernel 523; antes a seta continua aparecendo e, solta, chega à
+  borda da tela (a mira para de virar).
+
+- **Barra do menu:** o jogo a desenha escurecendo o fundo
+  (`glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR)`, cor 0,5). O TinyGL só
+  conhecia esse fator na fonte e no lugar do valor; agora `tgl_bmul`
+  (`libs/tinygl/include/zbuffer.h`) multiplica por canal os fatores de cor
+  (`ZERO`, `ONE`, `SRC_COLOR`, `DST_COLOR` e os `ONE_MINUS_*`). Os de alfa
+  continuam como `GL_ONE`: as texturas não guardam alfa.
+- **WINE32:** o `k_dl_sym` de 32 bits só acha o que está na lista do
+  `scripts/genwow.py`; `k_gui_cursor` e `k_gui_warp` entraram no `EXTRA`.
+
+## Limites e pendências
 - Profundidade de 16 bits: z-fighting em mapas grandes.
 - Um contexto por vez por processo (o `wglShareLists` só diz que sim).
 - Os programas de 32 bits que já rodavam (Lucrativo, IBOConsole) não foram

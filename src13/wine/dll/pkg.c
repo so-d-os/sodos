@@ -445,7 +445,126 @@ static long apiinfo_handler(struct comobj* self, int slot, uintptr_t* a) {
   return E_NOTIMPL;
 }
 
+/* Windows.Security.Isolation.IsolatedWindowsEnvironmentHost (statics):
+ * 6 get_IsReady(boolean*), 7 get_HostErrors(IVectorView**). O SODOS nao tem
+ * ambiente isolado (Application Guard): "nao esta pronto", sem erros. O
+ * ClickToRunSvc pergunta no fim da instalacao do Office (16/12/2026). */
+static long isohost_handler(struct comobj* self, int slot, uintptr_t* a) {
+  (void)self;
+  if (slot == 6) {
+    if (a[0]) *(uint8_t*)a[0] = 0;
+    return S_OK;
+  }
+  if (slot == 7) {
+    *(void**)a[0] = com_new("IVectorView(vazio)", iterable_handler, 0);
+    return S_OK;
+  }
+  return E_NOTIMPL;
+}
+
+/* Windows.Devices.Enumeration.DeviceInformation: o SODOS nao lista
+ * dispositivos pelo WinRT. CreateWatcher* devolve um DeviceWatcher que, no
+ * Start, avisa EnumerationCompleted sem nenhum Added (e Stopped no Stop),
+ * numa thread propria, como o Windows. Antes o slot 13 (CreateWatcher de
+ * DeviceClass.VideoCapture) respondia E_NOTIMPL: o discord_voice.node ficava
+ * esperando a lista, "Device enumeration timed out", e o watchdog da voz
+ * reiniciava o Discord inteiro (16/12/2026).
+ * IDeviceWatcher: 6/7 Added, 8/9 Updated, 10/11 Removed, 12/13
+ * EnumerationCompleted, 14/15 Stopped (add_X(handler, token*), remove_X(token)),
+ * 16 get_Status, 17 Start, 18 Stop. */
+struct devwatch {
+  volatile int status; /* 0 Created, 1 Started, 2 EnumerationCompleted, 4 Stopped */
+  void* completed;
+  void* stopped;
+  int fire_stop;
+};
+typedef long(WINAPI* dw_invoke_fn)(void*, void*, void*);
+typedef unsigned long(WINAPI* dw_ref_fn)(void*);
+static DWORD WINAPI devwatch_fire(void* p) {
+  struct comobj* w = (struct comobj*)p;
+  struct devwatch* d = (struct devwatch*)w->data;
+  void* h;
+  if (d->fire_stop) {
+    d->status = 4;
+    h = d->stopped;
+  } else {
+    d->status = 2;
+    h = d->completed;
+  }
+  if (h) ((dw_invoke_fn)(*(void***)h)[3])(h, w, 0);
+  __sync_sub_and_fetch(&w->refs, 1);
+  return 0;
+}
+static void devwatch_async(struct comobj* w, int stop) {
+  typedef HANDLE(WINAPI * ct_fn)(void*, size_t, void*, void*, DWORD, DWORD*);
+  typedef BOOL(WINAPI * ch_fn)(HANDLE);
+  ct_fn ct = (ct_fn)builtin_lookup("CreateThread");
+  ch_fn ch = (ch_fn)builtin_lookup("CloseHandle");
+  HANDLE t;
+  ((struct devwatch*)w->data)->fire_stop = stop;
+  __sync_fetch_and_add(&w->refs, 1);
+  t = ct ? ct(0, 0, (void*)devwatch_fire, w, 0, 0) : 0;
+  if (!t) {
+    devwatch_fire(w);
+    return;
+  }
+  if (ch) ch(t);
+}
+static long devwatch_handler(struct comobj* self, int slot, uintptr_t* a) {
+  struct devwatch* d = (struct devwatch*)self->data;
+  if (slot == 0) return E_NOTIMPL; /* QI: o objeto generico */
+  if (slot >= 6 && slot <= 15 && !(slot & 1)) { /* add_X(handler, token*) */
+    void* h = (void*)a[0];
+    if (!h) return (long)0x80070057u; /* E_INVALIDARG */
+    ((dw_ref_fn)(*(void***)h)[1])(h);
+    if (slot == 12) d->completed = h;
+    if (slot == 14) d->stopped = h;
+    if (a[1]) *(int64_t*)a[1] = slot; /* EventRegistrationToken */
+    return S_OK;
+  }
+  if (slot >= 7 && slot <= 15) { /* remove_X(token) */
+    if (slot == 13) d->completed = 0;
+    if (slot == 15) d->stopped = 0;
+    return S_OK;
+  }
+  switch (slot) {
+    case 16:
+      if (!a[0]) return E_POINTER;
+      *(int*)a[0] = d->status;
+      return S_OK;
+    case 17: /* Start */
+      if (d->status == 1 || d->status == 2) return (long)0x8000000Eu; /* E_ILLEGAL_METHOD_CALL */
+      d->status = 1;
+      devwatch_async(self, 0);
+      return S_OK;
+    case 18: /* Stop */
+      if (d->status != 1 && d->status != 2) return (long)0x8000000Eu;
+      d->status = 3;
+      devwatch_async(self, 1);
+      return S_OK;
+  }
+  return E_NOTIMPL;
+}
+/* IDeviceInformationStatics: 12 CreateWatcher(out), 13 (DeviceClass, out),
+ * 14 (aqs, out), 15 (aqs, props, out) */
+static long devinfo_handler(struct comobj* self, int slot, uintptr_t* a) {
+  void** out;
+  struct comobj* w;
+  struct devwatch* d;
+  (void)self;
+  if (slot < 12 || slot > 15) return E_NOTIMPL;
+  out = (void**)a[slot - 12];
+  if (!out) return E_POINTER;
+  d = (struct devwatch*)wzalloc(sizeof(*d));
+  w = d ? com_new("Windows.Devices.Enumeration.DeviceWatcher", devwatch_handler, d) : 0;
+  *out = w;
+  if (wine_debug) wlogx("DeviceInformation: DeviceWatcher vazio, slot ", (uint64_t)slot);
+  return w ? S_OK : E_OUTOFMEMORY;
+}
+
 com_handler pkg_handler_for(const char* cls) {
+  if (wstreq(cls, "Windows.Devices.Enumeration.DeviceInformation")) return devinfo_handler;
+  if (wstreq(cls, "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost")) return isohost_handler;
   if (wstreq(cls, "Windows.Foundation.Metadata.ApiInformation")) return apiinfo_handler;
   if (wstreq(cls, "Windows.Management.Deployment.PackageManager")) return pm_handler;
   if (wstreq(cls, "Windows.Foundation.Uri")) return urifactory_handler;
@@ -464,6 +583,9 @@ int pkg_argc_for(struct comobj* self, int slot) {
   if (h == asyncinfo_handler) return slot <= 8 ? 1 : slot <= 10 ? 0 : -1;
   if (h == asyncop_handler) return slot <= 10 ? 1 : -1;
   if (h == uri_handler) return 1; /* propriedades (get_X(out)) */
+  if (h == isohost_handler) return slot <= 7 ? 1 : -1;
+  if (h == devinfo_handler) return slot == 12 ? 1 : slot <= 14 ? 2 : slot == 15 ? 3 : -1;
+  if (h == devwatch_handler) return slot <= 15 ? ((slot & 1) ? 1 : 2) : slot == 16 ? 1 : slot <= 18 ? 0 : -1;
   if (h == urifactory_handler) return slot == 6 ? 2 : slot == 7 ? 3 : -1;
   if (h == apiinfo_handler) {
     static const signed char n[] = {2, 3, 4, 2, 2, 2, 2, 3, 3, 4}; /* 6..15 */

@@ -1,0 +1,13 @@
+dependency_overrides:
+  # os do overrides.yaml (o nativo do SODOS)
+  intl: ^0.20.2
+  google_fonts: ^6.2.1
+  html: ">=0.15.4 <0.15.5"
+  translator: ^1.0.0
+  http: ^1.2.0
+  # so na web: o pubspec.lock prende o firebase_auth_web 5.8, que usa o
+  # PromiseJsImpl que o firebase_core_web 2.15+ tirou; o 5.12 usa js_interop
+  firebase_auth: ^4.20.0
+  firebase_auth_web: 5.12.0
+  # o firebase_auth_web 5.12 pede web 0.5; o emoji_picker_flutter 3.1, web 1
+  web: ^1.1.0

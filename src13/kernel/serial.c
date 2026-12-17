@@ -72,6 +72,26 @@ uint32_t serial_log_tail(char* out, uint32_t max, uint32_t* skipped) {
   return have;
 }
 
+/* Estado cru do log, para a gravacao incremental (kernel.c serial_log_save):
+ * *head = bytes que ja foram para a cabeca ou alem (passa de SLOG_MAX quando
+ * ela encheu), devolve o total escrito no anel depois da cabeca. */
+uint32_t serial_log_pos(uint32_t* head) {
+  if (head) *head = slog_n;
+  return stail_n;
+}
+
+/* Anel a partir da posicao from (contada como stail_n) ate o fim atual, no
+ * maximo max bytes. Devolve quantos copiou; ~0u se from ja foi sobrescrito ou
+ * esta no futuro (quem chama grava o arquivo inteiro de novo). */
+uint32_t serial_log_from(uint32_t from, char* out, uint32_t max) {
+  uint32_t total = stail_n, n, i;
+  if (from > total || total - from > STAIL_MAX) return ~0u;
+  n = total - from;
+  if (n > max) n = max;
+  for (i = 0; i < n; i++) out[i] = stail[(from + i) % STAIL_MAX];
+  return n;
+}
+
 /* Bytes que ja passaram pelo log (cabeca + anel): muda = ha algo novo. */
 uint32_t serial_log_total(void) {
   return slog_n + stail_n;

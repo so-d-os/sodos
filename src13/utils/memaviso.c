@@ -88,6 +88,25 @@ static void load(void) {
 
 static int pouca(void) { return inf.livre_kb < inf.aviso_kb; }
 
+/* Titulo da janela: "Analisador de Memoria", com " - Pouca memoria" enquanto
+ * a arena estiver abaixo do limite. tit_pouca = o que esta no titulo agora
+ * (-1 = janela ainda nao aberta); ja_pouca = faltou memoria desde que abriu. */
+static int tit_pouca = -1, ja_pouca;
+
+static void titulo(char* out, int max) {
+  u8_to_cp(pouca() ? "Analisador de Mem\xc3\xb3ria - Pouca mem\xc3\xb3ria" : "Analisador de Mem\xc3\xb3ria", out,
+           max);
+}
+
+static void titulo_sync(void) {
+  char t[64];
+  if (pouca()) ja_pouca = 1;
+  if (tit_pouca < 0 || tit_pouca == pouca()) return;
+  tit_pouca = pouca();
+  titulo(t, sizeof(t));
+  k_gui_title(t);
+}
+
 /* o que se perde ao encerrar (cabe na linha da pergunta) */
 static const char* aviso_de(const char* nome) {
   if (ci_eq(nome, "claude.exe")) return "As conversas abertas param.";
@@ -141,7 +160,8 @@ static void render(void) {
   /* o que esta acontecendo */
   sinal(m, y, ic, !pouca());
   text_fit(&f_tit, m + ic + 12, y + (ic - f_tit.h) / 2,
-           pouca() ? "A mem\xc3\xb3ria est\xc3\xa1 acabando" : "A mem\xc3\xb3ria voltou ao normal",
+           pouca() ? "A mem\xc3\xb3ria est\xc3\xa1 acabando"
+           : ja_pouca ? "A mem\xc3\xb3ria voltou ao normal" : "A mem\xc3\xb3ria est\xc3\xa1 normal",
            W - 2 * m - ic - 12, P.text);
   y += ic + 10;
   if (motivo[0] && pouca()) {
@@ -154,8 +174,11 @@ static void render(void) {
              W - 2 * m, P.text);
     y += f_ui.h + 2;
     text_fit(&f_ui, m, y, "Encerre um dos programas abaixo para liberar espa\xc3\xa7o.", W - 2 * m, P.text);
-  } else {
+  } else if (ja_pouca) {
     text_fit(&f_ui, m, y, "J\xc3\xa1 d\xc3\xa1 para fechar este aviso.", W - 2 * m, P.text);
+  } else {
+    text_fit(&f_ui, m, y, "Quem ocupa a arena baixa, a mem\xc3\xb3ria abaixo de 4 GB que todos os programas dividem.",
+             W - 2 * m, P.text);
   }
   y += f_ui.h + 12;
 
@@ -330,7 +353,7 @@ static void on_key(int k) {
 
 int main(int argc, char** argv) {
   gui_event_t ev;
-  char tit[32];
+  char tit[64];
   int (*k_hov)(int);
   int sw = 0, sh = 0, need = 1;
   unsigned t0;
@@ -341,7 +364,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (argc > 1) scopy(motivo, argv[1], sizeof(motivo));
-  u8_to_cp("Pouca mem\xc3\xb3ria", tit, sizeof(tit));
+  load(); /* o titulo depende de quanto sobra */
+  titulo(tit, sizeof(tit));
   if (gui_open_pct(tit, 36, 58) != 0) {
     printf("MEMAVISO: nao abriu a janela (rode pelo WIN)\n");
     return 1;
@@ -358,10 +382,12 @@ int main(int argc, char** argv) {
     gui_close();
     return 1;
   }
+  tit_pouca = pouca();
   load();
   t0 = k_ms();
   while (run) {
     int t;
+    titulo_sync();
     if (need) render();
     need = 0;
     t = wait_ev(&ev, 500);

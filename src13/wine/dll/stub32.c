@@ -6,7 +6,7 @@ static const struct wine_sym none[] = {{0, 0}};
 
 const struct wine_sym picker_syms[] = {{0, 0}};
 const struct wine_sym mf_syms[] = {{0, 0}};
-const struct wine_sym dwrite_syms[] = {{0, 0}};
+/* dwrite_syms: dwrite.c (tambem no WINE32: o WPF do .NET Framework) */
 const struct wine_sym mshtml_syms[] = {{0, 0}};
 
 /* 0 = esta classe nao e daqui: o CoCreateInstance (sys.c) segue e responde
@@ -20,6 +20,13 @@ int wpicker_create(const void* clsid, void** out) {
 }
 void wpick_world_service(void) {}
 int wmf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
+int wds_cocreate(const void* clsid, const void* iid, void** out, int* res) {
+  (void)clsid;
+  (void)iid;
+  (void)out;
+  (void)res;
+  return 0;
+}
 int waudio_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 int wtsf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 /* IE embutido (mshtml.c): so no x64 */

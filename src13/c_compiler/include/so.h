@@ -9,6 +9,9 @@ void k_putc(int c);
 void k_write(const char* s, int n);
 /* Depuracao: escreve direto na serial (sem console/VGA). */
 void k_dbg(const char* s, int n);
+/* Linha no log do sistema (Ctrl+F12), com a hora, fora do console do
+ * programa: void k_syslog(const char* s). Build 518 ou mais novo: procure com
+ * k_dl_sym(0, "k_syslog", 0). */
 void k_puts(const char* s);
 int k_getc(void);
 /* Nao espera: -1 se nao ha tecla. Para jogos e lacos com k_ms(). */
@@ -370,10 +373,14 @@ int k_cpu_stat(int i, struct k_cpu_stat* out);
  *   5  threads: out = struct k_sched_thr[max]; devolve quantas
  *   6  programas: out = struct k_sched_pid[max]; devolve quantos
  *   7  CPUs: out = struct k_sched_cpu[max]; devolve quantas
+ *   8  (versao 2) para onde foi o tempo de cada CPU: out = struct
+ *      k_sched_use[max], ms acumulados por categoria (K_USE_*)
+ *   9  (versao 2) programas e o BKL: out = struct k_sched_bkl[max]; o
+ *      primeiro e o laco do WIN (pid K_PID_WIN), sem entrada de programa
  * Erros: -22 argumento invalido, -12 tabela cheia. A thread principal de um
  * programa roda no mundo (CPU0): os ajustes valem para as threads criadas
  * por k_thread_create. Os ajustes de um programa somem quando ele termina. */
-#define K_SCHED_VER 1
+#define K_SCHED_VER 2
 struct k_sched_thr {
   unsigned tid, pid, cpu;
   unsigned state;     /* 1 rodando, 2 na fila, 3 esperando */
@@ -399,6 +406,26 @@ struct k_sched_cpu {
   unsigned queue;     /* threads na fila */
   unsigned cur_pid, cur_tid;   /* thread rodando agora; 0 = mundo ou parada */
   unsigned busy_ms, idle_ms;
+};
+/* Versao 2. Cada tique de cada CPU cai numa categoria. Girando a espera do
+ * BKL nao conta como trabalho de quem gira (nem em thr_ms/world_ms da op 6):
+ * vai para K_USE_BKL e para o blame_ms de quem segura o BKL naquela hora. */
+#define K_USE_PROG 0   /* programas: threads e a thread principal no mundo */
+#define K_USE_WIN  1   /* laco do WIN sem programa na vez (desenho, vidro, kernel na CPU0) */
+#define K_USE_BKL  2   /* girando a espera do BKL */
+#define K_USE_KTHR 3   /* threads do kernel */
+#define K_USE_IDLE 4   /* parada */
+#define K_USE_N    5
+struct k_sched_use {
+  unsigned ms[K_USE_N];
+  unsigned pad[3];
+};
+#define K_PID_WIN 0xFFFFFFFFu
+struct k_sched_bkl {
+  unsigned pid;       /* K_PID_WIN = laco do WIN; 0 = threads do kernel */
+  unsigned run_ms;    /* trabalho (thr_ms + world_ms) */
+  unsigned wait_ms;   /* girando a espera do BKL */
+  unsigned blame_ms;  /* CPU dos outros girando enquanto ele tinha o BKL */
 };
 
 /* Temperatura e indicadores (kernel/thermal.c; mesmo layout de kernel/thermal.h).
@@ -684,6 +711,25 @@ int k_gui_win_estilo(int id, int estilo);
 #define K_WM_FECHOU 1
 #define K_WM_BARRA 2
 int k_winmenu(int op, int arg);
+/* Botao SODOS/Iniciar com [Launcher] Enabled=1 em D:\SODOS\WIN.CFG: o WIN
+ * abre o LAUNCHER.EXE no lugar do menu interno e depois so o acorda.
+ *   K_WL_ESPERA (0): arg -1 registra e devolve o contador; com arg = contador
+ *     espera o proximo clique (ou o Hotkey=); devolve igual = o CacheTimeout
+ *     do Mode=ondemand expirou (sair), diferente = abrir o menu.
+ *   K_WL_SAIR (1): o programa vai sair.  K_WL_BARRA (2): altura da barra.
+ *   K_WL_MAQUINA (3): arg 1 reiniciar, 2 desligar, 3 fechar o WIN.
+ *   K_WL_BOTAO (4): x do botao SODOS na barra.
+ * k_win_open_doc: abre o arquivo como o duplo clique do desktop.
+ * Kernels de 2026-12-15 (build 508) em diante: procure com k_dl_sym. */
+#define K_WL_ESPERA 0
+#define K_WL_SAIR 1
+#define K_WL_BARRA 2
+#define K_WL_MAQUINA 3
+#define K_WL_BOTAO 4
+int k_winlauncher(int op, int arg);
+int k_win_open_doc(const char* path);
+int k_gui_menu(int on);
+int k_win_launch_arg(const char* exe, const char* arg);
 /* Janela transparente: on = 1 deixa a janela toda invisivel; k_gui_pixels
  * passa a gravar o alfa (0 invisivel, 255 opaco) e o WIN mistura com o que
  * esta atras a cada quadro. Clique num pixel invisivel vai para o que esta

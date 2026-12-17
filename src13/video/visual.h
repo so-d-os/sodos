@@ -75,6 +75,7 @@ int gui_dnd(int op, char* buf, int max);
 /* Forma da seta sobre a janela do programa (k_gui_cursor, SETA_* do so.h):
  * vale com a janela em foco e o mouse na area dela. */
 int gui_cursor_set(int n);
+int gui_warp_set(int x, int y);
 #define GUI_DND_NADA    0  /* ainda arrastando, ou nada pendente */
 #define GUI_DND_PROPRIA 1  /* soltou na propria janela: o programa decide */
 #define GUI_DND_PASTA   2  /* mover/copiar para a pasta buf (desktop ou pasta dele) */
@@ -176,6 +177,8 @@ int alttab_wait_api(int seq, int ms);
 int gui_panel_open(const char* title, int x, int y, int w, int h);
 /* Tecla Win: WINMENU.EXE residente (op 0 espera, 1 fechou, 2 altura da barra). */
 int winmenu_api(int op, int arg);
+/* Botao SODOS: LAUNCHER.EXE do [Launcher] do WIN.CFG (k_winlauncher). */
+int winlauncher_api(int op, int arg);
 /* Janela do programa transparente (alfa por pixel, clique passa no invisivel);
  * bit 2: o que esta atras dela em preto e branco. */
 int gui_transp_set(int on);

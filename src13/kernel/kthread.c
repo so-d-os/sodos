@@ -59,7 +59,7 @@ struct task {
   volatile int on_cpu;
   volatile int cpu;
   volatile int migrate_to;  /* >= 0: vai para essa CPU ao sair desta */
-  volatile uint32_t mask;   /* afinidade */
+  volatile kt_mask_t mask;  /* afinidade */
   int bkl_depth;
   int kind;
   int tid;
@@ -85,6 +85,9 @@ struct task {
   int rt;                   /* tempo real (a RIT): fila na frente, CPU propria */
   uint64_t irq_rip;         /* RIP do tique que a tirou da CPU (troca.c); 0 = nenhum */
   uint32_t vm_pid;          /* espaco de enderecos que ela ve (vspace.c); 0 = o global */
+  volatile int bkl_spin;    /* girando no bkl_take: o tique conta como espera do BKL */
+  int io_nokill;            /* > 0: no meio de I/O de disco sem o BKL (kt_bkl_out_io);
+                             * nao morre ao retomar o BKL (FAT pela metade) */
 };
 
 /* self e curr nos offsets 0 e 0x18: lidos com um mov %gs:N (atomico frente a
@@ -120,11 +123,20 @@ struct cpu {
    * sem IRQ0). Ver pit_watch: os prazos dos futex vencem mesmo assim. */
   uint64_t pit_last;
   volatile uint32_t pit_still;
+  /* Para onde foi o tempo desta CPU (ks_tick, TASKMGR): KC_* abaixo */
+  volatile uint32_t cat_ms[5];
 };
+/* KC_PROG programas (threads e a thread principal no mundo), KC_WIN o laco
+ * do WIN sem programa na vez (desenho, vidro, kernel na CPU0), KC_BKL girando
+ * a espera do BKL (de qualquer um), KC_KTHR threads do kernel, KC_IDLE parada */
+enum { KC_PROG, KC_WIN, KC_BKL, KC_KTHR, KC_IDLE, KC_N };
 
 static struct cpu cpus[KT_CPU_MAX];
-static volatile uint32_t online_mask = 1;
+static volatile kt_mask_t online_mask = 1;
 static volatile int n_online = 1;
+/* 1 + o maior indice de CPU online: os lacos quentes (pick_cpu, find_idle)
+ * nao passam pelas vagas de cpus[] que esta maquina nao tem. */
+static volatile int cpu_hi = 1;
 /* Limite termico (kt_set_cpu_cap): CPUs de indice >= cpu_cap ficam
  * "estacionadas" em hlt, sem threads. A CPU0 (o mundo) nunca para. */
 static volatile int cpu_cap = KT_CPU_MAX;
@@ -132,7 +144,7 @@ static inline int parked(const struct cpu* c) { return c->index != 0 && c->index
 /* CPUs reservadas a tarefas de tempo real (a RIT, video/visual.c): as
  * outras threads saem delas, para que a RIT nunca espere uma thread que
  * esta no kernel com o BKL (que nao e preemptavel). */
-static volatile uint32_t rt_mask;
+static volatile kt_mask_t rt_mask;
 /* Boost do primeiro plano (como o do Windows): threads do programa que
  * acabou de receber entrada passam na frente por boost_until. */
 static volatile uint32_t boost_pid, boost_until;
@@ -174,10 +186,11 @@ static int teb_bad(const struct task* t) {
   return 1;
 }
 static inline int may_die(const struct task* t) {
+  if (t->io_nokill > 0) return 0;
   return !t->teb || teb_bad(t) || *(volatile const int*)(uintptr_t)(t->teb + KT_TEB_NOKILL) <= 0;
 }
 static inline int must_die(const struct task* t) { return t->killed && may_die(t); }
-static struct cpu* pick_cpu(uint32_t mask);
+static struct cpu* pick_cpu(kt_mask_t mask);
 static struct task world;
 static struct task idle_t[KT_CPU_MAX];
 static struct task kts[KT_MAX];
@@ -200,17 +213,21 @@ static struct task kts[KT_MAX];
 #define KS_PIDS 128
 struct ks_pid {
   uint32_t used, pid;
-  uint32_t mask;
+  kt_mask_t mask;
   int prio;
   volatile uint32_t thr_ms;    /* CPU gasta pelas threads */
   volatile uint32_t world_ms;  /* CPU gasta no mundo (thread principal) */
+  volatile uint32_t bkl_wait_ms;   /* girando a espera do BKL (fora de thr/world) */
+  volatile uint32_t bkl_blame_ms;  /* CPU dos outros girando enquanto ele tinha o BKL */
 };
+/* O laco do WIN (mundo sem programa na vez) nao tem entrada de pid. */
+static volatile uint32_t ks_win_ms, ks_win_wait_ms, ks_win_blame_ms;
 static struct {
   uint32_t g0;
   struct spin lock;            /* entradas novas na tabela de pids */
   volatile int active;         /* ha prioridade diferente de 0 */
   struct ks_pid pid[KS_PIDS];
-  uint32_t want[KT_MAX];       /* afinidade pedida na criacao / k_thread_affinity */
+  kt_mask_t want[KT_MAX];      /* afinidade pedida na criacao / k_thread_affinity */
   uint32_t run[KT_MAX];        /* ms de CPU da thread */
   short slot[KT_MAX];          /* indice + 1 em pid[]; 0 = nenhum */
   signed char prio[KT_MAX];
@@ -440,9 +457,9 @@ static void finish_switch(struct cpu* c) {
   }
 }
 
-static int first_cpu(uint32_t mask) {
+static int first_cpu(kt_mask_t mask) {
   int i;
-  for (i = 0; i < KT_CPU_MAX; i++)
+  for (i = 0; i < cpu_hi; i++)
     if (((mask & online_mask) >> i) & 1u) return i;
   return 0;
 }
@@ -664,6 +681,7 @@ static void bkl_take(struct task* t, int depth) {
         !__atomic_exchange_n(&bkl_lock, 1, __ATOMIC_ACQUIRE)) {
       bkl_owner = t;
       t->bkl_depth = depth;
+      t->bkl_spin = 0;
       if (t->kind == K_WORLD) world_bkl_want = 0;
       if (t->kind == K_THREAD) mod_thread_enter(&t->msave, t->pid, t->drive);
       if (waiting) __atomic_sub_fetch(&bkl_waiters, 1, __ATOMIC_RELAXED);
@@ -671,6 +689,7 @@ static void bkl_take(struct task* t, int depth) {
       return;
     }
     if (t->kind == K_WORLD) world_bkl_want = 1;
+    t->bkl_spin = 1;   /* o tique conta este tempo como espera (ks_tick) */
     irq_restore(fl);
     if (!waiting && t->kind == K_THREAD) {
       waiting = 1;
@@ -680,7 +699,10 @@ static void bkl_take(struct task* t, int depth) {
     st_bkl_spin++;
     kt_tlb_poll();
     if (t->kind == K_THREAD) {
-      if (must_die(t)) kt_die(t);
+      if (must_die(t)) {
+        t->bkl_spin = 0;
+        kt_die(t);
+      }
       /* Girava para sempre (com yield a cada volta se havia outra thread na
        * fila): com o BKL ocupado por uma leitura de disco, todas as CPUs
        * ficavam a 100% no kt_schedule/bkl_take (notebook: 8 nucleos a 100%
@@ -690,6 +712,7 @@ static void bkl_take(struct task* t, int depth) {
        * quem soltar acordar, ou 2 ms. So com as interrupcoes ligadas em quem
        * chamou. */
       if (++spins >= BKL_SPINS && (fl & 0x200u)) {
+        t->bkl_spin = 0;   /* dormindo nao gasta CPU */
         bkl_sleep(t);
         spins = BKL_SPINS / 2;
         continue;
@@ -991,7 +1014,7 @@ void kt_dump(void) {
  * Retrato do escalonador para o Ctrl+Alt+Del com o sistema parado. Le tudo
  * sem pegar trava nenhuma (quem segura uma pode ser justamente quem travou):
  * os numeros podem estar no meio de uma mudanca, mas nunca prendem. */
-uint32_t kt_online_mask(void) { return online_mask; }
+kt_mask_t kt_online_mask(void) { return online_mask; }
 
 struct hb { char* p; int n, max; };
 static void hb_c(struct hb* b, char c) { if (b->n < b->max - 1) b->p[b->n++] = c; }
@@ -1067,6 +1090,148 @@ uint64_t kt_bkl_owner_rsp(void) {
   struct task* o = bkl_owner;
   if (!o || o == &world || o->on_cpu || o->state == T_RUNNING) return 0;
   return o->rsp;
+}
+
+/* ---------- [guarda] (ps2in.c): quem segura o BKL ----------
+ * O guarda roda fora da CPU0 e sem o BKL: le bkl_owner como estiver (a
+ * tarefa fica no kts[], a memoria nao some; um campo pode mudar no meio, e so
+ * diagnostico). 16/12/2026: a CPU0 ficou 19 min a 100% esperando o BKL, o /d
+ * da VM a 15 s por arquivo, e nada na serial dizia quem o tinha. */
+const char* mod_pid_name(uint32_t pid); /* module.c */
+static void hb_owner(struct hb* b, const struct task* o) {
+  hb_task(b, o);
+  if (!o || o->kind == K_IDLE) return;
+  hb_s(b, " (");
+  hb_s(b, mod_pid_name(o == &world ? world.pid : o->pid));
+  hb_s(b, ")");
+  if (o == &world) return;
+  hb_s(b, " ");
+  hb_s(b, st_name(o->state));
+  hb_s(b, " cpu ");
+  hb_u(b, (uint32_t)o->cpu);
+  if (o->last_exp) {
+    hb_s(b, " ultimo k_* ");
+    hb_addr(b, o->last_exp);
+  }
+}
+
+/* Uma linha: dono do BKL agora e quem espera. */
+int kt_bkl_brief(char* out, int max) {
+  struct hb b = { out, 0, max };
+  struct task* o = bkl_owner;
+  if (max <= 0) return 0;
+  hb_s(&b, "BKL ");
+  if (!bkl_lock) hb_s(&b, "livre");
+  else {
+    hb_s(&b, "com ");
+    hb_owner(&b, o);
+  }
+  hb_s(&b, "; girando ");
+  hb_u(&b, (uint32_t)bkl_waiters);
+  hb_s(&b, ", dormindo ");
+  hb_u(&b, (uint32_t)bkl_sleepers);
+  hb_s(&b, world_bkl_want ? ", o mundo espera" : ", o mundo nao espera");
+  out[b.n] = 0;
+  return b.n;
+}
+
+/* Amostra (o guarda chama a cada ~50 ms): o mundo esperando o BKL e quem o
+ * tem. A cada BW_N amostras, se o mundo esperou em pelo menos 1/4 delas,
+ * devolve 1 com a linha em out: quanto esperou e os donos mais vistos. Numa
+ * espera longa, as 6 primeiras janelas saem todas e depois 1 em 6 (~1/min). */
+#define BW_N 200
+#define BW_TOP 4
+struct bw_ent { const struct task* t; int tid; uint32_t pid; int cpu; uint64_t exp; int n; };
+int kt_bkl_watch(char* out, int max) {
+  static struct bw_ent top[BW_TOP];
+  static int samples, waits, other, streak;
+  int i, r = 0;
+  if (world_bkl_want && bkl_lock) {
+    struct task* o = bkl_owner;
+    int tid = !o ? -1 : o == &world ? 0 : o->tid;
+    struct bw_ent* e = 0;
+    waits++;
+    for (i = 0; i < BW_TOP && !e; i++)
+      if (top[i].n && top[i].t == o && top[i].tid == tid) e = &top[i];
+    for (i = 0; i < BW_TOP && !e; i++)
+      if (!top[i].n) e = &top[i];
+    if (e) {
+      if (!e->n) {
+        e->t = o;
+        e->tid = tid;
+      }
+      e->n++;
+      if (o) {
+        e->pid = o == &world ? world.pid : o->pid;
+        e->cpu = o->cpu;
+        e->exp = o->last_exp;
+      }
+    } else {
+      other++;
+    }
+  }
+  if (++samples < BW_N) return 0;
+  if (waits * 4 >= samples) {
+    streak++;
+    if (streak <= 6 || streak % 6 == 0) {
+      struct hb b = { out, 0, max };
+      int k;
+      hb_s(&b, "[guarda] o mundo esperou o BKL em ");
+      hb_u(&b, (uint32_t)(waits * 100 / samples));
+      hb_s(&b, "% de ");
+      hb_u(&b, (uint32_t)(samples / 20));
+      hb_s(&b, " s");
+      if (streak > 1) {
+        hb_s(&b, " (janela ");
+        hb_u(&b, (uint32_t)streak);
+        hb_s(&b, ")");
+      }
+      hb_s(&b, "; donos:");
+      for (k = 0; k < BW_TOP; k++) {
+        int best = -1;
+        for (i = 0; i < BW_TOP; i++)
+          if (top[i].n && (best < 0 || top[i].n > top[best].n)) best = i;
+        if (best < 0) break;
+        hb_s(&b, k ? "; " : " ");
+        hb_u(&b, (uint32_t)(top[best].n * 100 / waits));
+        hb_s(&b, "% ");
+        if (top[best].tid == 0) {
+          hb_s(&b, "o mundo (");
+          hb_s(&b, mod_pid_name(top[best].pid));
+          hb_s(&b, ")");
+        } else if (top[best].tid < 0) {
+          hb_s(&b, "sem dono");
+        } else {
+          hb_s(&b, "thread ");
+          hb_u(&b, (uint32_t)top[best].tid);
+          hb_s(&b, " pid ");
+          hb_u(&b, top[best].pid);
+          hb_s(&b, " (");
+          hb_s(&b, mod_pid_name(top[best].pid));
+          hb_s(&b, ") cpu ");
+          hb_u(&b, (uint32_t)top[best].cpu);
+          if (top[best].exp) {
+            hb_s(&b, " ultimo k_* ");
+            hb_addr(&b, top[best].exp);
+          }
+        }
+        top[best].n = -top[best].n;   /* ja escrito */
+      }
+      if (other) {
+        hb_s(&b, "; outros ");
+        hb_u(&b, (uint32_t)(other * 100 / waits));
+        hb_s(&b, "%");
+      }
+      hb_s(&b, "\n");
+      out[b.n] = 0;
+      r = 1;
+    }
+  } else {
+    streak = 0;
+  }
+  for (i = 0; i < BW_TOP; i++) top[i].n = 0;
+  samples = waits = other = 0;
+  return r;
 }
 
 int kt_hang_text(char* out, int max) {
@@ -1191,7 +1356,7 @@ int kt_hang_text(char* out, int max) {
       hb_u(&b, c->pit_still);
       hb_s(&b, " ms");
     }
-    if (rt_mask & (1u << i)) hb_s(&b, " (tempo real)");
+    if (rt_mask & KT_BIT(i)) hb_s(&b, " (tempo real)");
     if (parked(c)) hb_s(&b, " (estacionada)");
     hb_s(&b, "\r\n");
   }
@@ -1248,11 +1413,11 @@ int kt_hang_text(char* out, int max) {
  * (kt_world_idle). Antes ela ganhava o empate (menor indice), enchia de
  * threads do WINE com o BKL, e o laco do WIN (que le mouse e teclado)
  * esperava: CPU0 a 96% e as APs a 20% (30/11/2026). */
-static struct cpu* find_idle(uint32_t mask, const struct cpu* not_this) {
+static struct cpu* find_idle(kt_mask_t mask, const struct cpu* not_this) {
   struct cpu* best = 0;
-  int i;
-  for (i = 1; i <= KT_CPU_MAX; i++) {
-    int k = i % KT_CPU_MAX;
+  int i, hi = cpu_hi;
+  for (i = 1; i <= hi; i++) {
+    int k = i % hi;
     struct cpu* d = &cpus[k];
     if (!d->online || d == not_this || !((mask >> k) & 1u) || parked(d)) continue;
     if (d->curr != d->idle || d->nr != 0) continue;
@@ -1264,8 +1429,8 @@ static struct cpu* find_idle(uint32_t mask, const struct cpu* not_this) {
 }
 
 /* A thread pode rodar fora da CPU0? */
-static inline int off_cpu0(uint32_t mask) {
-  return (mask & online_mask & ~1u) != 0;
+static inline int off_cpu0(kt_mask_t mask) {
+  return (mask & online_mask & ~(kt_mask_t)1) != 0;
 }
 
 static void kt_wake(struct task* t) {
@@ -1708,12 +1873,12 @@ int kt_thread_alive(int tid) {
   return t && t->state != T_DEAD;
 }
 
-static struct cpu* pick_cpu(uint32_t mask) {
+static struct cpu* pick_cpu(kt_mask_t mask) {
   struct cpu* best = 0;
-  int bl = 0x7FFFFFFF, i;
+  int bl = 0x7FFFFFFF, i, hi = cpu_hi;
   /* CPU0 por ultimo: e a do mundo (WIN, teclado, rede). */
-  for (i = 1; i <= KT_CPU_MAX; i++) {
-    int k = i % KT_CPU_MAX;
+  for (i = 1; i <= hi; i++) {
+    int k = i % hi;
     struct cpu* d = &cpus[k];
     int l;
     if (!d->online || !((mask >> k) & 1u) || parked(d)) continue;
@@ -1728,7 +1893,7 @@ static struct cpu* pick_cpu(uint32_t mask) {
   }
   if (!best && (mask & 1u)) best = &cpus[0];
   if (!best) {                       /* a afinidade so tem CPUs estacionadas */
-    for (i = 1; i < KT_CPU_MAX; i++)
+    for (i = 1; i < hi; i++)
       if (cpus[i].online && ((mask >> i) & 1u)) return &cpus[i];
   }
   return best ? best : &cpus[0];
@@ -1768,6 +1933,8 @@ static struct ks_pid* ks_get(uint32_t pid, int make) {
         e->prio = 0;
         e->thr_ms = 0;
         e->world_ms = 0;
+        e->bkl_wait_ms = 0;
+        e->bkl_blame_ms = 0;
         __atomic_store_n(&e->used, 1u, __ATOMIC_RELEASE);
       }
     if (e || make < 2) break;
@@ -1785,21 +1952,21 @@ static struct ks_pid* ks_get(uint32_t pid, int make) {
 /* Afinidade que vale para uma thread do pid que pediu 'want': a do programa
  * (se o gerente pos uma) no lugar da pedida, sem as CPUs de tempo real e sem
  * as reservadas a outro programa, quando sobra alguma. */
-static uint32_t ks_eff(uint32_t pid, uint32_t want) {
+static kt_mask_t ks_eff(uint32_t pid, kt_mask_t want) {
   const struct ks_pid* e = ks_find(pid);
-  uint32_t m = want & online_mask, r = 0;
+  kt_mask_t m = want & online_mask, r = 0;
   int i;
   if (e && (e->mask & online_mask)) m = e->mask & online_mask;
   if (!m) m = online_mask;
   if (m & ~rt_mask) m &= ~rt_mask;
   for (i = 1; i < KT_CPU_MAX; i++)
-    if (ks.cpu_owner[i] && ks.cpu_owner[i] != pid) r |= 1u << i;
+    if (ks.cpu_owner[i] && ks.cpu_owner[i] != pid) r |= KT_BIT(i);
   if (m & ~r) m &= ~r;
   return m;
 }
 
 /* Thread nova (kt_thread_create): entrada do pid, prioridade e afinidade. */
-static uint32_t ks_thread_new(struct task* t, uint32_t want) {
+static kt_mask_t ks_thread_new(struct task* t, kt_mask_t want) {
   int ix = (int)(t - kts);
   struct ks_pid* e = ks_get(t->pid, 2);
   ks.want[ix] = want;
@@ -1819,7 +1986,7 @@ static void ks_apply_all(void) {
   for (i = 0; i < KT_MAX; i++) {
     struct task* t = &kts[i];
     const struct ks_pid* e;
-    uint32_t m;
+    kt_mask_t m;
     if (t->state == T_FREE || t->state == T_DEAD || t->kind != K_THREAD) continue;
     e = ks_find(t->pid);
     ks.prio[i] = e ? (signed char)e->prio : 0;
@@ -1852,16 +2019,58 @@ static void ks_forget(uint32_t pid) {
   if (had) ks_apply_all();
 }
 
+/* Tique de quem gira a espera do BKL: o tempo e espera (KC_BKL) e a culpa vai
+ * para o programa que segura o BKL agora (16/12/2026: a CPU0 a 100% girando
+ * no BKL e o TASKMGR com a lista vazia; o tempo ia para o TOP, que so
+ * esperava, e o laco do WIN nao aparecia em lugar nenhum). */
+static void ks_blame(struct cpu* c, uint32_t ms) {
+  struct task* o = bkl_owner;
+  c->cat_ms[KC_BKL] += ms;
+  if (!o) return;
+  if (o == &world) {
+    uint32_t pid = mod_world_pid();
+    struct ks_pid* e = pid ? ks_get(pid, 1) : 0;
+    if (e) __atomic_add_fetch(&e->bkl_blame_ms, ms, __ATOMIC_RELAXED);
+    else if (!pid) ks_win_blame_ms += ms;
+  } else if (o->kind == K_THREAD) {
+    int s = ks.slot[o - kts];
+    struct ks_pid* e = s > 0 ? &ks.pid[s - 1] : ks_get(o->pid, 1);
+    if (e) __atomic_add_fetch(&e->bkl_blame_ms, ms, __ATOMIC_RELAXED);
+  }
+}
+
 /* Tique: ms de CPU da tarefa corrente (interrupcoes desligadas). O mundo
- * conta para o programa da vez, menos quando esta parado em hlt. */
-static void ks_tick(struct task* t, uint32_t ms) {
+ * conta para o programa da vez, menos quando esta parado em hlt. Girando no
+ * BKL nao conta como trabalho (ks_blame). */
+static void ks_tick(struct cpu* c, struct task* t, uint32_t ms) {
   if (t->kind == K_THREAD) {
     int ix = (int)(t - kts), s = ks.slot[ix];
     ks.run[ix] += ms;
+    if (t->bkl_spin) {
+      if (s > 0) __atomic_add_fetch(&ks.pid[s - 1].bkl_wait_ms, ms, __ATOMIC_RELAXED);
+      ks_blame(c, ms);
+      return;
+    }
     if (s > 0) __atomic_add_fetch(&ks.pid[s - 1].thr_ms, ms, __ATOMIC_RELAXED);
+    c->cat_ms[t->pid ? KC_PROG : KC_KTHR] += ms;
   } else if (t->kind == K_WORLD && !irq_idle_now()) {
-    struct ks_pid* e = ks_get(mod_world_pid(), 1);
-    if (e) __atomic_add_fetch(&e->world_ms, ms, __ATOMIC_RELAXED);
+    uint32_t pid = mod_world_pid();
+    struct ks_pid* e = pid ? ks_get(pid, 1) : 0;
+    if (t->bkl_spin) {
+      if (e) __atomic_add_fetch(&e->bkl_wait_ms, ms, __ATOMIC_RELAXED);
+      else if (!pid) ks_win_wait_ms += ms;
+      ks_blame(c, ms);
+      return;
+    }
+    if (pid) {
+      if (e) __atomic_add_fetch(&e->world_ms, ms, __ATOMIC_RELAXED);
+      c->cat_ms[KC_PROG] += ms;
+    } else {
+      ks_win_ms += ms;   /* o laco do WIN: antes ia para a entrada do pid 0 */
+      c->cat_ms[KC_WIN] += ms;
+    }
+  } else {
+    c->cat_ms[KC_IDLE] += ms;   /* ociosa, ou o mundo parado em hlt */
   }
 }
 
@@ -1869,19 +2078,22 @@ static void ks_tick(struct task* t, uint32_t ms) {
 struct ks_thr_out { uint32_t tid, pid, cpu, state, mask, run_ms; int prio; uint32_t flags; };
 struct ks_pid_out { uint32_t pid, mask; int prio; uint32_t threads, thr_ms, world_ms, cpus, pad; };
 struct ks_cpu_out { int pref; uint32_t owner, flags, queue, cur_pid, cur_tid, busy_ms, idle_ms; };
+struct ks_use_out { uint32_t ms[KC_N]; uint32_t pad[3]; };
+struct ks_bkl_out { uint32_t pid, run_ms, wait_ms, blame_ms; };
 
 int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
   int i, n = 0;
   switch (op) {
-  case 0:                       /* versao */
-    return 1;
+  case 0:                       /* versao (2: ops 8 e 9) */
+    return 2;
   case 1: {                     /* afinidade do pid a: mascara b (0 = todas) */
     struct ks_pid* e;
+    kt_mask_t bm = b ? kt_mask_u32(b) : 0;
     if (!a) return E_INVAL;
-    if (b && !(b & online_mask)) return E_INVAL;
-    e = ks_get(a, b ? 2 : 0);
-    if (!e) return b ? E_NOMEM : 0;
-    e->mask = b & online_mask;
+    if (bm && !(bm & online_mask)) return E_INVAL;
+    e = ks_get(a, bm ? 2 : 0);
+    if (!e) return bm ? E_NOMEM : 0;
+    e->mask = bm & online_mask;
     ks_apply_all();
     return 0;
   }
@@ -1902,13 +2114,13 @@ int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
     return 0;
   }
   case 4: {                     /* CPU a reservada ao pid b (0 = solta) */
-    uint32_t livres;
+    kt_mask_t livres;
     if (a < 1 || a >= KT_CPU_MAX || !cpus[a].online) return E_INVAL;   /* a CPU0 e do mundo */
     if (b && ((rt_mask >> a) & 1u)) return E_INVAL;
     if (b) {
-      livres = online_mask & ~rt_mask & ~(1u << a) & ~1u;
+      livres = online_mask & ~rt_mask & ~KT_BIT(a) & ~(kt_mask_t)1;
       for (i = 1; i < KT_CPU_MAX; i++)
-        if (ks.cpu_owner[i]) livres &= ~(1u << i);
+        if (ks.cpu_owner[i]) livres &= ~KT_BIT(i);
       if (!livres && n_online >= 3) return E_AGAIN;   /* tem de sobrar uma para os outros */
     }
     ks.cpu_owner[a] = b;
@@ -1925,7 +2137,7 @@ int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
       o[n].pid = t->pid;
       o[n].cpu = (uint32_t)t->cpu;
       o[n].state = (uint32_t)t->state;
-      o[n].mask = t->mask;
+      o[n].mask = (uint32_t)t->mask;   /* a API e de 32 bits: CPUs 0..31 */
       o[n].run_ms = ks.run[i];
       o[n].prio = ks.prio[i];
       o[n].flags = (t->rt ? 1u : 0u) | (t->teb ? 2u : 0u) | (t->on_cpu ? 4u : 0u);
@@ -1954,7 +2166,7 @@ int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
       if (!e->used || n >= max) continue;
       map[i] = (short)n;
       o[n].pid = e->pid;
-      o[n].mask = e->mask;
+      o[n].mask = (uint32_t)e->mask;
       o[n].prio = e->prio;
       o[n].threads = 0;
       o[n].thr_ms = e->thr_ms;
@@ -1969,14 +2181,14 @@ int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
       if (t->state == T_FREE || t->state == T_DEAD || t->kind != K_THREAD) continue;
       if (s < 1 || s > KS_PIDS || map[s - 1] < 0 || ks.pid[s - 1].pid != t->pid) continue;
       o[map[s - 1]].threads++;
-      if (t->state == T_RUNNING || t->state == T_READY) o[map[s - 1]].cpus |= 1u << t->cpu;
+      if (t->state == T_RUNNING || t->state == T_READY) o[map[s - 1]].cpus |= t->cpu < 32 ? 1u << t->cpu : 0u;
     }
     return n;
   }
   case 7: {                     /* CPUs */
     struct ks_cpu_out* o = (struct ks_cpu_out*)out;
     if (!o || max <= 0) return 0;
-    for (i = 0; i < KT_CPU_MAX && n < max; i++) {
+    for (i = 0; i < cpu_hi && n < max; i++) {
       const struct cpu* c = &cpus[i];
       const struct task* t = c->curr;
       o[n].pref = ks.cpu_pref[i];
@@ -1991,13 +2203,43 @@ int kt_sched_ctl(int op, uint32_t a, uint32_t b, void* out, int max) {
     }
     return n;
   }
+  case 8: {                     /* para onde foi o tempo de cada CPU (KC_*) */
+    struct ks_use_out* o = (struct ks_use_out*)out;
+    if (!o || max <= 0) return 0;
+    for (i = 0; i < KT_CPU_MAX && n < max; i++) {
+      int k;
+      for (k = 0; k < KC_N; k++) o[n].ms[k] = cpus[i].cat_ms[k];
+      o[n].pad[0] = o[n].pad[1] = o[n].pad[2] = 0;
+      n++;
+    }
+    return n;
+  }
+  case 9: {                     /* programas e o BKL; pid 0xFFFFFFFF = laco do WIN */
+    struct ks_bkl_out* o = (struct ks_bkl_out*)out;
+    if (!o || max <= 0) return 0;
+    o[n].pid = 0xFFFFFFFFu;
+    o[n].run_ms = ks_win_ms;
+    o[n].wait_ms = ks_win_wait_ms;
+    o[n].blame_ms = ks_win_blame_ms;
+    n++;
+    for (i = 0; i < KS_PIDS && n < max; i++) {
+      const struct ks_pid* e = &ks.pid[i];
+      if (!e->used) continue;
+      o[n].pid = e->pid;
+      o[n].run_ms = e->thr_ms + e->world_ms;
+      o[n].wait_ms = e->bkl_wait_ms;
+      o[n].blame_ms = e->bkl_blame_ms;
+      n++;
+    }
+    return n;
+  }
   }
   return E_INVAL;
 }
 
-int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask) {
+int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, kt_mask_t mask) {
   struct task* t = 0;
-  uint32_t want;
+  kt_mask_t want;
   struct cpu* dest;
   uint64_t fl;
   int i;
@@ -2074,6 +2316,8 @@ int kt_thread_create(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t 
   t->fw_listed = 0;
   t->slice_ms = 0;
   t->irq_rip = 0;
+  t->bkl_spin = 0;
+  t->io_nokill = 0;
   arm_stack(t, t->stack, stack_size, kt_entry);
   dest = pick_cpu(mask);
   fl = irq_save();
@@ -2119,7 +2363,7 @@ int kt_thread_self(void) {
   return t->kind == K_THREAD ? t->tid : 0;
 }
 
-int kt_thread_affinity(int tid, uint32_t mask) {
+int kt_thread_affinity(int tid, kt_mask_t mask) {
   struct task* t = tid ? find_tid(tid) : cur();
   if (!t || t->kind != K_THREAD) return E_SRCH;
   mask &= online_mask;
@@ -2140,19 +2384,19 @@ int kt_thread_create_rt(int (*fn)(void*), void* arg, uint32_t stack_size, int cp
   struct task* t;
   if (cpu <= 0 || cpu >= KT_CPU_MAX || !cpus[cpu].online) return E_INVAL;
   kt_create_kernel = 1;
-  tid = kt_thread_create(fn, arg, stack_size, 1u << cpu);
+  tid = kt_thread_create(fn, arg, stack_size, KT_BIT(cpu));
   kt_create_kernel = 0;
   if (tid <= 0) return tid;
   t = find_tid(tid);
   if (!t) return E_SRCH;
-  t->mask = 1u << cpu;
+  t->mask = KT_BIT(cpu);
   t->rt = 1;
   /* Thread do kernel, nao do programa que estava na CPU: sem isto ela morria
    * no kt_release_pid de quem a criou (a da webcam, criada no k_cam_open do
    * Chrome, sumia quando o Chrome fechava). */
   t->pid = 0;
   if (reserve && n_online >= 3) {
-    __atomic_or_fetch(&rt_mask, 1u << cpu, __ATOMIC_SEQ_CST);
+    __atomic_or_fetch(&rt_mask, KT_BIT(cpu), __ATOMIC_SEQ_CST);
     for (i = 0; i < KT_MAX; i++) {
       struct task* o = &kts[i];
       if (o == t || o->state == T_FREE || o->kind != K_THREAD || o->rt) continue;
@@ -2166,7 +2410,7 @@ int kt_thread_create_rt(int (*fn)(void*), void* arg, uint32_t stack_size, int cp
 /* Thread comum do kernel (prioridade normal, sem CPU reservada) nas CPUs de
  * mask: pid 0, como a de tempo real, para nao morrer no fim do programa que o
  * mundo rodava quando ela nasceu (o PrtSc do WIN: prtscr.c). */
-int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, uint32_t mask) {
+int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, kt_mask_t mask) {
   int tid;
   struct task* t;
   kt_create_kernel = 1;
@@ -2179,7 +2423,7 @@ int kt_thread_create_kernel(int (*fn)(void*), void* arg, uint32_t stack_size, ui
 }
 
 /* CPUs reservadas (para o TOP e o comando RIT). */
-uint32_t kt_rt_mask(void) { return rt_mask; }
+kt_mask_t kt_rt_mask(void) { return rt_mask; }
 
 /* Boost de primeiro plano: o programa pid recebeu entrada. */
 void kt_boost_pid(uint32_t pid, uint32_t ms) {
@@ -2208,6 +2452,30 @@ void kt_yield_in_thread(void) {
   d = bkl_drop(t);
   yield_raw(t);
   bkl_take(t, d);
+}
+
+/* I/O de disco sem o BKL (16/12/2026). Uma thread lendo o D: pelo 9p (WSL,
+ * link do Firefox) segurava o BKL o tempo todo da transferencia do NVMe, e o
+ * laco do WIN (CPU0) esperava 70-90% do tempo: o desktop se arrastava. O
+ * estado do FAT fica na trava do sistema de arquivos (fs_lock, kexports.c) e
+ * o NVMe tem trava propria (nvme.c lk_on), entao so a transferencia sai do
+ * BKL. Devolve a profundidade (0 = nao soltou: mundo, thread do kernel sem o
+ * BKL). Ate o kt_bkl_in_io a thread nao morre (may_die): o kill espera o fim
+ * da gravacao, como no yield do driver entre trechos. */
+int kt_bkl_out_io(void) {
+  struct task* t;
+  if (!kt_up) return 0;
+  t = cur();
+  if (t->kind != K_THREAD || bkl_owner != t) return 0;
+  t->io_nokill++;
+  return bkl_drop(t);
+}
+void kt_bkl_in_io(int depth) {
+  struct task* t;
+  if (depth <= 0) return;
+  t = cur();
+  bkl_take(t, depth);
+  if (t->io_nokill > 0) t->io_nokill--;
 }
 
 void kt_thread_yield(void) {
@@ -2336,7 +2604,7 @@ static void tick_common(struct cpu* c, int ms) {
     for (;;) __asm__ volatile ("cli; hlt");
   }
   if (t->kind == K_THREAD) t->slice_ms += (uint32_t)ms;
-  ks_tick(t, (uint32_t)ms);
+  ks_tick(c, t, (uint32_t)ms);
   if (parked(c)) {                  /* limite termico: esvazia esta CPU */
     int i;
     for (i = 0; i < KT_CPU_MAX && c->nr > 0; i++)
@@ -2477,7 +2745,7 @@ void kt_world_migrate(int cpu) {
   if (cur() != w || cpu < 0 || cpu >= KT_CPU_MAX || !cpus[cpu].online) return;
   if (this_cpu()->index == cpu) return;
   fl = irq_save();
-  w->mask = 1u << cpu;
+  w->mask = KT_BIT(cpu);
   w->migrate_to = cpu;
   kt_schedule();
   irq_restore(fl);
@@ -2508,7 +2776,7 @@ void kt_early_init(void) {
     cpus[i].idle = &idle_t[i];
     idle_t[i].kind = K_IDLE;
     idle_t[i].migrate_to = -1;
-    idle_t[i].mask = 1u << i;
+    idle_t[i].mask = KT_BIT(i);
     idle_t[i].cpu = i;
   }
   world.kind = K_WORLD;
@@ -2539,8 +2807,9 @@ void kt_early_init(void) {
 void kt_set_online(int idx) {
   if (idx <= 0 || idx >= KT_CPU_MAX || cpus[idx].online) return;
   cpus[idx].online = 1;
-  __atomic_or_fetch(&online_mask, 1u << idx, __ATOMIC_SEQ_CST);
+  __atomic_or_fetch(&online_mask, KT_BIT(idx), __ATOMIC_SEQ_CST);
   __atomic_add_fetch(&n_online, 1, __ATOMIC_SEQ_CST);
+  while (cpu_hi < idx + 1) cpu_hi = idx + 1;
 }
 
 /* O AP entra aqui com a pilha de boot (que vira a pilha da tarefa ociosa). */

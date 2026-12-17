@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAXT 16
+#define MAXT 64
 #define HAMMER 200000L
 
 struct job {
@@ -23,7 +23,7 @@ struct job {
   unsigned limit;
   unsigned count;
   double sum;
-  unsigned cpus;     /* bit por CPU em que a thread foi vista */
+  unsigned long long cpus;  /* bit por CPU em que a thread foi vista */
   unsigned moves;
 };
 
@@ -65,7 +65,7 @@ static int worker(void* a) {
     }
     if ((++k & 1023u) == 0) {
       int cpu = k_thread_cpu();
-      if (cpu >= 0 && cpu < 32) j->cpus |= 1u << cpu;
+      if (cpu >= 0 && cpu < 64) j->cpus |= 1ull << cpu;
       if (cpu != last) {
         if (last >= 0) j->moves++;
         last = cpu;
@@ -110,7 +110,7 @@ static int hammer(void* a) {
       if (!p) return -1;
       memset(p, j->idx, 64);
       k_free(p);
-      j->cpus |= 1u << (k_thread_cpu() & 31);
+      j->cpus |= 1ull << (k_thread_cpu() & 63);
     }
   }
   return 0;
@@ -144,11 +144,11 @@ static unsigned run_phase(int n, unsigned limit, struct job* jobs, unsigned* cou
   return dt ? dt : 1;
 }
 
-static void cpu_list(unsigned m, char* out) {
+static void cpu_list(unsigned long long m, char* out) {
   int i, k = 0;
   out[0] = 0;
-  for (i = 0; i < 32; i++)
-    if (m & (1u << i)) k += sprintf(out + k, "%s%d", k ? "," : "", i);
+  for (i = 0; i < 64; i++)
+    if (m & (1ull << i)) k += sprintf(out + k, "%s%d", k ? "," : "", i);
 }
 
 /* SMPT kill: threads que nunca terminam; o programa sai sem join e o
@@ -192,10 +192,11 @@ int main(int argc, char** argv) {
   int ncpu = k_cpu_count();
   int n = argc > 1 ? atoi(argv[1]) : ncpu;
   unsigned limit = argc > 2 ? (unsigned)atoi(argv[2]) : 10000000u;
-  unsigned c1, cn, t1, tn, all = 0;
+  unsigned c1, cn, t1, tn;
+  unsigned long long all = 0;
   double s1, sn;
   int i, ok = 1, tid[MAXT];
-  char cl[64];
+  char cl[256];
 
   if (n < 1) n = 1;
   if (n > MAXT) n = MAXT;

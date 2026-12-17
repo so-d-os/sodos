@@ -1,0 +1,10 @@
+dependency_overrides:
+  # flutter_localizations do Flutter 3.47 pede intl ^0.20
+  intl: ^0.20.2
+  # google_fonts 4: mapa const com FontWeight como chave (dart:ui mudou)
+  google_fonts: ^6.2.1
+  # flutter_html 3.0.0 usa o query_selector.matches do html 0.15.4
+  html: ">=0.15.4 <0.15.5"
+  # translator 0.1 pede http 0.13; o google_fonts 6, http 1
+  translator: ^1.0.0
+  http: ^1.2.0

@@ -13,7 +13,17 @@
 #include "wine_int.h"
 
 typedef char* msva;
+/* va_list da ABI MS: no x64 cada argumento ocupa 8 bytes; no i386 (WINE32)
+ * ocupa o proprio tamanho arredondado a 4 (int/ponteiro 4, int64/double 8).
+ * MSINT: inteiro do printf (64 bits so com ll/I64/z/j/t; no x64 sempre 8). */
+#ifdef __i386__
+#define MSSLOT(t) ((sizeof(t) + 3) & ~(size_t)3)
+#define MSARG(ap, t) (*(t*)(((ap) += MSSLOT(t)) - MSSLOT(t)))
+#define MSINT(ap, big) ((big) ? MSARG(ap, int64_t) : (int64_t)MSARG(ap, int32_t))
+#else
 #define MSARG(ap, t) (*(t*)(((ap) += 8) - 8))
+#define MSINT(ap, big) MSARG(ap, int64_t)
+#endif
 
 /* ---------- FILE ---------- */
 /* O ucrt trata FILE como opaco; so comparamos ponteiros. */
@@ -141,7 +151,7 @@ static void wfmt(struct sink* s, const char* f, msva ap, int wide) {
       case 'x':
       case 'X':
       case 'o': {
-        int64_t v = MSARG(ap, int64_t);
+        int64_t v = MSINT(ap, lmod == 4);
         int sg = conv == 'd' || conv == 'i';
         if (lmod == 4) {
         } else if (lmod == 1) {
@@ -162,7 +172,7 @@ static void wfmt(struct sink* s, const char* f, msva ap, int wide) {
       case 'p':
         spec[n++] = 'p';
         spec[n] = 0;
-        len = snprintf(out, sizeof(out), "%016llX", (unsigned long long)MSARG(ap, uint64_t));
+        len = snprintf(out, sizeof(out), "%016llX", (unsigned long long)MSARG(ap, uintptr_t));
         break;
       case 'f':
       case 'F':
@@ -180,7 +190,7 @@ static void wfmt(struct sink* s, const char* f, msva ap, int wide) {
       }
       case 'c':
       case 'C': {
-        int c = (int)MSARG(ap, int64_t);
+        int c = (int)MSINT(ap, 0);
         int w = (conv == 'C') != wide ? 1 : 0;
         if (lmod == 3 || lmod == 6) w = 1;
         if (lmod == 1) w = 0;

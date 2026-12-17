@@ -209,8 +209,12 @@ static uint64_t kq_wait_ms(uint64_t now) {
   return now > at ? now - at : 0;
 }
 
+int kt_bkl_brief(char* out, int max);  /* kthread.c: dono do BKL numa linha */
+int kt_bkl_watch(char* out, int max);  /* kthread.c: amostra; 1 = linha pronta */
+
 static int guard_main(void* arg) {
   static volatile int z;
+  static char line[512];   /* so o guarda usa (uma thread) */
   uint64_t first = 0;   /* primeiro Ctrl+F1 tratado com o mundo parado */
   uint64_t seen = 0;    /* ultimo Ctrl+F1 ja olhado */
   int noted = 0;
@@ -228,6 +232,7 @@ static int guard_main(void* arg) {
       xhci_kbd_pump();
       ps2_try_drain();
     }
+    if (kt_bkl_watch(line, (int)sizeof line)) serial_puts(line);
     stuck = kq_wait_ms(now) > 1500u;
     if (!stuck) {
       noted = 0;
@@ -238,6 +243,10 @@ static int guard_main(void* arg) {
     if (!noted) {
       noted = 1;
       serial_puts("[guarda] teclas sem leitor ha 1,5 s: o mundo parou (Ctrl+F1 destrava; Ctrl+Alt+Del reinicia)\n");
+      kt_bkl_brief(line, (int)sizeof line);
+      serial_puts("[guarda]   ");
+      serial_puts(line);
+      serial_puts("\n");
     }
     if (emerg_ms && emerg_ms != seen) {
       seen = emerg_ms;

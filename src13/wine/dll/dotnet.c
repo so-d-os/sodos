@@ -158,6 +158,7 @@ static WINAPI void CloseThreadpoolTimer(void* timer) {
 }
 
 /* ---------- CONTEXT e XState ---------- */
+#ifndef __i386__ /* CONTEXT de x64; o WINE32 fica sem (o .NET Framework 32 nao pede) */
 static WINAPI uint64_t GetEnabledXStateFeatures(void) { return 3; } /* x87 e SSE: sem AVX no CONTEXT */
 static WINAPI BOOL SetXStateFeaturesMask(void* ctx, uint64_t mask) {
   (void)ctx;
@@ -193,6 +194,8 @@ static WINAPI BOOL CopyContext(uint8_t* dst, DWORD flags, const uint8_t* src) {
   *(DWORD*)(dst + 0x30) = flags & ~0x40u;
   return 1;
 }
+
+#endif
 
 /* ---------- NUMA e grupos ---------- */
 struct proc_number {
@@ -307,15 +310,47 @@ static WINAPI long CoWaitForMultipleHandles(DWORD fl, DWORD ms, DWORD n, const H
   return S_OK_;
 }
 
-/* ---------- COM sem apartamento ---------- */
+/* ---------- contexto COM ----------
+ * Um contexto so para o processo todo: o CLR guarda o token como cookie do
+ * RCW e, como e sempre o mesmo, nunca precisa trocar de contexto. Antes
+ * respondia CO_E_NOTINITIALIZED, e o ZLauncher (WPF) caia no primeiro
+ * objeto COM. IContextCallback::ContextCallback chama a funcao direto. */
+struct comctx {
+  void** vt;
+};
+typedef long(WINAPI* ctx_cb_fn)(void* data);
+static const uint8_t IID_IUnknown_[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t IID_IContextCallback_[16] = {0xda, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static WINAPI long ctx_qi(struct comctx* c, const uint8_t* iid, void** out) {
+  if (!out) return (long)0x80004003; /* E_POINTER */
+  if (iid && (!memcmp(iid, IID_IUnknown_, 16) || !memcmp(iid, IID_IContextCallback_, 16))) {
+    *out = c;
+    return S_OK_;
+  }
+  *out = 0;
+  return (long)0x80004002; /* E_NOINTERFACE */
+}
+static WINAPI DWORD ctx_addref(struct comctx* c) {
+  (void)c;
+  return 2;
+}
+static WINAPI DWORD ctx_release(struct comctx* c) {
+  (void)c;
+  return 1;
+}
+static WINAPI long ctx_callback(struct comctx* c, ctx_cb_fn fn, void* data, const void* iid, int method, void* unk) {
+  (void)c; (void)iid; (void)method; (void)unk;
+  return fn ? fn(data) : (long)0x80070057;
+}
+static void* ctx_vt[] = {(void*)ctx_qi, (void*)ctx_addref, (void*)ctx_release, (void*)ctx_callback};
+static struct comctx the_ctx = {ctx_vt};
 static WINAPI long CoGetContextToken(uintptr_t* tok) {
-  if (tok) *tok = 0;
-  return CO_E_NOTINITIALIZED_;
+  if (!tok) return (long)0x80004003;
+  *tok = (uintptr_t)&the_ctx;
+  return S_OK_;
 }
 static WINAPI long CoGetObjectContext(const void* iid, void** out) {
-  (void)iid;
-  if (out) *out = 0;
-  return CO_E_NOTINITIALIZED_;
+  return ctx_qi(&the_ctx, (const uint8_t*)iid, out);
 }
 static WINAPI long CoGetMarshalSizeMax(DWORD* size, const void* iid, void* unk, DWORD ctx, void* pv, DWORD fl) {
   (void)iid; (void)unk; (void)ctx; (void)pv; (void)fl;
@@ -375,15 +410,41 @@ static WINAPI BOOL ReportEventW(HANDLE h, uint16_t type, uint16_t cat, DWORD id,
   return 1;
 }
 
+/* MEM_WRITE_WATCH: o GC (concorrente) do .NET Framework pergunta que
+ * paginas foram escritas. Sem rastreio aqui: responde todas, o que so o faz
+ * olhar mais do que precisa. O stub "devolve 0" dizia sucesso sem preencher
+ * a lista, e o GC lia lixo como enderecos. */
+static WINAPI DWORD GetWriteWatch(DWORD fl, void* base, size_t size, void** addrs, uintptr_t* count, DWORD* gran) {
+  uintptr_t i, n, max;
+  (void)fl;
+  if (!base || !count || (!addrs && *count)) return 87;
+  n = (size + 0xFFF) / 0x1000;
+  max = *count;
+  if (n > max) n = max;
+  for (i = 0; i < n; i++) addrs[i] = (uint8_t*)base + i * 0x1000;
+  *count = n;
+  if (gran) *gran = 0x1000;
+  return 0;
+}
+static WINAPI DWORD ResetWriteWatch(void* base, size_t size) {
+  (void)base;
+  (void)size;
+  return 0;
+}
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym dotnet_syms[] = {
     S(CreateThreadpoolTimer), S(SetThreadpoolTimer), S(IsThreadpoolTimerSet), S(WaitForThreadpoolTimerCallbacks),
-    S(CloseThreadpoolTimer), S(GetEnabledXStateFeatures), S(SetXStateFeaturesMask), S(LocateXStateFeature),
-    S(InitializeContext), S(InitializeContext2), S(CopyContext), S(GetCurrentProcessorNumberEx),
+    S(CloseThreadpoolTimer),
+#ifndef __i386__
+    S(GetEnabledXStateFeatures), S(SetXStateFeaturesMask), S(LocateXStateFeature),
+    S(InitializeContext), S(InitializeContext2), S(CopyContext),
+#endif
+    S(GetCurrentProcessorNumberEx),
     S(GetNumaHighestNodeNumber), S(GetNumaProcessorNodeEx), S(GetProcessGroupAffinity), S(GetThreadIdealProcessorEx),
     S(SetThreadIdealProcessorEx), S(SetThreadGroupAffinity), S(VirtualAllocExNuma), S(FlushProcessWriteBuffers),
     S(CreateMemoryResourceNotification), S(QueryMemoryResourceNotification), S(SignalObjectAndWait),
     S(CoWaitForMultipleHandles), S(CoGetContextToken), S(CoGetObjectContext), S(CoGetMarshalSizeMax),
     S(CoMarshalInterface), S(CoUnmarshalInterface), S(CoReleaseMarshalData), S(RegisterEventSourceW),
-    S(RegisterEventSourceA), S(DeregisterEventSource), S(ReportEventW),
+    S(RegisterEventSourceA), S(DeregisterEventSource), S(ReportEventW), S(GetWriteWatch), S(ResetWriteWatch),
     {0, 0}};

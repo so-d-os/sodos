@@ -93,7 +93,14 @@ done
 grep elf2sox2 "$D/build/ninja.log" || true
 
 # 5. SDK de referencia linux-x64 (os snapshots tem de ser deste commit)
+#    Os patches do SODOS (ThreadId = ponteiro...) nao compilam no Linux de
+#    verdade: saem durante este build e voltam no fim (so os arquivos deles
+#    recompilam no proximo build do SODOS).
 if [ "$1" = sdk ]; then
-  python3 tools/build.py -m release -a x64 create_sdk
+  for p in "$D"/patches/dart-*.patch; do git apply -R "$p"; done
+  rc=0
+  python3 tools/build.py -m release -a x64 create_sdk || rc=$?
+  for p in "$D"/patches/dart-*.patch; do git apply "$p"; done
+  [ $rc = 0 ] || { echo "build-dart: SDK de referencia falhou"; exit 1; }
   echo "build-dart: SDK em $SDK/out/ReleaseX64/dart-sdk"
 fi

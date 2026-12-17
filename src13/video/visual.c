@@ -1609,7 +1609,8 @@ static const char* th_menu_icon(const char* label) {
     {"Abrir com", "ABRIRCOM"}, {"Temas", "TEMAS"}, {"Nova pasta", "PASTA"},
     {"Console", "CMD"}, {"Configuracoes de tela", "TELA"}, {"Novo arquivo", "ARQUIVO"},
     {"Fechar ambiente", "ATALHO"}, {"Reiniciar", "REINIC"}, {"Desligar", "SAIR"},
-    {"Gerenciador de programas", "GERENC"}, {"Fechar", "SAIR"},
+    {"Gerenciador de programas", "GERENC"}, {"Analisador de arena baixa", "TOP"},
+    {"Fechar", "SAIR"},
     {"Novo ambiente", "AMBIENTE"},
   };
   int i;
@@ -1725,6 +1726,156 @@ static void winrun_load(void) {
 static void winrun_service(void) {
   if (!winrun_loaded) winrun_load();
   if (winrun_i < winrun_n && !launch_pending && win_command(winrun_line[winrun_i]) == 0) winrun_i++;
+}
+
+/* D:\SODOS\WIN.CFG, secao [Launcher]: o botao SODOS/Iniciar abre o
+ * LAUNCHER.EXE externo em vez do menu interno. Enabled=0 (ou o arquivo sem a
+ * secao) deixa o menu do WIN como sempre. Mode=ondemand inicia o launcher no
+ * primeiro clique e o mantem residente por CacheTimeout segundos depois de
+ * fechar o menu; Mode=resident nao deixa o processo sair. O WIN acorda a
+ * mesma instancia (k_winlauncher, como o WINMENU da tecla Win). */
+#define LCFG_PATH "D:\\SODOS\\WIN.CFG"
+#define LCFG_DEF_EXE "D:\\SODOS\\SYSTEM\\APPS\\LAUNCHER.EXE"
+#define LCFG_EXE_MAX 200
+#define LCFG_CACHE_DEF 30
+static struct {
+  uint64_t guarda0[4];
+  int enabled;
+  int sempre;      /* 1 = Mode=resident/always */
+  int cache_sec;   /* CacheTimeout em segundos */
+  char exe[LCFG_EXE_MAX];
+  uint64_t guarda1[4];
+} LC;
+
+/* Hotkey= e o pedido de Reiniciar/Desligar do launcher. A variavel fica no
+ * fim do arquivo (lcx), para a troca a quente (TROCA KERNEL) nao mudar o
+ * lugar das que ja existiam. */
+struct lcfg_extra {
+  int hk_sc;       /* Hotkey=F1..F12: scancode (0 = sem tecla) */
+  int hk_mods;     /* 1 Shift, 2 Ctrl, 4 Alt (Hotkey=Ctrl+F1) */
+  int hk_preso;    /* a tecla esta apertada: a repeticao nao alterna */
+  int sair;        /* pedido do launcher: 1 reiniciar, 2 desligar, 3 fechar o WIN */
+};
+static struct lcfg_extra* lcx(void);
+
+/* a[0..n) igual a b (sem caixa), com b inteiro. */
+static int lcfg_ci(const char* a, int n, const char* b) {
+  int i;
+  for (i = 0; i < n; i++) {
+    unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+    if (!y) return 0;
+    if (x >= 'a' && x <= 'z') x = (unsigned char)(x - 32);
+    if (y >= 'a' && y <= 'z') y = (unsigned char)(y - 32);
+    if (x != y) return 0;
+  }
+  return b[n] == 0;
+}
+
+static void lcfg_copy(char* dst, int max, const char* s, int n) {
+  int i = 0;
+  if (max < 1) return;
+  while (i < n && i < max - 1) { dst[i] = s[i]; i++; }
+  dst[i] = 0;
+}
+
+static int lcfg_bool(const char* s, int n) {
+  if (n < 1) return 0;
+  return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y' ||
+         s[0] == 's' || s[0] == 'S' || s[0] == 'o' || s[0] == 'O';
+}
+
+static int lcfg_int(const char* s, int n) {
+  int i = 0, v = 0, any = 0;
+  while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+  if (i < n && (s[i] == '-' || s[i] == '+')) i++;
+  while (i < n && s[i] >= '0' && s[i] <= '9') {
+    if (v < 1000000) v = v * 10 + (s[i] - '0');
+    i++;
+    any = 1;
+  }
+  return any ? v : -1;
+}
+
+/* Hotkey=F1, Ctrl+F1, Shift+Alt+F12...: scancode da tecla F e modificadores.
+ * Sem tecla F valida: sem atalho. */
+static void lcfg_hotkey(const char* s, int n) {
+  int i = 0, sc = 0, mods = 0;
+  while (i < n) {
+    int a = i, b;
+    while (i < n && s[i] != '+') i++;
+    b = i++;
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+    if (lcfg_ci(s + a, b - a, "Ctrl") || lcfg_ci(s + a, b - a, "Control")) mods |= 2;
+    else if (lcfg_ci(s + a, b - a, "Shift")) mods |= 1;
+    else if (lcfg_ci(s + a, b - a, "Alt")) mods |= 4;
+    else if (b - a >= 2 && (s[a] == 'F' || s[a] == 'f')) {
+      int f = lcfg_int(s + a + 1, b - a - 1);
+      if (f >= 1 && f <= 10) sc = 0x3B + f - 1;
+      else if (f == 11 || f == 12) sc = 0x57 + f - 11;
+    }
+  }
+  lcx()->hk_sc = sc;
+  lcx()->hk_mods = sc ? mods : 0;
+}
+
+static void lcfg_load(void) {
+  static char buf[2048];
+  int n, i = 0, insec = 0;
+  const char* def = LCFG_DEF_EXE;
+  int dl = 0;
+  LC.enabled = 0;
+  LC.sempre = 0;
+  LC.cache_sec = LCFG_CACHE_DEF;
+  lcx()->hk_sc = 0;
+  lcx()->hk_mods = 0;
+  while (def[dl] && dl < LCFG_EXE_MAX - 1) { LC.exe[dl] = def[dl]; dl++; }
+  LC.exe[dl] = 0;
+  n = file_load(LCFG_PATH, buf, (int)sizeof(buf));
+  if (n <= 0) return;
+  if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+  buf[n] = 0;
+  while (i < n) {
+    int a, b, eq, k, v;
+    while (i < n && (buf[i] == '\n' || buf[i] == '\r')) i++;
+    a = i;
+    while (i < n && buf[i] != '\n' && buf[i] != '\r') i++;
+    b = i;
+    while (a < b && (buf[a] == ' ' || buf[a] == '\t')) a++;
+    while (b > a && (buf[b - 1] == ' ' || buf[b - 1] == '\t' || buf[b - 1] == '\r')) b--;
+    if (a >= b) continue;
+    if (buf[a] == ';' || buf[a] == '#') continue;
+    if (buf[a] == '[') {
+      int e = a + 1;
+      while (e < b && buf[e] != ']') e++;
+      while (e > a + 1 && (buf[e - 1] == ' ' || buf[e - 1] == '\t')) e--;
+      insec = lcfg_ci(buf + a + 1, e - (a + 1), "Launcher");
+      continue;
+    }
+    if (!insec) continue;
+    eq = a;
+    while (eq < b && buf[eq] != '=') eq++;
+    if (eq >= b) continue;
+    k = eq;
+    v = eq + 1;
+    while (k > a && (buf[k - 1] == ' ' || buf[k - 1] == '\t')) k--;
+    while (v < b && (buf[v] == ' ' || buf[v] == '\t')) v++;
+    if (lcfg_ci(buf + a, k - a, "Enabled")) {
+      LC.enabled = lcfg_bool(buf + v, b - v);
+    } else if (lcfg_ci(buf + a, k - a, "Executable")) {
+      if (v < b) lcfg_copy(LC.exe, LCFG_EXE_MAX, buf + v, b - v);
+    } else if (lcfg_ci(buf + a, k - a, "Mode")) {
+      if (lcfg_ci(buf + v, b - v, "resident") || lcfg_ci(buf + v, b - v, "always"))
+        LC.sempre = 1;
+      else
+        LC.sempre = 0;
+    } else if (lcfg_ci(buf + a, k - a, "CacheTimeout")) {
+      int cv = lcfg_int(buf + v, b - v);
+      if (cv >= 0) LC.cache_sec = cv > 86400 ? 86400 : cv;
+    } else if (lcfg_ci(buf + a, k - a, "Hotkey")) {
+      lcfg_hotkey(buf + v, b - v);
+    }
+  }
 }
 
 static uint32_t gui_col(uint32_t rgb);   /* definido mais abaixo */
@@ -2812,13 +2963,20 @@ static const char cur_ibeam[CUR_H][CUR_W + 1] = {
   "     BWWBWWB     ",
   "      BB BB      ",
 };
+/* SETA_NADA: seta escondida sobre a janela (jogo com a mira presa: o WINE
+ * pede no SetCursor(NULL)/ShowCursor(FALSE)) */
+#define CUR_VAZIA "                 "
+static const char cur_nada[CUR_H][CUR_W + 1] = {
+  CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA,
+  CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA, CUR_VAZIA,
+};
 /* SETA_*: k_gui_cursor; a ordem e a do so.h */
 static const struct {
   const char (*rows)[CUR_W + 1];
   int hx, hy;
 } cur_formas[] = {
   {cur_seta, 0, 0}, {cur_we, 8, 8}, {cur_ns, 8, 8}, {cur_nwse, 8, 8},
-  {cur_nesw, 8, 8}, {cur_tudo, 8, 8}, {cur_ibeam, 8, 8},
+  {cur_nesw, 8, 8}, {cur_tudo, 8, 8}, {cur_ibeam, 8, 8}, {cur_nada, 0, 0},
 };
 #define SETA_N ((int)(sizeof(cur_formas) / sizeof(cur_formas[0])))
 static const char (*cur_row)[CUR_W + 1] = cur_seta; /* a forma na tela */
@@ -6736,8 +6894,9 @@ static void mgr_row(struct wm_win* w, int y, int scale, const char* label, const
 /* Menu "Arquivo" do Gerenciador: a barra fica logo abaixo do titulo; o menu
  * aberto e desenhado pelo laco do WIN por cima de tudo, como o "File" do Bloco
  * de notas embutido. */
-#define MGR_MENU_N 2
-static const char* const mgr_menu_item[MGR_MENU_N] = {"Gerenciador de programas", "Fechar"};
+#define MGR_MENU_N 3
+static const char* const mgr_menu_item[MGR_MENU_N] = {"Gerenciador de programas",
+                                                      "Analisador de arena baixa", "Fechar"};
 static int mgr_menu;            /* 1 = menu aberto */
 static int mgr_menu_hot = -1;   /* linha sob o mouse */
 
@@ -6756,7 +6915,7 @@ static void mgr_menu_rect(struct wm_win* w, int title_h, int scale, int* x, int*
   *item_h = ch + (scale > 1 ? 8 : 4);
   *x = w->x + 4;
   *y = w->y + title_h + note_menubar_h(ch);
-  *mw = 24 * FONT_W * scale + 28 + (ui_th.icons ? *item_h * 6 / 10 + 10 : 0);
+  *mw = 25 * FONT_W * scale + 28 + (ui_th.icons ? *item_h * 6 / 10 + 10 : 0);
   *mh = MGR_MENU_N * (*item_h) + 4;
   if (*x + *mw > (int)gfx_w - 2) *x = (int)gfx_w - 2 - *mw;
   if (*y + *mh > (int)gfx_h - 2) *y = (int)gfx_h - 2 - *mh;
@@ -7977,6 +8136,11 @@ int gui_open(const char* title) {
   gui.ask_close = 0;
   gui.drag = 0;
   gui.clip = 0;
+  /* A vaga pode ter sido de um jogo (k_gui_raw(1)): sem zerar, o programa
+   * novo recebia so scancodes crus e as teclas sumiam (Chrome e Firefox
+   * abertos depois do AssaultCube, 16/12/2026). */
+  gui.raw = 0;
+  gui.raw_btn = 0;
   gui.maxed = 0;
   fs_g[gui_ix].w = 0;
   gui.panel = 0;
@@ -8201,6 +8365,21 @@ static uint32_t* gv_a;
 static uint32_t* gv_b;
 static uint32_t gv_cap;
 static int gv_n, gv_x0, gv_y0, gv_w, gv_h;
+/* Pixel quase transparente (sombra, a <= 64) mistura com o fundo nitido: so
+ * escurece, sem borrar. De 64 a 160 o fundo vai do nitido ao borrado; acima,
+ * so o borrado (o vidro). a = opacidade 0..255; o byte alto de sharp fica. */
+#define GV_A_LO 64u
+#define GV_A_HI 160u
+#define GV_T_MIN (255u - GV_A_LO - 1u)   /* transparencia do pixel que ainda borra */
+static inline uint32_t gv_ramp(uint32_t sharp, uint32_t blur, uint32_t a) {
+  uint32_t k;
+  if (a <= GV_A_LO) return sharp;
+  if (a >= GV_A_HI) return (sharp & 0xFF000000u) | (blur & 0xFFFFFFu);
+  k = (a - GV_A_LO) * 256u / (GV_A_HI - GV_A_LO);
+  return (sharp & 0xFF000000u) |
+         ((((blur & 0xFF00FFu) * k + (sharp & 0xFF00FFu) * (256u - k)) >> 8) & 0xFF00FFu) |
+         ((((blur & 0x00FF00u) * k + (sharp & 0x00FF00u) * (256u - k)) >> 8) & 0x00FF00u);
+}
 
 static void gv_blur(const uint32_t* pix, int cw, int left, int top, int x0, int x1, int y0, int y1) {
   int bx0 = x1, bx1 = x0, by0 = y1, by1 = y0, x, y, k;
@@ -8210,7 +8389,7 @@ static void gv_blur(const uint32_t* pix, int cw, int left, int top, int x0, int 
     int seen = 0;
     for (x = x0; x < x1; x++) {
       uint32_t t = r[x] >> 24;
-      if (t && t < 255u) {
+      if (t && t <= GV_T_MIN) {
         if (x < bx0) bx0 = x;
         seen = 1;
         break;
@@ -8219,7 +8398,7 @@ static void gv_blur(const uint32_t* pix, int cw, int left, int top, int x0, int 
     if (!seen) continue;
     for (x = x1 - 1; x >= bx0; x--) {
       uint32_t t = r[x] >> 24;
-      if (t && t < 255u) {
+      if (t && t <= GV_T_MIN) {
         if (x + 1 > bx1) bx1 = x + 1;
         break;
       }
@@ -8287,7 +8466,7 @@ static void gui_blit_win(struct gui_win* w) {
         a += a >> 7;                         /* 0..256 */
         d = *dst;
         if (gv_n && y >= gv_y0 && y < gv_y0 + gv_h && x >= gv_x0 && x < gv_x0 + gv_w)
-          d = gv_a[(y - gv_y0) * gv_w + (x - gv_x0)];
+          d = gv_ramp(d, gv_a[(y - gv_y0) * gv_w + (x - gv_x0)], 255u - t);
         *dst = ((((s & 0xFF00FFu) * a + (d & 0xFF00FFu) * (256u - a)) >> 8) & 0xFF00FFu) |
                ((((s & 0x00FF00u) * a + (d & 0x00FF00u) * (256u - a)) >> 8) & 0x00FF00u);
       }
@@ -8492,6 +8671,16 @@ int gui_cursor_set(int n) {
   if (n < 0 || n >= SETA_N) n = 0;
   gwin_seta[gui_ix] = (uint8_t)n;
   gwin_seta_pid[gui_ix] = gui.pid;
+  return 0;
+}
+/* k_gui_warp: poe a seta em (x, y) do cliente da janela do programa, que
+ * precisa estar com o foco (o SetCursorPos dos jogos com a mira presa: a
+ * SDL recentraliza o cursor a cada movimento e le a diferenca). */
+int gui_warp_set(int x, int y) {
+  if (!gui_ok() || gui_ix != gui_focus || gui.min) return -1;
+  if (x < 0 || y < 0 || x >= gui.cw || y >= gui.ch) return -1;
+  sys_mouse_place(gui.ox + x, gui.oy + gui.title_h + y);
+  win_api_dirty = 1;
   return 0;
 }
 static int seta_quer(void) {
@@ -9743,6 +9932,19 @@ int win_kill_async(uint32_t pid) {
   return 0;
 }
 
+/* Tarefa sendo encerrada (task_force_kill): um aninhado que esta na cadeia
+ * de outra tarefa fica para ela (mod_kill_tree). */
+static int kill_tree_ti = -1;
+static int pid_other_task(uint32_t c) {
+  int j;
+  for (j = 0; j < task_n; j++) {
+    uint32_t p = gtasks[j].cpu.pid;
+    if (j == kill_tree_ti || !gtasks[j].used || !p) continue;
+    if (mod_chain_has(c, p) || mod_chain_has(p, c)) return 1;
+  }
+  return 0;
+}
+
 static int task_force_kill(int ti) {
   struct gui_task* t = &gtasks[ti];
   uint32_t pid = t->cpu.pid;
@@ -9750,7 +9952,12 @@ static int task_force_kill(int ti) {
   serial_puts("[visual] encerrando a forca a tarefa ");
   serial_puts(t->path);
   serial_puts("\n");
-  if (t->wake != WAKE_DEAD && t->wake != WAKE_NONE && pid) mod_kill(pid);
+  /* com os aninhados: o EXE que um BAT rodava saia do kill so com o BAT */
+  if (t->wake != WAKE_DEAD && t->wake != WAKE_NONE && pid) {
+    kill_tree_ti = ti;
+    mod_kill_tree(pid, pid_other_task);
+    kill_tree_ti = -1;
+  }
   if (t->run) { /* a janela de saida do programa fecha junto */
     t->run->auto_close = 1;
     run_close_pending = 1;
@@ -9809,9 +10016,24 @@ static void killq_service(void) {
   }
   for (k = 0; k < killq_n; k++) {
     uint32_t want = killq[k];
+    int m = 0;
+    /* want na cadeia da tarefa, ou aninhado abaixo do pid guardado nela */
     for (i = 0; i < task_n; i++)
-      if (gtasks[i].used && gtasks[i].cpu.pid && mod_chain_has(gtasks[i].cpu.pid, want))
-        n += task_force_kill(i);
+      if (gtasks[i].used && gtasks[i].cpu.pid &&
+          (mod_chain_has(gtasks[i].cpu.pid, want) || mod_chain_has(want, gtasks[i].cpu.pid)))
+        m += task_force_kill(i);
+    /* EXE do Windows vivo sem tarefa no WIN (o pai dele foi encerrado antes
+     * deste kernel, ou aninhado abaixo do pid guardado na tarefa): so ele.
+     * Se alguma tarefa o tem na cadeia, e dela: nao mexe. */
+    if (!m && mod_pid_vivo(want) && mod_pid_is_pe(want) && !pid_other_task(want)) {
+      m += mod_kill_one(want);
+      if (m) {
+        serial_puts("[visual] kill: EXE do Windows sem tarefa encerrado pid=");
+        serial_hex32(want);
+        serial_puts("\n");
+      }
+    }
+    n += m;
   }
   killq_n = 0;
   killq_all = 0;
@@ -12203,6 +12425,11 @@ static int at_res_task = -1; /* WINTAB.EXE residente, esperando o proximo Alt+Ta
 static int wk_res_alive(void);
 static int wk_res_task = -1; /* WINMENU.EXE residente, esperando a proxima tecla Win */
 static int wk_res_pid = -1;
+static int la_res_alive(void);
+static int la_res_task = -1; /* LAUNCHER.EXE residente, esperando o botao SODOS */
+static int la_res_pid = -1;
+static volatile int la_seq;  /* +1 a cada abertura pedida pelo botao SODOS */
+static uint32_t la_pedido_at;
 
 static int run_hidden(struct wm_win* w) {
   int i;
@@ -12211,6 +12438,7 @@ static int run_hidden(struct wm_win* w) {
     if (!gtasks[i].used || gtasks[i].run != w) continue;
     if (i == at_res_task && at_res_alive()) return 1; /* WINTAB parado: sem janela */
     if (i == wk_res_task && wk_res_alive()) return 1; /* WINMENU idem */
+    if (i == la_res_task && la_res_alive()) return 1; /* LAUNCHER residente idem */
     if (gtasks[i].gid >= 0 && gtasks[i].gid < GUI_MAX && gwins[gtasks[i].gid].open) return 1;
   }
   return 0;
@@ -12541,7 +12769,7 @@ static void dc_mix_span(volatile uint32_t* dst, const uint32_t* src, const uint3
       continue;
     }
     /* vidro: o retangulo so tem conteudo; ali todo meio transparente e vidro */
-    if (gb && c >= g0 && c < g1) d = (d & 0xFF000000u) | gb[c];
+    if (gb && c >= g0 && c < g1) d = gv_ramp(d, gb[c], a);
     dst[c] = dc_mix(s, d);
   }
 }
@@ -13484,6 +13712,64 @@ int gui_win_gpu_furos(const int* r, int n) {
   return 0;
 }
 
+/* Janela translucida (k_gui_transp: o LAUNCHER, com a sombra e o vidro no
+ * proprio quadro) por cima da janela g com BO. Ali a placa nao copia (e parte
+ * de cima) e o quadro mistura com os pixels da RAM do programa, que ficam
+ * atrasados: o Firefox so manda a RAM de vez em quando, e a sombra mostrava
+ * uma pagina velha. Logo depois de pintar g, o retangulo de cada uma delas
+ * recebe o BO de agora pela SDMA (GPU3D_LE_BO, milissegundos, como o print). */
+static void sup_sob_transp(int g) {
+  struct gui_gpu_sup* s = &gui_sup[g];
+  struct gui_win* w = &gwins[g];
+  int i, cx0, cy0, cx1, cy1, lim_y;
+  if (!gfx_bochs || !sup_ativa(g)) return;
+  cx0 = w->ox;
+  cy0 = w->oy + w->title_h;
+  cx1 = cx0 + (w->cw < (int)s->pitch ? w->cw : (int)s->pitch);
+  cy1 = cy0 + (w->ch < (int)s->alt ? w->ch : (int)s->alt);
+  lim_y = gui_sup_barra_y < (int)gfx_h ? gui_sup_barra_y : (int)gfx_h;
+  if (cx0 < 0) cx0 = 0;
+  if (cy0 < 0) cy0 = 0;
+  if (cx1 > (int)gfx_w) cx1 = (int)gfx_w;
+  if (cy1 > lim_y) cy1 = lim_y;
+  if (cx1 <= cx0 || cy1 <= cy0) return;
+  for (i = 0; i < GUI_MAX; i++) {
+    struct gui_win* o = &gwins[i];
+    struct gpu3d_le l;
+    uint32_t* buf;
+    int x0, y0, x1, y1, rw, rh, r;
+    if (i == g || !o->open || !o->transp || bx_some(WM_MAX + i, o->min) || o->z <= w->z) continue;
+    /* o retangulo que sup_visiveis tira da copia da placa */
+    x0 = o->ox - SUP_BORDA;
+    y0 = o->oy - SUP_BORDA;
+    x1 = o->ox + o->cw + SUP_BORDA;
+    y1 = o->oy + o->title_h + o->ch + SUP_BORDA;
+    if (x0 < cx0) x0 = cx0;
+    if (y0 < cy0) y0 = cy0;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
+    if (x1 <= x0 || y1 <= y0) continue;
+    rw = x1 - x0;
+    rh = y1 - y0;
+    buf = (uint32_t*)umalloc_owned((uint32_t)rw * (uint32_t)rh * 4u, 0);
+    if (!buf) continue;
+    for (r = 0; r < (int)sizeof(l); r++) ((uint8_t*)&l)[r] = 0;
+    l.id = s->bo;
+    l.pitch = s->pitch;
+    l.alt = s->alt;
+    l.sx = x0 - w->ox;
+    l.sy = y0 - (w->oy + w->title_h);
+    l.w = rw;
+    l.h = rh;
+    l.dst = buf;
+    l.dst_pitch = (uint32_t)rw;
+    if (gpu_3d(GPU3D_LE_BO, &l, s->pid) >= 0)
+      for (r = 0; r < rh; r++)
+        dc_copy((volatile uint32_t*)gfx_at(x0, y0 + r), buf + (uint32_t)r * (uint32_t)rw, (uint32_t)rw);
+    ufree(buf);
+  }
+}
+
 static void paint_stacked(struct wm_win* wins, int title_h, int scale, uint32_t col_win,
                           uint32_t col_title, uint32_t col_white, uint32_t col_black,
                           uint32_t col_btn, uint32_t col_inactive) {
@@ -13538,9 +13824,11 @@ static void paint_stacked(struct wm_win* wins, int title_h, int scale, uint32_t 
     if (kind[i] == 1)
       wm_draw_window(&wins[order[i]], wins[order[i]].z == top && top > 0, title_h, scale,
                      col_win, col_title, col_white, col_black, col_btn, col_inactive);
-    else
+    else {
       gui_draw_frame(&gwins[order[i]], gwins[order[i]].z == top && top > 0,
                      col_title, col_white, col_black, col_btn, col_inactive);
+      if (gui_sup[order[i]].bo) sup_sob_transp(order[i]);
+    }
   }
   bx_draw_faixa(zant, 0x7FFFFFFF, scale);
 }
@@ -13599,6 +13887,19 @@ static int wk_res_alive(void) {
   t = &gtasks[wk_res_task];
   if (!t->used || t->wake == WAKE_DEAD || (int)t->cpu.pid != wk_res_pid) {
     wk_res_task = -1;
+    return 0;
+  }
+  return 1;
+}
+
+/* O LAUNCHER residente ainda e a mesma tarefa. */
+static int la_res_alive(void) {
+  struct gui_task* t;
+  if (la_res_task < 0 || la_res_task >= TASK_MAX || !gtasks) return 0;
+  t = &gtasks[la_res_task];
+  if (!t->used || t->wake == WAKE_DEAD || (int)t->cpu.pid != la_res_pid) {
+    la_res_task = -1;
+    la_res_pid = -1;
     return 0;
   }
   return 1;
@@ -19320,6 +19621,14 @@ static int wk_gid(void) {
   return g >= 0 && g < GUI_MAX && gwins[g].open ? g : -1;
 }
 
+/* Painel aberto do LAUNCHER (-1 = nenhum). */
+static int la_gid(void) {
+  int g;
+  if (!gwins || !la_res_alive()) return -1;
+  g = gtasks[la_res_task].gid;
+  return g >= 0 && g < GUI_MAX && gwins[g].open ? g : -1;
+}
+
 static void wk_volta(int devolve) {
   if (devolve && wk_escondeu && sd_ligado()) sd_alterna();
   wk_escondeu = 0;
@@ -19395,6 +19704,84 @@ int winmenu_api(int op, int arg) {
   }
   if (op == WK_BARRA) return c_bar_h;
   return -1;
+}
+
+/* k_winlauncher (LAUNCHER.EXE). -1 = fora de uma tarefa do WIN.
+ * op 0 (K_WL_ESPERA): arg -1 so registra e devolve o contador; com arg >= 0
+ * espera o proximo clique do botao SODOS (ou o cache expirar, no Mode=
+ * ondemand). Devolve o contador: igual ao arg = expirou; mudou = abrir.
+ * op 1 (K_WL_SAIR): o programa vai sair; o WIN esquece a instancia.
+ * op 2 (K_WL_BARRA): altura da barra de tarefas.
+ * op 3 (K_WL_MAQUINA): arg 1 reiniciar, 2 desligar, 3 fechar o WIN; o laco
+ *   do WIN faz no proximo quadro (sair_maquina, como o menu S).
+ * op 4 (K_WL_BOTAO): x do botao SODOS na barra (o menu se alinha a ele). */
+int winlauncher_api(int op, int arg) {
+  if (!gtasks || task_cur < 0 || !host_on || kt_in_thread()) return -1;
+  if (op == 0) {
+    if (arg < 0) {
+      if (la_res_alive() && la_res_task != task_cur) return -1;
+      la_res_task = task_cur;
+      la_res_pid = (int)gtasks[task_cur].cpu.pid;
+      la_pedido_at = 0;
+      win_api_dirty = 1;
+      return la_seq;
+    }
+    if (la_res_task != task_cur) return -1;
+    if (arg != la_seq) return la_seq;
+    lcfg_load();
+    if (LC.sempre) {
+      while (arg == la_seq) {
+        gui_coop_wait(&la_seq, arg, 60000u);
+        if (!gtasks || task_cur < 0 || !host_on || kt_in_thread()) return -1;
+      }
+    } else if (LC.cache_sec > 0) {
+      uint32_t ms = (uint32_t)LC.cache_sec * 1000u;
+      gui_coop_wait(&la_seq, arg, ms);
+    }
+    return la_seq;
+  }
+  if (op == 1) {
+    if (la_res_task == task_cur) {
+      la_res_task = -1;
+      la_res_pid = -1;
+    }
+    la_pedido_at = 0;
+    win_api_dirty = 1;
+    return 0;
+  }
+  if (op == 2) return c_bar_h;
+  if (op == 3) {
+    if (la_res_task != task_cur || arg < 1 || arg > 3) return -1;
+    lcx()->sair = arg;
+    win_api_dirty = 1;
+    return 0;
+  }
+  if (op == 4) return ui_logo_x((int)gfx_w, c_start_w > 0 ? c_start_w : 44);
+  return -1;
+}
+
+/* Hotkey= do [Launcher] (scancode sc, apertar ou soltar). 1 = a tecla e do
+ * launcher (abriu ou fechou o menu; a repeticao e o soltar sao engolidos). So
+ * le o WIN.CFG nas teclas F, entao mudar o Hotkey vale na proxima tecla. */
+static int launcher_botao(struct wm_win* wins, int* focus, int big);
+static int launcher_tecla(struct wm_win* wins, int* focus, int big, int sc, int e0) {
+  int mods, k = sc & 0x7F;
+  if (e0 || !((k >= 0x3B && k <= 0x44) || k == 0x57 || k == 0x58)) return 0;
+  if (sc & 0x80) {
+    if (lcx()->hk_preso && k == lcx()->hk_sc) {
+      lcx()->hk_preso = 0;
+      return 1;
+    }
+    return 0;
+  }
+  if (lcx()->hk_preso && k == lcx()->hk_sc) return 1;   /* repeticao */
+  lcfg_load();
+  if (!LC.enabled || k != lcx()->hk_sc) return 0;
+  mods = (keymap_shift() ? 1 : 0) | (kbd_ctrl_down() ? 2 : 0) | (kbd_alt_down() ? 4 : 0);
+  if (mods != lcx()->hk_mods) return 0;
+  lcx()->hk_preso = 1;
+  launcher_botao(wins, focus, big);
+  return 1;
 }
 
 static void chrome_paint_over(void) {
@@ -19529,6 +19916,19 @@ static void host_open_taskmgr(struct wm_win* wins, int* focus, int big) {
   wm_exec(wins, focus, big, exe);
 }
 
+/* Gerenciador > Arquivo > Analisador de arena baixa: MEMAVISO.EXE, o mesmo
+ * aviso que o mem_aviso_service abre sozinho. Os titulos vem em CP850. */
+static void host_open_memaviso(struct wm_win* wins, int* focus, int big) {
+  char exe[48];
+  if (gui_raise_title("Analisador de Mem\xa2ria") ||
+      gui_raise_title("Analisador de Mem\xa2ria - Pouca mem\xa2ria") ||
+      gui_raise_title("Pouca mem\xa2ria") || ma_rodando())
+    return;
+  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe)))
+    wm_copy_str(exe, (int)sizeof(exe), "D:\\SODOS\\MEMAVISO.EXE");
+  wm_exec(wins, focus, big, exe);
+}
+
 /* Iniciar > Configuracoes > Abrir com: LINKEXT.EXE (associacoes). */
 static void host_open_linkext(struct wm_win* wins, int* focus, int big) {
   char exe[48];
@@ -19545,6 +19945,51 @@ static void host_open_temas(struct wm_win* wins, int* focus, int big) {
   if (!desk_find("D:\\SODOS\\TEMAS.EXE", exe, (int)sizeof(exe)))
     wm_copy_str(exe, (int)sizeof(exe), "D:\\SODOS\\TEMAS.EXE");
   wm_exec(wins, focus, big, exe);
+}
+
+/* Botao SODOS/Iniciar: com [Launcher] Enabled=1, abre o menu externo no
+ * lugar do menu do WIN. 1 = o clique foi do launcher (nao abrir o menu do
+ * WIN); 0 = use o menu interno. */
+static int launcher_botao(struct wm_win* wins, int* focus, int big) {
+  char exe[300];
+  int g;
+  uint32_t now;
+  lcfg_load();
+  g = la_gid();
+  if (!LC.enabled) {
+    if (g >= 0) {
+      gq_push(&gwins[g], GUI_EV_CLOSE, 0, 0, 0);
+      win_api_dirty = 1;
+    }
+    return 0;
+  }
+  if (g >= 0) {                 /* o menu esta aberto: o botao fecha */
+    gq_push(&gwins[g], GUI_EV_CLOSE, 0, 0, 0);
+    win_api_dirty = 1;
+    return 1;
+  }
+  if (la_res_alive()) {         /* residente em cache: acorda a mesma instancia */
+    la_seq++;
+    win_api_dirty = 1;
+    return 1;
+  }
+  now = (uint32_t)irq_ticks();
+  if (la_pedido_at && (uint32_t)(now - la_pedido_at) < 3000u) return 1;
+  if (!desk_find(LC.exe, exe, (int)sizeof(exe))) {
+    serial_puts("[visual] Launcher: executavel nao encontrado: ");
+    serial_puts(LC.exe);
+    serial_puts("\n");
+    app_status_set("LAUNCHER.EXE nao encontrado");
+    return 0;
+  }
+  la_seq++;
+  la_pedido_at = now ? now : 1u;
+  serial_puts("[visual] Launcher: abrindo ");
+  serial_puts(exe);
+  serial_puts("\n");
+  wm_exec(wins, focus, big, exe);
+  win_api_dirty = 1;
+  return 1;
 }
 
 /* Pedido do LINKEXT.DLL (win_launch_arg): programa com o arquivo, ou um dos
@@ -20286,6 +20731,17 @@ static int win_wm_run_u(void) {
     my = sys_my;
     winrun_service();
     mem_aviso_service();
+    if (lcx()->sair) {
+      /* Reiniciar / Desligar / fechar o WIN pedido pelo LAUNCHER.EXE */
+      int s = lcx()->sair;
+      lcx()->sair = 0;
+      if (s == 3) {
+        serial_puts("[visual] Sair (launcher)\n");
+        win_session_free(wins);
+        return 0;
+      }
+      sair_maquina(s);
+    }
     if (launch_pending) {
       launch_pending = 0;
       bv_abre(launch_box, launch_quieto);
@@ -21198,6 +21654,8 @@ static int win_wm_run_u(void) {
             if (item == 0) {
               host_open_taskmgr(wins, &focus, big);
             } else if (item == 1) {
+              host_open_memaviso(wins, &focus, big);
+            } else if (item == 2) {
               wins[gi].used = 0;
               focus = -1;
               mn_focus_top();   /* o foco vai para a janela de tras */
@@ -21209,7 +21667,9 @@ static int win_wm_run_u(void) {
             /* ja tratado */
           } else if (!fs_ativa() &&
                      wm_pt((int)mx, (int)my, ui_logo_x(w, start_w), h - bar_h + 2, start_w, bar_h - 4)) {
-            menu_open = !menu_open;
+            /* [Launcher] Enabled=1 no WIN.CFG: o LAUNCHER.EXE no lugar do menu */
+            if (!menu_open && left && launcher_botao(wins, &focus, big)) menu_open = 0;
+            else menu_open = !menu_open;
             menu_cfg = 0;
             menu_tela = 0;
             note_file_menu = 0;
@@ -21947,6 +22407,11 @@ static int win_wm_run_u(void) {
         } else {
           ce_held = 0;
         }
+        continue;
+      }
+      /* Hotkey= do [Launcher] (WIN.CFG): abre ou fecha o LAUNCHER.EXE */
+      if (launcher_tecla(wins, &focus, big, sc, kbd_e0)) {
+        need_draw = 1;
         continue;
       }
       /* Shift/Ctrl/Alt nao contam para o BOX (Win+Shift+Enter), mas contam
@@ -23240,3 +23705,8 @@ int gui_min_set(int op) {
   }
   return m;
 }
+
+/* [Launcher] do WIN.CFG: Hotkey= e o pedido do launcher (ver lcfg_extra).
+ * No fim do arquivo de proposito (troca a quente). */
+static struct lcfg_extra lcfg_x;
+static struct lcfg_extra* lcx(void) { return &lcfg_x; }

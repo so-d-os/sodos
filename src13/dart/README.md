@@ -14,6 +14,7 @@ Versão: **Dart 3.13.2**, a do Flutter 3.47.2 instalado no host
 | D0 `DARTAOT.EXE` | `hello.dart` AOT: `print`, `Future.delayed` (151 ms para 150), `Isolate.run` em outra thread, `stdout` |
 | D2 `dart2js` | `main.js` **idêntico** ao do host (2 s) |
 | D3 app Flutter web | `flutter create` padrão: fase 1 (fontes → `app.dill`, 110 s) e fase 2 (→ `main.dart.js`, 16 s); `main.dart.js` **idêntico byte a byte** ao do `flutter build web` do Windows |
+| F1 `GENSNAP.EXE` (2026-12-15, PC real, build 507) | **compilar Dart dentro do SODOS**: `DARTC hello.dart HELLO.AOT` (`gen_kernel` no DARTAOT → `.dill` → `GENSNAP` → snapshot AOT) em ~3 s; o `HELLO.AOT` roda no `DARTAOT.EXE` com a mesma saída do D0 |
 
 Não feito ainda: montar o bundle `build/web` (index.html, flutter.js, assets,
 CanvasKit) no SODOS e abrir no Firefox de lá; `dart run`/JIT; `flutter_tools`.
@@ -35,12 +36,14 @@ compila esse SDK de referência no WSL.
 | Caminho | O quê |
 |---|---|
 | `scripts/fetch-dart.sh` | depot_tools + `gclient sync` do Dart 3.13.2 em `~/dartsrc` (~7 GB) |
-| `scripts/build-dart.sh` | aplica `patches/`, gera `out/SodosX64` (GN) e liga `build/DARTAOT.EXE`; `sdk` faz também o SDK linux-x64 de referência |
+| `scripts/build-dart.sh` | aplica `patches/`, gera `out/SodosX64` (GN) e liga `build/DARTAOT.EXE` e `build/GENSNAP.EXE` (`gen_snapshot_product`); `sdk` faz também o SDK linux-x64 de referência (sem os patches, que voltam no fim). Usa um GCC >= 13 (`GCC13=prefixo`; acha o do port do Firefox) |
+| `scripts/stage-sdk.sh` | monta `build/sdk/DART` (DARTAOT, GENSNAP, `DARTC.BAT`, `gen_kernel_aot` e `dart2js_aot` snapshots, `vm_platform*.dill`); `instala` copia para `D:\DART` |
+| `sdk/DARTC.BAT` | `DARTC prog.dart prog.aot [package_config.json]`: o `dart compile aot-snapshot` do SODOS |
 | `toolchain/bin/x86_64-sodos64-*` | `x64_toolchain_prefix` do GN: gcc/g++ LP64 do SODOS + `-I port/include -include sodos_dart_compat.h`; no link, `build/port/*.o` |
 | `port/include/sodos_dart_compat.h` | `std::atomic_ref` (a libc++ do port é a 18), funções `*at`, constantes do glibc, renomes `sodos_*` |
 | `port/sodos_epoll.c` | `epoll`, `timerfd`, `eventfd` e fds de diretório (faixa 5000) sobre o `poll` do port |
 | `port/sodos_dart_libc.c` | `openat64`/`fdopendir`/`fstatat`... com dirfd, `getcwd` em estilo `/d/...`, `inet_pton`, pilha por thread, `getrandom` pelo `syscall` |
-| `patches/dart-0001-sodos.patch` | `ThreadId` = ponteiro (`pthread_t` do port); snapshot pelo loader de ELF próprio da VM (sem `dlopen`) |
+| `patches/dart-0001-sodos.patch` | `ThreadId` = ponteiro (`pthread_t` do port), com casts que também compilam no Linux (o `gen_snapshot` do host do engine do Flutter usa o mesmo fonte); snapshot pelo loader de ELF próprio da VM (sem `dlopen`); sem o tratador de SIGSEGV do Dart (fica o da libsodos, que grava RIP e pilha no topo do `D:\LOG\FIREFOX.LOG`) |
 | `scripts/qemu-test.sh` | sobe o SODOS numa cópia do `disk.img`, põe arquivos em `D:\` e roda comandos por `POST /exec` |
 | `scripts/stage-flutter-web.py` | monta app + pacotes (só os fontes do `app.dill.deps`) + SDK web com `package_config.json` reescrito para `/d/FL` |
 | `tests/` | `t_epoll.c`, `hello.dart`, `fl_hello/` (app de `flutter create`) |
@@ -53,7 +56,47 @@ Mudanças no port compartilhado (valem também para o Firefox):
   `S_IFCHR` (concorda com `isatty`);
 - `sodos_thread.c`: `sodos_thread_stack()` (limites da pilha de cada k_thread);
 - `sodos_pipe.c`/`sodos_poll.c`: ganchos fracos para a faixa 5000; `SOCK_FD` com
-  teto 5000; stubs de `epoll`/`eventfd` fracos (no Firefox continuam `ENOSYS`).
+  teto 5000; stubs de `epoll`/`eventfd` fracos (no Firefox continuam `ENOSYS`);
+- `sodos_extra.c` (F1): o `setjmp`/`longjmp` com nome de C++ (`_Z6setjmpPy`,
+  porque o `setjmp.h` do port não tem `extern "C"`) era uma função C que
+  chamava o `setjmp` e retornava: o contexto salvo morria no retorno e o
+  `longjmp` voltava para pilha velha. Agora é um `jmp`. O inliner do
+  `gen_snapshot` abandona inlines por `longjmp` e caía com ponteiro nulo em
+  `CallSiteInliner::TryInliningImpl`.
+
+## Compilar Dart no SODOS (F1)
+
+Na VM do WSL (`/d` = `D:`), com o ext4 de build montado:
+
+```sh
+sh dart/scripts/fetch-dart.sh            # ~/dartsrc (pode ser link para o ext4)
+sh dart/scripts/build-dart.sh sdk        # DARTAOT.EXE, GENSNAP.EXE e o SDK de referência
+sh dart/scripts/stage-sdk.sh instala     # D:\DART
+```
+
+No SODOS, na pasta do programa (caminhos relativos ou `/d/X/Y`; o Dart pensa
+que está no Linux e não entende `D:\X`):
+
+```
+D:\DART\DARTC.BAT hello.dart HELLO.AOT
+D:\DART\DARTAOT.EXE HELLO.AOT a b
+```
+
+Tempos no PC (16/12 CPUs, build 507): `DARTC` do `hello.dart` ~3 s. Build na
+VM com 6 vCPUs: DARTAOT + GENSNAP ~20 min, SDK de referência ~20 min.
+
+Cuidados:
+
+- **Headers no 9p**: o compilador gasta ~98% do tempo no kernel da VM lendo
+  headers do `D:` (libc++ e `firefox/sodos/include`). Copiar as pastas lidas
+  (`firefox/vendor/libcxx-18.1.8/include`, `firefox/sodos`, `firefox/toolchain`,
+  `c_compiler/include`, `dart/port`, `dart/toolchain`) para o ext4 e montá-las
+  por cima com `mount --bind` deixou o build 4,4x mais rápido. Desmonte no fim:
+  enquanto montadas, a VM não vê edições feitas pelo SODOS.
+- **Saída do programa**: o `>` do prompt não pega a saída do Dart (nem o
+  stderr). Rodar pela API (`sh /d/WSL/SODOS PROG.BAT`) devolve tudo.
+- **Queda**: veja o topo do `D:\LOG\FIREFOX.LOG` e simbolize os offsets com o
+  ELF do link (`SODOS_KEEP_ELF=1` no ninja guarda `out/SodosX64/*.elf`).
 
 ## Como reproduzir (WSL)
 

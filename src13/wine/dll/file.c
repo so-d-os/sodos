@@ -720,6 +720,67 @@ static int grow(struct wobj* f, uint64_t need) {
   return 1;
 }
 
+/* Outro handle deste processo gravou no arquivo e a copia ainda esta so na
+ * memoria (o disco tem 0 byte ate o CloseHandle, o modo direto ou a gravacao
+ * dos pequenos): quem abre o mesmo caminho le do disco e via o arquivo curto.
+ * O atualizador do Discord baixa o modulo num handle e abre outro para
+ * descompactar: "failed to fill whole buffer" (16/12/2026). Agora o que esta
+ * pendente vai ao disco antes da abertura. */
+static int same_path(const char* a, const char* b) {
+  for (;; a++, b++) {
+    char x = *a, y = *b;
+    if (x >= 'a' && x <= 'z') x -= 32;
+    if (y >= 'a' && y <= 'z') y -= 32;
+    if (x == '/') x = '\\';
+    if (y == '/') y = '\\';
+    if (x != y) return 0;
+    if (!x) return 1;
+  }
+}
+static void flush_writers(const char* path) {
+  struct wproc* p = wp();
+  struct wobj* c[8];
+  int i, n = 0;
+  wlock();
+  for (i = 1; i < WHANDLE_MAX && n < 8; i++) {
+    struct wobj* o = p->handles[i];
+    if (o && o->real) o = o->real;
+    if (!o || o->type != OBJ_FILE || o->is_dir || !o->writable || !o->dirty || !o->path || o->ram ||
+        (o->u2 & F_DIRECT) || !same_path(o->path, path))
+      continue;
+    o->refs++;
+    c[n++] = o;
+  }
+  wunlock();
+  for (i = 0; i < n; i++) {
+    if (wine_debug) wlog("  CreateFile: outro handle tinha escrita pendente, gravada: ", path);
+    wfile_flush(c[i]);
+    wobj_unref(c[i]);
+  }
+}
+
+/* MoveFileEx de um arquivo com handle aberto (o persist do crate tempfile do
+ * Rust renomeia e so fecha depois): o handle passa a ter o nome novo, como no
+ * Windows. Antes o fechamento gravava a copia da memoria no nome antigo e o
+ * arquivo renomeado ficava curto (o modulo discord_desktop_core parava nos
+ * 256 KB que ja tinham ido ao disco, 16/12/2026). */
+static void retarget_handles(const char* from, const char* to) {
+  struct wproc* p = wp();
+  int i;
+  wlock();
+  for (i = 1; i < WHANDLE_MAX; i++) {
+    struct wobj* o = p->handles[i];
+    char* np;
+    if (o && o->real) o = o->real;
+    if (!o || o->type != OBJ_FILE || o->is_dir || !o->path || o->ram || !same_path(o->path, from)) continue;
+    np = sdup(to);
+    if (!np) continue;
+    k_free(o->path);
+    o->path = np;
+  }
+  wunlock();
+}
+
 static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags) {
   char path[300];
   struct wobj* f;
@@ -759,6 +820,7 @@ static HANDLE open_file(const char* name, DWORD access, DWORD disp, DWORD flags)
       return f ? wh_new(f) : INVALID_HANDLE_VALUE;
     }
   }
+  flush_writers(path);
   st = wstat(path, &size);
   if (wine_debug) wlog(st ? "CreateFile " : "CreateFile (nao existe) ", path);
   if (wine_debug && (flags & 0xF0000000u)) wlogx("  flags ", flags);
@@ -946,6 +1008,7 @@ struct overlapped {
 };
 
 int wsock_read(struct wobj* s, void* buf, DWORD n, DWORD* done, void* ov);  /* net.c */
+int wsaida_wanted(struct wproc* p);                                          /* util.c: SET WINE_SAIDA */
 int wiocp_post(struct wobj* port, DWORD bytes, uintptr_t key, void* ov); /* obj.c */
 
 /* Fim de um ReadFile/WriteFile com OVERLAPPED num arquivo: como no Windows,
@@ -1111,7 +1174,7 @@ static WINAPI BOOL WriteFile(HANDLE h, const void* buf, DWORD n, DWORD* done, st
   }
   f = wh_get(h, 0);
   if (f && f->type == OBJ_SOCKET) return wsock_write(f, buf, n, done, ov);
-  if (f && f->type == OBJ_PIPE && wine_debug >= 2 && (h == wp()->std[1] || h == wp()->std[2])) {
+  if (f && f->type == OBJ_PIPE && (wine_debug >= 2 || wsaida_wanted(wp())) && (h == wp()->std[1] || h == wp()->std[2])) {
     /* stdout/stderr herdados de um pai (o Claude Code escreve o erro dele ai):
      * copia no serial para dar para ler */
     char t[240];
@@ -1371,9 +1434,26 @@ static WINAPI BOOL GetFileInformationByHandle(HANDLE h, struct by_handle_info* d
   }
   return 1;
 }
+long WINAPI wNtQueryDirectoryFile(HANDLE h, HANDLE ev, void* apc, void* ctx, void* io, void* buf, DWORD len, int cls,
+                                  BOOL single, void* mask, BOOL restart); /* nt.c */
 static WINAPI BOOL GetFileInformationByHandleEx(HANDLE h, int cls, void* buf, DWORD len) {
   struct wobj* f = wh_get(h, OBJ_FILE);
-  int pr = wpipe_fileinfo(h, cls, buf, len);
+  int pr;
+  /* listagem de pasta pelo handle: FileIdBothDirectory(Restart)Info 10/11 e
+   * FileFullDirectory(Restart)Info 14/15, pelo NtQueryDirectoryFile (nt.c).
+   * O remove_dir_all do Rust lista assim; sem isto dava erro 87 e o
+   * atualizador do Discord nao limpava a pasta da instalacao (16/12/2026). */
+  if (cls == 10 || cls == 11 || cls == 14 || cls == 15) {
+    uintptr_t io[2] = {0, 0};
+    long st = wNtQueryDirectoryFile(h, 0, 0, 0, io, buf, len, cls <= 11 ? 37 : 2, 0, 0, cls == 11 || cls == 15);
+    if (st == 0) return 1;
+    wset_lasterr(st == (long)0x80000006 ? 18u      /* NO_MORE_FILES */
+                 : st == (long)0x80000005 ? 234u   /* MORE_DATA */
+                 : st == (long)0xC0000008 ? 6u     /* INVALID_HANDLE */
+                                          : 87u);
+    return 0;
+  }
+  pr = wpipe_fileinfo(h, cls, buf, len);
   if (pr >= 0) return pr;
   if (!f) {
     struct wobj* any = wh_get(h, 0);
@@ -1504,6 +1584,7 @@ static WINAPI BOOL MoveFileExW(const wchar16* from, const wchar16* to, DWORD fl)
    * (SimpleCacheDeleteFile, LOG.old do LevelDB) e o Claude (*.superseded-N)
    * renomeiam o que talvez exista e seguem com o erro; cada um deixava um
    * "[fs] rename falhou -1" na serial. */
+  flush_writers(a); /* o que um handle aberto gravou vai junto com o nome */
   sa = wstat(a, 0);
   if (!sa) {
     wset_lasterr(parent_is_dir(a) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
@@ -1529,9 +1610,13 @@ static WINAPI BOOL MoveFileExW(const wchar16* from, const wchar16* to, DWORD fl)
   }
   if (sb == 1) ram_delete(b); /* um temporario em RAM com o nome do destino sai */
   r = wrename(a, b);
-  if (r == 0) return 1;
+  if (r == 0) {
+    if (sa == 1) retarget_handles(a, b);
+    return 1;
+  }
   if ((r == -5 || r == -6 || r == -7) && sa == 1 && copy_file(a, b)) {
     k_fdelete(a);
+    retarget_handles(a, b);
     return 1;
   }
   wset_lasterr(r == -1 ? ERROR_PATH_NOT_FOUND : r == -6 ? 17u /* NOT_SAME_DEVICE */ : ERROR_ACCESS_DENIED);
@@ -1585,6 +1670,14 @@ BOOL wfile_link_copy(const wchar16* link, const wchar16* target, int sym, DWORD 
     wlog("  link de pasta: sem suporte ", b);
     wset_lasterr(ERROR_NOT_SUPPORTED);
     return 0;
+  }
+  /* O link ja existe como copia do mesmo arquivo (mesmo tamanho): da certo.
+   * No Windows o ClickToRun ve que o link existe (ponto de reparse) e nao
+   * pede de novo; aqui ele pedia o mesmo link a cada minuto, recebia
+   * ERROR_ALREADY_EXISTS e a instalacao parava depois do download (15/12). */
+  if (k_fsize(a) >= 0 && k_fsize(b) >= 0 && k_fsize(a) == k_fsize(b)) {
+    wlog("  ja e copia do mesmo arquivo: ", a);
+    return 1;
   }
   if (k_fsize(a) >= 0 || dir_exists(a)) {
     wset_lasterr(ERROR_ALREADY_EXISTS);

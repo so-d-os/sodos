@@ -2163,6 +2163,11 @@ struct tv {
 
 static struct tv* tv_of(struct wwin* w) {
   struct tv** s = (struct tv**)state_slot(w);
+  if (*s && (!wptr_ok(*s) || (*s)->root.magic != TV_MAGIC)) {
+    /* o espaco do estado foi sobrescrito (nao e um struct tv): arvore nova */
+    wlogx("TreeView: estado da janela estragado, valor ", (uint64_t)(uintptr_t)*s);
+    *s = 0;
+  }
   if (!*s) {
     *s = (struct tv*)wzalloc(sizeof(struct tv));
     if (*s) {
@@ -2203,11 +2208,27 @@ static int tv_depth(struct tvnode* n) {
 static int tv_level(struct wwin* w, struct tvnode* n) {
   return tv_depth(n) + ((w->style & TVS_LINESATROOT) ? 1 : 0);
 }
+/* No vivo (o tv_free zera o magic antes do k_free). O SumatraPDF 3.6 caia no
+ * tv_at_row com um ponteiro de no para memoria ja solta (texto no lugar do
+ * no, 0xC0000005): a caminhada para no primeiro no morto e avisa uma vez. */
+static int tv_dead_said;
+static struct tvnode* tv_live(struct tvnode* n, const char* onde) {
+  if (!n) return 0;
+  if (!wptr_ok(n) || n->magic != TV_MAGIC) {
+    if (!tv_dead_said) {
+      tv_dead_said = 1;
+      wlogx("TreeView: no morto na arvore, endereco ", (uint64_t)(uintptr_t)n);
+      wlog("  visto em ", onde);
+    }
+    return 0;
+  }
+  return n;
+}
 /* proximo/anterior na ordem da tela (so dentro de pais abertos) */
 static struct tvnode* tv_vnext(struct tvnode* n) {
-  if ((n->state & TVIS_EXPANDED) && n->first) return n->first;
+  if ((n->state & TVIS_EXPANDED) && n->first) return tv_live(n->first, "first");
   while (n && n->parent) {
-    if (n->next) return n->next;
+    if (n->next) return tv_live(n->next, "next");
     n = n->parent;
   }
   return 0;
@@ -2215,8 +2236,8 @@ static struct tvnode* tv_vnext(struct tvnode* n) {
 static struct tvnode* tv_vprev(struct tvnode* n) {
   struct tvnode* p;
   if (!n->prev) return (n->parent && n->parent->parent) ? n->parent : 0;
-  p = n->prev;
-  while ((p->state & TVIS_EXPANDED) && p->last) p = p->last;
+  p = tv_live(n->prev, "prev");
+  while (p && (p->state & TVIS_EXPANDED) && p->last) p = tv_live(p->last, "last");
   return p;
 }
 static int tv_visible(struct tvnode* n) {
@@ -2227,20 +2248,20 @@ static int tv_visible(struct tvnode* n) {
 static int tv_nvis(struct tv* t) {
   int k = 0;
   struct tvnode* n;
-  for (n = t->root.first; n; n = tv_vnext(n)) k++;
+  for (n = tv_live(t->root.first, "raiz"); n; n = tv_vnext(n)) k++;
   return k;
 }
 static int tv_row(struct tv* t, struct tvnode* x) {
   int k = 0;
   struct tvnode* n;
-  for (n = t->root.first; n; n = tv_vnext(n), k++)
+  for (n = tv_live(t->root.first, "raiz"); n; n = tv_vnext(n), k++)
     if (n == x) return k;
   return -1;
 }
 static struct tvnode* tv_at_row(struct tv* t, int r) {
   struct tvnode* n;
   if (r < 0) return 0;
-  for (n = t->root.first; n && r > 0; n = tv_vnext(n)) r--;
+  for (n = tv_live(t->root.first, "raiz"); n && r > 0; n = tv_vnext(n)) r--;
   return n;
 }
 static void tv_clamp(struct wwin* w, struct tv* t) {
@@ -2599,7 +2620,7 @@ static struct tvnode* tv_insert(struct wwin* w, struct tv* t, const struct tvins
 }
 static struct tvnode* tv_lastvis(struct tv* t) {
   struct tvnode *n, *l = 0;
-  for (n = t->root.first; n; n = tv_vnext(n)) l = n;
+  for (n = tv_live(t->root.first, "raiz"); n; n = tv_vnext(n)) l = n;
   return l;
 }
 static struct tvnode* tv_getnext(struct wwin* w, struct tv* t, DWORD code, HANDLE h) {

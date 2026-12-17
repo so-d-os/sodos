@@ -543,11 +543,7 @@ static WINAPI BOOL PulseEvent(HANDLE h) {
 static WINAPI void InitOnceInitialize(void** once) {
   if (once) *once = 0;
 }
-static WINAPI BOOL SetWaitableTimerEx(HANDLE t, const int64_t* due, long period, void* cb, void* arg, void* ctx, DWORD tol) {
-  API(f, "SetWaitableTimer", BOOL(WINAPI*)(HANDLE, const int64_t*, long, void*, void*, BOOL));
-  (void)ctx; (void)tol;
-  return f ? f(t, due, period, cb, arg, 0) : 0;
-}
+/* SetWaitableTimerEx: obj.c (tambem no WINE32) */
 static WINAPI BOOL CallbackMayRunLong(void* inst) {
   (void)inst;
   return 1;
@@ -578,35 +574,7 @@ static WINAPI long GetEffectivePackageStatusForUserSid(const wchar16* full, void
   return 0;
 }
 
-/* FindNLSStringEx: busca ordinal (com ou sem maiusculas) */
-static wchar16 wlow(wchar16 c) { return c >= 'A' && c <= 'Z' ? (wchar16)(c + 32) : c; }
-static WINAPI int FindNLSStringEx(const wchar16* loc, DWORD fl, const wchar16* src, int ns, const wchar16* val, int nv,
-                                  int* found, void* ver, void* res, intptr_t h) {
-  int i, k, ic = (fl & 0x11u) != 0; /* NORM_IGNORECASE / LINGUISTIC_IGNORECASE */
-  int from_end = (fl & 0x00800000u) != 0, starts = (fl & 0x00100000u) != 0, ends = (fl & 0x00200000u) != 0;
-  (void)loc; (void)ver; (void)res; (void)h;
-  if (!src || !val) return -1;
-  if (ns < 0) ns = (int)wstrlen16(src);
-  if (nv < 0) nv = (int)wstrlen16(val);
-  for (k = 0; k <= ns - nv; k++) {
-    int at = from_end || ends ? ns - nv - k : k;
-    if (starts && at != 0) break;
-    if (ends && at != ns - nv) break;
-    for (i = 0; i < nv; i++) {
-      wchar16 a = src[at + i], b = val[i];
-      if (ic) {
-        a = wlow(a);
-        b = wlow(b);
-      }
-      if (a != b) break;
-    }
-    if (i == nv) {
-      if (found) *found = nv;
-      return at;
-    }
-  }
-  return -1;
-}
+/* FindNLSStringEx: fill.c (tambem no WINE32) */
 
 /* ---------- caminhos (PathCch*) ---------- */
 static long cch_copy(wchar16* out, size_t n, const wchar16* s) {
@@ -634,7 +602,6 @@ static WINAPI long PathCchAppend(wchar16* path, size_t n, const wchar16* more) {
 }
 
 /* ---------- user32 ---------- */
-#define DPI_V2 ((HANDLE)(intptr_t)-4) /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
 static WINAPI BOOL IsGUIThread(BOOL convert) {
   (void)convert;
   return 1;
@@ -656,25 +623,7 @@ static WINAPI BOOL SendMessageCallbackW(HANDLE w, DWORD msg, uintptr_t wp, intpt
   if (cb) ((void(WINAPI*)(HANDLE, DWORD, uintptr_t, intptr_t))cb)(w, msg, data, r);
   return 1;
 }
-static WINAPI HANDLE GetThreadDpiAwarenessContext(void) { return DPI_V2; }
-static WINAPI HANDLE SetThreadDpiAwarenessContext(HANDLE c) {
-  (void)c;
-  return DPI_V2;
-}
-static WINAPI HANDLE GetWindowDpiAwarenessContext(HANDLE w) {
-  (void)w;
-  return DPI_V2;
-}
-static WINAPI BOOL AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b) {
-  intptr_t x = (intptr_t)a, y = (intptr_t)b;
-  if (x == -3 || x == -4) x = -4;
-  if (y == -3 || y == -4) y = -4;
-  return x == y;
-}
-static WINAPI int GetAwarenessFromDpiAwarenessContext(HANDLE c) {
-  intptr_t x = (intptr_t)c;
-  return x == -1 ? 0 : x == -2 ? 1 : x == -3 || x == -4 ? 2 : -1;
-}
+/* GetThreadDpiAwarenessContext e companhia: user.c (tambem no WINE32: o WPF) */
 static WINAPI BOOL EnableMouseInPointer(BOOL on) {
   (void)on;
   wset_lasterr(120); /* ERROR_CALL_NOT_IMPLEMENTED: segue com WM_MOUSE* */
@@ -909,19 +858,7 @@ static WINAPI long GetThemeTimingFunction(HANDLE t, int id, void* f, DWORD n, DW
   if (out) *out = 0;
   return E_NOTIMPL_;
 }
-static WINAPI BOOL UiaClientsAreListening(void) { return 0; }
-static WINAPI int UiaLookupId(int type, const void* guid) {
-  (void)type; (void)guid;
-  return 0;
-}
-static WINAPI long UiaRaiseNotificationEvent(void* p, int k, int pr, void* a, void* b) {
-  (void)p; (void)k; (void)pr; (void)a; (void)b;
-  return S_OK_;
-}
-static WINAPI long UiaRaiseTextEditTextChangedEvent(void* p, int t, void* a) {
-  (void)p; (void)t; (void)a;
-  return S_OK_;
-}
+/* UiaClientsAreListening, UiaLookupId, UiaRaise*: fill.c (tambem no WINE32) */
 static WINAPI long IsErrorPropagationEnabled(void) { return 0; }
 static WINAPI long RoReportFailedDelegate(void* d, void* info) {
   (void)d; (void)info;
@@ -1168,12 +1105,10 @@ const struct wine_sym winui_syms[] = {
     S(NtPowerInformation), S(NtUnmapViewOfSection), S(DbgPrintEx), S(DbgPrompt), S(ResolveDelayLoadedAPI),
     S(DelayLoadFailureHook), S(AppPolicyGetWindowingModel), S(FindAtomW), S(FindResourceExW), S(GetThreadUILanguage),
     S(SetProcessPreferredUILanguages), S(OfferVirtualMemory), S(ReclaimVirtualMemory), S(PulseEvent),
-    S(InitOnceInitialize), S(SetWaitableTimerEx), S(CallbackMayRunLong), S(TerminateProcessOnMemoryExhaustion),
+    S(InitOnceInitialize), S(CallbackMayRunLong), S(TerminateProcessOnMemoryExhaustion),
     S(ApiSetQueryApiSetPresence), S(IsDeveloperModeEnabled), S(GetSystemMetadataPathForPackage),
-    S(GetEffectivePackageStatusForUserSid), S(FindNLSStringEx), S(PathCchCombineEx), S(PathCchCombine),
-    S(PathCchAppend), S(IsGUIThread), S(SendMessageCallbackW), S(GetThreadDpiAwarenessContext),
-    S(SetThreadDpiAwarenessContext), S(GetWindowDpiAwarenessContext), S(AreDpiAwarenessContextsEqual),
-    S(GetAwarenessFromDpiAwarenessContext), S(EnableMouseInPointer), S(GetPointerInfo), S(GetPointerTouchInfo),
+    S(GetEffectivePackageStatusForUserSid), S(PathCchCombineEx), S(PathCchCombine),
+    S(PathCchAppend), S(IsGUIThread), S(SendMessageCallbackW), S(EnableMouseInPointer), S(GetPointerInfo), S(GetPointerTouchInfo),
     S(GetPointerDeviceRects), S(GetPointerInputTransform), S(EvaluateProximityToRect), S(EvaluateProximityToPolygon),
     S(FindWindowExA), S(CopyAcceleratorTableW), S(IsWindowInDestroy), S(GetWindowBand),
     S(SetWindowCompositionAttribute), S(GetIconInfoExW), S(ImmDisableLegacyIME), S(D3DKMTOpenAdapterFromLuid),
@@ -1185,10 +1120,7 @@ const struct wine_sym winui_syms[] = {
     S(CoRevertToSelf), S(CoTaskMemRealloc), S(CreateBindCtx), S(SHGetIDListFromObject), S(PathCreateFromUrlW),
     S(UrlCanonicalizeW), S(UrlCombineW), S(UrlCreateFromPathW), S(CreateIUriBuilder), S(CreateURLMonikerEx),
     S(RegisterBindStatusCallback), S(DrawThemeTextEx), S(SetWindowThemeAttribute), S(GetThemeAnimationProperty),
-    S(GetThemeAnimationTransform), S(GetThemeTimingFunction), S(UiaClientsAreListening), S(UiaLookupId),
-    S(UiaRaiseNotificationEvent), S(UiaRaiseTextEditTextChangedEvent),
-   
-    S(IsErrorPropagationEnabled), S(RoReportFailedDelegate),
+    S(GetThemeAnimationTransform), S(GetThemeTimingFunction), S(IsErrorPropagationEnabled), S(RoReportFailedDelegate),
     S(Windowing_DllGetActivationFactory), S(UuidToStringW), S(RpcStringFreeW), S(CoCreateFreeThreadedMarshaler),
    
    

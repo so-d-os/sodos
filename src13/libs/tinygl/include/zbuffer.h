@@ -127,7 +127,29 @@ typedef GLushort PIXEL;
 #define TGL_NO_BLEND_FUNC_RGB(rr, gg, bb, dest){dest = RGB_TO_PIXEL(rr,gg,bb);}
 
 #if TGL_FEATURE_BLEND == 1
-#define TGL_BLEND_VARS GLuint zbblendeq = zb->blendeq; GLuint sfactor = zb->sfactor; GLuint dfactor = zb->dfactor;
+/* SODOS (16/12/26): fator de mistura de verdade, por canal (escala 0..COLOR_MASK).
+ * Antes ONE_MINUS_SRC_COLOR so valia na fonte e no lugar do valor, e no destino
+ * nao existia: a barra do menu do AssaultCube (GL_ZERO, GL_ONE_MINUS_SRC_COLOR,
+ * escurece o fundo) sumia. O alfa da fonte e o do byte de cima do texel (255 - alfa,
+ * gravado pelo ogl.c; 0 = opaco) vezes o do vertice (zb->blend_alpha). */
+static inline GLint tgl_bmul(GLenum f, GLint x, GLint s, GLint d, GLint a) {
+	GLint k;
+	switch (f) {
+	case GL_ZERO: return 0;
+	/* a: alfa da fonte 0..255 (texel x vertice); a tela nao tem alfa, o do destino vale 1 */
+	case GL_SRC_ALPHA: k = a * 0x10101; break;
+	case GL_ONE_MINUS_SRC_ALPHA: k = (255 - a) * 0x10101; break;
+	case GL_ONE_MINUS_DST_ALPHA: return 0;
+	case GL_SRC_COLOR: k = s; break;
+	case GL_ONE_MINUS_SRC_COLOR: k = COLOR_MASK - s; break;
+	case GL_DST_COLOR: k = d; break;
+	case GL_ONE_MINUS_DST_COLOR: k = COLOR_MASK - d; break;
+	default: return x;
+	}
+	if (k < 0) k = 0;
+	return (GLint)(((long long)x * (long long)k) / COLOR_MASK);
+}
+#define TGL_BLEND_VARS GLuint zbblendeq = zb->blendeq; GLuint sfactor = zb->sfactor; GLuint dfactor = zb->dfactor; GLint tgl_va = zb->blend_alpha; GLint tgl_alpha = tgl_va; (void)tgl_alpha;
 
 /*SORCERY to achieve 32 bit signed integer clamping*/
 
@@ -170,32 +192,9 @@ typedef GLushort PIXEL;
 	temp = dest;																			\
 	dr = GET_REDDER(temp); dg = GET_GREENER(temp); db = GET_BLUEER(temp);}						\
 		/*printf("\nShould never reach this point!");*/									\
-		switch(sfactor){															\
-			case GL_ONE:																\
-			default:																	\
-			break;																		\
-			case GL_ONE_MINUS_SRC_COLOR:												\
-			sr = ~sr & COLOR_MASK;															\
-			sg = ~sg & COLOR_MASK;															\
-			sb = ~sb & COLOR_MASK;															\
-			break;																		\
-			case GL_ZERO:																\
-			sr=0;sg=0;sb=0;break;														\
-			break;																		\
-		}																				\
-		switch(dfactor){															\
-				case GL_ONE:															\
-				default:																\
-				break;																	\
-				case GL_ONE_MINUS_DST_COLOR:											\
-				dr = ~dr & COLOR_MASK;														\
-				dg = ~dg & COLOR_MASK;														\
-				db = ~db & COLOR_MASK;														\
-				break;																	\
-				case GL_ZERO:															\
-				dr=0;dg=0;db=0;break;													\
-				break;																	\
-			}																			\
+		{ GLint s0r=(GLint)sr,s0g=(GLint)sg,s0b=(GLint)sb,d0r=(GLint)dr,d0g=(GLint)dg,d0b=(GLint)db;	\
+		sr=tgl_bmul(sfactor,s0r,s0r,d0r,tgl_alpha); sg=tgl_bmul(sfactor,s0g,s0g,d0g,tgl_alpha); sb=tgl_bmul(sfactor,s0b,s0b,d0b,tgl_alpha);	\
+		dr=tgl_bmul(dfactor,d0r,s0r,d0r,tgl_alpha); dg=tgl_bmul(dfactor,d0g,s0g,d0g,tgl_alpha); db=tgl_bmul(dfactor,d0b,s0b,d0b,tgl_alpha); }	\
 		TGL_BLEND_SWITCH_CASE(sr,sg,sb,dr,dg,db,dest)									\
 	}																					\
 } 
@@ -206,32 +205,9 @@ typedef GLushort PIXEL;
 		{GLuint temp = dest;																\
 		dr = GET_REDDER(temp); dg = GET_GREENER(temp); db = GET_BLUEER(temp);}					\
 	/*printf("\nShould never reach this point!");*/										\
-		switch(sfactor){																\
-			case GL_ONE:																\
-			default:																	\
-			break;																		\
-			case GL_ONE_MINUS_SRC_COLOR:												\
-			sr = ~sr & COLOR_MASK;															\
-			sg = ~sg & COLOR_MASK;															\
-			sb = ~sb & COLOR_MASK;															\
-			break;																		\
-			case GL_ZERO:																\
-			sr=0;sg=0;sb=0;break;														\
-			break;																		\
-		}																				\
-		switch(dfactor){															\
-				case GL_ONE:															\
-				default:																\
-				break;																	\
-				case GL_ONE_MINUS_DST_COLOR:											\
-				dr = ~dr & COLOR_MASK;														\
-				dg = ~dg & COLOR_MASK;														\
-				db = ~db & COLOR_MASK;														\
-				break;																	\
-				case GL_ZERO:															\
-				dr=0;dg=0;db=0;break;													\
-				break;																	\
-		}																				\
+		{ GLint s0r=(GLint)sr,s0g=(GLint)sg,s0b=(GLint)sb,d0r=(GLint)dr,d0g=(GLint)dg,d0b=(GLint)db;	\
+		sr=tgl_bmul(sfactor,s0r,s0r,d0r,tgl_alpha); sg=tgl_bmul(sfactor,s0g,s0g,d0g,tgl_alpha); sb=tgl_bmul(sfactor,s0b,s0b,d0b,tgl_alpha);	\
+		dr=tgl_bmul(dfactor,d0r,s0r,d0r,tgl_alpha); dg=tgl_bmul(dfactor,d0g,s0g,d0g,tgl_alpha); db=tgl_bmul(dfactor,d0b,s0b,d0b,tgl_alpha); }	\
 		TGL_BLEND_SWITCH_CASE(sr,sg,sb,dr,dg,db,dest)									\
 	}																					\
 } 
@@ -267,6 +243,7 @@ typedef struct {
 #endif
 	GLenum blendeq, sfactor, dfactor;
     GLint enable_blend;
+    GLint blend_alpha;   /* SODOS: alfa do vertice do desenho atual, 0..255 */
     GLint xsize,ysize;
     GLint linesize; /* line size, in bytes */
     /* depth */

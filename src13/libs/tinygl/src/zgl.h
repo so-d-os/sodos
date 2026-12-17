@@ -147,8 +147,13 @@ typedef struct GLImage {
 
 #define TEXTURE_HASH_TABLE_SIZE 256
 #define TEXTURE_HASH_TABLE_MASK 255
+#define TGL_SODOS_MIPS 3
 typedef struct GLTexture {
 	GLImage images[MAX_TEXTURE_LEVELS];
+	/* SODOS: niveis 1..3 (media de blocos 2, 4 e 8) no mesmo 256x256, so nas
+	 * texturas com meio-tom de alfa (fontes, HUD); o ogl.c os faz e o clip.c
+	 * escolhe por triangulo. NULL = sem. */
+	PIXEL* sodos_mip[TGL_SODOS_MIPS];
 	struct GLTexture *next, *prev;
 	GLint handle;
 } GLTexture;

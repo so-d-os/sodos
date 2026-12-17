@@ -239,13 +239,11 @@ static struct wmod* builtin_load(const char* name) {
 /* vcruntime140 que o programa traz na pasta do EXE: usa o do disco. O
  * embutido nao tem _CxxThrowException nem __CxxFrameHandler3/4 de verdade
  * (compat.c), e o do disco usa o desempilhamento por .pdata do exc.c. O
- * FlameRobin caia no segundo throw, que saia do fbclient.dll. So o x64: o
- * WINE32 ainda nao tem o RtlUnwindEx. */
+ * FlameRobin caia no segundo throw, que saia do fbclient.dll. No WINE32 o
+ * vcruntime x86 desempilha pela cadeia SEH (RtlUnwind do exc32.c), como o
+ * vcruntime140_clr0400 do .NET Framework, que ja roda; o embutido nao tem
+ * as __Cxx* do C++/CLI (CefSharp.Core.Runtime do ZLauncher). */
 static int app_crt_on_disk(const char* name) {
-#ifdef __i386__
-  (void)name;
-  return 0;
-#else
   char n[WMOD_NAME];
   char cand[300];
   struct wproc* p = wp();
@@ -263,7 +261,6 @@ static int app_crt_on_disk(const char* name) {
   if (k_fsize(cand) <= 0) return 0;
   wlog("runtime C++ da pasta do programa: ", cand);
   return 1;
-#endif
 }
 
 /* opengl32 do Mesa (softpipe, GL 3.3) no lugar do TinyGL embutido (ogl.c):
@@ -465,11 +462,49 @@ static void* export_lookup(struct wmod* m, const char* name, int depth);
 
 void* pe_getproc(struct wmod* m, const char* name) { return m ? export_lookup(m, name, 0) : 0; }
 
+/* ---------- mscoree.dll (embutido) ----------
+ * No Windows ele e do sistema: acha o mscoreei.dll do .NET Framework
+ * instalado e repassa as chamadas (_CorExeMain, CLRCreateInstance... tem os
+ * mesmos nomes la). O mscoreei, por sua vez, precisa de um mscoree separado:
+ * faz GetModuleHandleW(L"mscoree.dll") no DllMain e chama o ordinal 142
+ * (versao do Windows num OSVERSIONINFOW), e sem isso desistia de iniciar. */
+const char* wine_dir(const char* rel);
+static WINAPI BOOL mscoree_ord142(void* vi) {
+  typedef BOOL(WINAPI * gv_fn)(void*);
+  gv_fn f = (gv_fn)builtin_lookup("GetVersionExW");
+  return f ? f(vi) : 0;
+}
+static struct wmod* mscoreei_mod(void) {
+  char full[200];
+  struct wmod* m = pe_find("mscoreei.dll");
+  const char* p;
+  if (m) return m;
+#ifdef __i386__
+  p = wine_dir("Microsoft.NET\\Framework\\v4.0.30319\\mscoreei.dll");
+#else
+  p = wine_dir("Microsoft.NET\\Framework64\\v4.0.30319\\mscoreei.dll");
+#endif
+  strncpy(full, p, sizeof(full) - 1); /* o wine_dir reusa o buffer */
+  full[sizeof(full) - 1] = 0;
+  if (k_fsize(full) <= 0) return 0; /* sem .NET Framework */
+  wlog("mscoree.dll -> ", full);
+  return pe_load(full, 0);
+}
+
 static void* export_lookup(struct wmod* m, const char* name, int depth) {
   uint32_t rva, size, nfun, nnames, ordbase, idx = 0xFFFFFFFFu;
   const uint8_t* ed;
   const struct pe_info* unused = 0;
   (void)unused;
+  if (m->builtin && wstreq(m->name, "mscoree.dll") && depth < 4) {
+    struct wmod* ei;
+    /* 142 no mscoreei e o _CorExeMain: o do mscoree e outro (a versao) */
+    if ((uintptr_t)name == 142) return (void*)mscoree_ord142;
+    /* os outros ordinais batem com os do mscoreei (o clr.dll pede o 24, que
+     * nos dois e so ordinal: (REFIID, void**) da interface do shim) */
+    ei = mscoreei_mod();
+    return ei ? export_lookup(ei, name, depth + 1) : 0;
+  }
   if (m->builtin) {
     if ((uintptr_t)name < 0x10000) return builtin_ordinal(m->name, (unsigned)(uintptr_t)name);
     return builtin_lookup(name);
@@ -540,7 +575,7 @@ static void* export_lookup(struct wmod* m, const char* name, int depth) {
 static int trace_on;
 /* WINE32TRACE=2: so um anel na memoria (as ultimas 32 chamadas), que o
  * [wine-dump] (smp wine) mostra; rapido o bastante para nao mudar o tempo */
-#define TRING 128
+#define TRING 512
 static struct {
   const char* name;
   uint32_t ret, tid;
@@ -628,6 +663,27 @@ static void* trace_wrap(const char* name, void* fn) {
   memcpy(p + 20, &v, 4);
   p[24] = 0xC3;
   return p;
+}
+/* GetProcAddress com WINE32TRACE (k32.c): o P/Invoke do .NET resolve tudo por
+ * ele, e os imports estaticos nao mostravam essas chamadas. O nome vem do
+ * programa (pode sumir): vai uma copia. */
+void* pe_trace_wrap_gpa(const char* name, void* fn) {
+  char* c;
+  size_t n;
+  if (!fn || (uintptr_t)name <= 0xFFFF) return fn;
+  {
+    char t[8];
+    if (k_getenv("WINE32TRACE", t, (int)sizeof(t)) <= 0 || t[0] == '0') return fn;
+  }
+  n = strlen(name);
+  c = (char*)k_malloc(n + 6);
+  if (!c) return fn;
+  c[0] = 'G';
+  c[1] = 'P';
+  c[2] = 'A';
+  c[3] = ':';
+  memcpy(c + 4, name, n + 1);
+  return trace_wrap(c, fn);
 }
 #endif
 #ifndef __i386__
@@ -941,6 +997,50 @@ void pe_thread_notify(uint32_t reason) {
 
 /* ---------- carga ---------- */
 const char* wine_dir(const char* rel); /* file.c */
+/* Pasta da DLL que esta resolvendo os imports agora (por thread). Uma DLL
+ * carregada pelo caminho completo acha as suas dependencias na propria pasta,
+ * como no LoadLibraryEx com LOAD_WITH_ALTERED_SEARCH_PATH (o process.dlopen do
+ * Node usa assim): o discord_voice.node importa a mediapipe.dll que fica ao
+ * lado dele, e sem isto o renderer do Discord saia com 0xC0000139. */
+#define DEPDIR_N 16
+static struct {
+  void* thr;
+  const char* dir;
+} depdir_tab[DEPDIR_N];
+static const char* depdir_get(void) {
+  void* t = wthread();
+  int i;
+  for (i = 0; i < DEPDIR_N; i++)
+    if (depdir_tab[i].thr == t && t) return depdir_tab[i].dir;
+  return 0;
+}
+/* devolve o anterior desta thread (para restaurar), ou (char*)-1 se nao coube */
+static const char* depdir_set(const char* dir) {
+  void* t = wthread();
+  const char* old;
+  int i, fr = -1;
+  if (!t) return (const char*)-1;
+  wlock();
+  for (i = 0; i < DEPDIR_N; i++) {
+    if (depdir_tab[i].thr == t) {
+      old = depdir_tab[i].dir;
+      if (dir) depdir_tab[i].dir = dir;
+      else depdir_tab[i].thr = 0;
+      wunlock();
+      return old;
+    }
+    if (!depdir_tab[i].thr && fr < 0) fr = i;
+  }
+  if (dir && fr >= 0) {
+    depdir_tab[fr].dir = dir;
+    depdir_tab[fr].thr = t;
+    wunlock();
+    return 0;
+  }
+  wunlock();
+  return dir ? (const char*)-1 : 0;
+}
+
 static int find_file(const char* name, char* out, int max) {
   char dir[160];
   char cand[200];
@@ -966,6 +1066,14 @@ static int find_file(const char* name, char* out, int max) {
     strcpy(cand, dir);
     strcat(cand, name);
     if (k_fsize(cand) > 0) goto ok;
+  }
+  {
+    const char* dd = depdir_get(); /* pasta da DLL que importa (ver depdir_tab) */
+    if (dd && strlen(dd) + strlen(name) < sizeof(cand)) {
+      strcpy(cand, dd);
+      strcat(cand, name);
+      if (k_fsize(cand) > 0) goto ok;
+    }
   }
   /* a pasta de sistema que o GetSystemDirectory devolve (D:\WINE\SYSTEM32):
    * os instaladores gravam ali. Sem ela o Lucrativo (instalado pelo setup)
@@ -1315,7 +1423,28 @@ struct wmod* pe_load(const char* name, int is_exe) {
   /* o EXE fica com o indice 0 do TLS, antes das DLLs dele: compilado com /GA,
    * ele le [TEB+0x58][0] sem olhar o _tls_index (OfficeClickToRun.exe) */
   if (is_exe) tls_setup(m);
-  if (resolve_imports(m, &pi) != 0) return 0;
+  if (!is_exe && (strchr(name, '\\') || strchr(name, '/'))) {
+    /* DLL pelo caminho: as dependencias tambem na pasta dela */
+    char* dd = (char*)k_malloc((unsigned)strlen(path) + 1);
+    const char* old;
+    int r;
+    if (dd) {
+      strcpy(dd, path);
+      for (i = (int)strlen(dd) - 1; i >= 0 && dd[i] != '\\'; i--) {
+      }
+      dd[i + 1] = 0;
+    }
+    old = dd ? depdir_set(dd) : (const char*)-1;
+    r = resolve_imports(m, &pi);
+    if (old != (const char*)-1) {
+      if (old) depdir_set(old);
+      else depdir_set(0);
+    }
+    if (dd) k_free(dd);
+    if (r != 0) return 0;
+  } else if (resolve_imports(m, &pi) != 0) {
+    return 0;
+  }
   tls_setup(m);
   if (m->is_dll) {
     typedef int (WINAPI * dllmain_fn)(void*, uint32_t, void*);

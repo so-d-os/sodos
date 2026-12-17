@@ -97,7 +97,9 @@ Player da pasta `VLC/` da raiz, sobre FFmpeg: MP4, MKV, AVI, WebM, MOV, TS, FLV,
 
 ### Dart / Flutter web
 
-`DARTAOT.EXE` roda `hello.dart` AOT com isolates; `dart2js` e a compilação de um app Flutter web padrão geram o mesmo `main.dart.js` que o host, byte a byte. Falta montar o `build/web` e abrir no Firefox do SODOS, `dart run`/JIT e `flutter_tools`. Veja [`dart/README.md`](../dart/README.md).
+`DARTAOT.EXE` roda `hello.dart` AOT com isolates. Desde 15/12/2026 o Dart compila dentro do SODOS: `D:\DART\DARTC.BAT prog.dart prog.aot` (`gen_kernel` + `GENSNAP.EXE`, ~3 s para o `hello.dart`). `dart2js` e a compilação de um app Flutter web padrão geram o mesmo `main.dart.js` que o host, byte a byte. Falta montar o `build/web` e abrir no Firefox do SODOS, `dart run`/JIT e `flutter_tools`. Veja [`dart/README.md`](../dart/README.md).
+
+Flutter nativo (3.47.2, engine como embedder, Skia em GLES 3 pelo radeonsi ou na CPU): desde 15/12/2026 um app compila dentro do SODOS com `D:\FLUTTER\FLUTC.BAT main.dart PASTA` (~5 s) e roda numa janela do WIN com `D:\FLUTTER\BIN\FLUTTER.EXE PASTA`: Material com mouse (cliques, roda, realce), teclado, campos de texto, área de transferência, redimensionar e as fontes de `D:\SODOS\FONTS`. Desenha pela RX 570 quando o WIN está com a placa (WINGFX; 33 quadros/s numa animação pesada em tela cheia, contra 7 por software) e por software sem ela. Plugins (F6): `path_provider`, `shared_preferences`, `url_launcher` (Firefox e duplo clique) e `file_selector` (diálogos do Explorer). O `FLUTC` monta o `flutter_assets`: ícones do Material e assets e fontes do `pubspec.yaml` e dos pacotes (com variantes 2.0x). Apps com pacotes do pub vêm pelo `prepara-app.sh` (VM); o C8x_clinica compila no SODOS (36 s) e abre nativo com HTTPS (15/12). Veja [`flutter/README.md`](../flutter/README.md).
 
 ### Mesa (radeonsi)
 

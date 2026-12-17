@@ -1,3 +1,18 @@
+diff --git a/runtime/bin/platform_linux.cc b/runtime/bin/platform_linux.cc
+index 42512e19..75a2ce21 100644
+--- a/runtime/bin/platform_linux.cc
++++ b/runtime/bin/platform_linux.cc
+@@ -87,6 +87,10 @@ bool Platform::Initialize(bool install_crash_handler /* = true */) {
+     return false;
+   }
+ 
++  // SODOS: fica o tratador da libsodos (firefox/sodos/port/sodos_linux_abi.c),
++  // que registra RIP e pilha no FIREFOX.LOG da pasta LOG; o do Dart so mostra o
++  // si_addr (o Dart_DumpNativeStackTrace nao imprime nada no produto).
++  install_crash_handler = false;
+   if (install_crash_handler) {
+     act = {};
+     act.sa_flags = SA_SIGINFO;
 diff --git a/runtime/bin/snapshot_utils.cc b/runtime/bin/snapshot_utils.cc
 index b3e16a32..eb13b748 100644
 --- a/runtime/bin/snapshot_utils.cc
@@ -15,7 +30,7 @@ index b3e16a32..eb13b748 100644
  #elif defined(DART_HOST_OS_MACOS)
  #define NATIVE_SHARED_OBJECT_FORMAT_MACHO 1
 diff --git a/runtime/vm/os_thread_linux.cc b/runtime/vm/os_thread_linux.cc
-index c3f112cc..4a063cb6 100644
+index c3f112cc..bd87ef57 100644
 --- a/runtime/vm/os_thread_linux.cc
 +++ b/runtime/vm/os_thread_linux.cc
 @@ -132,7 +132,7 @@ intptr_t OSThread::GetMaxStackSize() {
@@ -23,7 +38,7 @@ index c3f112cc..4a063cb6 100644
  #ifdef SUPPORT_TIMELINE
  ThreadId OSThread::GetCurrentThreadTraceId() {
 -  return syscall(__NR_gettid);
-+  return reinterpret_cast<ThreadId>(syscall(__NR_gettid));  // SODOS: pthread_t e ponteiro
++  return (ThreadId)(syscall(__NR_gettid));  // SODOS: pthread_t e ponteiro (no Linux, inteiro)
  }
  #endif  // SUPPORT_TIMELINE
  
@@ -32,12 +47,12 @@ index c3f112cc..4a063cb6 100644
  intptr_t OSThread::ThreadIdToIntPtr(ThreadId id) {
    COMPILE_ASSERT(sizeof(id) <= sizeof(intptr_t));
 -  return static_cast<intptr_t>(id);
-+  return reinterpret_cast<intptr_t>(id);  // SODOS: pthread_t e ponteiro
++  return (intptr_t)(id);  // SODOS: pthread_t e ponteiro (no Linux, inteiro)
  }
  
  ThreadId OSThread::ThreadIdFromIntPtr(intptr_t id) {
 -  return static_cast<ThreadId>(id);
-+  return reinterpret_cast<ThreadId>(id);  // SODOS: pthread_t e ponteiro
++  return (ThreadId)(id);  // SODOS: pthread_t e ponteiro (no Linux, inteiro)
  }
  
  bool OSThread::GetCurrentStackBounds(uword* lower, uword* upper) {

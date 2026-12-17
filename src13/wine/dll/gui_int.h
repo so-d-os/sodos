@@ -330,6 +330,20 @@ struct wgui {
   volatile int raw_want, raw_on;
   int scan_e0, raw_btns;
   int warp_dx, warp_dy;  /* SetCursorPos: diferenca para o cursor do WIN (user.c) */
+  /* quadro OpenGL escalado (ogl.c, SwapBuffers): a imagem do jogo (sw x sh)
+   * aparece em w x h a partir de (ox, oy) do cliente de glm_win. O rato vai
+   * ao jogo nas coordenadas dele (user.c glm_client). 0 = sem escala. */
+  struct wwin* glm_win;
+  int glm_ox, glm_oy, glm_w, glm_h, glm_sw, glm_sh;
+  /* seta do processo (user.c wset_cursor): contador do ShowCursor (< 0
+   * esconde), a ultima forma mandada ao WIN + 1 (0 = nenhuma ainda) e o
+   * SetCursor(NULL) pedido */
+  int show_cnt, cur_sent, cur_null;
+  /* SetCursorPos que moveu a seta do WIN de verdade (k_gui_warp): de P para
+   * C. Movimentos que o WIN ja tinha na fila ainda vem da base antiga (perto
+   * de P) e sao trazidos para perto de C ate rb_until (ms). */
+  int rb_px, rb_py, rb_cx, rb_cy;
+  uint64_t rb_until;
   volatile int max_want; /* ChangeDisplaySettings: 1 maximizar, 2 restaurar (no pump_scr) */
   unsigned char scan_down[256];
   int max_seen; /* a janela do WIN ja foi ampliada: o pop-up principal nao a reabre mais pelo SetWindowPos */

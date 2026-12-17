@@ -20,6 +20,12 @@ static WINAPI BOOL ProcessPrng(uint8_t* buf, size_t n) {
   return 1;
 }
 static WINAPI BOOL SystemFunction036(uint8_t* buf, DWORD n) { return ProcessPrng(buf, n); } /* RtlGenRandom */
+/* FIPS desligado (o CryptoConfig do .NET Framework pergunta) */
+static WINAPI long BCryptGetFipsAlgorithmMode(BOOL* on) {
+  if (!on) return (long)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+  *on = 0;
+  return 0;
+}
 static WINAPI long BCryptGenRandom(void* alg, uint8_t* buf, DWORD n, DWORD fl) {
   (void)alg;
   (void)fl;
@@ -300,23 +306,21 @@ static WINAPI unsigned timeKillEvent(unsigned id) {
     }
   return 97; /* MMSYSERR_INVALPARAM */
 }
-/* dsound: sem placa (o OpenAL Soft do AssaultCube enumera e desiste do som) */
-#define DSERR_NODRIVER 0x88780078u
-static WINAPI DWORD DirectSoundEnumerateA(void* cb, void* ctx) {
-  (void)cb; (void)ctx;
-  return 0;
-}
-static WINAPI DWORD DirectSoundCreate(const void* guid, void** ds, void* outer) {
-  (void)guid; (void)outer;
-  if (ds) *ds = 0;
-  return DSERR_NODRIVER;
-}
-#define DirectSoundEnumerateW DirectSoundEnumerateA
-#define DirectSoundCaptureEnumerateA DirectSoundEnumerateA
-#define DirectSoundCaptureEnumerateW DirectSoundEnumerateA
-#define DirectSoundCreate8 DirectSoundCreate
-#define DirectSoundCaptureCreate DirectSoundCreate
-#define DirectSoundCaptureCreate8 DirectSoundCreate
+/* dsound: dsound.c (saida pelo k_audio_*; captura sem aparelho) */
+WINAPI long wDirectSoundCreate(const uint8_t* guid, void** out, void* outer);
+WINAPI long wDirectSoundEnumerateA(void* cb, void* ctx);
+WINAPI long wDirectSoundEnumerateW(void* cb, void* ctx);
+WINAPI long wDirectSoundCaptureEnumerate(void* cb, void* ctx);
+WINAPI long wDirectSoundCaptureCreate(const void* guid, void** out, void* outer);
+int wdsound_cocreate(const void* clsid, const void* iid, void** out, int* res);
+#define DirectSoundCreate wDirectSoundCreate
+#define DirectSoundCreate8 wDirectSoundCreate
+#define DirectSoundEnumerateA wDirectSoundEnumerateA
+#define DirectSoundEnumerateW wDirectSoundEnumerateW
+#define DirectSoundCaptureEnumerateA wDirectSoundCaptureEnumerate
+#define DirectSoundCaptureEnumerateW wDirectSoundCaptureEnumerate
+#define DirectSoundCaptureCreate wDirectSoundCaptureCreate
+#define DirectSoundCaptureCreate8 wDirectSoundCaptureCreate
 
 static WINAPI unsigned timeGetDevCaps(unsigned* caps, unsigned size) {
   if (caps && size >= 8) {
@@ -1026,6 +1030,7 @@ static int wshelllink_create(const void* clsid, const void* iid, void** out) {
 int wmf_cocreate(const void* clsid, void** out); /* mf.c */
 int wacc_cocreate(const void* clsid, const void* iid, void** out); /* fill.c */
 int wxml_cocreate(const void* clsid, const void* iid, void** out, int* res); /* wxml.c */
+int wds_cocreate(const void* clsid, const void* iid, void** out, int* res); /* dshow.c */
 static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, const void* iid, void** out) {
   (void)outer;
   (void)ctx;
@@ -1035,7 +1040,15 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   if (wshelllink_create(clsid, iid, out)) return 0; /* atalhos .lnk */
   if (wpicker_create(clsid, out)) return 0;
   if (wmf_cocreate(clsid, out)) return 0; /* webcam (mf.c) */
+  {
+    int r = 0;
+    if (wds_cocreate(clsid, iid, out, &r)) return r; /* webcam pelo DirectShow (dshow.c) */
+  }
   if (waudio_cocreate(clsid, out)) return 0; /* som (wasapi.c) */
+  {
+    int r = 0;
+    if (wdsound_cocreate(clsid, iid, out, &r)) return r; /* DirectSound (dsound.c) */
+  }
   if (wtsf_cocreate(clsid, out)) return 0;   /* TSF: perfis de teclado (winrt.c) */
   if (wacc_cocreate(clsid, iid, out)) return 0; /* oleacc: IAccPropServices (fill.c) */
   {
@@ -1043,6 +1056,10 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
     if (wxml_cocreate(clsid, iid, out, &r)) return r; /* MSXML: DOMDocument (wxml.c) */
   }
   if (wie_cocreate(clsid, iid, out)) return 0;  /* IE embutido (mshtml.c) */
+  {
+    int r = 0;
+    if (wwic_cocreate(clsid, iid, out, &r)) return r; /* WIC (wic.c) */
+  }
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
 /* RO_INIT_SINGLETHREADED (0) = STA, RO_INIT_MULTITHREADED (1) = MTA */
@@ -1051,7 +1068,7 @@ static WINAPI void RoUninitialize(void) { wcom_uninit(); }
 
 #define S(n) {#n, (void*)n}
 const struct wine_sym sys_syms[] = {
-    S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(rand_s), S(RtlGetVersion),
+    S(ProcessPrng), S(SystemFunction036), S(BCryptGenRandom), S(BCryptGetFipsAlgorithmMode), S(rand_s), S(RtlGetVersion),
     S(RtlGetNtVersionNumbers), S(GetVersionExW), S(GetVersionExA), S(RtlGetCurrentPeb),
     S(IsWow64Process), S(IsWow64Process2), S(FindActCtxSectionStringW), S(Wow64DisableWow64FsRedirection), S(Wow64RevertWow64FsRedirection),
     S(Wow64EnableWow64FsRedirection), S(GetProductInfo), S(RtlNtStatusToDosError),

@@ -199,6 +199,19 @@ static void bn_to_be(const u32* a, u8* out, int n) {
   }
 }
 
+/* RSA publico cru: out = in^e mod n (tudo big-endian, nlen bytes). Para a
+ * CryptoAPI do WINE.DLL (CryptVerifySignature: nome forte do .NET). */
+int x509_rsa_public(const u8* n, int nlen, u32 e, const u8* in, int inlen, u8* out) {
+  u32 mod[L], s[L], m[L];
+  if (nlen < 64 || nlen > L * 4 || inlen != nlen || !e) return 0;
+  bn_from_be(mod, n, nlen);
+  bn_from_be(s, in, inlen);
+  if (bn_cmp(s, mod, L) >= 0) return 0;
+  bn_modexp_e(m, s, e, mod);
+  bn_to_be(m, out, nlen);
+  return 1;
+}
+
 static const u8 SHA256_INFO[] = {
   0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
   0x05, 0x00, 0x04, 0x20

@@ -618,13 +618,20 @@ static void th_line(char* line, int t) {
  * disco nao apagava. Evento do guarda termico grava na hora; quente, a cada
  * 60 s no maximo. REBOOT e queda gravam como antes. */
 #define TH_LOG_DEF 300
+/* SET SERIALEVERY=s: o SERIAL.LOG (padrao 10 s; 2..3600). A gravacao agora e
+ * incremental (kernel.c serial_log_save: so o trecho novo, no fim do arquivo),
+ * entao pode ser frequente: com 300 s o sync flood de 16/12/2026 01:58 levou
+ * os ultimos 5 minutos do log. */
+#define TH_SLOG_DEF 10
 
 static int thermal_thread(void* arg) {
   int ticks = 0, sub = 0, last_logged = HW_NONE, was_stale = 0, was_rstale = 0;
   int every = env_int("LOGEVERY", TH_LOG_DEF), tl_dirty = 0;
+  int s_every = env_int("SERIALEVERY", TH_SLOG_DEF);
   uint32_t tl_saved = 0, sl_saved = 0;
   (void)arg;
   if (every < 30 || every > 3600) every = TH_LOG_DEF;
+  if (s_every < 2 || s_every > 3600) s_every = TH_SLOG_DEF;
   for (;;) {
     char line[384];
     int t, hot, g, full = sub == 0, changed;
@@ -670,8 +677,8 @@ static int thermal_thread(void* arg) {
         tl_saved = now;
       }
       /* SERIAL.LOG: so se mudou (serial_log_save olha) e no maximo a cada
-       * LOGEVERY s; antes de programa rodar, o module.c grava tambem */
-      if (now - sl_saved >= (uint32_t)every * 1000u) {
+       * SERIALEVERY s; antes de programa rodar, o module.c grava tambem */
+      if (now - sl_saved >= (uint32_t)s_every * 1000u) {
         (void)serial_log_save();
         sl_saved = now;
       }

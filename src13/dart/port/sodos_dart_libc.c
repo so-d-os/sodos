@@ -282,6 +282,17 @@ int sodos_dart_attr_getstack(const pthread_attr_t* a, void** addr, size_t* size)
   return pthread_attr_getstack(a, addr, size);
 }
 
+/* close_range (Linux 5.9): o dart:io (process_linux.cc, Dart do Flutter
+ * 3.47) fecha assim os descritores herdados. Aqui fecha um por um, ate o
+ * limite de descritores do SODOS. */
+int close_range(unsigned int first, unsigned int last, int flags) {
+  unsigned int fd;
+  (void)flags;
+  if (last > 1023u) last = 1023u;
+  for (fd = first; fd <= last; fd++) close((int)fd);
+  return 0;
+}
+
 /* ---- inotify: o kernel nao avisa mudancas -------------------------------- */
 
 int inotify_init1(int flags) {

@@ -385,9 +385,11 @@ unimpl:
 #ifndef __i386__
 #define SLOT(n)                                                                                        \
   static WINAPI long com_slot##n(struct comobj* self, uintptr_t a1, uintptr_t a2, uintptr_t a3,       \
-                                 uintptr_t a4, uintptr_t a5, uintptr_t a6) {                          \
-    uintptr_t a[6];                                                                                    \
+                                 uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7,              \
+                                 uintptr_t a8, uintptr_t a9, uintptr_t a10) {                         \
+    uintptr_t a[10];                                                                                   \
     a[0] = a1; a[1] = a2; a[2] = a3; a[3] = a4; a[4] = a5; a[5] = a6;                                  \
+    a[6] = a7; a[7] = a8; a[8] = a9; a[9] = a10;                                                       \
     return com_dispatch(self, n, a);                                                                   \
   }
 SLOT(0) SLOT(1) SLOT(2) SLOT(3) SLOT(4) SLOT(5) SLOT(6) SLOT(7) SLOT(8) SLOT(9)
@@ -673,6 +675,21 @@ static long winrt_not_registered(char* name, void** out) {
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
 #endif
+/* IID de uma interface generica do WinRT (IIterable<T>...): o Windows monta
+ * a assinatura pelo IRoMetaDataLocator e tira um GUID v5. Aqui nao ha
+ * metadados do WinRT: recusa com a pilha certa (stdcall de 5 argumentos; o
+ * stub generico do WINE32 voltava com ret 0 e o clr.dll do .NET Framework
+ * caia logo depois). */
+static WINAPI long RoGetParameterizedTypeInstanceIID(DWORD n, const wchar16** names, const void* locator,
+                                                     uint8_t* iid, void** extra) {
+  (void)n;
+  (void)names;
+  (void)locator;
+  if (iid) memset(iid, 0, 16);
+  if (extra) *extra = 0;
+  return (long)0x80004001; /* E_NOTIMPL */
+}
+static WINAPI void RoFreeParameterizedTypeExtra(void* extra) { (void)extra; }
 static WINAPI long RoGetActivationFactory(struct hstring* cls, const uint8_t* iid, void** out) {
   char* name = whstring8(cls);
   struct comobj* o;
@@ -783,7 +800,7 @@ const struct wine_sym winrt_syms[] = {{"WindowsCreateString", (void*)wWindowsCre
                                       S(WindowsTrimStringStart),
                                       S(WindowsTrimStringEnd),
                                       S(RoParseTypeName),
-                                      S(RoGetActivationFactory),
+                                      S(RoGetActivationFactory), S(RoGetParameterizedTypeInstanceIID), S(RoFreeParameterizedTypeExtra),
                                       S(RoActivateInstance),
                                       S(RoGetErrorReportingFlags),
                                       S(RoOriginateError),

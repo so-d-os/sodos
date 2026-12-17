@@ -399,6 +399,24 @@ int disk_read_sectors(uint32_t drive, uint32_t lba, uint32_t count, void* buffer
   return rc;
 }
 
+/* NVMe tem trava propria (nvme.c lk_on): a transferencia pode sair do BKL */
+static int disk_io_nobkl(uint32_t drive) {
+  return (drive == DISK_NVME || DISK_IS_NVMEP(drive)) && kt_in_thread();
+}
+int disk_read_sectors_io(uint32_t drive, uint32_t lba, uint32_t count, void* buffer) {
+  uint64_t fl;
+  int rc, d;
+  if (!disk_io_nobkl(drive)) return disk_read_sectors(drive, lba, count, buffer);
+  dstat_io(drive, 0, count);          /* antes: com o BKL, o pid e o desta thread */
+  d = kt_bkl_out_io();
+  __asm__ volatile ("pushfq; pop %0" : "=r"(fl));
+  __asm__ volatile ("cli" ::: "memory");
+  rc = disk_read_sectors_locked(drive, lba, count, buffer);
+  if (fl & 0x200u) __asm__ volatile ("sti" ::: "memory");
+  kt_bkl_in_io(d);
+  return rc;
+}
+
 int disk_read_sector(uint32_t drive, uint32_t lba, void* buffer) {
   uint64_t fl;
   int rc;
@@ -524,6 +542,20 @@ int disk_write_sectors(uint32_t drive, uint32_t lba, uint32_t count, const void*
   __asm__ volatile ("cli" ::: "memory");
   rc = disk_write_sectors_locked(drive, lba, count, buffer);
   if (fl & 0x200u) __asm__ volatile ("sti" ::: "memory");
+  return rc;
+}
+
+int disk_write_sectors_io(uint32_t drive, uint32_t lba, uint32_t count, const void* buffer) {
+  uint64_t fl;
+  int rc, d;
+  if (!disk_io_nobkl(drive)) return disk_write_sectors(drive, lba, count, buffer);
+  dstat_io(drive, 1, count);
+  d = kt_bkl_out_io();
+  __asm__ volatile ("pushfq; pop %0" : "=r"(fl));
+  __asm__ volatile ("cli" ::: "memory");
+  rc = disk_write_sectors_locked(drive, lba, count, buffer);
+  if (fl & 0x200u) __asm__ volatile ("sti" ::: "memory");
+  kt_bkl_in_io(d);
   return rc;
 }
 
@@ -765,15 +797,39 @@ void putc(char c) {
 
 void puts_k(const char* s) { while (*s) putc(*s++); }
 
-/* Historico do log serial: o SERIAL.LOG do boot anterior (log, n bytes) vai
- * tambem para D:\LOG\SERIAL\AAAAMMDD-HHMMSS.LOG, com a data e a hora daquele
- * boot, tiradas da linha "[ver] AAAA-MM-DD hh:mm:ss" do proprio log. Um
- * arquivo por boot (ate 1,2 MB cada); ficam os SLH_KEEP mais novos. Sem a
- * linha [ver] (log cortado, relogio sem data) o nome e SEMDATA.LOG, que o
- * proximo assim sobrescreve. */
+/* Copia from para to em blocos de ate bufsz bytes (file_read_at e
+ * file_write_at): o SERIAL.LOG da gravacao incremental chega a 6 MB, mais que
+ * qualquer buffer do kernel. Devolve quantos bytes foram copiados (< total =
+ * parou no meio) ou -1 se nem o primeiro bloco foi gravado. */
+static int slog_copy(const char* from, const char* to, char* buf, int bufsz, int total) {
+  uint32_t off = 0;
+  while ((int)off < total) {
+    int want = total - (int)off, k;
+    if (want > bufsz) want = bufsz;
+    k = file_read_at(from, off, buf, want);
+    if (k <= 0) break;
+    if (off == 0) {
+      if (file_save(to, buf, k) < 0) return -1;
+    } else if (file_write_at(to, off, buf, k, ~0u) != 0) {
+      break;
+    }
+    off += (uint32_t)k;
+  }
+  return (int)off;
+}
+
+/* Historico do log serial: o SERIAL.LOG do boot anterior vai tambem para
+ * D:\LOG\SERIAL\AAAAMMDD-HHMMSS.LOG, com a data e a hora daquele boot, tiradas
+ * da linha "[ver] AAAA-MM-DD hh:mm:ss" do comeco do log (log, n bytes). O
+ * arquivo inteiro (from, total bytes; ate 6 MB) e copiado em blocos pelo buf:
+ * antes ia so o que cabia no buffer (1,2 MB) e o fim, onde esta a falha,
+ * sumia (Ctrl+Alt+Del de 16/12/2026 14:44: o log parava as 12:10). Um
+ * arquivo por boot; ficam os SLH_KEEP mais novos. Sem a linha [ver] (log
+ * cortado, relogio sem data) o nome e SEMDATA.LOG, que o proximo assim
+ * sobrescreve. */
 #define SLH_KEEP 60
 int file_list_long(const char* path, char* out, int max);
-static void serial_log_history(const char* log, int n) {
+static void serial_log_history(const char* log, int n, const char* from, int total, char* buf, int bufsz) {
   static const char dir[] = "D:\\LOG\\SERIAL";
   static char lista[8192];
   char path[64], nome[24];
@@ -805,7 +861,8 @@ static void serial_log_history(const char* log, int n) {
   for (k = 0; nome[k]; k++) path[len++] = nome[k];
   path[len++] = '.'; path[len++] = 'L'; path[len++] = 'O'; path[len++] = 'G';
   path[len] = 0;
-  if (file_save(path, log, n) < 0) {
+  /* daqui em diante log pode ser o proprio buf: o nome ja foi tirado dele */
+  if ((from && total > 0) ? slog_copy(from, path, buf, bufsz, total) < 0 : file_save(path, log, n) < 0) {
     serial_puts("[serial] historico: nao gravou ");
     serial_puts(path);
     serial_puts("\n");
@@ -845,6 +902,7 @@ static void serial_log_history(const char* log, int n) {
 /* Grava o log da COM1 deste boot em D:\LOG\SERIAL.LOG (sobrescreve). O PC
  * real nao tem serial: o diagnostico (USB, NVMe, rede) vem por aqui, e o
  * Windows le o arquivo no E:. Chamado no fim do boot e pelo MOUSE e pelo USB. */
+#define SLOG_FILE_MAX (6u * 1024u * 1024u)
 int serial_log_save(void) {
   extern uint32_t serial_log_tail(char* out, uint32_t max, uint32_t* skipped);
   /* cabeca + marca + final, num buffer fixo: na hora da falha (o motivo de
@@ -856,22 +914,59 @@ int serial_log_save(void) {
   static int old_done;
   static uint32_t saved_total = 0xFFFFFFFFu;
   extern uint32_t serial_log_total(void);
-  uint32_t total = serial_log_total();
+  extern uint32_t serial_log_from(uint32_t from, char* out, uint32_t max);
+  /* Gravacao incremental: depois de uma gravacao inteira com a cabeca cheia
+   * (192 KB) e a marca, so o que entrou no anel desde entao vai para o fim do
+   * arquivo (file_write_at). Antes cada gravacao reescrevia ate 1,2 MB com o
+   * BKL, e por isso o termico so gravava a cada 300 s: o sync flood de
+   * 16/12/2026 01:58 levou os ultimos 5 minutos do log. Passando de
+   * SLOG_FILE_MAX, volta a gravacao inteira (cabeca + ultimo 1 MB). */
+  static uint32_t inc_pos, inc_size;
+  static int inc_ok;
+  uint32_t total = serial_log_total(), k;
+  int rc;
   if (!drives_is_mounted('D')) return -1;
   /* Nada novo desde a ultima gravacao: nao regrava (eram ate 1,2 MB por vez,
    * com o BKL, so para repetir o mesmo arquivo). */
   if (total == saved_total) return 0;
+  if (inc_ok) {
+    k = serial_log_from(inc_pos, out, 1024u * 1024u);
+    if (k != ~0u && inc_size + k <= SLOG_FILE_MAX) {
+      if (!k || file_write_at("D:\\LOG\\SERIAL.LOG", inc_size, out, (int)k, ~0u) == 0) {
+        inc_pos += k;
+        inc_size += k;
+        saved_total = total;
+        return 0;
+      }
+    }
+    inc_ok = 0;   /* o anel passou do ponto, o arquivo cresceu demais ou erro */
+  }
   saved_total = total;
   (void)drives_mkdir("D:\\LOG");
   /* Primeira gravacao deste boot: o log do boot anterior vira SERIAL.OLD.
    * Sem isto um reboot apagava o que aconteceu antes dele (o Explorer que
    * nao abriu na build 36 sumiu assim). */
   if (!old_done) {
-    int k = file_load("D:\\LOG\\SERIAL.LOG", out, (int)sizeof(out));
+    /* Inteiro: com a gravacao incremental o SERIAL.LOG passa de 1,2 MB (ate
+     * SLOG_FILE_MAX), e o file_load no out guardava so o comeco; o fim, com a
+     * hora da falha, nunca chegava ao SERIAL.OLD. Agora o arquivo e renomeado
+     * (ou, se a unidade nao renomeia, copiado em blocos); o out carrega so o
+     * comeco, para o nome do historico. */
+    static const char lg[] = "D:\\LOG\\SERIAL.LOG", od[] = "D:\\LOG\\SERIAL.OLD";
+    int sz = file_size(lg);
+    /* a linha [ver] fica nos primeiros ~12 KB: 192 KB sobram, e o resto do
+     * out serve de buffer da copia */
+    int k = sz > 0 ? file_read_at(lg, 0, out, sz < (int)(192u * 1024u) ? sz : (int)(192u * 1024u)) : 0;
     old_done = 1;
     if (k > 0) {
-      (void)file_save("D:\\LOG\\SERIAL.OLD", out, k);
-      serial_log_history(out, k);
+      const char* src = od;
+      (void)drives_del(od);
+      if (drives_rename(lg, od) != 0) {
+        if (slog_copy(lg, od, out + k, (int)sizeof(out) - k, sz) < sz)
+          serial_puts("[serial] SERIAL.OLD: copia incompleta\n");
+        src = lg;   /* o SERIAL.LOG ainda existe; o file_save abaixo o refaz */
+      }
+      serial_log_history(out, k, src, sz, out, (int)sizeof(out));
     }
   }
   for (t = 0; t < n; t++) out[t] = s[t];
@@ -880,8 +975,15 @@ int serial_log_save(void) {
     { uint32_t k; for (k = 0; k + 1 < sizeof(mark); k++) out[n + k] = mark[k]; }
     t += (uint32_t)sizeof(mark) - 1;
   }
-  (void)skipped;
-  return file_save("D:\\LOG\\SERIAL.LOG", out, (int)(n + t));
+  rc = file_save("D:\\LOG\\SERIAL.LOG", out, (int)(n + t));
+  /* A proxima pode ser incremental se a cabeca ja estava cheia e a marca foi
+   * gravada: o anel no arquivo vai de skipped ate skipped + (t - marca). */
+  inc_ok = rc == 0 && n >= 192u * 1024u && t > 0;
+  if (inc_ok) {
+    inc_pos = skipped + t - ((uint32_t)sizeof(mark) - 1u);
+    inc_size = n + t;
+  }
+  return rc;
 }
 
 /* Log para debug de fdisk (partition.c chama) */

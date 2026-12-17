@@ -421,7 +421,7 @@ static int shot_async(uint8_t* rgb, int w, int h) {
   if (shot_q.fim - shot_q.ini >= SHOT_FILA) return -1;
   if (!shot_q.tid || !kt_thread_alive(shot_q.tid)) {
     if (kt_online_count() < 2) return -1;
-    shot_q.tid = kt_thread_create_kernel(shot_worker, 0, 65536, ~1u);
+    shot_q.tid = kt_thread_create_kernel(shot_worker, 0, 65536, ~(kt_mask_t)1);
     if (shot_q.tid <= 0) {
       shot_q.tid = 0;
       serial_puts("[prtscr] thread do PNG nao criada: grava no laco do WIN\n");

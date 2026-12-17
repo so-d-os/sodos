@@ -87,11 +87,18 @@ static WINAPI BOOL GetModuleHandleExW(DWORD flags, const wchar16* name, HANDLE* 
   if (flags & 4) { /* FROM_ADDRESS */
     struct wmod* m;
     uintptr_t a = (uintptr_t)name;
-    for (m = wp()->mods; m; m = m->next)
+    for (m = wp()->mods; m; m = m->next) {
       if (m->base && a >= (uintptr_t)m->base && a < (uintptr_t)m->base + m->size) {
         *out = m->base;
         return 1;
       }
+      /* DLL embutida (sem imagem): o handle e a propria estrutura. O
+       * mscoreei.dll confere o handle do mscoree.dll assim. */
+      if (!m->base && a == (uintptr_t)m) {
+        *out = (HANDLE)m;
+        return 1;
+      }
+    }
     *out = 0;
     return 0;
   }
@@ -395,9 +402,37 @@ void* wine_nt_stub(const char* dll, const char* name) {
   return nt_stub(name);
 }
 
+/* "GetFullPathName" sem A/W: no Windows nao existe. O P/Invoke do .NET
+ * Framework tenta o nome cru antes do ...W; com o stub "devolve 0" ele usava
+ * o stub (o ZLauncher, ofuscado, se perdia). Se a variante A ou W existe, o
+ * nome cru fica NULL, sem stub. */
+static int aw_variant_exists(struct wmod* m, const char* name) {
+  char b[160];
+  size_t n = strlen(name);
+  if (n < 2 || n + 2 > sizeof(b)) return 0;
+  if (name[n - 1] == 'A' || name[n - 1] == 'W') {
+    /* "GetStockObjectW": so existe GetStockObject. O P/Invoke tenta o ...W
+     * primeiro; com o stub ele nunca chegava ao nome certo (o HwndWrapper
+     * do WPF ficava sem pincel e sem janela). Nome-base que existe = NULL. */
+    memcpy(b, name, n - 1);
+    b[n - 1] = 0;
+    return pe_getproc(m, b) != 0;
+  }
+  memcpy(b, name, n);
+  b[n + 1] = 0;
+  b[n] = 'W';
+  if (pe_getproc(m, b)) return 1;
+  b[n] = 'A';
+  return pe_getproc(m, b) != 0;
+}
+
 static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
   struct wmod* m = pe_from_handle(h);
   void* f = m ? pe_getproc(m, name) : 0;
+  if (!f && m && (uintptr_t)name > 0xFFFF && aw_variant_exists(m, name)) {
+    wset_lasterr(127); /* ERROR_PROC_NOT_FOUND */
+    return 0;
+  }
   if (!f && m && (uintptr_t)name > 0xFFFF && strncmp(m->name, "ntdll", 5) == 0 &&
       ((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w')) && name[2] >= 'A' &&
       name[2] <= 'Z' && !nt_absent(name)) {
@@ -482,6 +517,12 @@ static WINAPI void* GetProcAddress(HANDLE h, const char* name) {
     }
     wset_lasterr(ERROR_PROC_NOT_FOUND);
   }
+#ifdef __i386__
+  {
+    void* pe_trace_wrap_gpa(const char* name, void* fn); /* pe.c: WINE32TRACE */
+    f = pe_trace_wrap_gpa(name, f);
+  }
+#endif
   return f;
 }
 static WINAPI DWORD GetModuleFileNameA(HANDLE h, char* buf, DWORD n) {
@@ -596,15 +637,24 @@ static WINAPI void* LocalFree(void* p) {
 }
 
 /* ---------- sincronizacao ---------- */
+/* Layout e valores do RTL_CRITICAL_SECTION do Windows: LockCount -1 = livre,
+ * OwningThread = id da thread. O CrstBase::Enter do CLR (.NET Framework) le
+ * os dois direto: com 0 = livre e o TEB como dono, toda entrada girava e
+ * cedia a CPU umas 7 vezes antes de chamar o EnterCriticalSection, e o
+ * ZLauncher (WPF) levava minutos para andar um pouco.
+ * Palavra do futex: -1 livre, 0 travado, 1 travado com alguem esperando. */
 struct critsec {
   void* debug;
-  volatile int lock;      /* LockCount: palavra do futex */
+  volatile int lock;      /* LockCount */
   int recursion;
-  volatile uintptr_t owner;
+  volatile uintptr_t owner; /* OwningThread: o tid */
   HANDLE sem;
   uintptr_t spin;
 };
-static WINAPI void InitializeCriticalSection(struct critsec* c) { memset(c, 0, sizeof(*c)); }
+static WINAPI void InitializeCriticalSection(struct critsec* c) {
+  memset(c, 0, sizeof(*c));
+  c->lock = -1;
+}
 static WINAPI BOOL InitializeCriticalSectionAndSpinCount(struct critsec* c, DWORD s) {
   InitializeCriticalSection(c);
   c->spin = s;
@@ -616,43 +666,42 @@ static WINAPI BOOL InitializeCriticalSectionEx(struct critsec* c, DWORD s, DWORD
 }
 static WINAPI void DeleteCriticalSection(struct critsec* c) { (void)c; }
 static WINAPI BOOL TryEnterCriticalSection(struct critsec* c) {
-  uintptr_t me = (uintptr_t)wteb();
+  uintptr_t me = (uintptr_t)GetCurrentThreadId();
   if (c->owner == me) {
     c->recursion++;
     return 1;
   }
-  if (__sync_val_compare_and_swap(&c->lock, 0, 1) != 0) return 0;
+  if (__sync_val_compare_and_swap(&c->lock, -1, 0) != -1) return 0;
   c->owner = me;
   c->recursion = 1;
   return 1;
 }
 static WINAPI void EnterCriticalSection(struct critsec* c) {
-  uintptr_t me = (uintptr_t)wteb();
+  uintptr_t me = (uintptr_t)GetCurrentThreadId();
   if (c->owner == me) {
     c->recursion++;
     return;
   }
-  /* mutex de futex: 0 livre, 1 travado, 2 travado com alguem esperando.
-   * Quem acorda pega com 2 (pode haver outro esperando), senao o Leave nao
+  /* Quem acorda pega com 1 (pode haver outro esperando), senao o Leave nao
    * acorda ninguem e a outra thread dorme para sempre. */
   {
-    int v = __sync_val_compare_and_swap(&c->lock, 0, 1);
-    if (v != 0) {
-      if (v != 2) v = __sync_lock_test_and_set(&c->lock, 2);
+    int v = __sync_val_compare_and_swap(&c->lock, -1, 0);
+    if (v != -1) {
+      if (v != 1) v = __sync_lock_test_and_set(&c->lock, 1);
       uint64_t t0 = wnow_ms();
       int noted = 0;
-      if (v != 0) wwait_begin("secao critica", c, (uint64_t)c->owner, 0, __builtin_return_address(0));
-      while (v != 0) {
+      if (v != -1) wwait_begin("secao critica", c, (uint64_t)c->owner, 0, __builtin_return_address(0));
+      while (v != -1) {
         if (wine_debug >= 2) {
-          k_futex_wait(&c->lock, 2, 5000);
+          k_futex_wait(&c->lock, 1, 5000);
           if (!noted && wnow_ms() - t0 > 5000) {
             noted = 1;
             wwait_note("secao critica", __builtin_return_address(0), wnow_ms() - t0);
           }
         } else {
-          k_futex_wait(&c->lock, 2, -1);
+          k_futex_wait(&c->lock, 1, -1);
         }
-        v = __sync_lock_test_and_set(&c->lock, 2);
+        v = __sync_lock_test_and_set(&c->lock, 1);
       }
       wwait_end();
     }
@@ -663,7 +712,7 @@ static WINAPI void EnterCriticalSection(struct critsec* c) {
 static WINAPI void LeaveCriticalSection(struct critsec* c) {
   if (--c->recursion > 0) return;
   c->owner = 0;
-  if (__sync_lock_test_and_set(&c->lock, 0) == 2) k_futex_wake(&c->lock, 1);
+  if (__sync_lock_test_and_set(&c->lock, -1) == 1) k_futex_wake(&c->lock, 1);
 }
 static WINAPI void InitializeSRWLock(void** l) { *l = 0; }
 /* SRW: -1 = escritor, n > 0 = n leitores, 0 = livre. Espera girando com
@@ -1412,6 +1461,10 @@ static WINAPI int MultiByteToWideChar(DWORD cp, DWORD fl, const char* s, int n, 
   len = wutf8_to_16(s, n, 0, 0);
   if (!max) return len;
   if (len > max) {
+    /* o Windows preenche o que cabe antes de falhar: o CString do ATL
+     * (SetupEngine do .NET 4.6.2) pede o tamanho, reserva um a menos (sem o
+     * NUL) e converte com -1 contando com isso */
+    wutf8_to_16(s, n, d, max);
     wset_lasterr(ERROR_INSUFFICIENT_BUFFER);
     return 0;
   }
@@ -1432,6 +1485,7 @@ static WINAPI int WideCharToMultiByte(DWORD cp, DWORD fl, const wchar16* s, int 
   len = wutf16_to_8(s, n, 0, 0);
   if (!max) return len;
   if (len > max) {
+    wutf16_to_8(s, n, d, max); /* como acima: preenche o que cabe */
     wset_lasterr(ERROR_INSUFFICIENT_BUFFER);
     return 0;
   }
@@ -1450,6 +1504,22 @@ static WINAPI DWORD FormatMessageW(DWORD fl, const void* src, DWORD id, DWORD la
      * (CoreMessagingXP: HRESULT desconhecido -> FormatMessage -> fail fast) */
     static volatile int nlog;
     if (__sync_fetch_and_add(&nlog, 1) < 16) wlogx("FormatMessageW, codigo ", id);
+#ifdef __i386__
+    { /* WINE32TRACE=2: as chamadas que levaram ao primeiro E_NOTIMPL */
+      static volatile int ndump;
+      void pe_trace_dump(void); /* pe.c */
+      static volatile int ndump0;
+      if (id == 0x80004001u && __sync_fetch_and_add(&ndump, 1) == 0) {
+        wlog("FormatMessageW E_NOTIMPL: ultimas chamadas", "");
+        pe_trace_dump();
+      }
+      /* codigo 0: uma falha sem GetLastError ("Erro do Windows 0." do .NET) */
+      if (id == 0 && __sync_fetch_and_add(&ndump0, 1) == 0) {
+        wlog("FormatMessageW codigo 0: ultimas chamadas", "");
+        pe_trace_dump();
+      }
+    }
+#endif
   }
   (void)src;
   (void)lang;

@@ -879,6 +879,42 @@ int mod_kill(uint32_t pid) {
   return n;
 }
 
+/* Encerra os programas que pid abriu aninhados (prev aponta para ele, direto
+ * ou nao) e depois o proprio pid com a cadeia dele. Antes o kill de uma
+ * tarefa so andava para cima a partir do pid guardado nela: o Command de um
+ * BAT encerrado deixava o EXE que o BAT rodava vivo e sem tarefa no WIN
+ * (ZLauncher.exe com 440 MB presos, 17/12/2026). */
+int mod_kill_tree(uint32_t pid, int (*skip)(uint32_t)) {
+  int n = 0, i, guard = 0;
+  if (!pid) return 0;
+  for (;;) {
+    uint32_t c = 0;
+    /* skip: aninhado que e de outra tarefa do WIN (ela encerra o seu) */
+    for (i = 0; i < LIVE_MAX; i++)
+      if (live[i].pid && live[i].pid != pid && mod_chain_has(live[i].pid, pid) &&
+          !(skip && skip(live[i].pid))) {
+        c = live[i].pid;
+        break;
+      }
+    if (!c || guard++ >= LIVE_MAX) break;
+    n += mod_kill(c);   /* anda para cima: passa por pid */
+  }
+  return n + mod_kill(pid);
+}
+
+/* So o pid, sem a cadeia de cima (programa sem tarefa no WIN). */
+int mod_kill_one(uint32_t pid) {
+  int i = live_find(pid), id;
+  if (i < 0) return 0;
+  id = live[i].id;
+  live[i].pid = 0;
+  serial_puts("[mod] encerrado a forca (sem tarefa) pid=");
+  serial_hex32(pid);
+  serial_puts("\n");
+  exec_release(pid, id);
+  return 1;
+}
+
 static int mod_exec_run(const char* path, int argc, char** argv);
 
 /* Toda execucao vai para o log do sistema (Ctrl+F12): linha de comando e

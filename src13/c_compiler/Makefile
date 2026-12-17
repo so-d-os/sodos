@@ -40,7 +40,7 @@ CC_SRC = cc/main.c cc/util.c cc/lex.c cc/pp.c cc/type.c cc/parse.c cc/gen.c cc/g
 all: $(LINK) $(SOXRUN) $(HCC) $(O)/KERNEL.IMP $(O)/LIBC.DLL $(O)/CRT0.OBJ $(O)/HELLO.EXE $(O)/CRASHT.EXE $(O)/SOCKT.EXE $(O)/SIGT64.EXE $(O)/FAT32T.EXE \
 	$(O)/CC.EXE $(O)/LINK.EXE $(O)/TLS.DLL $(O)/HTTPS.EXE $(O)/GUI.DLL $(O)/IMG.DLL \
 	$(O)/BROWSER.EXE $(O)/IMAGEVW.EXE $(O)/VIDPLAY.EXE $(O)/WEBCAMV.EXE $(O)/FONTADV.EXE $(O)/COMMAND.EXE $(O)/HTTPD.EXE \
-	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/MEMAVISO.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/MKTHUMB.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/GPUTESTE.EXE $(O)/GPUJAN.EXE $(O)/SOMDIAG.EXE \
+	$(O)/WIDGETS.EXE $(O)/EXPLORER.EXE $(O)/TASKMGR.EXE $(O)/MEMAVISO.EXE $(O)/NOTEPAD.EXE $(O)/VIDEOCFG.EXE $(O)/TELAS.EXE $(O)/IMGBIG.DLL $(O)/AIPANEL.EXE $(O)/MENUCFG.EXE $(O)/TEMAS.EXE $(O)/TEMAAPL.EXE $(O)/MKTHUMB.EXE $(O)/WINTAB.EXE $(O)/RECORTE.EXE $(O)/WINMENU.EXE $(O)/LAUNCHER.EXE $(O)/LINKEXT.EXE $(O)/DISKSYNC.EXE $(O)/AUTOCLIQ.EXE $(O)/PENDRIVE.EXE $(O)/PLAY.EXE $(O)/HDAVERB.EXE $(O)/GPUTESTE.EXE $(O)/GPUJAN.EXE $(O)/SOMDIAG.EXE \
 	$(O)/WGET.EXE $(O)/UNTAR.EXE $(O)/BAT.EXE $(O)/POSIX.DLL $(O)/LIBCX.DLL $(O)/XHELLO.EXE \
 	$(O)/TERM.DLL $(O)/TTERM.EXE $(O)/GLIB.DLL $(O)/TGLIB.EXE \
 	$(O)/POSIXX.DLL $(O)/MC.EXE $(O)/TOP.EXE $(O)/COBRA.EXE $(O)/WIFI.EXE $(O)/XCOPY.EXE $(O)/GIT.EXE $(O)/MAKE.EXE $(O)/CURL.EXE $(O)/PCILS.EXE $(O)/GPTLS.EXE $(O)/SPART.EXE $(O)/GUARDIAN.EXE $(O)/CHKDISK.EXE $(O)/RECVID.EXE \
@@ -719,6 +719,11 @@ $(O)/WINTAB.EXE: ../utils/wintab.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.D
 $(O)/RECORTE.EXE: ../utils/recorte.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
 	$(HCC) -o $@ ../utils/recorte.c
 
+# LAUNCHER.EXE: menu do botao SODOS com [Launcher] Enabled=1 no WIN.CFG
+# (vai para D:\SODOS\SYSTEM\APPS); residente como o WINMENU.
+$(O)/LAUNCHER.EXE: ../utils/launcher.c ../video/wfont.c ../video/wfont.h $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
+	$(HCC) -o $@ ../utils/launcher.c
+
 # WINMENU.EXE: menu da tecla Win (\SODOS), busca num painel transparente;
 # fica residente depois da primeira tecla, como o WINTAB.
 $(O)/WINMENU.EXE: ../utils/winmenu.c ../video/wfont.c ../video/wfont.h $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL
@@ -748,6 +753,30 @@ $(B)/gpujan.o: ../utils/gpujan.c include/so.h | $(B)
 	  -mcmodel=large -fno-asynchronous-unwind-tables -nostdinc -isystem include -Wall -c $< -o $@
 $(O)/GPUJAN.EXE: $(B)/x_crt0_64libc.o $(B)/gpujan.o $(LIBC64_OBJ) $(LINK64) $(O)/KERNEL.IMP
 	$(LINK64) /out:$@ $(B)/x_crt0_64libc.o $(B)/gpujan.o $(LIBC64_OBJ) $(O)/KERNEL.IMP
+
+# MCADUMP.EXE: bancos de machine check (MCA) de cada CPU, o rastro de um reset
+# por sync flood. 64 bits pelo rdmsr (o cc nao tem asm inline em 32 bits).
+$(B)/mcadump.o: ../utils/mcadump.c include/so.h | $(B)
+	gcc -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
+	  -mcmodel=large -fno-asynchronous-unwind-tables -nostdinc -isystem include -Wall -c $< -o $@
+$(O)/MCADUMP.EXE: $(B)/x_crt0_64libc.o $(B)/mcadump.o $(LIBC64_OBJ) $(LINK64) $(O)/KERNEL.IMP
+	$(LINK64) /out:$@ $(B)/x_crt0_64libc.o $(B)/mcadump.o $(LIBC64_OBJ) $(O)/KERNEL.IMP
+
+# PCIAER.EXE: status AER (sticky) de cada placa PCIe, a outra metade do rastro
+# de um sync flood. 64 bits pelo rdmsr do MMIO_CONF_BASE.
+$(B)/pciaer.o: ../utils/pciaer.c include/so.h | $(B)
+	gcc -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
+	  -mcmodel=large -fno-asynchronous-unwind-tables -nostdinc -isystem include -Wall -c $< -o $@
+$(O)/PCIAER.EXE: $(B)/x_crt0_64libc.o $(B)/pciaer.o $(LIBC64_OBJ) $(LINK64) $(O)/KERNEL.IMP
+	$(LINK64) /out:$@ $(B)/x_crt0_64libc.o $(B)/pciaer.o $(LIBC64_OBJ) $(O)/KERNEL.IMP
+
+# BERT.EXE: Boot Error Record Table do ACPI (erro fatal do boot anterior que o
+# firmware guardou antes de limpar os bancos MCA).
+$(B)/bert.o: ../utils/bert.c include/so.h | $(B)
+	gcc -m64 -O2 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -mno-red-zone \
+	  -mcmodel=large -fno-asynchronous-unwind-tables -nostdinc -isystem include -Wall -c $< -o $@
+$(O)/BERT.EXE: $(B)/x_crt0_64libc.o $(B)/bert.o $(LIBC64_OBJ) $(LINK64) $(O)/KERNEL.IMP
+	$(LINK64) /out:$@ $(B)/x_crt0_64libc.o $(B)/bert.o $(LIBC64_OBJ) $(O)/KERNEL.IMP
 
 # SOMDIAG.EXE: RAM do EC e foto do FCH da AMD (alto-falante mudo no boot frio, docs/AUDIO.md).
 $(O)/SOMDIAG.EXE: ../utils/somdiag.c $(HCC) $(HEADERS) $(O)/KERNEL.IMP $(O)/LIBC.DLL

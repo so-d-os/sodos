@@ -11,3 +11,9 @@ CONFIG_VGA_PCI=y
 # isa-debug-exit: o guest de teste sai do QEMU com um outb.
 CONFIG_ISA_DEBUG=y
 CONFIG_TEST_DEVICES=y
+# Windows 11 com o acelerador sodosvm (16/12/2026): AHCI (o storahci do
+# Windows), UHCI + usb-tablet (mouse absoluto) e HPET.
+CONFIG_AHCI_ICH9=y
+CONFIG_USB_UHCI=y
+CONFIG_USB_HID=y
+CONFIG_HPET=y
