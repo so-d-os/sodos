@@ -40,6 +40,15 @@
 #define RC_N 4u                        /* janelas so de leitura para fat_next */
 #define RUN_MAX (1024u * 1024u)        /* leitura direta: ate 1 MB por vez */
 #define POS_N 8u                       /* posicoes de leitura guardadas */
+/* Indice de cadeia (cix_*): o cluster a cada CIX_STRIDE da cadeia de um
+ * arquivo, pela chave do primeiro cluster. Sem ele uma leitura ou gravacao
+ * fora de sequencia andava a cadeia desde o comeco: 5 ms por leitura
+ * aleatoria num arquivo de 1 GB (o disco do Windows no QEMU, 18/12/2026:
+ * FREADT, 4 KB aleatorio 5 ms x sequencial 0,1 ms), e toda gravacao zera as
+ * posicoes (pos_clear). Com ele o salto anda no maximo CIX_STRIDE-1 elos. */
+#define CIX_N 128u                     /* cadeias com indice (o disco do QEMU tem ~110 partes) */
+#define CIX_STRIDE 64u                 /* clusters entre amostras */
+#define CIX_S 2048u                    /* amostras por cadeia (8 KB; 4 GB com clusters de 32 KB) */
 /* Cache de pastas: sem ele cada stat/abertura relia do disco um cluster por
  * nivel do caminho, e quem vigia arquivos (o fs.watchFile do Claude Code, a
  * PONTE) deixava a luz do disco piscando sem parar. */
@@ -93,6 +102,15 @@ struct vol {
     uint32_t first, n, stamp;
   } rc[RC_N];
   uint32_t rc_tick;
+  /* Indice de cadeia (ver CIX_N). s[k] = cluster de indice k*CIX_STRIDE,
+   * valido para k < n. Liberar qualquer cadeia (chain_free) zera tudo: o
+   * primeiro cluster de um arquivo apagado pode virar o de outro. Crescer
+   * no fim nao muda o que ja esta no indice. */
+  struct cixent {
+    uint32_t first, n, stamp;
+    uint32_t* s;
+  } cix[CIX_N];
+  uint32_t cix_tick;
   /* Cache de pastas (dc_*): clusters de pasta lidos, ate DC_BYTES. Toda
    * gravacao do volume passa por vwrite, que copia para o cache o que foi
    * para o disco; assim o cache e sempre igual ao disco. */
@@ -583,6 +601,8 @@ static void f_umount(void* p) {
     uint32_t i;
     for (i = 0; i < RC_N; i++)
       if (v->rc[i].buf) h->free(v->rc[i].buf);
+    for (i = 0; i < CIX_N; i++)
+      if (v->cix[i].s) h->free(v->cix[i].s);
   }
   h->free(v);
 }
@@ -692,6 +712,68 @@ static struct fpos* pos_victim(struct vol* v) {
   return &v->pos[best];
 }
 
+/* ---------- indice de cadeia (struct vol cix[]) ---------- */
+static void cix_clear(struct vol* v) {
+  uint32_t i;
+  for (i = 0; i < CIX_N; i++) {
+    v->cix[i].first = 0;
+    v->cix[i].n = 0;
+  }
+}
+static struct cixent* cix_find(struct vol* v, uint32_t first) {
+  uint32_t i;
+  for (i = 0; i < CIX_N; i++)
+    if (v->cix[i].first == first && v->cix[i].n) return &v->cix[i];
+  return 0;
+}
+/* Entrada da cadeia que comeca em first (cria, tirando a menos usada); 0 sem
+ * memoria. */
+static struct cixent* cix_get(struct vol* v, uint32_t first) {
+  struct cixent* c = cix_find(v, first);
+  uint32_t i, best = 0;
+  if (c) {
+    c->stamp = ++v->cix_tick;
+    return c;
+  }
+  if (!valid_clus(v, first)) return 0;
+  for (i = 0; i < CIX_N; i++) {
+    if (!v->cix[i].n) {
+      best = i;
+      break;
+    }
+    if (v->cix[i].stamp < v->cix[best].stamp) best = i;
+  }
+  c = &v->cix[best];
+  if (!c->s) c->s = (uint32_t*)v->h->alloc(CIX_S * 4u);
+  if (!c->s) return 0;
+  c->first = first;
+  c->s[0] = first;
+  c->n = 1;
+  c->stamp = ++v->cix_tick;
+  return c;
+}
+/* Ponto de partida para chegar ao indice idx: troca (*clus, *steps) por uma
+ * amostra mais perto, se houver. */
+static void cix_seek(struct vol* v, uint32_t first, uint32_t idx, uint32_t* clus, uint32_t* steps) {
+  struct cixent* c = cix_get(v, first);
+  uint32_t k;
+  if (!c) return;
+  k = idx / CIX_STRIDE;
+  if (k >= c->n) k = c->n - 1;
+  if (k * CIX_STRIDE > *steps || !valid_clus(v, *clus)) {
+    *clus = c->s[k];
+    *steps = k * CIX_STRIDE;
+  }
+}
+/* Andou ate o indice idx (cluster clus) a partir de um ponto certo da cadeia
+ * de first: guarda a amostra se for a proxima. */
+static void cix_note(struct vol* v, uint32_t first, uint32_t idx, uint32_t clus) {
+  struct cixent* c;
+  if (idx % CIX_STRIDE || !valid_clus(v, clus)) return;
+  c = cix_find(v, first);
+  if (c && idx / CIX_STRIDE == c->n && c->n < CIX_S) c->s[c->n++] = clus;
+}
+
 static int f_read(void* p, const char* path, uint32_t off, void* buf, uint32_t len) {
   struct vol* v = (struct vol*)p;
   uint8_t* dst = (uint8_t*)buf;
@@ -722,9 +804,11 @@ static int f_read(void* p, const char* path, uint32_t off, void* buf, uint32_t l
   } else {
     clus = first;
   }
+  if (idx - steps >= CIX_STRIDE) cix_seek(v, first, idx, &clus, &steps);
   while (steps < idx && clus) {
     clus = fat_next(v, clus);
     steps++;
+    cix_note(v, first, steps, clus);
   }
   if (!valid_clus(v, clus)) return -1;
   sidx = idx;
@@ -1446,6 +1530,7 @@ out:
 /* Libera a cadeia que comeca em c (na janela; quem chama faz o flush). */
 static void chain_free(struct vol* v, uint32_t c, uint8_t* sbuf) {
   uint32_t guard = 0;
+  cix_clear(v);
   while (valid_clus(v, c) && guard++ <= v->nclus) {
     uint32_t nx = 0;
     if (fat_get(v, c, &nx) != 0 || nx == 0) break;   /* ja livre: cadeia estranha, para */
@@ -1615,7 +1700,17 @@ static int f_write_at(void* p, const char* path, uint32_t off, const void* data,
   if (fin != size && nc > walk) walk = nc;
   if (fin != size && old_nc > walk) walk = old_nc;
   clus = valid_clus(v, first) ? first : 0;
-  for (idx = 0; idx < walk && idx < nc; idx++) {
+  idx = 0;
+  /* Comeca na amostra do indice antes do primeiro cluster gravado: os
+   * clusters antes de wc0 que ja existiam nao mudam (z0 >= size). A amostra
+   * tem de ser um cluster que ja existe, para prev ficar certo. */
+  if (clus && len && wc0 >= CIX_STRIDE && old_nc) {
+    uint32_t want = wc0 < old_nc ? wc0 : old_nc - 1, steps = 0;
+    cix_seek(v, first, want, &clus, &steps);
+    idx = steps;
+  }
+  for (; idx < walk && idx < nc; idx++) {
+    if (idx && !fat_changed) cix_note(v, first, idx, clus);
     int fresh = 0;
     if (!clus) {
       /* cluster novo no fim da cadeia (sem zerar: e preenchido abaixo) */
