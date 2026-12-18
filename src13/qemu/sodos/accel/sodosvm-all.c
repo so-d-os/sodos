@@ -932,21 +932,22 @@ static uint32_t xsave_size_for(uint64_t xcr0)
 
 /* Acessos ao Hyper-V vao ao SERIAL.LOG: cada folha ou MSR uma vez, para
  * ver o que o Windows ligou (GUEST_OS_ID, HYPERCALL, REF_TSC, ASSIST...). */
+static uint32_t g_hv_noted[64];
+static int g_hv_nnoted; /* zera no reset da VM: o boot seguinte volta ao log */
+
 static void hv_note(const char *o, uint32_t id, uint64_t v)
 {
-    static uint32_t ids[64];
-    static int n;
     CPUState *cs = current_cpu;
     int i;
-    for (i = 0; i < n; i++) {
-        if (ids[i] == id) {
+    for (i = 0; i < g_hv_nnoted; i++) {
+        if (g_hv_noted[i] == id) {
             return;
         }
     }
-    if (n == 64) {
+    if (g_hv_nnoted == 64) {
         return;
     }
-    ids[n++] = id;
+    g_hv_noted[g_hv_nnoted++] = id;
     svm_log("sodosvm: Hyper-V vcpu %d %s %x (%llx) rip %llx\n", cs ? cs->cpu_index : -1, o,
             id, (unsigned long long)v, (unsigned long long)(cs ? V64(cs->accel, S_RIP) : 0));
 }
@@ -2070,6 +2071,11 @@ static void do_svm_synchronize_post_reset(CPUState *cpu, run_on_cpu_data arg)
     a->fpu_reset = true;
     V64(a, C_EVENTINJ) = 0;
     V64(a, C_EXITINTINFO) = 0;
+    /* Reset da VM (o Reiniciar do Windows, o reinicio de uma atualizacao):
+     * o TSC volta a zero e a pagina de assistencia do Hyper-V se desliga,
+     * como numa maquina que acabou de ligar (sodosvm_cpu_synchronize_post_reset). */
+    a->hv_assist = 0;
+    V64(a, C_TSC_OFFSET) = g_tsc_offset;
     svm_set_registers(cpu);
     a->dirty = false;
 }
@@ -2092,8 +2098,26 @@ static void sodosvm_cpu_synchronize_state(CPUState *cpu)
     }
 }
 
+/* 18/12/2026: um Windows que reiniciava dentro do mesmo QEMU (o reinicio de
+ * uma atualizacao) parava no logo, sem ler o disco: o estado do Hyper-V do
+ * boot anterior (pagina de hypercall, TSC de referencia, VP assist) seguia
+ * ligado e o TSC nao voltava a zero. A vCPU 0 vem primeiro no
+ * cpu_synchronize_all_post_reset: ela zera o que e da VM inteira, e cada vCPU
+ * pega o TSC novo no do_svm_synchronize_post_reset. */
 static void sodosvm_cpu_synchronize_post_reset(CPUState *cpu)
 {
+    if (cpu->cpu_index == 0) {
+        g_tsc_offset = -hrdtsc();
+        if (g_hyperv && (g_hv_os_id || g_hv_hypercall || g_hv_ref_tsc)) {
+            svm_log("sodosvm: reset da VM: Hyper-V desligado (os %llx hypercall %llx ref_tsc %llx), TSC em zero\n",
+                    (unsigned long long)g_hv_os_id, (unsigned long long)g_hv_hypercall,
+                    (unsigned long long)g_hv_ref_tsc);
+        }
+        g_hv_os_id = 0;
+        g_hv_hypercall = 0;
+        g_hv_ref_tsc = 0;
+        g_hv_nnoted = 0;
+    }
     run_on_cpu(cpu, do_svm_synchronize_post_reset, RUN_ON_CPU_NULL);
 }
 
