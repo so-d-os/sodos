@@ -1085,8 +1085,27 @@ static int cmos_in(int reg) {
 
 static int bcd_byte(int v) { return (v & 15) + ((v >> 4) & 15) * 10; }
 
+/* Trava do CMOS (portas 0x70/0x71: indice e dado, um par que nao pode se
+ * misturar entre CPUs). Pega com as interrupcoes desligadas. Antes era o
+ * BKL que protegia; k_date e k_time sairam dele em 18/12/2026. */
+static volatile int cmos_lock;
+static int cmos_try(uint64_t* fl) {
+  __asm__ volatile ("pushfq; popq %0; cli" : "=r"(*fl) :: "memory");
+  if (!__atomic_exchange_n(&cmos_lock, 1, __ATOMIC_ACQUIRE)) return 1;
+  if (*fl & 0x200) __asm__ volatile ("sti" ::: "memory");
+  return 0;
+}
+static void cmos_take(uint64_t* fl) {
+  while (!cmos_try(fl)) __asm__ volatile ("pause");
+}
+static void cmos_give(uint64_t fl) {
+  __atomic_store_n(&cmos_lock, 0, __ATOMIC_RELEASE);
+  if (fl & 0x200) __asm__ volatile ("sti" ::: "memory");
+}
+
+/* Leituras do RTC; so com a cmos_lock. */
 /* AAAAMMDD. O seculo vem do registrador 0x32; sem ele, assume 2000. */
-static int k_date(void) {
+static int rtc_date_raw(void) {
   int century, year, month, day, binary, guard = 0;
   while ((cmos_in(0x0A) & 0x80) && guard++ < 1000) {}
   binary = cmos_in(0x0B) & 0x04;
@@ -1106,7 +1125,7 @@ static int k_date(void) {
 }
 
 /* HHMMSS do relogio (UTC, como o k_date); -1 se o RTC der lixo. */
-static int k_time(void) {
+static int rtc_time_raw(void) {
   int h, m, s, binary, h24, pm, guard = 0;
   while ((cmos_in(0x0A) & 0x80) && guard++ < 1000) {}
   binary = cmos_in(0x0B) & 0x04;
@@ -1127,6 +1146,153 @@ static int k_time(void) {
   }
   if (h > 23 || m > 59 || s > 59) return -1;
   return h * 10000 + m * 100 + s;
+}
+
+/* ---------- relogio de parede (k_date, k_time) ----------
+ * Ler o RTC sao uns 8 acessos de porta mais a espera do "update in
+ * progress" (ate 1000 voltas), e o WINE.DLL chama k_date e k_time a cada
+ * consulta de hora (wunix_now). Ate 18/12/2026 isso era feito com o BKL
+ * (BKLMED: 1,1% das amostras do BKL preso). Agora o RTC e lido no maximo uma
+ * vez por minuto, com a cmos_lock; no meio, a hora e a base mais o
+ * net_ms_fast (sem estado, sem BKL). k_date e k_time sao EXP_NOLOCK.
+ * - A base e um par (segundo Unix, ms do net_ms_fast) num uint64: lido e
+ *   gravado de uma vez, sem trava.
+ * - Na releitura, se o RTC concorda com a conta, a base so anda (guarda a
+ *   fase do segundo); se discorda, adota o RTC.
+ * - wall_last: a fase do segundo do RTC e desconhecida, entao uma releitura
+ *   podia voltar 1 s. A hora nao volta, salvo mais de 2 s (DATE/TIME).
+ * - Sem o PIT (net_has_clock 0) le o RTC a cada chamada, como antes. */
+#define WALL_RESYNC_MS 60000u
+static volatile uint64_t wall_base;   /* segundo << 32 | ms; 0 = sem base */
+static volatile uint32_t wall_last;
+
+static int64_t days_from_civil(int y, int m, int d) {
+  int64_t era;
+  int yoe, doy, doe;
+  y -= m <= 2;
+  era = (y >= 0 ? y : y - 399) / 400;
+  yoe = (int)(y - era * 400);
+  doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+static int civil_from_days(int64_t z) {   /* AAAAMMDD */
+  int64_t era;
+  int doe, yoe, doy, mp, d, m, y;
+  z += 719468;
+  era = (z >= 0 ? z : z - 146096) / 146097;
+  doe = (int)(z - era * 146097);
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y = (int)(yoe + era * 400);
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp = (5 * doy + 2) / 153;
+  d = doy - (153 * mp + 2) / 5 + 1;
+  m = mp < 10 ? mp + 3 : mp - 9;
+  y += m <= 2;
+  return y * 10000 + m * 100 + d;
+}
+
+/* Segundo Unix do RTC; 0 se ele der lixo. Com a cmos_lock. A data e lida
+ * antes e depois da hora: se virou a meia-noite no meio, le de novo. */
+static uint32_t rtc_unix_raw(void) {
+  int d = 0, t = -1, d2 = -1, i;
+  int64_t days;
+  for (i = 0; i < 3; i++) {
+    d = rtc_date_raw();
+    t = rtc_time_raw();
+    d2 = rtc_date_raw();
+    if (d == d2) break;
+  }
+  if (!d || t < 0 || d != d2) return 0;
+  days = days_from_civil(d / 10000, d / 100 % 100, d % 100);
+  if (days <= 0 || days >= 49710) return 0;   /* 1970..2106 */
+  return (uint32_t)(days * 86400 + (t / 10000) * 3600 + (t / 100 % 100) * 60 + t % 100);
+}
+
+/* Segundo Unix de agora; 0 se o RTC da lixo. */
+static uint32_t wall_now(void) {
+  uint64_t b, fl;
+  uint32_t now, sec = 0, ms0 = 0, el = 0, s, last;
+  if (!net_has_clock()) {
+    cmos_take(&fl);
+    s = rtc_unix_raw();
+    cmos_give(fl);
+    return s;
+  }
+  b = wall_base;
+  now = net_ms_fast();
+  if (b) {
+    sec = (uint32_t)(b >> 32);
+    ms0 = (uint32_t)b;
+    el = now - ms0;
+  }
+  if (!b || el >= WALL_RESYNC_MS) {
+    /* sem base, espera quem esta lendo; com base, quem nao pega a trava
+     * usa a base velha (vale ate a releitura) */
+    int got = 1;
+    if (b) got = cmos_try(&fl);
+    else cmos_take(&fl);
+    if (got) {
+      uint32_t r = rtc_unix_raw();
+      now = net_ms_fast();
+      b = wall_base;
+      if (r) {
+        if (b) {
+          sec = (uint32_t)(b >> 32);
+          ms0 = (uint32_t)b;
+          el = now - ms0;
+        }
+        if (b && r == sec + el / 1000)
+          b = (uint64_t)(sec + el / 1000) << 32 | (uint32_t)(ms0 + el / 1000 * 1000);
+        else
+          b = (uint64_t)r << 32 | now;
+        wall_base = b;
+      }
+      cmos_give(fl);
+      if (!b) return 0;
+      sec = (uint32_t)(b >> 32);
+      ms0 = (uint32_t)b;
+      el = now - ms0;
+    }
+  }
+  s = sec + el / 1000;
+  last = wall_last;
+  for (;;) {
+    if ((int32_t)(s - last) <= 0 && (int32_t)(last - s) <= 2) return last;
+    if (__atomic_compare_exchange_n(&wall_last, &last, s, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return s;
+  }
+}
+
+/* DATE e TIME mudaram o RTC: a proxima leitura refaz a base. */
+static void wall_reset(void) {
+  wall_base = 0;
+}
+
+static int k_date(void) {
+  uint32_t s = wall_now();
+  uint64_t fl;
+  int d;
+  if (s) return civil_from_days((int64_t)(s / 86400u));
+  cmos_take(&fl);
+  d = rtc_date_raw();
+  cmos_give(fl);
+  return d;
+}
+
+static int k_time(void) {
+  uint32_t s = wall_now();
+  uint64_t fl;
+  int t;
+  if (s) {
+    s %= 86400u;
+    return (int)((s / 3600) * 10000 + (s / 60 % 60) * 100 + s % 60);
+  }
+  cmos_take(&fl);
+  t = rtc_time_raw();
+  cmos_give(fl);
+  return t;
 }
 
 /* Junta o TSC com a fase do PIT; o tempo entre teclas e pacotes varia de verdade. */
@@ -2300,8 +2466,8 @@ static const struct kexp table[] = {
   EXP(k_dl_addr),
   EXP(k_rdtsc),
   EXP_NOLOCK(k_ms),
-  EXP(k_date),
-  EXP(k_time),
+  EXP_NOLOCK(k_date),   /* relogio de parede, sem BKL (18/12/2026) */
+  EXP_NOLOCK(k_time),
   EXP(k_random),
   EXP(k_net_ready),
   EXP(k_dns),
@@ -2530,7 +2696,7 @@ static int bcd_out(int v, int binary) { return binary ? v : (v / 10) * 16 + v % 
 static int rtc_write(const int* regs, const int* vals, int n) {
   uint64_t fl;
   int b, binary, i, guard = 0;
-  __asm__ volatile ("pushfq; popq %0; cli" : "=r"(fl) :: "memory");
+  cmos_take(&fl);   /* interrupcoes desligadas, como antes */
   while ((cmos_in(0x0A) & 0x80) && guard++ < 100000) {}
   b = cmos_in(0x0B);
   binary = b & 0x04;
@@ -2547,7 +2713,8 @@ static int rtc_write(const int* regs, const int* vals, int n) {
     cmos_out(regs[i], bcd_out(v, binary));
   }
   cmos_out(0x0B, b & ~0x80);
-  if (fl & 0x200) __asm__ volatile ("sti" ::: "memory");
+  wall_reset();
+  cmos_give(fl);
   return 0;
 }
 
@@ -2564,8 +2731,13 @@ int rtc_set_date(int y, int m, int d) {
   vals[3] = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7 + 1;
   /* O seculo (0x32) so e gravado se o RTC ja guarda um seculo valido nele:
    * em algumas placas esse registrador e de outra coisa. */
-  cent = cmos_in(0x32);
-  if (!(cmos_in(0x0B) & 0x04)) cent = bcd_byte(cent);
+  {
+    uint64_t fl;
+    cmos_take(&fl);
+    cent = cmos_in(0x32);
+    if (!(cmos_in(0x0B) & 0x04)) cent = bcd_byte(cent);
+    cmos_give(fl);
+  }
   if (cent >= 19 && cent <= 22) {
     vals[4] = y / 100;
     n = 5;
