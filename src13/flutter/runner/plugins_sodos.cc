@@ -576,8 +576,6 @@ static void url_abre(const Valor& args, const FlutterPlatformMessageResponseHand
 // "MAIS <caminho>\n" por arquivo e "FIM\n") ou "CANCEL\n" (utils/explorer.c).
 
 static std::string g_ultima_pasta;
-static void espera_explorer(const std::string& resp_s, int tipo,
-                            const FlutterPlatformMessageResponseHandle* h);
 static std::mutex g_fs_mu;
 
 static std::string campo(const std::string& s, size_t max) {
@@ -620,11 +618,17 @@ static std::string filtros(const Valor& grupos) {
   return out;
 }
 
-static void arquivos_escolhe(const Valor& args, const FlutterPlatformMessageResponseHandle* h) {
-  int tipo = (int)args.at(0).i;  // 0 abrir, 1 pasta, 2 salvar
-  const Valor& op = args.at(1);
-  bool varios = op.at(4).verdade();
-  std::string pasta = op.at(1).s.empty() ? "" : para_dos(op.at(1).s);
+// Fim de uma escolha: erro (texto) ou os caminhos no estilo /d/... (vazio =
+// cancelou). Chamado na thread que espera o Explorer.
+typedef std::function<void(const std::string& erro, const std::vector<std::string>& caminhos)> FimEscolha;
+static void espera_explorer2(const std::string& resp_s, int tipo, FimEscolha fim);
+
+// O nucleo do seletor, comum ao file_selector (Pigeon) e ao file_picker
+// (canal sodos/file_picker): tipo 0 abrir, 1 pasta, 2 salvar; flt no formato
+// do Explorer ("rotulo=*.png,*.jpg;...", vazio = todos).
+static void escolhe_arquivos(int tipo, std::string pasta, const std::string& titulo_in,
+                             const std::string& flt, const std::string& nome, bool varios,
+                             FimEscolha fim) {
   {
     std::lock_guard<std::mutex> lk(g_fs_mu);
     if (pasta.empty()) pasta = g_ultima_pasta;
@@ -633,13 +637,12 @@ static void arquivos_escolhe(const Valor& args, const FlutterPlatformMessageResp
   std::snprintf(resp, sizeof resp, "Z:\\FLPICK%u.TXT", k_ms() % 1000000u);
   k_fdelete(resp);
   const char* palavra = tipo == 2 ? "SAVE" : tipo == 1 ? "PICK" : "OPEN";
-  std::string titulo = campo(op.at(3).s, 70);
+  std::string titulo = campo(titulo_in, 70);
   if (titulo.empty()) titulo = tipo == 2 ? "Salvar como" : tipo == 1 ? "Escolher pasta" : "Abrir";
   std::string arg = std::string("/") + palavra + "|" + resp + "|" + campo(pasta, 200) + "|" + titulo;
   if (tipo != 1) {
-    std::string f = filtros(op.at(0));
-    arg += "|" + (f.empty() ? std::string("Todos os arquivos (*.*)=*.*") : f);
-    arg += "|" + campo(op.at(2).s, 200);
+    arg += "|" + (flt.empty() ? std::string("Todos os arquivos (*.*)=*.*") : flt);
+    arg += "|" + campo(nome, 200);
     if (tipo == 0 && varios) arg += "|MULTI";
   }
   std::string resp_s = resp;
@@ -649,27 +652,64 @@ static void arquivos_escolhe(const Valor& args, const FlutterPlatformMessageResp
     char f[40];
     std::snprintf(f, sizeof f, "Z:\\FLPKA%u.TXT", k_ms() % 1000000u);
     if (k_fsave(f, arg.data(), (int)arg.size()) < 0) {
-      responde(h, pigeon_erro("sodos", "nao gravou o pedido em Z:"));
+      fim("nao gravou o pedido em Z:", {});
       return;
     }
     arq_arg = f;
     arg = "@" + arq_arg;
   }
-  abre_no_win(false, "D:\\EXPLORER.EXE", arg, [resp_s, arq_arg, tipo, h](bool ok) {
+  abre_no_win(false, "D:\\EXPLORER.EXE", arg, [resp_s, arq_arg, tipo, fim](bool ok) {
     if (!ok) {
       if (!arq_arg.empty()) k_fdelete(arq_arg.c_str());
-      responde(h, pigeon_erro("sodos", "o WIN nao abriu o D:\\EXPLORER.EXE"));
+      fim("o WIN nao abriu o D:\\EXPLORER.EXE", {});
       return;
     }
-    std::thread([resp_s, tipo, h] { espera_explorer(resp_s, tipo, h); }).detach();
+    std::thread([resp_s, tipo, fim] { espera_explorer2(resp_s, tipo, fim); }).detach();
   });
 }
 
+static void arquivos_escolhe(const Valor& args, const FlutterPlatformMessageResponseHandle* h) {
+  int tipo = (int)args.at(0).i;  // 0 abrir, 1 pasta, 2 salvar
+  const Valor& op = args.at(1);
+  std::string pasta = op.at(1).s.empty() ? "" : para_dos(op.at(1).s);
+  escolhe_arquivos(tipo, pasta, op.at(3).s, tipo == 1 ? std::string() : filtros(op.at(0)), op.at(2).s,
+                   op.at(4).verdade(), [h](const std::string& erro, const std::vector<std::string>& cs) {
+                     if (!erro.empty()) {
+                       responde(h, pigeon_erro("sodos", erro.c_str()));
+                       return;
+                     }
+                     std::vector<Valor> l;
+                     for (const std::string& c : cs) l.push_back(Valor::texto(c));
+                     responde(h, pigeon_ok(Valor::lista(std::move(l))));  // vazio = cancelou
+                   });
+}
+
+// file_picker (remendado pelo pacotes.py: o FilePickerLinux chama zenity,
+// e um app do SODOS nao roda processos). Canal sodos/file_picker, JSON:
+// {"method":"escolhe","args":{"tipo":0,"titulo":"","pasta":"","nome":"",
+// "varios":false,"extensoes":["png","jpg"]}} -> [["/d/..."]] (lista vazia =
+// cancelou) ou ["erro","mensagem",null].
+void plugins_file_picker(int tipo, const std::string& titulo, const std::string& pasta,
+                         const std::string& nome, bool varios, const std::vector<std::string>& exts,
+                         std::function<void(const std::string&, const std::vector<std::string>&)> fim) {
+  std::string flt, pats;
+  for (std::string p : exts) {
+    while (!p.empty() && (p[0] == '*' || p[0] == '.')) p.erase(0, 1);
+    for (char& c : p)
+      if (c == '|' || c == '=' || c == ',' || c == ';') c = '_';
+    if (p.empty()) continue;
+    if (pats.size() + p.size() + 3 > 63) break;
+    if (!pats.empty()) pats += ',';
+    pats += "*." + p;
+  }
+  if (!pats.empty()) flt = pats + "=" + pats + ";Todos os arquivos (*.*)=*.*";
+  escolhe_arquivos(tipo, pasta.empty() ? "" : para_dos(pasta), titulo, flt, nome, varios, fim);
+}
+
 // Espera a resposta do Explorer (sem limite curto: o usuario pode demorar).
-static void espera_explorer(const std::string& resp_s, int tipo,
-                            const FlutterPlatformMessageResponseHandle* h) {
+static void espera_explorer2(const std::string& resp_s, int tipo, FimEscolha fim) {
   {
-    std::vector<Valor> escolhidos;
+    std::vector<std::string> escolhidos;
     for (int t = 0; t < 12000; t++) {  // 30 min
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       int n = k_fsize(resp_s.c_str());
@@ -694,7 +734,7 @@ static void espera_explorer(const std::string& resp_s, int tipo,
             dos = linha.substr(5);
           while (!dos.empty() && dos.back() == '\r') dos.pop_back();
           if (dos.empty()) continue;
-          escolhidos.push_back(Valor::texto(do_dos(dos)));
+          escolhidos.push_back(do_dos(dos));
           if (escolhidos.size() == 1) {
             size_t barra = dos.find_last_of('\\');
             std::lock_guard<std::mutex> lk(g_fs_mu);
@@ -704,8 +744,8 @@ static void espera_explorer(const std::string& resp_s, int tipo,
       }
       break;
     }
-    DIZ("file_selector: %d escolhido(s)\n", (int)escolhidos.size());
-    responde(h, pigeon_ok(Valor::lista(std::move(escolhidos))));  // vazio = cancelou
+    DIZ("seletor de arquivos: %d escolhido(s)\n", (int)escolhidos.size());
+    fim("", escolhidos);
   }
 }
 

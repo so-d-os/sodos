@@ -3,7 +3,7 @@
  *
  *   FLUTTER pub get            pacotes do pub, remendos e registrant
  *   FLUTTER build [-t arq]     compila o app (lib/main.dart por padrao)
- *   FLUTTER run [-d sodos] [-t arq] [/SW]  compila e abre o app numa janela do WIN
+ *   FLUTTER run [-d sodos] [-t arq] [/SW] [--verbose]  compila e abre o app numa janela do WIN
  *   FLUTTER build web / run -d chrome / run -d web-server   o app para a web
  *   FLUTTER devices            sodos, chrome e web-server
  *   FLUTTER doctor             confere o SDK, a VM e o projeto
@@ -68,6 +68,10 @@ static int existe(const char* p) {
   fclose(f);
   return 1;
 }
+
+/* --verbose / -v: a VM mostra os comandos do prepara-app (set -x) e o runner
+ * grava cada mensagem dos canais (FLUTTER.EXE /V) na tela e no FLUTTER.LOG */
+static int g_verbose = 0;
 
 static int roda(const char* linha) {
   int rc;
@@ -216,8 +220,9 @@ static int prepara(int fontes) {
   if (!pronto(P_VM)) return 1;
   if (ovr[0]) printf("FLUTTER: overrides %s\n", ovr);
   if (hook[0]) printf("FLUTTER: hook %s\n", hook);
-  snprintf(linha, sizeof linha, "D:\\WSL.EXE exec bash /d/FLUTTER/scripts/prepara-app.sh %s%s %s %s %s",
-           fontes ? "--fontes " : "", g_projl, saidal, ovr[0] ? ovr : "-", hook);
+  snprintf(linha, sizeof linha, "D:\\WSL.EXE exec %sbash /d/FLUTTER/scripts/prepara-app.sh %s%s %s %s %s",
+           g_verbose ? "env SODOS_VERBOSE=1 " : "", fontes ? "--fontes " : "", g_projl, saidal,
+           ovr[0] ? ovr : "-", hook);
   rc = roda(linha);
   if (rc) dica_vm();
   return rc;
@@ -236,8 +241,28 @@ static void alvo(int argc, char** argv, char* out) {
   snprintf(out, N, "package:%s/%s", g_nome, !strncmp(b, "lib/", 4) ? b + 4 : b);
 }
 
+/* --dart-define=K=V / --dart-define K=V (o bool.fromEnvironment do app): vao
+ * como -DK=V ao frontend, nos argumentos 4 a 9 do FLUTC.BAT (ate 6) */
+static void defines(int argc, char** argv, char* out, int max) {
+  int i, n = 0;
+  out[0] = 0;
+  for (i = 2; i < argc; i++) {
+    const char* d = 0;
+    if (!strncmp(argv[i], "--dart-define=", 14)) d = argv[i] + 14;
+    else if (!strcmp(argv[i], "--dart-define") && i + 1 < argc) d = argv[++i];
+    if (!d || !*d) continue;
+    if (n == 6) {
+      printf("FLUTTER: mais de 6 --dart-define; o %s ficou de fora\n", d);
+      continue;
+    }
+    snprintf(out + strlen(out), max - strlen(out), " -D%s", d);
+    n++;
+  }
+  if (n) printf("FLUTTER: dart-define:%s\n", out);
+}
+
 static int build(int argc, char** argv) {
-  char pc[N], linha[3 * N], pkg[N];
+  char pc[N], linha[3 * N], pkg[N], defs[N];
   int rc;
   if (!pronto(P_BUILD)) return 1;
   snprintf(pc, N, "%s\\package_config.json", g_saida);
@@ -248,7 +273,8 @@ static int build(int argc, char** argv) {
     printf("FLUTTER: nao entrou em %s\n", g_saida);
     return 1;
   }
-  snprintf(linha, sizeof linha, "D:\\FLUTTER\\FLUTC.BAT %s APP package_config.json", pkg);
+  defines(argc, argv, defs, N);
+  snprintf(linha, sizeof linha, "D:\\FLUTTER\\FLUTC.BAT %s APP package_config.json%s", pkg, defs);
   rc = roda(linha);
   k_chdir(g_proj);
   return rc;
@@ -394,7 +420,12 @@ static int run(int argc, char** argv, int dev) {
   if (rc) return rc;
   for (i = 2; i < argc; i++)
     if (!strcmp(argv[i], "/SW") || !strcmp(argv[i], "/sw")) sw = 1;
-  snprintf(linha, sizeof linha, "D:\\FLUTTER\\BIN\\FLUTTER.EXE %s\\APP%s", g_saida, sw ? " /SW" : "");
+  snprintf(linha, sizeof linha, "D:\\FLUTTER\\BIN\\FLUTTER.EXE %s%s\\APP%s", g_verbose ? "/V " : "",
+           g_saida, sw ? " /SW" : "");
+  if (g_verbose)
+    printf("FLUTTER: verbose: as mensagens dos canais vao para a tela e para %s\\APP\\FLUTTER.LOG\n"
+           "(\"canal <-\" = do app, \"canal ->\" = do runner); os erros do Dart sem catch\n"
+           "(\"Unhandled Exception\") saem so nesta janela\n", g_saida);
   return roda(linha);
 }
 
@@ -447,6 +478,8 @@ static void uso(void) {
          "  FLUTTER build [-t arq]       compila para o SODOS (lib/main.dart por padrao)\n"
          "  FLUTTER build web [-t arq]   compila para a web (na VM): BUILD\\<nome>\\WEB\n"
          "  FLUTTER run [-d sodos] [-t arq] [/SW]  compila e abre o app numa janela\n"
+         "  --verbose (-v), com pub get/build/run: comandos da VM e mensagens dos canais\n"
+         "  --dart-define=K=V, com build/run: o bool/String.fromEnvironment do app (ate 6)\n"
          "  FLUTTER run -d chrome [--web-port N]   web, servido no SODOS, no Chrome\n"
          "  FLUTTER run -d web-server [--web-port N]  web, so o servidor (-d web)\n"
          "  FLUTTER devices\n"
@@ -472,6 +505,8 @@ int main(int argc, char** argv) {
            "Web Server (web)* web-server * web-javascript * so o servidor, em http://127.0.0.1:8080/\n");
     return 0;
   }
+  for (dev = 1; dev < argc; dev++)
+    if (!strcmp(argv[dev], "--verbose") || !strcmp(argv[dev], "-v")) g_verbose = 1;
   if (!strcmp(argv[1], "doctor")) return doctor();
   dev = dispositivo(argc, argv);
   if (dev < 0) return 1;

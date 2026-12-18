@@ -1,6 +1,6 @@
 // flutter_sodos.cc - FLUTTER.EXE: roda um app Flutter (AOT) numa janela do WIN.
 //
-//   FLUTTER.EXE [/SW] [pasta]
+//   FLUTTER.EXE [/SW] [/V] [pasta]     (/V: as mensagens dos canais no log)
 //
 // Desenha pela placa (GLES 3 do radeonsi, F5) quando o WIN esta com ela
 // (WINGFX); sem a placa, /SW ou SET FLUTTER_GL=0, pela CPU (Skia).
@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -61,6 +62,22 @@ void k_clip_set(const char* s, int n);
 int k_clip_get(char* out, int max);
 void* k_dl_sym(int handle, const char* name, const void* caller);
 }
+
+// ---------------------------------------------------------------- saida
+// O X (ou o fim do main) nao terminava o processo: o engine desligava
+// ("Shutdown: kSuccess"), mas sobravam threads (do Dart, de E/S) e o exit do
+// main so encerra a thread que o chama; a janela ficava na tela, parada. O
+// runner guarda o proprio pid (k_getpid) e se encerra com o k_kill, como o
+// comando kill. Os dois pelo k_dl_sym: um kernel sem eles deixa como era.
+static unsigned meu_pid() {
+  typedef unsigned (*Pid)(void);
+  Pid pid = (Pid)k_dl_sym(0, "k_getpid", 0);
+  return pid ? pid() : 0;
+}
+
+static unsigned g_pid = 0;
+
+[[noreturn]] static void encerra_processo(const char* motivo);
 
 #define GUI_EV_DOWN 1
 #define GUI_EV_KEY 2
@@ -113,6 +130,21 @@ static void diz(const char* fmt, ...) {
     va_end(ap);
     std::fflush(g_log);
   }
+}
+
+[[noreturn]] static void encerra_processo(const char* motivo) {
+  typedef int (*Mata)(unsigned, int);
+  Mata mata = (Mata)k_dl_sym(0, "k_kill", 0);
+  diz("%s: encerrando o processo (pid %u)\n", motivo, g_pid);
+  {
+    std::lock_guard<std::mutex> lk(g_log_mu);
+    std::fflush(stdout);
+    if (g_log) std::fclose(g_log);
+    g_log = nullptr;
+  }
+  if (g_pid && mata) mata(g_pid, 0);
+  std::_Exit(0);
+  for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));  // o _Exit daqui nao e noreturn
 }
 
 static const char* nome(FlutterEngineResult r) {
@@ -849,7 +881,45 @@ static void vsync_thread() {
 
 // ---------------------------------------------------------------- canais
 
+// /V (FLUTTER run --verbose): cada mensagem dos canais vai para a tela e o
+// FLUTTER.LOG, com o metodo, para ver onde um app para (um carregamento que
+// nao termina costuma ser um canal sem plugin ou um pedido sem resposta).
+static bool g_verbose = false;
+
+static std::string resumo_msg(const uint8_t* d, size_t n) {
+  if (!d || !n) return "(vazia)";
+  if (d[0] == '{' || d[0] == '[') {  // JSONMethodCodec / JSONMessageCodec
+    Json m;
+    if (json_le(d, n, &m)) {
+      if (m.t == Json::Obj) {
+        std::string s = m.str("method");
+        if (!s.empty()) return "metodo " + s;
+        s = m.str("type");
+        if (!s.empty()) return "type " + s;
+      }
+      return "json, " + std::to_string(n) + " bytes";
+    }
+  }
+  if (d[0] == 7 && n >= 2) {  // StandardMethodCodec: o nome do metodo vem primeiro
+    size_t tam = d[1], p = 2;
+    if (tam == 254 && n >= 4) {
+      tam = d[2] | (d[3] << 8);
+      p = 4;
+    } else if (tam == 255 && n >= 6) {
+      tam = d[2] | (d[3] << 8) | (d[4] << 16) | ((size_t)d[5] << 24);
+      p = 6;
+    }
+    if (p + tam <= n && tam < 200) return "metodo " + std::string((const char*)d + p, tam);
+  }
+  bool txt = n < 120;  // StringCodec (flutter/lifecycle...)
+  for (size_t i = 0; i < n && txt; i++) txt = d[i] >= 32 && d[i] < 127;
+  if (txt) return "\"" + std::string((const char*)d, n) + "\"";
+  return (d[0] == 12 ? "lista (pigeon), " : "") + std::to_string(n) + " bytes";
+}
+
 static void envia(const char* canal, const std::string& dados) {
+  if (g_verbose)
+    diz("canal -> %s: %s\n", canal, resumo_msg((const uint8_t*)dados.data(), dados.size()).c_str());
   FlutterPlatformMessage m;
   std::memset(&m, 0, sizeof(m));
   m.struct_size = sizeof(m);
@@ -866,6 +936,7 @@ static void responde(const FlutterPlatformMessageResponseHandle* h, const std::s
 }
 
 static void nao_implementado(const FlutterPlatformMessageResponseHandle* h) {
+  if (g_verbose) diz("  resposta vazia (no app: MissingPluginException ou null)\n");
   if (h) FlutterEngineSendPlatformMessageResponse(g_engine, h, nullptr, 0);
 }
 
@@ -991,9 +1062,52 @@ void plugins_ambiente(const std::string& app_id);
 bool plugins_mensagem(const FlutterPlatformMessage* msg);
 void plugins_tick();
 
+void plugins_file_picker(int tipo, const std::string& titulo, const std::string& pasta,
+                         const std::string& nome, bool varios, const std::vector<std::string>& exts,
+                         std::function<void(const std::string&, const std::vector<std::string>&)> fim);
+
+// sodos/file_picker (JSONMethodCodec): o FilePickerLinux remendado pelo
+// pacotes.py pede o seletor aqui em vez de rodar o zenity.
+static void canal_file_picker(const Json& m, const FlutterPlatformMessageResponseHandle* h) {
+  const Json* a = m.get("args");
+  if (m.str("method") != "escolhe" || !a || a->t != Json::Obj) {
+    nao_implementado(h);
+    return;
+  }
+  std::vector<std::string> exts;
+  const Json* e = a->get("extensoes");
+  if (e && e->t == Json::Lista)
+    for (size_t i = 0; e->at(i); i++)
+      if (e->at(i)->t == Json::Txt) exts.push_back(e->at(i)->s);
+  const Json* v = a->get("varios");
+  plugins_file_picker(a->num("tipo", 0), a->str("titulo"), a->str("pasta"), a->str("nome"),
+                      v && v->t == Json::Bool && v->b, exts,
+                      [h](const std::string& erro, const std::vector<std::string>& cs) {
+                        if (!erro.empty()) {
+                          responde(h, "[\"sodos\"," + json_txt(erro) + ",null]");
+                          return;
+                        }
+                        std::string l = "[[";
+                        for (size_t i = 0; i < cs.size(); i++) l += (i ? "," : "") + json_txt(cs[i]);
+                        responde(h, l + "]]");
+                      });
+}
+
 static void mensagem(const FlutterPlatformMessage* msg, void*) {
+  if (g_verbose)
+    diz("canal <- %s: %s%s\n", msg->channel ? msg->channel : "?",
+        resumo_msg(msg->message, msg->message_size).c_str(),
+        msg->response_handle ? "" : " (sem pedir resposta)");
   if (plugins_mensagem(msg)) return;
   std::string canal = msg->channel ? msg->channel : "";
+  if (canal == "sodos/file_picker") {
+    Json m;
+    if (!json_le(msg->message, msg->message_size, &m) || m.t != Json::Obj)
+      nao_implementado(msg->response_handle);
+    else
+      canal_file_picker(m, msg->response_handle);
+    return;
+  }
   if (canal == "flutter/mousecursor") {
     canal_cursor(msg->message, msg->message_size, msg->response_handle);
     return;
@@ -1056,8 +1170,52 @@ static int botao_flutter(int b) {
   return kFlutterPointerButtonMousePrimary;
 }
 
+// keyval do GDK e codigo de tecla do X (evdev + 8) de uma tecla, para a
+// mensagem crua do flutter/keyevent (formato do embedder de Linux/GTK).
+static void tecla_gtk(uint64_t fis, uint64_t log, uint32_t ch, int* keyval, int* x11) {
+  struct T {
+    uint64_t log;
+    int keyval, x11;
+  };
+  static const T kTab[] = {
+      {0x0100000008ull, 0xff08, 22},  {0x0100000009ull, 0xff09, 23},  {0x010000000dull, 0xff0d, 36},
+      {0x010000001bull, 0xff1b, 9},   {0x010000007full, 0xffff, 119}, {0x0100000304ull, 0xff52, 111},
+      {0x0100000301ull, 0xff54, 116}, {0x0100000302ull, 0xff51, 113}, {0x0100000303ull, 0xff53, 114},
+      {0x0100000306ull, 0xff50, 110}, {0x0100000305ull, 0xff57, 115}, {0x0100000308ull, 0xff55, 112},
+      {0x0100000307ull, 0xff56, 117}, {0x0200000100ull, 0xffe3, 37},  {0x0200000102ull, 0xffe1, 50},
+      {0x0200000104ull, 0xffe9, 64},
+  };
+  for (const T& t : kTab)
+    if (t.log == log) {
+      *keyval = t.keyval;
+      *x11 = t.x11;
+      return;
+    }
+  if (log >= 0x0100000801ull && log <= 0x010000080cull) {  // F1..F12
+    int i = (int)(log - 0x0100000801ull);
+    *keyval = 0xffbe + i;
+    *x11 = i < 10 ? 67 + i : 95 + (i - 10);
+    return;
+  }
+  uint32_t c = ch ? ch : (uint32_t)(log & 0xffffffffu);
+  *keyval = c < 0x100 ? (int)c : (int)(0x01000000u | c);
+  // letras, numeros e espaco: a tecla do X pelo uso USB (HID)
+  static const unsigned char kLetras[26] = {38, 56, 54, 40, 26, 41, 42, 43, 31, 44, 45, 46, 58,
+                                            57, 32, 33, 24, 27, 39, 28, 30, 55, 25, 53, 29, 52};
+  *x11 = 0;
+  if (fis >= 0x00070004 && fis <= 0x0007001d) *x11 = kLetras[fis - 0x00070004];
+  else if (fis >= 0x0007001e && fis <= 0x00070027) *x11 = 10 + (int)(fis - 0x0007001e);
+  else if (fis == 0x0007002c) *x11 = 65;
+}
+
+// Cada evento vai duas vezes, como no embedder de Linux: o FlutterKeyEvent e
+// depois a mensagem crua no flutter/keyevent. O KeyEventManager do framework
+// (modo keyDataThenRawKeyData) guarda os KeyEvent numa fila e so os entrega
+// quando chega a mensagem crua: sem ela, Backspace, setas, Enter e os atalhos
+// nunca chegavam aos Shortcuts (as letras entravam pelo flutter/textinput).
+// estado: modificadores do GTK antes desta tecla (Shift 1, Ctrl 4, Alt 8).
 static void tecla_evento(FlutterKeyEventType tipo, uint64_t fis, uint64_t log,
-                         const char* car) {
+                         const char* car, int estado = 0, uint32_t ch = 0) {
   FlutterKeyEvent k;
   std::memset(&k, 0, sizeof(k));
   k.struct_size = sizeof(k);
@@ -1068,6 +1226,16 @@ static void tecla_evento(FlutterKeyEventType tipo, uint64_t fis, uint64_t log,
   k.character = car;
   k.device_type = kFlutterKeyEventDeviceTypeKeyboard;
   FlutterEngineSendKeyEvent(g_engine, &k, nullptr, nullptr);
+
+  int keyval = 0, x11 = 0;
+  tecla_gtk(fis, log, ch, &keyval, &x11);
+  char m[300];
+  std::snprintf(m, sizeof(m),
+                "{\"type\":\"%s\",\"keymap\":\"linux\",\"toolkit\":\"gtk\",\"keyCode\":%d,"
+                "\"scanCode\":%d,\"modifiers\":%d,\"unicodeScalarValues\":%u}",
+                tipo == kFlutterKeyEventTypeUp ? "keyup" : "keydown", keyval, x11, estado,
+                tipo == kFlutterKeyEventTypeUp ? 0u : ch);
+  envia("flutter/keyevent", m);
 }
 
 // O WIN manda os caracteres em CP850 (como os programas do SODOS).
@@ -1150,11 +1318,20 @@ static void tecla(int k, int mods) {
   if (mods & GUI_MOD_CTRL) ms.push_back(&kCtrl);
   if (mods & GUI_MOD_SHIFT) ms.push_back(&kShift);
   if (mods & GUI_MOD_ALT) ms.push_back(&kAlt);
-  for (const Mod* m : ms) tecla_evento(kFlutterKeyEventTypeDown, m->fis, m->log, nullptr);
-  tecla_evento(kFlutterKeyEventTypeDown, fis, log, car.empty() ? nullptr : car.c_str());
-  tecla_evento(kFlutterKeyEventTypeUp, fis, log, nullptr);
-  for (auto it = ms.rbegin(); it != ms.rend(); ++it)
-    tecla_evento(kFlutterKeyEventTypeUp, (*it)->fis, (*it)->log, nullptr);
+  // mascara do GTK de cada modificador (Ctrl 4, Shift 1, Alt 8)
+  auto gtk = [](const Mod* m) { return m == &kCtrl ? 4 : m == &kShift ? 1 : 8; };
+  int estado = 0;
+  for (const Mod* m : ms) {
+    tecla_evento(kFlutterKeyEventTypeDown, m->fis, m->log, nullptr, estado);
+    estado |= gtk(m);
+  }
+  tecla_evento(kFlutterKeyEventTypeDown, fis, log, car.empty() ? nullptr : car.c_str(), estado,
+               car.empty() ? 0 : ch);
+  tecla_evento(kFlutterKeyEventTypeUp, fis, log, nullptr, estado, ch);
+  for (auto it = ms.rbegin(); it != ms.rend(); ++it) {
+    tecla_evento(kFlutterKeyEventTypeUp, (*it)->fis, (*it)->log, nullptr, estado);
+    estado &= ~gtk(*it);
+  }
 
   // Texto: os caracteres entram no campo ativo; Backspace, setas, Ctrl+C/V/A
   // e afins o proprio framework trata pelos atalhos (e manda setEditingState).
@@ -1237,6 +1414,8 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     if (!std::strcmp(argv[i], "/SW") || !std::strcmp(argv[i], "/sw"))
       g_forca_sw = true;
+    else if (!std::strcmp(argv[i], "/V") || !std::strcmp(argv[i], "/v"))
+      g_verbose = true;
     else
       pasta = argv[i];
   }
@@ -1339,6 +1518,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   plugins_inicia(g_engine, diz);
+  g_pid = meu_pid();
+  if (g_verbose) diz("pid %u\n", g_pid);
   r = FlutterEngineRunInitialized(g_engine);
   if (r != kSuccess) {
     diz("RunInitialized: %s\n", nome(r));
@@ -1439,6 +1620,12 @@ int main(int argc, char** argv) {
   }
 
   diz("fechando\n");
+  // Um app parado (UI presa) prende o FlutterEngineShutdown: depois de 5 s
+  // encerra assim mesmo.
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    encerra_processo("o desligamento passou de 5 s");
+  }).detach();
   g_vs_cv.notify_all();
   if (vs.joinable()) vs.join();
   g_pbo_cv.notify_all();
@@ -1446,5 +1633,5 @@ int main(int argc, char** argv) {
   r = FlutterEngineShutdown(g_engine);
   diz("Shutdown: %s\n", nome(r));
   FlutterEngineCollectAOTData(aot);
-  return 0;
+  encerra_processo("fim");
 }

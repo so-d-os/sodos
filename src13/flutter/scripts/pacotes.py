@@ -99,13 +99,33 @@ def copia_declarados(raiz, destino):
 
 
 CONTA = {"copiados": 0, "apagados": 0}
+# Registro das copias: no /d (9p) o copy2 nao guarda a data (o arquivo fica
+# com a hora da copia), e a comparacao por data recopiava tudo. O registro
+# guarda, por destino, o tamanho e a data da origem quando foi copiado.
+REGISTRO = {"arq": None, "dados": {}}
+
+
+def registro_abre(saida):
+    REGISTRO["arq"] = os.path.join(saida, ".sincroniza.json")
+    try:
+        REGISTRO["dados"] = json.load(open(REGISTRO["arq"]))
+    except (OSError, ValueError):
+        REGISTRO["dados"] = {}
+
+
+def registro_grava():
+    if REGISTRO["arq"]:
+        json.dump(REGISTRO["dados"], open(REGISTRO["arq"], "w"))
 
 
 def sincroniza(orig, dest):
-    """dest fica igual a orig, gravando so os arquivos com tamanho ou data
-    diferentes e apagando os que sairam de orig. No --fontes, recopiar tudo
-    pelo /d (9p) levava ~5 min no app_clinica (4700 arquivos); um stat por
-    arquivo leva segundos. A data do FAT tem 2 s de resolucao."""
+    """dest fica igual a orig, gravando so os arquivos novos ou mudados e
+    apagando os que sairam de orig. No --fontes, recopiar tudo pelo /d (9p)
+    levava ~5 min no app_clinica (4700 arquivos); um stat por arquivo leva
+    segundos. Mudou = tamanho do destino diferente, ou origem com tamanho ou
+    data diferentes dos do registro (sem registro: data do destino, com os
+    2 s do FAT)."""
+    reg = REGISTRO["dados"]
     vistos = set()
     for d, pastas, arqs in os.walk(orig):
         rel = os.path.relpath(d, orig)
@@ -116,19 +136,24 @@ def sincroniza(orig, dest):
             o, a = os.path.join(d, n), os.path.join(alvo, n)
             vistos.add(a)
             so = os.stat(o)
+            marca = [so.st_size, int(so.st_mtime)]
             try:
                 sa = os.stat(a)
-                if sa.st_size == so.st_size and abs(sa.st_mtime - so.st_mtime) <= 2:
+                if sa.st_size == so.st_size and (
+                        reg.get(a) == marca if a in reg else abs(sa.st_mtime - so.st_mtime) <= 2):
+                    reg[a] = marca
                     continue
             except FileNotFoundError:
                 pass
             shutil.copy2(o, a)
+            reg[a] = marca
             CONTA["copiados"] += 1
     for d, pastas, arqs in os.walk(dest, topdown=False):
         for n in arqs:
             a = os.path.normpath(os.path.join(d, n))
             if a not in vistos:
                 os.remove(a)
+                reg.pop(a, None)
                 CONTA["apagados"] += 1
         if os.path.normpath(d) not in vistos:
             shutil.rmtree(d, ignore_errors=True)
@@ -176,6 +201,66 @@ def remenda(base, rel, velho, novo, regex=False):
     print("remendado:", rel)
 
 
+SODOS_FILE_PICKER = r'''
+
+// ---- SODOS (flutter/scripts/pacotes.py) ----------------------------------
+// O seletor do zenity pelo canal sodos/file_picker do FLUTTER.EXE (Explorer).
+Future<String?> _sodosExecuta(String executable, List<String> arguments) async {
+  if (executable == 'which') {
+    return '/usr/bin/${arguments.isEmpty ? 'zenity' : arguments.first}';
+  }
+  int tipo = 0;
+  bool varios = false;
+  String titulo = '';
+  String pasta = '';
+  String nome = '';
+  final List<String> extensoes = <String>[];
+  for (int i = 0; i < arguments.length; i++) {
+    final String a = arguments[i];
+    if (a == '--save') {
+      tipo = 2;
+    } else if (a == '--directory') {
+      tipo = 1;
+    } else if (a == '--multiple') {
+      varios = true;
+    } else if (a == '--title' && i + 1 < arguments.length) {
+      titulo = arguments[++i];
+    } else if (a.startsWith('--filename=')) {
+      final String f = a.substring(11);
+      if (f.endsWith('/') || FileSystemEntity.isDirectorySync(f)) {
+        pasta = f;
+      } else {
+        final int barra = f.lastIndexOf('/');
+        pasta = barra > 0 ? f.substring(0, barra) : '';
+        nome = barra >= 0 ? f.substring(barra + 1) : f;
+      }
+    } else if (a.startsWith('--file-filter=')) {
+      // "Image Files | *.[Pp][Nn][Gg] *.jpg ..."
+      final String pats = a.contains('|') ? a.substring(a.indexOf('|') + 1) : a.substring(14);
+      for (final String p in pats.split(' ')) {
+        if (!p.startsWith('*.')) continue;
+        final String e = p.substring(2).replaceAllMapped(
+            RegExp(r'\[(.)(.)\]'), (Match m) => m.group(1)!.toLowerCase()).toLowerCase();
+        if (e.isNotEmpty && e != '*' && !extensoes.contains(e)) extensoes.add(e);
+      }
+    }
+  }
+  final List<dynamic>? r = await const sodos_svc.MethodChannel(
+          'sodos/file_picker', sodos_svc.JSONMethodCodec())
+      .invokeMethod<List<dynamic>>('escolhe', <String, dynamic>{
+    'tipo': tipo,
+    'titulo': titulo,
+    'pasta': pasta,
+    'nome': nome,
+    'varios': varios,
+    'extensoes': extensoes,
+  });
+  if (r == null || r.isEmpty) return null;
+  return r.cast<String>().join('|');
+}
+'''
+
+
 def remendos(pkg):
     # F6: o nome do app e as pastas do usuario vem do ambiente que o
     # FLUTTER.EXE monta (runner/plugins_sodos.cc)
@@ -207,6 +292,28 @@ def remendos(pkg):
             "// SODOS (pacotes.py): IconData e final no Flutter 3.47; as subclasses\n"
             "// IconDataSolid... sairam, e os icones sao IconData com a familia.\n")
         print("remendado: font_awesome_flutter/lib/src/icon_data.dart")
+    # file_picker (Linux): roda which/qarma/kdialog/zenity por Process.run, e
+    # um app do SODOS nao roda processos ("ProcessException ... which zenity").
+    # O runner atende o canal sodos/file_picker com o Explorer (o mesmo seletor
+    # do file_selector): o which "acha" o zenity e os argumentos do zenity viram
+    # o pedido ao canal; a resposta volta no formato do zenity ("/a|/b").
+    # (regex com a volta barrada: outra versao sem a linha nao quebra, e o
+    # --fontes, que nao recopia os pacotes do pub, nao remenda duas vezes)
+    remenda(pkg, "file_picker/lib/src/utils.dart",
+            r"^import 'dart:io';\n(?!import 'package:flutter/services.dart' as sodos_svc)",
+            "import 'dart:io';\n"
+            "import 'package:flutter/services.dart' as sodos_svc; // SODOS (pacotes.py)\n",
+            regex=True)
+    remenda(pkg, "file_picker/lib/src/utils.dart",
+            r"(Future<String\?> runExecutableWithArguments\(\s*String executable,\s*List<String> arguments,?\s*\) async \{\n)"
+            r"(?!  if \(Platform\.isLinux\) return _sodosExecuta)",
+            r"\1  if (Platform.isLinux) return _sodosExecuta(executable, arguments);\n",
+            regex=True)
+    f = os.path.join(pkg, "file_picker/lib/src/utils.dart")
+    if os.path.exists(f) and "_sodosExecuta(String" not in open(f, encoding="utf-8").read():
+        with open(f, "a", encoding="utf-8") as o:
+            o.write(SODOS_FILE_PICKER)
+        print("remendado: file_picker/lib/src/utils.dart (seletor do SODOS)")
     # Flutter 3.47: TextInputClient.onFocusReceived (appflowy_editor 2.x)
     remenda(pkg, "appflowy_editor/lib/src/editor/editor_component/service/ime/delta_input_service.dart",
             "class DeltaTextInputService extends TextInputService with DeltaTextInputClient {\n",
@@ -256,6 +363,7 @@ def main():
     sdk = sys.argv[4] if len(sys.argv) > 4 else "/d/FLUTTER"
     base = os.path.realpath(os.path.dirname(os.path.dirname(cfg)))
     pkg = os.path.join(out, "pkg")
+    registro_abre(out)
     os.makedirs(pkg, exist_ok=True)
     flutter_root = os.environ.get("FLUTTER_ROOT")
     flutter_root = os.path.realpath(flutter_root) if flutter_root else None
@@ -301,6 +409,7 @@ def main():
     json.dump({"configVersion": 2, "packages": pkgs},
               open(os.path.join(out, "package_config.json"), "w"), indent=2)
     print("pacotes:", len(pkgs))
+    registro_grava()
     if so_locais:
         print("codigo: %d arquivo(s) gravado(s), %d apagado(s)" % (CONTA["copiados"], CONTA["apagados"]))
 

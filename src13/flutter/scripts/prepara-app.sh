@@ -38,6 +38,11 @@ set -e -o pipefail
 # com o set -e, um passo que falha sem mensagem deixaria so o "falhou" do
 # flutter: diga onde parou
 trap 'rc=$?; echo "prepara-app: parou (codigo $rc) na linha $LINENO: $BASH_COMMAND" >&2' ERR
+# FLUTTER --verbose (SODOS_VERBOSE=1): cada comando deste script e a saida
+# inteira do pub get (sem o tail)
+V=${SODOS_VERBOSE:-0}
+cauda() { if [ "$V" = 1 ]; then cat; else tail -"$1"; fi; }
+if [ "$V" = 1 ]; then PS4='+ prepara-app:$LINENO: '; set -x; fi
 FONTES=0
 WEB=0
 while :; do
@@ -181,7 +186,7 @@ if [ $WEB = 1 ]; then
   export FLUTTER_SUPPRESS_ANALYTICS=true PUB_CACHE
   cd "$A"
   [ -f web/index.html ] || "$FW/bin/flutter" create --platforms=web --project-name "$NOME" --no-pub . | tail -1
-  "$FW/bin/flutter" pub get | tail -2
+  "$FW/bin/flutter" pub get | cauda 2
   python3 "$D/scripts/pacotes.py" remenda .dart_tool/package_config.json
   # --no-pub: o pub get de novo trocaria o package_config (os remendos ficam
   # no cache); sem CDN: o CanvasKit vem do proprio site
@@ -193,7 +198,7 @@ if [ $WEB = 1 ]; then
 fi
 
 if [ $FONTES = 0 ]; then
-  (cd "$A" && FLUTTER_ROOT=$R PUB_CACHE=$PUB_CACHE "$DART_SDK/bin/dart" pub get | tail -3)
+  (cd "$A" && FLUTTER_ROOT=$R PUB_CACHE=$PUB_CACHE "$DART_SDK/bin/dart" pub get $([ "$V" = 1 ] && echo --verbose) | cauda 3)
   rm -rf "$SAIDA"
   mkdir -p "$SAIDA"
 fi

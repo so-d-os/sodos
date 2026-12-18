@@ -104,7 +104,8 @@ $O/clang_x64/gen_snapshot --deterministic --snapshot_kind=app-aot-elf --elf=app.
 - Desenho: pela placa (GL, seção "GPU") ou por software (Skia na CPU, quadro em BGRA na thread de raster). Nos dois casos a thread principal copia o quadro para a janela com `k_gui_pixels` (RGBA) e `k_gui_present` (~3 ms em 1572x853). O app da janela toda mostra o primeiro quadro logo depois do `main()`.
 - Laço: a thread principal é a plataforma do engine (task runner próprio). No mesmo laço ela roda as tarefas da plataforma, as mensagens dos canais e os eventos do WIN, como o `nsAppShell` do Firefox: `k_gui_event` sem espera e uma espera de até 8 ms na condição. O vsync é uma thread do runner a 60 Hz (`vsync_callback`), numa fase fixa. `FLUTTER_VSYNC=0` volta ao temporizador do engine.
 - Mouse: `GUI_EV_DOWN/UP/DRAG/WHEEL` e `GUI_EV_MOVE` (com `k_gui_hover`, para o realce sob a seta) viram `FlutterPointerEvent`. Um passo da roda rola 48 px.
-- Teclado: o WIN manda só o caractere, sem a tecla solta. Cada `GUI_EV_KEY` vira apertar e soltar (`FlutterEngineSendKeyEvent`, com chave lógica e física USB), com Ctrl/Shift/Alt apertados em volta. Os acentos chegam em CP850 e são convertidos. Backspace, setas, Home/End, Ctrl+A/C/X/V/Z e Tab são os atalhos do próprio framework.
+- Teclado: o WIN manda só o caractere, sem a tecla solta. Cada `GUI_EV_KEY` vira apertar e soltar (`FlutterEngineSendKeyEvent`, com chave lógica e física USB), com Ctrl/Shift/Alt apertados em volta. Os acentos chegam em CP850 e são convertidos. Backspace, setas, Home/End, Ctrl+A/C/X/V/Z e Tab são os atalhos do próprio framework. O Flutter 3.47 (modo `keyDataThenRawKeyData`) só entrega o `KeyEvent` aos atalhos quando chega a mensagem crua da mesma tecla, então cada tecla também vai em `flutter/keyevent`, no formato do GTK (keyval, código X, máscara de Ctrl/Shift/Alt). Sem essa mensagem só as letras funcionavam (pelo `textinput`), e Backspace, setas e Enter não faziam nada.
+- Saída: o X desligava o engine ("Shutdown: kSuccess"), mas o processo ficava, porque o `exit` do main só encerra a thread que o chama e as threads do Dart e de E/S seguiam vivas. A janela ficava na tela, parada. Agora o runner guarda o próprio pid (`k_getpid`) e no fim se encerra com `k_kill(pid, 0)` ("fim: encerrando o processo"). Se o desligamento do engine passar de 5 s (app com a UI presa), ele se encerra assim mesmo.
 - Texto (`flutter/textinput`): o runner guarda o texto e a seleção do campo ativo, insere os caracteres e manda `updateEditingState`. Enter faz `performAction` (o `onSubmitted`), ou quebra a linha num campo multilinha.
 - `flutter/platform`: área de transferência (`k_clip_get`/`k_clip_set`, com `k_gui_clip(1)` para o Ctrl+V chegar como tecla) e `SystemNavigator.pop`. `flutter/mousecursor`: a forma da seta (`k_gui_cursor`: texto, setas de redimensionar, mover). `flutter/keyboard`: estado vazio. Os outros canais respondem "não implementado".
 - Janela: mudar o tamanho (borda, maximizar) manda as métricas novas. O X fecha o engine (`FlutterEngineShutdown`).
@@ -113,6 +114,8 @@ $O/clang_x64/gen_snapshot --deterministic --snapshot_kind=app-aot-elf --elf=app.
 Testado em 15/12 com o `contador.dart`: cliques nos botões, rolar a lista, tocar num item (SnackBar), digitar no campo com Enter (`onSubmitted`), mudar o tamanho e fechar pelo X. Ainda sem teste: Ctrl+C/Ctrl+V e a forma da seta (os acentos foram testados no F5: "ação").
 
 ## GPU (`FLUTTER.EXE`, F5)
+
+Mipmaps: no Mesa radeonsi do port, os níveis menores saem corrompidos. Uma imagem reduzida (um `CircleAvatar`, por exemplo) virava blocos, enquanto a imagem inteira, ou com `/SW`, saía certa. O patch do engine (`dl_sk_conversions.h`) desenha o `kMipmapLinear` como bilinear sem mipmap. Gerar os níveis pela Skia (`fDoManualMipmapping`) não mudou nada, e o `fSuppressMipmapSupport` travava o raster do app_clinica (0,1 quadro/s).
 
 `FLUTTER.EXE [/SW] PASTA`. O EXE leva ligado o Mesa radeonsi do port (o mesmo
 objeto do Firefox, `docs/GPU.md`; o EXE passa de 17 MB para 106 MB) e tenta a
@@ -162,6 +165,7 @@ O SDK (`D:\FLUTTER`) traz quatro plugins com as dependências deles, e o
 | `shared_preferences` | Só Dart (`shared_preferences_linux`): um JSON na pasta de dados do app. |
 | `url_launcher` | `http`/`https` abrem no Firefox do SODOS (`D:\APPS\FIREFOX\FIREFOX.EXE`, ou `SET FLUTTER_NAVEGADOR=...`); `file:` abre como o duplo clique (`k_win_open_doc`: LINKEXT, imagem, vídeo, texto ou Explorer). |
 | `file_selector` | Abrir, abrir vários, salvar e escolher pasta pelo `EXPLORER.EXE`, com o mesmo protocolo do "Escolher arquivo" do Firefox (`firefox/sodos/widget/SodosFilePicker.cpp`). Os filtros viram os do Explorer (até 8); tipos só MIME não filtram. |
+| `file_picker` | O do pub roda `which`/`zenity` por `Process.run`, mas um app do SODOS não roda processos ("ProcessException ... which zenity"). O `pacotes.py` remenda o `lib/src/utils.dart`: no Linux, os argumentos do zenity viram um pedido ao canal `sodos/file_picker` do runner, que abre o mesmo seletor do `file_selector`, e a resposta volta no formato do zenity. |
 
 Como as peças se encaixam:
 
@@ -271,7 +275,7 @@ No SODOS, na pasta do projeto (a do `pubspec.yaml`), como no Windows:
 cd D:\DEV\FLUTTERAPP\cloud_health\APP_CLINICA
 flutter pub get
 flutter build [-t lib/outro.dart]
-flutter run -d sodos [-t lib/outro.dart] [/SW]
+flutter run -d sodos [-t lib/outro.dart] [/SW] [--verbose]
 flutter devices
 flutter doctor
 ```
@@ -290,6 +294,15 @@ mostra tudo isso (SDK, VM, rede até o pub.dev, Flutter da web) e, na pasta de
 um projeto, os remendos achados, se o `pub get` já foi feito e se o app já
 foi compilado. `build` e `run` sem `pub get` antes (ou com a cópia da VM
 perdida) fazem o `pub get` completo sozinhos.
+
+**`--verbose` (`-v`)**, com `pub get`, `build` ou `run`, faz três coisas:
+- o `prepara-app.sh` mostra cada comando (`set -x`, com `SODOS_VERBOSE=1`) e a saída inteira do `dart pub get --verbose`;
+- o `run` abre o runner com `/V`, que põe na tela e no `APP\FLUTTER.LOG` cada mensagem dos canais (`canal <-` vem do app, `canal ->` vai do runner) com o método e as respostas vazias, que no app viram `MissingPluginException` ou `null`;
+- os erros do Dart sem `catch` ("Unhandled Exception") continuam saindo só na janela do `flutter run`.
+
+Para um app que para num carregamento, as últimas linhas `canal <-` mostram o último plugin chamado.
+
+**`--dart-define=K=V`**, com `build` ou `run` (até 6), vira `-DK=V` no frontend (argumentos 4 a 9 do `FLUTC.BAT`), para o `bool.fromEnvironment`/`String.fromEnvironment` do app. O app é sempre release, então `kDebugMode` é falso, e um app que desliga o `debugPrint` em release (o app_clinica faz isso) não mostra os próprios traces, nem com `--verbose`.
 
 É o `sdk/flutcli.c` (o `stage-sdk.sh` o compila com o cc do host e o
 instala em `D:\FLUTTER\FLUTTER.EXE` e em `D:\FLUTTER.EXE`: a raiz do `D:`

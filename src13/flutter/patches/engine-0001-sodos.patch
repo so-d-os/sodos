@@ -45,6 +45,23 @@ index 42e011a7..b642d849 100644
  
        if (defined(invoker.is_clang)) {
          is_clang = invoker.is_clang
+diff --git a/engine/src/flutter/display_list/skia/dl_sk_conversions.h b/engine/src/flutter/display_list/skia/dl_sk_conversions.h
+index ab7d27dd..c2ac93ad 100644
+--- a/engine/src/flutter/display_list/skia/dl_sk_conversions.h
++++ b/engine/src/flutter/display_list/skia/dl_sk_conversions.h
+@@ -68,7 +68,11 @@ inline SkSamplingOptions ToSk(DlImageSampling sampling) {
+     case DlImageSampling::kLinear:
+       return SkSamplingOptions(SkFilterMode::kLinear);
+     case DlImageSampling::kMipmapLinear:
+-      return SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
++      // SODOS: os niveis menores dos mipmaps saem corrompidos no Mesa radeonsi
++      // do port (imagem reduzida em blocos; gerar os niveis pelo Skia nao
++      // muda, e o fSuppressMipmapSupport travava o raster). Sem mipmap: so
++      // bilinear. (flutter/patches/engine-0001-sodos.patch)
++      return SkSamplingOptions(SkFilterMode::kLinear);
+     case DlImageSampling::kNearestNeighbor:
+       return SkSamplingOptions(SkFilterMode::kNearest);
+   }
 diff --git a/engine/src/flutter/txt/src/txt/platform_linux.cc b/engine/src/flutter/txt/src/txt/platform_linux.cc
 index e79a96ad..5c8e0b3d 100644
 --- a/engine/src/flutter/txt/src/txt/platform_linux.cc

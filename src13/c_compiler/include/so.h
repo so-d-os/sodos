@@ -201,6 +201,10 @@ int k_arena(struct k_arena_info* info, struct k_arena_row* rows, int max);
  * quantos encerrou; -1 sem o WIN aberto, -2 o WIN nao respondeu.
  * Kernels de 2026-11-20 em diante. */
 int k_kill(unsigned pid, int all);
+/* pid do programa que chama, da thread principal ou de uma k_thread dele
+ * (kernel/kexports.c; o WINE.DLL e o FLUTTER.EXE usam). k_kill(k_getpid(), 0)
+ * encerra o programa inteiro, com as threads que o exit() deixaria. */
+unsigned k_getpid(void);
 
 /* Mapa da RAM fisica: 'cells' celulas de *cell_kb KB, do endereco 0 ao fim
  * da ultima regiao de RAM. kb[celula * KM_CATS + categoria] = KB daquela

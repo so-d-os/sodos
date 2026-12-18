@@ -4,7 +4,7 @@ REM main.dart -> app.dill (frontend_server no D:\DART\DARTAOT.EXE) -> app.so
 REM (GENSNAP.EXE do engine, AOT ELF). Fica em D:\FLUTTER, montado pelo
 REM flutter/scripts/stage-sdk.sh.
 REM
-REM   FLUTC main.dart PASTA
+REM   FLUTC main.dart PASTA [package_config.json [-DK=V ...]]   (ate 6 -D)
 REM   D:\FLUTTER\BIN\FLUTTER.EXE PASTA      (abre o app numa janela)
 REM
 REM Caminhos relativos a pasta atual ou no estilo /d/X/Y: o Dart pensa que esta
@@ -32,18 +32,21 @@ REM um app.dill que sobrou de outra compilacao: o frontend_server nao
 REM consegue abri-lo para gravar por cima (FileSystemException, errno 5)
 IF EXIST %2\app.dill DEL %2\app.dill
 IF NOT x%3==x GOTO PROPRIO
-D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages /d/FLUTTER/package_config.json --source package:sodos_plugins/registrant.dart --source package:flutter/src/dart_plugin_registrant.dart -Dflutter.dart_plugin_registrant=package:sodos_plugins/registrant.dart --output-dill %2/app.dill %1
+D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages /d/FLUTTER/package_config.json --source package:sodos_plugins/registrant.dart --source package:flutter/src/dart_plugin_registrant.dart -Dflutter.dart_plugin_registrant=package:sodos_plugins/registrant.dart %4 %5 %6 %7 %8 %9 --output-dill %2/app.dill %1
 IF ERRORLEVEL 1 GOTO ERRO
 GOTO SNAP
 :PROPRIO
 IF EXIST pkg\sodos_plugins\lib\registrant.dart GOTO PROPRIOREG
-D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages %3 --output-dill %2/app.dill %1
+D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages %3 %4 %5 %6 %7 %8 %9 --output-dill %2/app.dill %1
 IF ERRORLEVEL 1 GOTO ERRO
 GOTO SNAP
 :PROPRIOREG
-D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages %3 --source package:sodos_plugins/registrant.dart --source package:flutter/src/dart_plugin_registrant.dart -Dflutter.dart_plugin_registrant=package:sodos_plugins/registrant.dart --output-dill %2/app.dill %1
+D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/snapshots/frontend_server_aot.dart.snapshot --sdk-root /d/FLUTTER/lib/flutter_patched_sdk/ --target=flutter --no-print-incremental-dependencies -Ddart.vm.profile=false -Ddart.vm.product=true --aot --tfa --target-os linux --packages %3 --source package:sodos_plugins/registrant.dart --source package:flutter/src/dart_plugin_registrant.dart -Dflutter.dart_plugin_registrant=package:sodos_plugins/registrant.dart %4 %5 %6 %7 %8 %9 --output-dill %2/app.dill %1
 IF ERRORLEVEL 1 GOTO ERRO
 :SNAP
+REM o DARTAOT pode sair com 0 sem gravar o app.dill quando falta memoria
+REM (ele precisa de uns 2 GB); sem este teste so o GENSNAP reclamava
+IF NOT EXIST %2\app.dill GOTO SEMDILL
 D:\FLUTTER\BIN\GENSNAP.EXE --deterministic --snapshot_kind=app-aot-elf --elf=%2/app.so --strip %2/app.dill
 IF ERRORLEVEL 1 GOTO ERRO
 DEL %2\app.dill
@@ -61,6 +64,9 @@ D:\DART\DARTAOT.EXE /d/FLUTTER/BIN/FLUTASSETS.AOT %2
 IF ERRORLEVEL 1 GOTO ERRO
 ECHO FLUTC: %2\app.so pronto. Rode com: D:\FLUTTER\BIN\FLUTTER.EXE %2
 EXIT 0
+:SEMDILL
+ECHO FLUTC: o DARTAOT nao gravou %2\app.dill e nao mostrou erro: falta de
+ECHO memoria? (o TOP mostra a livre; uma VM do QEMU aberta tira a memoria alta)
 :ERRO
 ECHO FLUTC: falhou
 EXIT 1
