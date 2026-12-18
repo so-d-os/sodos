@@ -26,7 +26,7 @@ Neste PC o repositório fica em `D:\SOURCE\SODOS` (clone do `GIT.EXE`; no Bash, 
 | Pasta | O que tem |
 |---|---|
 | `kernel/` | o kernel (`kernel.c`, `vt.c` telas, `clip.c` área de transferência, `wine.c`, `version.c`) |
-| `video/visual.c` | o WIN: janelas, Command, teclado e mouse do desktop (~15 mil linhas: Grep no arquivo e Read com `offset`) |
+| `video/visual/` | o WIN: janelas, Command, teclado e mouse do desktop, em 35 partes por assunto (`box.c`, `barra.c`, `laco.c`...). O `video/visual.c` só as inclui em ordem, numa unidade de compilação só: a lista com o que cada uma tem está nele. Grep na pasta |
 | `shell/` | comandos do prompt (`cmd_*.c`) |
 | `utils/` | programas do WIN (NOTEPAD, EXPLORER, WEBCAMV...) |
 | `c_compiler/` | o `cc` do SODOS, a libc e os `include` (`so.h` tem a API do kernel) |

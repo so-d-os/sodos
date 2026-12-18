@@ -40,7 +40,7 @@ Dentro de uma BOX vale a BOX. `AREA PRTSC n` tira o print de qualquer área sem 
 
 O mouse da IA alcança só as janelas: a barra, os ícones e as BOX aparecem no print, mas não respondem a ele.
 
-## Por dentro (`video/visual.c`, prefixo `av_`)
+## Por dentro (`video/visual/areas.c`, prefixo `av_`)
 
 | O quê | Onde |
 |---|---|

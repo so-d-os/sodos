@@ -4,7 +4,7 @@ A BOX em si (desenhar, mover, atalhos) está em `UI.md`. Aqui: como um programa 
 
 ## Em que BOX está um programa
 
-`win_box_minha` (`video/visual.c`) responde, nesta ordem:
+`win_box_minha` (`video/visual/box_espaco.c`) responde, nesta ordem:
 
 1. a BOX em que ele entrou com `BOX ENTRA n` (`bv_liga`, por pid). `BOX SAI` = nenhuma, até o usuário arrastar a janela dele para uma BOX (`bv_arrastou`); `BOX AUTO` desfaz os dois, e fechar a BOX desfaz o ENTRA;
 2. a BOX em que está a janela dele, a do programa que o abriu ou a do Command em que ele roda. Uma janela solta por cima da BOX conta como dela (`bx_adota`).
