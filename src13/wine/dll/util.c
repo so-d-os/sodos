@@ -11,6 +11,7 @@ int k_fwrite_at(const char* path, unsigned off, const char* data, int len, unsig
 static char w32log_path[128];
 static unsigned w32log_off;
 static volatile int w32log_lk;
+static volatile uint32_t w32log_kpid; /* dono, para o wine_pid_gone soltar */
 void w32log_init(void) {
   if (k_getenv("WINE32LOG", w32log_path, (int)sizeof(w32log_path)) <= 0) w32log_path[0] = 0;
   if (w32log_path[0]) {
@@ -18,11 +19,26 @@ void w32log_init(void) {
     w32log_off = n > 0 ? (unsigned)n : 0;
   }
 }
+/* A trava girava sem prazo e sem wnokill: em 18/12/2026 uma thread do
+ * CefSharp.BrowserSubprocess morreu no k_fwrite_at com ela na mao. Depois o
+ * wine_pid_gone de 32 bits (wlog) girava para sempre: o exec_release nao
+ * chegava ao ufree_owner (433 MB presos na arena baixa) e o KILL do ZLauncher
+ * parou o laco do WIN (HANG.LOG 20261218-111802). Agora: wnokill enquanto
+ * grava, prazo (a linha ja foi para a serial pelo k_dbg; so o arquivo perde)
+ * e o dono anotado, que o wine_pid_gone solta. */
 static void w32log_line(const char* s, int n) {
   if (!w32log_path[0]) return;
-  while (__sync_lock_test_and_set(&w32log_lk, 1)) k_thread_yield();
+  if (!wglock_ms(&w32log_lk, WGONE_MS)) return;
+  w32log_kpid = k_getpid();
   if (k_fwrite_at(w32log_path, w32log_off, s, n, ~0u) == 0) w32log_off += (unsigned)n;
+  w32log_kpid = 0;
+  wgunlock(&w32log_lk);
+}
+static void w32log_pid_gone(uint32_t kpid) {
+  if (!w32log_lk || w32log_kpid != kpid) return;
+  w32log_kpid = 0;
   __sync_lock_release(&w32log_lk);
+  wlogx("WINE32LOG: trava presa por um processo que acabou; solta. pid ", kpid);
 }
 #endif
 
@@ -899,6 +915,9 @@ void wine_pid_gone(uint32_t kpid) {
   struct wproc* gone[8];
   int i, j, ng = 0;
   if (!kpid) return;
+#ifdef __i386__
+  w32log_pid_gone(kpid); /* antes de qualquer wlog daqui */
+#endif
 #ifndef __i386__
   {
     void wow64_pid_gone(uint32_t kpid); /* wow64.c: o estado do WINE32 tambem */
