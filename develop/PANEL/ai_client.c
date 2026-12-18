@@ -158,10 +158,45 @@ int ai_utf8_to_cp850(char* dst, int cap, const char* src, int n) {
 }
 
 /* ---------- JSON ---------- */
+/* Tamanho do caractere UTF-8 em v; 0 = nao e UTF-8 valido. */
+static int utf8_len(const char* v) {
+  const unsigned char* p = (const unsigned char*)v;
+  int n, i;
+  if (p[0] < 0x80) return 1;
+  if (p[0] >= 0xC2 && p[0] <= 0xDF) n = 2;
+  else if (p[0] >= 0xE0 && p[0] <= 0xEF) n = 3;
+  else if (p[0] >= 0xF0 && p[0] <= 0xF4) n = 4;
+  else return 0;
+  for (i = 1; i < n; i++)
+    if ((p[i] & 0xC0) != 0x80) return 0;
+  if (p[0] == 0xE0 && p[1] < 0xA0) return 0;
+  if (p[0] == 0xED && p[1] > 0x9F) return 0;   /* substitutos UTF-16 */
+  if (p[0] == 0xF0 && p[1] < 0x90) return 0;
+  if (p[0] == 0xF4 && p[1] > 0x8F) return 0;
+  return n;
+}
+
+/* O JSON so aceita UTF-8, e a saida dos comandos do SODOS e CP850: um byte
+ * que nao forma UTF-8 (tambem um caractere cortado no fim de um buffer) vai
+ * como CP850. Antes ia cru, e a API respondia 400 "invalid unicode code
+ * point" dali em diante, porque a mensagem ficava na conversa. */
 static void json_str(str_t* s, const char* v) {
   s_addc(s, '"');
   while (*v) {
-    unsigned char c = (unsigned char)*v++;
+    unsigned char c = (unsigned char)*v;
+    if (c >= 0x80) {
+      int n = utf8_len(v);
+      if (n) {
+        while (n-- > 0) s_addc(s, *v++);
+      } else {
+        char u[8];
+        ai_cp850_to_utf8(u, (int)sizeof(u), v, 1);
+        s_add(s, u);
+        v++;
+      }
+      continue;
+    }
+    v++;
     if (c == '"' || c == '\\') {
       s_addc(s, '\\');
       s_addc(s, c);
