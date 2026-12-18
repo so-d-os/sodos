@@ -519,8 +519,7 @@ ENOSYS_STUB(dl_iterate_phdr, void* a, void* b)
     return -1;                     \
   }
 
-ENOSYS_SSIZE(recvfrom, int a, void* b, size_t c, int d, void* e, unsigned* f)
-ENOSYS_SSIZE(sendto, int a, const void* b, size_t c, int d, const void* e, unsigned f)
+/* recvfrom e sendto: sodos_sock.c (UDP so de DNS, para a rede do QEMU) */
 ENOSYS_SSIZE(sendfile64, int a, int b, long* c, size_t d)
 ENOSYS_SSIZE(splice, int a, long* b, int c, long* d, size_t e, unsigned f)
 

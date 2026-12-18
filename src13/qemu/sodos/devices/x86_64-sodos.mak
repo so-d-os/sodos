@@ -17,3 +17,14 @@ CONFIG_AHCI_ICH9=y
 CONFIG_USB_UHCI=y
 CONFIG_USB_HID=y
 CONFIG_HPET=y
+# Disco virtio (17/12/2026): uma notificacao por pedido, em vez das dezenas de
+# acessos MMIO do AHCI; no Windows, driver viostor do virtio-win.iso.
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_BLK=y
+# Mouse absoluto no Windows 11: usb-tablet no xHCI (qemu-xhci), que o Windows
+# reconhece sem driver extra; a janela manda a posicao exata (ui/sodos.c).
+CONFIG_USB_XHCI_PCI=y
+# Rede (17/12/2026): placa Intel e1000 (82540EM), que o Windows reconhece sem
+# driver extra, com "-netdev user" (libslirp: scripts/build-slirp.sh e
+# configure-qemu.sh --enable-slirp).
+CONFIG_E1000_PCI=y

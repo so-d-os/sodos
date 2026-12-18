@@ -67,9 +67,20 @@ struct sockaddr_in6 {
 #define INADDR_NONE ((in_addr_t)0xffffffff)
 
 #define IPPROTO_IP 0
+#define IPPROTO_ICMP 1
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 #define IPPROTO_IPV6 41
+#define IPPROTO_ICMPV6 58
+
+/* libslirp (rede do QEMU); valores do Linux */
+#define IN_CLASSA_NET 0xff000000
+#define IP_TTL 2
+#define IP_RECVERR 11
+#define IPV6_UNICAST_HOPS 16
+#define IPV6_RECVERR 25
+#define IPV6_V6ONLY 26
+#define IN6_IS_ADDR_MULTICAST(a) (((const uint8_t*)(a))[0] == 0xff)
 
 /* portas abaixo desta sao "reservadas" (usrsctp, sctp_pcb.c) */
 #define IPPORT_RESERVED 1024

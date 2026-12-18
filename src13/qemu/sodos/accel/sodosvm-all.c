@@ -38,6 +38,7 @@
 #include "qemu/error-report.h"
 #include "qemu/guest-random.h"
 #include "qemu/rcu.h"
+#include "qemu/timer.h"
 #include "hw/boards.h"
 #include "hw/i386/apic.h"
 #include "emulate/x86_decode.h"
@@ -206,6 +207,7 @@ struct AccelCPUState {
     uint32_t msr_id[NMSR];  /* MSRs sem efeito: a VM le o que gravou */
     uint64_t msr_val[NMSR];
     int nmsr;
+    uint64_t hv_assist;     /* Hyper-V: MSR da pagina de assistencia (VP assist) */
 };
 
 #define V64(a, o) (*(volatile uint64_t *)((a)->vmcb + (o)))
@@ -230,11 +232,35 @@ static int g_cpu_base = 9;
 /* SODOSVM_STATS=1: uma linha por segundo no SERIAL.LOG com as saidas por tipo
  * (para ver onde um convidado parou). So para depurar. */
 static int g_stats;
+/* hv=off: tira o bit "hipervisor" do CPUID 1 (ECX 31). Sem ele, o Windows com
+ * TSC invariante usa o TSC no QueryPerformanceCounter (sem saida da VM); com
+ * ele, e sem as folhas do Hyper-V, desconfia do TSC e le o contador do HPET,
+ * uma saida emulada por leitura (17/12/2026). */
+static int g_hvbit = 1;
+/* dump=on: com stats, despeja codigo e pilha da vCPU que ficou 2 s no mesmo
+ * RIP (depurar um convidado parado). Separado do stats em 17/12/2026: no
+ * Windows o laco ocioso repete o RIP o tempo todo e o despejo (64 KB de
+ * pilha lidos, centenas de linhas no SERIAL.LOG) deixava a VM uma carroca. */
+static int g_dump;
+/* hyperv=on (17/12/2026): o acelerador se apresenta como Hyper-V ("Microsoft
+ * Hv"), com o mesmo conjunto do KVM -cpu hv-relaxed,hv-vapic,hv-time,
+ * hv-vpindex,hv-frequencies:
+ *  - relogio pela pagina de TSC de referencia (o Windows le o TSC, sem saida);
+ *  - "relaxed timing": o Windows nao da tela azul por vCPU atrasada;
+ *  - EOI/ICR/TPR pelos MSRs 0x40000070-72 em vez do MMIO em fee00000;
+ *  - frequencias do TSC e do APIC prontas (sem calibrar).
+ * Precisa do bit "hipervisor" (hv=on, o padrao). Hypercalls (VMMCALL) voltam
+ * HV_STATUS_INVALID_HYPERCALL_CODE: nada que o Windows use e anunciado. */
+static int g_hyperv;
+static uint64_t g_hv_os_id, g_hv_hypercall, g_hv_ref_tsc;
+static uint64_t g_tsc_hz;        /* do host (= da VM: sem escala de TSC) */
+static uint64_t g_hv_scale;      /* 2^64 * 10^7 / g_tsc_hz (unidades de 100 ns) */
+static uint32_t g_hv_ncalls;
 #define ST_MAX 16
 static struct {
     unsigned last_ms;
     uint64_t n, intr, vintr, hlt, io, msr, npf, cpuid, outro, inj, sai, init, sipi;
-    uint32_t port, last_outro;
+    uint32_t port, last_outro, msrn;
     uint64_t gpa, last_rip, dumped_rip;
 } g_sts[ST_MAX];
 #define ST(cpu) g_sts[(cpu)->cpu_index & (ST_MAX - 1)]
@@ -404,7 +430,7 @@ static void svm_stats(CPUState *cpu, uint64_t code)
     case EX_VINTR: g_st.vintr++; break;
     case EX_HLT: g_st.hlt++; break;
     case EX_IOIO: g_st.io++; g_st.port = (uint32_t)(V64(a, C_EXITINFO1) >> 16); break;
-    case EX_MSR: g_st.msr++; break;
+    case EX_MSR: g_st.msr++; g_st.msrn = (uint32_t)a->r.gpr[R_ECX]; break;
     case EX_NPF: g_st.npf++; g_st.gpa = V64(a, C_EXITINFO2); break;
     case EX_CPUID: g_st.cpuid++; break;
     default: g_st.outro++; g_st.last_outro = (uint32_t)code; break;
@@ -413,19 +439,19 @@ static void svm_stats(CPUState *cpu, uint64_t code)
         char b[320];
         g_st.last_ms = now;
         snprintf(b, sizeof b, "sodosvm: vcpu %d init %llu sipi %llu: %llu saidas: intr %llu vintr %llu hlt %llu io %llu "
-                 "(porta %x) msr %llu npf %llu (gpa %llx) cpuid %llu outras %llu (%x) inj %llu "
+                 "(porta %x) msr %llu (msr %x) npf %llu (gpa %llx) cpuid %llu outras %llu (%x) inj %llu "
                  "voltas %llu | rip %llx cs %x if %d ireq %x\n",
                  cpu->cpu_index, (unsigned long long)g_st.init, (unsigned long long)g_st.sipi,
                  (unsigned long long)g_st.n, (unsigned long long)g_st.intr,
                  (unsigned long long)g_st.vintr, (unsigned long long)g_st.hlt,
-                 (unsigned long long)g_st.io, g_st.port, (unsigned long long)g_st.msr,
+                 (unsigned long long)g_st.io, g_st.port, (unsigned long long)g_st.msr, g_st.msrn,
                  (unsigned long long)g_st.npf, (unsigned long long)g_st.gpa,
                  (unsigned long long)g_st.cpuid, (unsigned long long)g_st.outro, g_st.last_outro,
                  (unsigned long long)g_st.inj, (unsigned long long)g_st.sai,
                  (unsigned long long)V64(a, S_RIP), V16(a, S_CS),
                  (int)((V64(a, S_RFLAGS) >> 9) & 1), cpu->interrupt_request);
         k_dbg(b, (int)strlen(b));
-        if (V64(a, S_RIP) == g_st.last_rip && g_st.dumped_rip != g_st.last_rip) {
+        if (g_dump && V64(a, S_RIP) == g_st.last_rip && g_st.dumped_rip != g_st.last_rip) {
             g_st.dumped_rip = g_st.last_rip;
             svm_stats_dump(cpu);
         }
@@ -881,6 +907,221 @@ static uint32_t xsave_size_for(uint64_t xcr0)
     return sz;
 }
 
+/* ---------- Hyper-V (hyperv=on) ---------- */
+#define HV_TIME_REF_COUNT_AVAILABLE (1u << 1)
+#define HV_APIC_ACCESS_AVAILABLE    (1u << 4)
+#define HV_HYPERCALL_AVAILABLE      (1u << 5)
+#define HV_VP_INDEX_AVAILABLE       (1u << 6)
+#define HV_REFERENCE_TSC_AVAILABLE  (1u << 9)
+#define HV_ACCESS_FREQUENCY_MSRS    (1u << 11)
+#define HV_FREQUENCY_MSRS_AVAILABLE (1u << 8)   /* EDX do 0x40000003 */
+#define HV_APIC_ACCESS_RECOMMENDED  (1u << 3)   /* EAX do 0x40000004 */
+#define HV_RELAXED_TIMING_RECOMMENDED (1u << 5)
+#define HV_MSR_GUEST_OS_ID   0x40000000u
+#define HV_MSR_HYPERCALL     0x40000001u
+#define HV_MSR_VP_INDEX      0x40000002u
+#define HV_MSR_TIME_REF      0x40000020u
+#define HV_MSR_REF_TSC       0x40000021u
+#define HV_MSR_TSC_FREQ      0x40000022u
+#define HV_MSR_APIC_FREQ     0x40000023u
+#define HV_MSR_EOI           0x40000070u
+#define HV_MSR_ICR           0x40000071u
+#define HV_MSR_TPR           0x40000072u
+#define HV_MSR_ASSIST        0x40000073u
+#define HV_STATUS_INVALID_HYPERCALL_CODE 2
+
+/* Acessos ao Hyper-V vao ao SERIAL.LOG: cada folha ou MSR uma vez, para
+ * ver o que o Windows ligou (GUEST_OS_ID, HYPERCALL, REF_TSC, ASSIST...). */
+static void hv_note(const char *o, uint32_t id, uint64_t v)
+{
+    static uint32_t ids[64];
+    static int n;
+    CPUState *cs = current_cpu;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (ids[i] == id) {
+            return;
+        }
+    }
+    if (n == 64) {
+        return;
+    }
+    ids[n++] = id;
+    svm_log("sodosvm: Hyper-V vcpu %d %s %x (%llx) rip %llx\n", cs ? cs->cpu_index : -1, o,
+            id, (unsigned long long)v, (unsigned long long)(cs ? V64(cs->accel, S_RIP) : 0));
+}
+
+static void hv_cpuid(CPUState *cs, uint32_t leaf, int nv, uint32_t r[4])
+{
+    switch (leaf) {
+    case 0x40000000u:
+        r[0] = 0x40000005u;
+        memcpy(&r[1], "Micr", 4);
+        memcpy(&r[2], "osof", 4);
+        memcpy(&r[3], "t Hv", 4);
+        break;
+    case 0x40000001u:
+        memcpy(&r[0], "Hv#1", 4);
+        break;
+    case 0x40000002u: /* a mesma versao que o QEMU/KVM anuncia (10.0.14393) */
+        r[0] = 0x3839;
+        r[1] = 0x000A0000u;
+        break;
+    case 0x40000003u:
+        r[0] = HV_TIME_REF_COUNT_AVAILABLE | HV_APIC_ACCESS_AVAILABLE | HV_HYPERCALL_AVAILABLE |
+               HV_VP_INDEX_AVAILABLE | HV_REFERENCE_TSC_AVAILABLE | HV_ACCESS_FREQUENCY_MSRS;
+        r[3] = HV_FREQUENCY_MSRS_AVAILABLE;
+        break;
+    case 0x40000004u:
+        r[0] = HV_APIC_ACCESS_RECOMMENDED | HV_RELAXED_TIMING_RECOMMENDED;
+        r[1] = 0xFFFFFFFFu; /* nunca avisar spinlock longo (seria hypercall) */
+        break;
+    case 0x40000005u:
+        r[0] = (uint32_t)nv;
+        r[1] = (uint32_t)nv;
+        break;
+    }
+    if (leaf < 0x40000010u) { /* o SeaBIOS varre 0x40000000..0x4000ff00 */
+        hv_note("cpuid", leaf, ((uint64_t)r[1] << 32) | r[0]);
+    }
+}
+
+/* Escreve na RAM da VM (pagina de hypercall, pagina de TSC de referencia). */
+static void hv_guest_write(uint64_t gpa, const void *buf, int len)
+{
+    bql_lock();
+    address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, buf, len);
+    bql_unlock();
+}
+
+/* Tempo de referencia (100 ns) a partir do TSC da VM */
+static uint64_t hv_ref_time(AccelCPUState *a)
+{
+    uint64_t tsc = hrdtsc() + V64(a, C_TSC_OFFSET);
+    return (uint64_t)(((unsigned __int128)tsc * g_hv_scale) >> 64);
+}
+
+/* Registrador do APIC do QEMU pelo MMIO (o APIC da vCPU corrente) */
+static uint32_t hv_apic_rd(uint32_t off)
+{
+    uint32_t v;
+    bql_lock();
+    v = address_space_ldl(&address_space_memory, 0xFEE00000u + off, MEMTXATTRS_UNSPECIFIED, NULL);
+    bql_unlock();
+    return v;
+}
+
+static void hv_apic_wr(uint32_t off, uint32_t v)
+{
+    bql_lock();
+    address_space_stl(&address_space_memory, 0xFEE00000u + off, v, MEMTXATTRS_UNSPECIFIED, NULL);
+    bql_unlock();
+}
+
+/* 1 = tratado (val preenchido) */
+static int hv_rdmsr(CPUState *cs, uint32_t m, uint64_t *val)
+{
+    AccelCPUState *a = cs->accel;
+    hv_note("le MSR", m, 0);
+    switch (m) {
+    case HV_MSR_GUEST_OS_ID: *val = g_hv_os_id; return 1;
+    case HV_MSR_HYPERCALL:   *val = g_hv_hypercall; return 1;
+    case HV_MSR_VP_INDEX:    *val = (uint64_t)cs->cpu_index; return 1;
+    case HV_MSR_TIME_REF:    *val = hv_ref_time(a); return 1;
+    case HV_MSR_REF_TSC:     *val = g_hv_ref_tsc; return 1;
+    case HV_MSR_TSC_FREQ:    *val = g_tsc_hz; return 1;
+    case HV_MSR_APIC_FREQ:   *val = 1000000000ull; return 1; /* timer do APIC do QEMU: 1 ns */
+    case HV_MSR_EOI:         *val = 0; return 1;
+    case HV_MSR_ICR:
+        *val = ((uint64_t)hv_apic_rd(0x310) << 32) | hv_apic_rd(0x300);
+        return 1;
+    case HV_MSR_TPR:         *val = (uint64_t)(V64(a, C_VINTR) & 0xF) << 4; return 1;
+    case HV_MSR_ASSIST:      *val = a->hv_assist; return 1;
+    }
+    return 0;
+}
+
+static int hv_wrmsr(CPUState *cs, uint32_t m, uint64_t val)
+{
+    AccelCPUState *a = cs->accel;
+    X86CPU *x86 = X86_CPU(cs);
+    hv_note("grava MSR", m | 0x10000u, val);
+    switch (m) {
+    case HV_MSR_GUEST_OS_ID:
+        g_hv_os_id = val;
+        return 1;
+    case HV_MSR_HYPERCALL:
+        g_hv_hypercall = val;
+        if (val & 1) {
+            /* AMD: vmmcall; ret */
+            static const uint8_t page[4] = { 0x0F, 0x01, 0xD9, 0xC3 };
+            hv_guest_write(val & ~0xFFFull, page, sizeof page);
+        }
+        return 1;
+    case HV_MSR_REF_TSC:
+        g_hv_ref_tsc = val;
+        if (val & 1) {
+            /* TscSequence, reservado, TscScale, TscOffset: tempo = (tsc * scale >> 64) + offset */
+            uint8_t page[24];
+            uint32_t seq = 1, z = 0;
+            int64_t off = 0;
+            memcpy(page, &seq, 4);
+            memcpy(page + 4, &z, 4);
+            memcpy(page + 8, &g_hv_scale, 8);
+            memcpy(page + 16, &off, 8);
+            hv_guest_write(val & ~0xFFFull, page, sizeof page);
+        }
+        return 1;
+    case HV_MSR_EOI:
+        hv_apic_wr(0xB0, 0);
+        return 1;
+    case HV_MSR_ICR:
+        hv_apic_wr(0x310, (uint32_t)(val >> 32));
+        hv_apic_wr(0x300, (uint32_t)val);
+        return 1;
+    case HV_MSR_TPR: {
+        uint8_t tpr = (uint8_t)((val >> 4) & 0xF);
+        bql_lock();
+        cpu_set_apic_tpr(x86->apic_state, tpr);
+        bql_unlock();
+        a->tpr = tpr;
+        V64(a, C_VINTR) = (V64(a, C_VINTR) & ~0xFull) | tpr;
+        return 1;
+    }
+    case HV_MSR_ASSIST:
+        a->hv_assist = val;
+        return 1;
+    case HV_MSR_VP_INDEX: case HV_MSR_TIME_REF: case HV_MSR_TSC_FREQ: case HV_MSR_APIC_FREQ:
+        return 1; /* so leitura: ignora */
+    }
+    return 0;
+}
+
+/* Frequencia do TSC: P0 do AMD (o TSC conta no P0 desde o Zen), conferida com
+ * o relogio do sistema; se nao bater, vale a medida. */
+static void hv_tsc_calibrate(void)
+{
+    uint64_t p0 = hrdmsr(0xC0010064u), hz_p0 = 0, hz_med, t0, c0, t1, c1;
+    uint32_t fid = (uint32_t)(p0 & 0xFF), dfs = (uint32_t)((p0 >> 8) & 0x3F);
+    if ((p0 >> 63) && dfs) {
+        hz_p0 = (uint64_t)fid * 200000000ull / dfs;
+    }
+    t0 = get_clock();
+    c0 = hrdtsc();
+    do {
+        t1 = get_clock();
+    } while (t1 - t0 < 200000000ull); /* 200 ms */
+    c1 = hrdtsc();
+    hz_med = (uint64_t)((unsigned __int128)(c1 - c0) * 1000000000ull / (t1 - t0));
+    g_tsc_hz = hz_med;
+    if (hz_p0 && hz_p0 / 50 > (hz_p0 > hz_med ? hz_p0 - hz_med : hz_med - hz_p0)) {
+        g_tsc_hz = hz_p0; /* dentro de 2%: o P0 e exato */
+    }
+    g_hv_scale = (uint64_t)(((unsigned __int128)10000000ull << 64) / g_tsc_hz);
+    svm_log("sodosvm: Hyper-V ligado: TSC %llu Hz (P0 %llu, medido %llu)\n",
+            (unsigned long long)g_tsc_hz, (unsigned long long)hz_p0, (unsigned long long)hz_med);
+}
+
 static void svm_cpuid(CPUState *cs, uint32_t leaf, uint32_t sub, uint32_t r[4])
 {
     CPUX86State *env = cpu_env(cs);
@@ -896,7 +1137,10 @@ static void svm_cpuid(CPUState *cs, uint32_t leaf, uint32_t sub, uint32_t r[4])
     maxext = m[0] < 0x80000008u ? m[0] : 0x80000008u;
     r[0] = r[1] = r[2] = r[3] = 0;
     if (leaf >= 0x40000000u && leaf < 0x80000000u) {
-        return; /* sem assinatura de hipervisor */
+        if (g_hyperv && g_hvbit) {
+            hv_cpuid(cs, leaf, nv, r);
+        }
+        return; /* sem hyperv=on: sem assinatura de hipervisor */
     }
     if (leaf < 0x40000000u && leaf > maxstd) {
         return;
@@ -921,7 +1165,13 @@ static void svm_cpuid(CPUState *cs, uint32_t leaf, uint32_t sub, uint32_t r[4])
         if (g_use_xsave && (cr4 & (1u << 18))) {
             r[2] |= 1u << 27; /* OSXSAVE da VM */
         }
-        r[2] |= 1u << 31; /* hipervisor */
+        /* x2APIC so com -cpu ...,+x2apic (17/12/2026): o EOI e os IPIs viram
+         * WRMSR (svm_wrmsr -> apic_msr_write), sem a saida NPF e a emulacao
+         * da instrucao do MMIO em fee00000 */
+        r[2] |= q[2] & (1u << 21);
+        if (g_hvbit) {
+            r[2] |= 1u << 31; /* hipervisor (hv=off tira) */
+        }
         /* fora: PSN, DS, ACPI, TM, PBE; HTT vem do QEMU. MCE e MCA ficam: o Windows
          * 11 exige os dois (bugcheck 0x5D no KiInitializeKernel); MCG_CAP = 0 bancos */
         r[3] &= ~((1u << 18) | (1u << 21) | (1u << 22) | (1u << 27) | (1u << 28) | (1u << 29) |
@@ -1058,6 +1308,9 @@ static int svm_rdmsr(CPUState *cs, uint32_t m, uint64_t *val)
     X86CPU *x86 = X86_CPU(cs);
     uint64_t *p;
 
+    if (g_hyperv && (m >> 16) == 0x4000 && hv_rdmsr(cs, m, val)) {
+        return 0;
+    }
     switch (m) {
     case MSR_IA32_TSC:
         *val = hrdtsc() + V64(a, C_TSC_OFFSET);
@@ -1085,8 +1338,13 @@ static int svm_rdmsr(CPUState *cs, uint32_t m, uint64_t *val)
         *val = 1u << 4; /* SVMDIS: sem SVM aninhado */
         return 0;
     }
-    if (m >= 0x800 && m < 0x900) {
-        return -1; /* x2APIC escondido */
+    if (m >= MSR_APIC_START && m <= MSR_APIC_END) {
+        /* x2APIC: o APIC do QEMU (recusa fora do modo x2APIC -> #GP) */
+        int r;
+        bql_lock();
+        r = apic_msr_read((int)(m - MSR_APIC_START), val);
+        bql_unlock();
+        return r < 0 ? -1 : 0;
     }
     p = msr_slot(a, m, false);
     if (!p) {
@@ -1104,6 +1362,9 @@ static int svm_wrmsr(CPUState *cs, uint32_t m, uint64_t val)
     X86CPU *x86 = X86_CPU(cs);
     uint64_t *p;
 
+    if (g_hyperv && (m >> 16) == 0x4000 && hv_wrmsr(cs, m, val)) {
+        return 0;
+    }
     switch (m) {
     case MSR_IA32_TSC:
         V64(a, C_TSC_OFFSET) = val - hrdtsc();
@@ -1125,8 +1386,12 @@ static int svm_wrmsr(CPUState *cs, uint32_t m, uint64_t val)
     case 0x49: /* PRED_CMD */
         return 0;
     }
-    if (m >= 0x800 && m < 0x900) {
-        return -1;
+    if (m >= MSR_APIC_START && m <= MSR_APIC_END) {
+        int r;
+        bql_lock();
+        r = apic_msr_write((int)(m - MSR_APIC_START), val);
+        bql_unlock();
+        return r < 0 ? -1 : 0;
     }
     p = msr_slot(a, m, true);
     if (!p) {
@@ -1517,8 +1782,22 @@ static int svm_handle_exit(CPUState *cpu)
         cpu->exception_index = EXCP_INTERRUPT;
         ret = 1;
         break;
+    case EX_VMMCALL:
+        if (g_hyperv) {
+            /* hypercall do Hyper-V (RCX = codigo): nenhuma esta anunciada */
+            if (g_stats && g_hv_ncalls < 40) {
+                svm_log("sodosvm: vcpu %d hypercall %llx\n", cpu->cpu_index,
+                        (unsigned long long)a->r.gpr[R_ECX]);
+            }
+            g_hv_ncalls++;
+            a->r.gpr[R_EAX] = HV_STATUS_INVALID_HYPERCALL_CODE;
+            V64(a, S_RIP) = next_rip(a, 3);
+            break;
+        }
+        inject_exc(a, 6, 0, 0); /* #UD */
+        break;
     case EX_MONITOR: case EX_MWAIT:
-    case EX_VMRUN: case EX_VMMCALL: case EX_VMLOAD: case EX_VMSAVE:
+    case EX_VMRUN: case EX_VMLOAD: case EX_VMSAVE:
     case EX_STGI: case EX_CLGI: case EX_SKINIT: case EX_INVLPGA:
         inject_exc(a, 6, 0, 0); /* #UD */
         break;
@@ -1948,6 +2227,11 @@ static int sodosvm_accel_init(MachineState *ms)
         msrpm_pass(g_msrpm, pass[k]);
     }
     g_tsc_offset = -hrdtsc();
+    if (g_hyperv && g_hvbit) {
+        hv_tsc_calibrate();
+    } else {
+        g_hyperv = 0;
+    }
     init_decoder();
     init_emu(&svm_emul_ops);
     memory_listener_register(&svm_memory_listener, &address_space_memory);
@@ -1984,6 +2268,36 @@ static void sodosvm_set_stats(Object *obj, bool v, Error **errp)
     g_stats = v;
 }
 
+static bool sodosvm_get_hv(Object *obj, Error **errp)
+{
+    return g_hvbit;
+}
+
+static void sodosvm_set_hv(Object *obj, bool v, Error **errp)
+{
+    g_hvbit = v;
+}
+
+static bool sodosvm_get_hyperv(Object *obj, Error **errp)
+{
+    return g_hyperv;
+}
+
+static void sodosvm_set_hyperv(Object *obj, bool v, Error **errp)
+{
+    g_hyperv = v;
+}
+
+static bool sodosvm_get_dump(Object *obj, Error **errp)
+{
+    return g_dump;
+}
+
+static void sodosvm_set_dump(Object *obj, bool v, Error **errp)
+{
+    g_dump = v;
+}
+
 static void sodosvm_accel_class_init(ObjectClass *oc, void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -1996,6 +2310,15 @@ static void sodosvm_accel_class_init(ObjectClass *oc, void *data)
     object_class_property_add_bool(oc, "stats", sodosvm_get_stats, sodosvm_set_stats);
     object_class_property_set_description(oc, "stats",
         "Uma linha por segundo no SERIAL.LOG com as saidas da VM");
+    object_class_property_add_bool(oc, "hv", sodosvm_get_hv, sodosvm_set_hv);
+    object_class_property_set_description(oc, "hv",
+        "Bit 'hipervisor' no CPUID (off: o Windows usa o TSC no relogio)");
+    object_class_property_add_bool(oc, "dump", sodosvm_get_dump, sodosvm_set_dump);
+    object_class_property_set_description(oc, "dump",
+        "Com stats: codigo e pilha da vCPU parada no mesmo RIP (lento)");
+    object_class_property_add_bool(oc, "hyperv", sodosvm_get_hyperv, sodosvm_set_hyperv);
+    object_class_property_set_description(oc, "hyperv",
+        "Extensoes do Hyper-V: relogio pelo TSC, EOI/ICR por MSR, relaxed timing");
 }
 
 static const TypeInfo sodosvm_accel_type = {

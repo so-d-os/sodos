@@ -10,6 +10,7 @@
 #include "poll.h"
 #include "sodos.h"
 #include "sodos_internal.h"
+#include <so.h> /* k_futex_wait/k_futex_wake */
 
 #if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
 extern int sodos_pipe_is(int fd);
@@ -32,6 +33,12 @@ extern int sodos_stdin_ready(void);   /* libs/posix-lite/posix.c */
 
 int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms);
 
+/* sodos_pipe.c: contador que cada mexida num pipe soma (e acorda o futex) */
+extern volatile int sodos_poll_gen;
+extern volatile int sodos_poll_waiters;
+int sodos__big_release(void);           /* sodos_sync.c */
+void sodos__big_reacquire(int depth);
+
 /* O _MD_POLL do NSPR no Linux (patch 0010). */
 int __syscall_poll(struct pollfd* fds, unsigned long nfds, int timeout_ms) {
   return poll(fds, (nfds_t)nfds, timeout_ms);
@@ -51,6 +58,8 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
   for (;;) {
     nfds_t i;
     int ready = 0;
+    /* lido antes de olhar os fds: uma escrita depois disto faz o futex voltar */
+    int gen = __atomic_load_n(&sodos_poll_gen, __ATOMIC_SEQ_CST);
 
     for (i = 0; i < nfds; i++) {
       int fd = fds[i].fd;
@@ -105,7 +114,17 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
         if ((uint64_t)timeout_ms - elapsed < slice)
           slice = (unsigned)((uint64_t)timeout_ms - elapsed);
       }
-      sodos_sleep_ms(slice ? slice : 1);
+      if (sodos__kt) {
+        /* Dorme ate o prazo da fatia ou ate um pipe mudar (sodos_poll_kick). */
+        int d;
+        __atomic_add_fetch(&sodos_poll_waiters, 1, __ATOMIC_SEQ_CST);
+        d = sodos__big_release();
+        k_futex_wait(&sodos_poll_gen, gen, slice ? (int)slice : 1);
+        sodos__big_reacquire(d);
+        __atomic_sub_fetch(&sodos_poll_waiters, 1, __ATOMIC_SEQ_CST);
+      } else {
+        sodos_sleep_ms(slice ? slice : 1);
+      }
     }
   }
 }

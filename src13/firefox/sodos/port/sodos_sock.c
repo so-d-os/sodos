@@ -6,6 +6,12 @@
  * quando conectou, como o NSPR espera. Um soquete sem O_NONBLOCK espera
  * cedendo a vez (threads cooperativas). Sem IPv6 e sem UDP: o Firefox volta
  * para IPv4 e TCP sozinho.
+ *
+ * UDP so de DNS (17/12/2026, rede do QEMU): com sodos_sock_udp_dns = 1 (o
+ * QEMU liga), socket(SOCK_DGRAM) funciona, mas o sendto so aceita a porta
+ * 53: a pergunta (tipo A) vira um k_dns e a resposta fica na fila do soquete
+ * para o recvfrom. Outros tipos (AAAA...) recebem resposta vazia, e as outras
+ * portas, ENETUNREACH (o kernel nao tem UDP).
  */
 #if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
 
@@ -51,11 +57,30 @@
 #define SOCK_BASE 4000
 #define SOCK_MAX 1000   /* = KS_MAX do kernel; fds 4000..4999 (SOCK_FD em sodos_pipe.c) */
 
+struct dnsq;
+
 struct ssock {
   int used;
   int h;          /* handle do kernel, 0 = ainda sem connect */
   int nonblock;
   int err;        /* SO_ERROR ainda nao lido */
+  int dgram;      /* UDP de DNS: respostas em q */
+  struct dnsq* q;
+};
+
+/* Liga o UDP de DNS (o QEMU poe 1 antes de abrir a rede). */
+int sodos_sock_udp_dns;
+
+#define DNSQ_MAX 16
+#define DNS_MAX 512
+struct dnsq {
+  int head, n;
+  struct {
+    uint32_t ip;   /* de onde "veio" (o destino da pergunta) */
+    int port;
+    int len;
+    uint8_t d[DNS_MAX];
+  } p[DNSQ_MAX];
 };
 
 static struct ssock socks[SOCK_MAX];
@@ -110,7 +135,10 @@ int socket(int domain, int type, int protocol) {
     errno = EAFNOSUPPORT;
     return -1;
   }
-  if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) {
+  if ((type & SOCK_TYPE_MASK) == SOCK_DGRAM && sodos_sock_udp_dns &&
+      (protocol == 0 || protocol == IPPROTO_UDP)) {
+    /* UDP so de DNS (veja o comeco do arquivo) */
+  } else if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) {
     errno = EPROTONOSUPPORT;
     return -1;
   }
@@ -119,6 +147,15 @@ int socket(int domain, int type, int protocol) {
       memset(&socks[i], 0, sizeof(socks[i]));
       socks[i].used = 1;
       socks[i].nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
+      if ((type & SOCK_TYPE_MASK) == SOCK_DGRAM) {
+        socks[i].dgram = 1;
+        socks[i].q = calloc(1, sizeof(struct dnsq));
+        if (!socks[i].q) {
+          socks[i].used = 0;
+          errno = ENOMEM;
+          return -1;
+        }
+      }
       return SOCK_BASE + i;
     }
   }
@@ -132,6 +169,10 @@ int connect(int fd, const struct sockaddr* addr, socklen_t len) {
   const struct sockaddr_in* a = (const struct sockaddr_in*)addr;
   int port, h;
   if (!s) return -1;
+  if (s->dgram) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
   if (!addr || len < (socklen_t)sizeof(struct sockaddr_in) || a->sin_family != AF_INET) {
     errno = EAFNOSUPPORT;
     return -1;
@@ -164,7 +205,130 @@ int connect(int fd, const struct sockaddr* addr, socklen_t len) {
   }
 }
 
+ssize_t sodos_sock_recv(int fd, void* buf, size_t n, int flags);
+ssize_t sodos_sock_send(int fd, const void* buf, size_t n, int flags);
+
+/* Responde uma pergunta de DNS (UDP para a porta 53) com o k_dns. */
+static int dns_answer(const uint8_t* q, int qlen, uint8_t* r) {
+  char name[256];
+  int o = 12, nl = 0, qtype, qclass, rlen, rcode = 0, an = 0;
+  unsigned ip = 0;
+  if (qlen < 12 || (q[2] & 0x80) || q[4] != 0 || q[5] < 1) return -1;
+  for (;;) {
+    int l;
+    if (o >= qlen) return -1;
+    l = q[o++];
+    if (l == 0) break;
+    if ((l & 0xC0) || o + l > qlen || nl + l + 1 >= (int)sizeof(name)) return -1;
+    if (nl) name[nl++] = '.';
+    memcpy(name + nl, q + o, (size_t)l);
+    nl += l;
+    o += l;
+  }
+  name[nl] = 0;
+  if (o + 4 > qlen) return -1;
+  qtype = (q[o] << 8) | q[o + 1];
+  qclass = (q[o + 2] << 8) | q[o + 3];
+  o += 4;
+  if (o > DNS_MAX - 16) return -1;
+  memcpy(r, q, (size_t)o); /* cabecalho e pergunta */
+  if (qclass == 1 && (qtype == 1 || qtype == 255)) {
+    if (nl && k_net_ready() && k_dns(name, &ip) == 0 && ip != 0) {
+      an = 1;
+    } else {
+      rcode = 2; /* SERVFAIL: o k_dns nao separa "nao existe" de "sem resposta" */
+    }
+  }
+  r[2] = (uint8_t)(0x80 | (q[2] & 0x79)); /* QR, opcode e RD da pergunta */
+  r[3] = (uint8_t)(0x80 | rcode);         /* RA */
+  r[4] = 0;
+  r[5] = 1;
+  r[6] = 0;
+  r[7] = (uint8_t)an;
+  r[8] = r[9] = r[10] = r[11] = 0;        /* sem autoridade nem EDNS */
+  rlen = o;
+  if (an) {
+    static const uint8_t a[12] = {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4};
+    memcpy(r + rlen, a, sizeof(a));
+    rlen += (int)sizeof(a);
+    r[rlen++] = (uint8_t)(ip >> 24);
+    r[rlen++] = (uint8_t)(ip >> 16);
+    r[rlen++] = (uint8_t)(ip >> 8);
+    r[rlen++] = (uint8_t)ip;
+  }
+  return rlen;
+}
+
+static ssize_t dgram_sendto(struct ssock* s, const void* buf, size_t n, const struct sockaddr* to,
+                            socklen_t tolen) {
+  const struct sockaddr_in* a = (const struct sockaddr_in*)to;
+  struct dnsq* q = s->q;
+  int port, slot, len;
+  if (!a || tolen < (socklen_t)sizeof(struct sockaddr_in) || a->sin_family != AF_INET) {
+    errno = EDESTADDRREQ;
+    return -1;
+  }
+  port = ((a->sin_port & 0xFF) << 8) | ((a->sin_port >> 8) & 0xFF);
+  if (port != 53) {
+    errno = ENETUNREACH;
+    return -1;
+  }
+  if (q->n == DNSQ_MAX) return (ssize_t)n; /* fila cheia: some, como no UDP */
+  slot = (q->head + q->n) % DNSQ_MAX;
+  len = dns_answer((const uint8_t*)buf, n > DNS_MAX ? DNS_MAX : (int)n, q->p[slot].d);
+  if (len <= 0) return (ssize_t)n;
+  q->p[slot].len = len;
+  q->p[slot].ip = ip_of(a);
+  q->p[slot].port = port;
+  q->n++;
+  return (ssize_t)n;
+}
+
+static ssize_t dgram_recvfrom(struct ssock* s, void* buf, size_t n, int flags,
+                              struct sockaddr* from, socklen_t* fromlen) {
+  struct dnsq* q = s->q;
+  int len;
+  if (q->n == 0) {
+    errno = EAGAIN;
+    return -1;
+  }
+  len = q->p[q->head].len;
+  if ((size_t)len > n) len = (int)n;
+  memcpy(buf, q->p[q->head].d, (size_t)len);
+  put_addr(from, fromlen, q->p[q->head].ip, q->p[q->head].port);
+  if (!(flags & MSG_PEEK)) {
+    q->head = (q->head + 1) % DNSQ_MAX;
+    q->n--;
+  }
+  return len;
+}
+
+int sendto(int fd, const void* buf, size_t n, int flags, const struct sockaddr* to,
+           socklen_t tolen) {
+  SODOS_BIG_GUARD;
+  struct ssock* s = get(fd);
+  if (!s) return -1;
+  if (s->dgram) return (int)dgram_sendto(s, buf, n, to, tolen);
+  return (int)sodos_sock_send(fd, buf, n, flags);
+}
+
+int recvfrom(int fd, void* buf, size_t n, int flags, struct sockaddr* from,
+             socklen_t* fromlen) {
+  SODOS_BIG_GUARD;
+  struct ssock* s = get(fd);
+  ssize_t r;
+  if (!s) return -1;
+  if (s->dgram) return (int)dgram_recvfrom(s, buf, n, flags, from, fromlen);
+  r = sodos_sock_recv(fd, buf, n, flags);
+  if (r >= 0 && from && fromlen) getpeername(fd, from, fromlen);
+  return (int)r;
+}
+
 static ssize_t sock_send(struct ssock* s, const void* buf, size_t n) {
+  if (s->dgram) {
+    errno = EDESTADDRREQ;
+    return -1;
+  }
   for (;;) {
     int r;
     if (!s->h) {
@@ -187,6 +351,7 @@ static ssize_t sock_send(struct ssock* s, const void* buf, size_t n) {
 }
 
 static ssize_t sock_recv(struct ssock* s, void* buf, size_t n, int peek) {
+  if (s->dgram) return dgram_recvfrom(s, buf, n, peek ? MSG_PEEK : 0, NULL, NULL);
   for (;;) {
     int r;
     if (!s->h) {
@@ -250,6 +415,9 @@ int sodos_sock_close(int fd) {
   struct ssock* s = get(fd);
   if (!s) return -1;
   if (s->h) k_sock_close(s->h);
+  free(s->q);
+  s->q = NULL;
+  s->dgram = 0;
   s->used = 0;
   s->h = 0;
   return 0;
@@ -276,6 +444,7 @@ short sodos_sock_poll(int fd, short events) {
   short ev = 0;
   int m;
   if (!s) return POLLNVAL;
+  if (s->dgram) return (short)((POLLOUT & events) | ((s->q->n && (events & POLLIN)) ? POLLIN : 0));
   if (!s->h) return (short)(POLLOUT & events) | POLLHUP;
   m = k_sock_poll(s->h);
   if (m & 4) {
@@ -299,7 +468,7 @@ int getsockopt(int fd, int level, int opt, void* val, socklen_t* len) {
     v = 0;
     if (s->h && (k_sock_poll(s->h) & 4)) v = k_sock_err(s->h);
   } else if (level == SOL_SOCKET && opt == SO_TYPE_K) {
-    v = SOCK_STREAM;
+    v = s->dgram ? SOCK_DGRAM : SOCK_STREAM;
   } else if (level == SOL_SOCKET && (opt == SO_RCVBUF_K || opt == SO_SNDBUF_K)) {
     v = 65536;
   }
@@ -371,6 +540,10 @@ int ioctl(int fd, unsigned long req, ...) {
   if (req == FIONREAD_K) {
     static char peekbuf[16384];
     int n = 0;
+    if (s->dgram) {
+      if (arg) *(int*)arg = s->q->n ? s->q->p[s->q->head].len : 0;
+      return 0;
+    }
     if (s->h) n = k_sock_recv(s->h, peekbuf, (int)sizeof(peekbuf), 1);
     if (arg) *(int*)arg = n > 0 ? n : 0;
     return 0;

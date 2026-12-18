@@ -7,7 +7,8 @@
  * VGA (texto ou grafico, 32 bpp) vai para a janela com k_gui_pixels,
  * escalada se nao couber. A janela pede entrada crua (k_gui_raw): cada byte
  * do teclado PS/2 do SODOS vai igual para o i8042 do guest (apertar e soltar,
- * Ctrl/Alt/Shift de verdade) e o movimento do rato vira deltas do rato PS/2.
+ * Ctrl/Alt/Shift de verdade) e o movimento do rato vira deltas do rato PS/2,
+ * ou a posicao exata quando o guest tem um rato absoluto (usb-tablet).
  * Fechar a janela desliga o QEMU.
  *
  * Console de texto (fora do WIN). O display "curses" de verdade: a VGA entrega a tela
@@ -445,6 +446,27 @@ static void mouse_rel(QemuConsole *con, int dx, int dy)
     qemu_input_event_sync();
 }
 
+/* Mouse absoluto (usb-tablet no guest, 17/12/2026): a posicao vai exata, sem
+ * ir ao canto nem andar em passos, e o cursor do guest fica embaixo do do WIN
+ * (o Windows acelera o rato relativo e os dois se separavam). */
+static void win_mouse_abs(QemuConsole *con, const uint32_t *bmap)
+{
+    while (m_qn > 0) {
+        qemu_input_queue_abs(con, INPUT_AXIS_X, m_qx[0], 0, gw - 1);
+        qemu_input_queue_abs(con, INPUT_AXIS_Y, m_qy[0], 0, gh - 1);
+        if (m_qb[0] != m_btn) {
+            qemu_input_update_buttons(con, (uint32_t *)bmap, m_btn, m_qb[0]);
+            m_btn = m_qb[0];
+        }
+        qemu_input_event_sync();
+        memmove(m_qx, m_qx + 1, sizeof(int) * (m_qn - 1));
+        memmove(m_qy, m_qy + 1, sizeof(int) * (m_qn - 1));
+        memmove(m_qb, m_qb + 1, sizeof(uint32_t) * (m_qn - 1));
+        m_qn--;
+    }
+    m_homed = 0;    /* se o guest voltar ao rato relativo, reancora no canto */
+}
+
 /* Anda com o cursor do guest ate o primeiro alvo da fila. */
 static void win_mouse_drain(QemuConsole *con)
 {
@@ -453,6 +475,10 @@ static void win_mouse_drain(QemuConsole *con)
     };
     int budget = M_BUDGET;
 
+    if (m_qn > 0 && gw > 1 && gh > 1 && qemu_input_is_absolute(con)) {
+        win_mouse_abs(con, bmap);
+        return;
+    }
     while (m_qn > 0 && budget > 0) {
         int tx = m_qx[0], ty = m_qy[0];
         if (!m_homed) {
@@ -590,8 +616,14 @@ static QemuDisplay qemu_display_sodos = {
     .init       = sodos_display_init,
 };
 
+/* Rede "-netdev user" (libslirp): o kernel nao tem UDP, e o port responde o
+ * DNS do convidado pelo k_dns num soquete UDP de mentira, que so existe se o
+ * programa pede (firefox/sodos/port/sodos_sock.c). */
+extern int sodos_sock_udp_dns;
+
 static void register_sodos(void)
 {
+    sodos_sock_udp_dns = 1;
     qemu_display_register(&qemu_display_sodos);
 }
 

@@ -1,0 +1,67 @@
+SODOS: o __linux__ do SODOS nao tem fila de erros (MSG_ERRQUEUE) nem
+linux/errqueue.h (o recvmsg com MSG_ERRQUEUE leria a resposta normal), nem
+resolv.conf: o DNS do host e 127.0.0.53, que o sodos_sock.c responde com o k_dns.
+
+diff -ru /tmp/slirp-src-orig/slirp.c src/slirp.c
+--- a/src/slirp.c	2026-12-17 20:52:54.652264646 +0000
++++ b/src/slirp.c	2026-12-17 20:53:45.172265173 +0000
+@@ -488,6 +488,14 @@
+ {
+     static struct stat dns_addr_stat;
+ 
++#ifdef __SODOS__
++    /* SODOS: sem resolv.conf; o soquete UDP do port (sodos_sock.c) responde
++     * a porta 53 de qualquer endereco com o k_dns do kernel. */
++    (void)dns_addr_stat;
++    pdns_addr->s_addr = htonl(0x7f000035); /* 127.0.0.53 */
++    return 0;
++#endif
++
+     if (dns_addr.s_addr != 0) {
+         int ret;
+         ret = get_dns_addr_cached(pdns_addr, &dns_addr, sizeof(dns_addr),
+@@ -505,6 +513,11 @@
+ {
+     static struct stat dns6_addr_stat;
+ 
++#ifdef __SODOS__
++    (void)dns6_addr_stat;
++    return -1; /* o kernel do SODOS nao tem IPv6 */
++#endif
++
+     if (!in6_zero(&dns6_addr)) {
+         int ret;
+         ret = get_dns_addr_cached(pdns6_addr, &dns6_addr, sizeof(dns6_addr),
+diff -ru /tmp/slirp-src-orig/socket.c src/socket.c
+--- a/src/socket.c	2026-12-17 20:52:54.652264646 +0000
++++ b/src/socket.c	2026-12-17 20:52:54.652264646 +0000
+@@ -8,7 +8,7 @@
+ #ifdef __sun__
+ #include <sys/filio.h>
+ #endif
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__SODOS__)
+ #include <linux/errqueue.h>
+ #endif
+ 
+@@ -505,7 +505,7 @@
+     socklen_t addrlen = sizeof(struct sockaddr_storage);
+     char buff[256];
+ 
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__SODOS__)
+     ssize_t size;
+     struct msghdr msg;
+     struct iovec iov;
+diff -ru /tmp/slirp-src-orig/udp.c src/udp.c
+--- a/src/udp.c	2026-12-17 20:52:54.652264646 +0000
++++ b/src/udp.c	2026-12-17 20:52:54.692264646 +0000
+@@ -314,7 +314,7 @@
+             return -1;
+         }
+ 
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__SODOS__)
+         {
+             int opt = 1;
+             switch (af) {

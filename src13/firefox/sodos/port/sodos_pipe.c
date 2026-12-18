@@ -21,6 +21,7 @@
 #define send sodos_hdr_send
 #include "sys/socket.h"
 #include "sodos_internal.h"
+#include <so.h> /* k_futex_wait/k_futex_wake */
 #undef recv
 #undef send
 
@@ -95,6 +96,20 @@ int dup(int fd);
 ssize_t sodos_shm_read(int fd, void* buf, size_t n);
 ssize_t sodos_shm_write(int fd, const void* buf, size_t n);
 
+/* poll() acordado na hora (17/12/2026): quem espera no poll dorme num futex
+ * deste contador, e cada escrita/leitura/fechamento de pipe soma 1 e acorda.
+ * Antes o poll so olhava os pipes a cada 4 ms: no QEMU, cada leitura do disco
+ * (o thread pool avisa o laco principal por um pipe) custava ate 4 ms, e o
+ * boot do Windows pelo BIOS levava minutos. Sockets seguem nas fatias. */
+volatile int sodos_poll_gen;
+volatile int sodos_poll_waiters;
+
+void sodos_poll_kick(void) {
+  __atomic_add_fetch(&sodos_poll_gen, 1, __ATOMIC_SEQ_CST);
+  if (sodos__kt && __atomic_load_n(&sodos_poll_waiters, __ATOMIC_SEQ_CST) > 0)
+    k_futex_wake(&sodos_poll_gen, 0x7FFFFFFF);
+}
+
 int sodos_pipe_close(int fd) {
   SODOS_BIG_GUARD;
   struct pipe_end* e = get_end(fd);
@@ -114,6 +129,7 @@ int sodos_pipe_close(int fd) {
   e->used = 0;
   put_ring(rx);
   if (tx != rx) put_ring(tx);
+  sodos_poll_kick();
   return 0;
 }
 
@@ -148,6 +164,7 @@ ssize_t sodos_pipe_read(int fd, void* buf, size_t n) {
   for (i = 0; i < n; i++) ((char*)buf)[i] = r->buf[(r->head + i) % RING_SIZE];
   r->head = (r->head + n) % RING_SIZE;
   r->count -= n;
+  sodos_poll_kick();
   return (ssize_t)n;
 }
 
@@ -189,6 +206,7 @@ ssize_t sodos_pipe_write(int fd, const void* buf, size_t n) {
     for (i = 0; i < room; i++) r->buf[(r->head + r->count + i) % RING_SIZE] = ((const char*)buf)[done + i];
     r->count += room;
     done += room;
+    sodos_poll_kick();
   }
   return (ssize_t)done;
 }
