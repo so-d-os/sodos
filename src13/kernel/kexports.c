@@ -474,13 +474,21 @@ static int k_dir(const char* path, struct dir_item* out, int max) {
 
 /* Como k_dir, mas com o nome longo inteiro (ate 255): a k_dirent tem
  * name[32] (ABI dos EXEs ja compilados) e nomes maiores voltam como o apelido
- * 8.3 (NOME~1). Aqui cada apelido e trocado pelo nome longo (drives_long_name).
- * Para o WINE (FindFirstFile): o Chromium cria pastas com GUID de 36
- * caracteres e depois lista e compara os nomes. */
+ * 8.3 (NOME~1). A FAT do kernel e os drivers com ext LONG (FAT32.DLL) dao o
+ * nome longo numa varredura so (drives_items_long); so o caminho antigo, para
+ * as unidades sem o atalho, troca cada apelido por drives_long_name. Para o
+ * WINE (FindFirstFile): o Chromium cria pastas com GUID de 36 caracteres e
+ * depois lista e compara os nomes. */
 static int k_dir_long(const char* path, struct dir_item_long* out, int max) {
   struct dir_item* tmp;
   int rc, i;
   if (!path || !out || max <= 0) return -1;
+  rc = drives_items_long(path, out, max);
+  if (rc >= 0) {
+    for (i = 0; i < rc; i++) out[i].pad[0] = out[i].pad[1] = out[i].pad[2] = 0;
+    return rc;
+  }
+  if (rc != -2) return rc;
   tmp = (struct dir_item*)umalloc_owned((uint32_t)sizeof(*tmp) * (uint32_t)max, 0);
   if (!tmp) return -1;
   fs_enter();

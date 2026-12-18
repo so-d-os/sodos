@@ -462,10 +462,43 @@ static void dc_free(struct vol* v) {
  * nao zero para; scan devolve esse valor (0 no fim, -1 erro de disco). */
 typedef int (*scan_fn)(void* ctx, const struct ent* e);
 
+/* Um 0x00 so encerra a pasta se nada vivo vem depois. Antes o dir_scan parava
+ * no primeiro 0x00, mas o dir_add trata 0x00 como livre e segue ate o fim:
+ * com um 0x00 solto no meio, o arquivo novo ia para depois dele, a busca nao o
+ * via, e cada gravacao criava outra entrada com o mesmo nome (e o mesmo ~1).
+ * Em 18/12/2026 a pasta das conversas do Claude Code tinha um 0x00 no slot
+ * 1386 e 4005 entradas para 336 nomes. Agora o 0x00 conta como livre e a
+ * varredura vai ate o fim da cadeia; o primeiro 0x00 com vida depois vai ao
+ * log, para achar quem o grava. */
+static uint32_t z_logged;   /* cluster ja avisado (um aviso por pasta) */
+static char* z_dec(char* p, uint32_t x) {
+  char t[10];
+  int n = 0;
+  do {
+    t[n++] = (char)('0' + x % 10u);
+    x /= 10u;
+  } while (x);
+  while (n) *p++ = t[--n];
+  return p;
+}
+static void z_log(struct vol* v, uint32_t clus, uint32_t off) {
+  char m[80], *p = m;
+  const char* s = "[fat32] 0x00 no meio da pasta: cluster ";
+  if (z_logged == clus) return;
+  z_logged = clus;
+  while (*s) *p++ = *s++;
+  p = z_dec(p, clus);
+  for (s = " slot "; *s;) *p++ = *s++;
+  p = z_dec(p, off / 32u);
+  *p++ = '\n';
+  *p = 0;
+  v->h->log(m);
+}
+
 static int dir_scan(struct vol* v, uint32_t clus, scan_fn fn, void* ctx, struct ent* e) {
   int need = 0, done = 0, len = 0, total = 0;
   uint8_t sum = 0;
-  uint32_t guard = 0, lclus = 0, loff = 0;
+  uint32_t guard = 0, lclus = 0, loff = 0, zclus = 0, zoff = 0;
   while (valid_clus(v, clus)) {
     uint32_t off;
     if (++guard > v->nclus) return -1;   /* cadeia em laco */
@@ -474,7 +507,18 @@ static int dir_scan(struct vol* v, uint32_t clus, scan_fn fn, void* ctx, struct 
       const uint8_t* d = v->cbuf + off;
       uint8_t attr = d[11];
       int r;
-      if (d[0] == 0x00) return 0;
+      if (d[0] == 0x00) {
+        if (!zclus) {
+          zclus = clus;
+          zoff = off;
+        }
+        need = done = 0;
+        continue;
+      }
+      if (zclus) {
+        z_log(v, zclus, zoff);
+        zclus = 0;
+      }
       if (d[0] == 0xE5) {
         need = done = 0;
         continue;
@@ -896,6 +940,40 @@ static int f_items(void* p, const char* path, struct fsdrv_item* out, int max) {
   c.n = 0;
   c.max = max;
   if (dir_scan(v, e.clus, items_cb, &c, &e) < 0 && c.n == 0) return -1;
+  return c.n;
+}
+
+struct items_long_ctx {
+  struct fsdrv_entry* out;
+  int n, max;
+};
+
+static int items_long_cb(void* ctx, const struct ent* e) {
+  struct items_long_ctx* c = (struct items_long_ctx*)ctx;
+  struct fsdrv_entry* it;
+  if (c->n >= c->max) return 1;
+  it = &c->out[c->n];
+  scopy(it->name, e->lname[0] ? e->lname : e->sname, (int)sizeof(it->name));
+  if (!it->name[0]) return 0;
+  it->dir = (e->attr & 0x10) ? 1 : 0;
+  it->size = it->dir ? 0 : e->size;
+  it->date = e->date;
+  it->time = e->time;
+  c->n++;
+  return 0;
+}
+
+/* Lista a pasta inteira com o nome longo completo numa varredura so. */
+static int f_items_long(void* p, const char* path, struct fsdrv_entry* out, int max) {
+  struct vol* v = (struct vol*)p;
+  struct ent e;
+  struct items_long_ctx c;
+  if (!v || !out || max <= 0) return -1;
+  if (lookup(v, path ? path : "", &e) != 0 || !(e.attr & 0x10)) return -1;
+  c.out = out;
+  c.n = 0;
+  c.max = max;
+  if (dir_scan(v, e.clus, items_long_cb, &c, &e) < 0 && c.n == 0) return -1;
   return c.n;
 }
 
@@ -2012,7 +2090,8 @@ static int f_rmdir(void* p, const char* path) {
 
 static const struct fsdrv_ops ops = {
   FSDRV_ABI_ENTRY, FAT32_NAME, f_probe, f_mount, f_umount, f_stat, f_read, f_items, f_long_name,
-  f_space, f_mkdir, f_write, f_remove, f_rename, f_rmdir, f_entry, FSDRV_EXT_WRITEAT, f_write_at,
+  f_space, f_mkdir, f_write, f_remove, f_rename, f_rmdir, f_entry, FSDRV_EXT_ITEMSLONG, f_write_at,
+  f_items_long,
 };
 
 const struct fsdrv_ops* fs_driver(void) { return &ops; }

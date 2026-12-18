@@ -34,6 +34,10 @@ extern int fat_mkdir(const char* path);
 extern void fat_now(uint16_t* date, uint16_t* time);
 extern int fat_rmdir(const char* path);
 extern int fat_get_space_info(uint32_t* total_bytes, uint32_t* free_bytes);
+extern int fat_dir_items_long(const char* path, struct dir_item_long* out, int max);
+/* fat_dir_items_long e fsdrv_entry tem de caber no dir_item_long (mesmo
+ * layout: o kernel passa o buffer de um como o outro). */
+typedef char dir_long_entry_layout[sizeof(struct dir_item_long) == sizeof(struct fsdrv_entry) ? 1 : -1];
 extern int get_partition_info(uint32_t drive, uint8_t partition_num, uint32_t* lba_start,
                              uint32_t* sector_count, uint8_t* type);
 
@@ -1131,8 +1135,8 @@ static int file_save_u(const char* path, const char* data, int size) {
   return write_mem_bytes(name, data, size);
 }
 
-/* Trecho no lugar (FAT32.DLL abi 7): -9 = esta unidade nao sabe, quem chama
- * grava o arquivo inteiro com file_save. */
+/* Trecho no lugar (FAT32.DLL ext WRAT ou LONG): -9 = esta unidade nao sabe,
+ * quem chama grava o arquivo inteiro com file_save. */
 static int file_write_at_u(const char* path, uint32_t off, const char* data, int len, uint32_t nsize) {
   char L;
   char name[DRV_PATH];
@@ -1146,7 +1150,7 @@ static int file_write_at_u(const char* path, uint32_t off, const char* data, int
   if (!drv_ready(idx)) return -2;
   if (drv_kind[idx] != DRV_EXT) return -9;
   o = drv_ops[idx];
-  if (o->abi < FSDRV_ABI_ENTRY || o->ext != FSDRV_EXT_WRITEAT || !o->write_at) return -9;
+  if (o->abi < FSDRV_ABI_ENTRY || (o->ext != FSDRV_EXT_WRITEAT && o->ext != FSDRV_EXT_ITEMSLONG) || !o->write_at) return -9;
   fat_now(&fd, &ft);
   return o->write_at(drv_vol[idx], name, off, data, (uint32_t)len, nsize, fd, ft);
 }
@@ -2223,6 +2227,33 @@ int drives_items(const char* path, struct dir_item* out, int max) {
   fs_lock();
   dstat_path(path);
   r = drives_items_u(path, out, max);
+  fs_unlock();
+  return r;
+}
+/* Como drives_items, mas com o nome longo inteiro de cada item e, nos drivers
+ * novos e na FAT do kernel, numa varredura so. -2 = a unidade nao tem o
+ * atalho; quem chamou faz o caminho antigo (long_name por item). */
+static int drives_items_long_u(const char* path, struct dir_item_long* out, int max) {
+  char L;
+  char name[DRV_PATH];
+  int idx;
+  if (!path || !out || max <= 0) return -1;
+  path_parse(path, &L, name, (int)sizeof(name));
+  idx = letter_idx(L);
+  if (idx < 0 || !drv_ready(idx)) return -1;
+  if (drv_kind[idx] == DRV_FAT) return fat_dir_items_long(name, out, max);
+  if (drv_kind[idx] == DRV_EXT) {
+    const struct fsdrv_ops* o = drv_ops[idx];
+    if (o && o->abi >= FSDRV_ABI_ENTRY && o->ext == FSDRV_EXT_ITEMSLONG && o->items_long)
+      return o->items_long(drv_vol[idx], name, (struct fsdrv_entry*)out, max);
+  }
+  return -2;
+}
+int drives_items_long(const char* path, struct dir_item_long* out, int max) {
+  int r;
+  fs_lock();
+  dstat_path(path);
+  r = drives_items_long_u(path, out, max);
   fs_unlock();
   return r;
 }

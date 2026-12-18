@@ -136,6 +136,10 @@ struct dir_item_long {
   uint8_t dir;
   uint8_t pad[3];
 };
+/* Como drives_items, mas com o nome longo inteiro de cada item. Nos drivers
+ * novos (ext == LONG) e na FAT do kernel e uma varredura so; -2 = a unidade
+ * nao tem o atalho e quem chamou deve usar long_name por item. */
+int drives_items_long(const char* path, struct dir_item_long* out, int max);
 /* A entrada de um arquivo ou pasta so (o stat de um arquivo), sem listar a
  * pasta inteira: no FAT32.DLL (abi 6) e no fat.c e uma busca. 0 achou. */
 int drives_entry(const char* path, struct dir_item_long* out);

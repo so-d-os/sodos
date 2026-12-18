@@ -27,6 +27,13 @@
 #define FSDRV_ABI_RMDIR 5 /* ops->abi 5: tambem remove pasta vazia */
 #define FSDRV_ABI_RENAME 4 /* ops->abi 4: tambem renomeia/move sem copiar */
 #define FSDRV_ABI_ENTRY 6 /* ops->abi 6: entrada de um arquivo so (entry) */
+/* Extensao depois de write_at, marcada em ops->ext (o abi continua 6 para o
+ * kernel antigo carregar o DLL): a pasta inteira com o nome longo de cada
+ * item numa varredura so. O k_dir_long do kernel chamava long_name para cada
+ * apelido, e cada chamada relia a pasta sob o BKL. O kernel antigo nao conhece
+ * este ext, entao nao usa write_at (cai no file_save), mas continua carregando
+ * o DLL; o kernel novo usa write_at e items_long. */
+#define FSDRV_EXT_ITEMSLONG 0x474E4F4Cu /* "LONG" */
 /* write_at: o kernel antigo recusa ops->abi > 6, entao o DLL continua com 6
  * e diz que tem write_at com ops->ext = FSDRV_EXT_WRITEAT (campo depois de
  * entry; um DLL antigo nao tem esse campo, por isso o valor magico). */
@@ -110,14 +117,17 @@ struct fsdrv_ops {
    * ou pasta), achada com uma busca so, sem listar a pasta inteira (o stat()
    * do Firefox fazia isso para cada arquivo do cache). 0 achou; -1 nao. */
   int (*entry)(void* vol, const char* path, struct fsdrv_entry* out);
-  uint32_t ext;  /* FSDRV_EXT_WRITEAT se write_at existe (so com abi >= 6) */
-  /* So com ext == FSDRV_EXT_WRITEAT. Grava len bytes em off num arquivo que
+  uint32_t ext;  /* FSDRV_EXT_WRITEAT ou FSDRV_EXT_ITEMSLONG (o 2o tambem tem write_at) */
+  /* So com ext == FSDRV_EXT_WRITEAT ou FSDRV_EXT_ITEMSLONG. Grava len bytes em off num arquivo que
    * ja existe, no lugar, e deixa o tamanho em nsize (~0u = o maior entre o
    * atual e off+len; menor encolhe). off <= tamanho atual, off+len <= nsize.
    * A entrada da pasta so e regravada se o tamanho muda (date 0 = mantem a
    * data). 0 ok; -1 invalido ou nao existe; -2 disco cheio; -3 erro. */
   int (*write_at)(void* vol, const char* path, uint32_t off, const void* data, uint32_t len,
                   uint32_t nsize, uint16_t date, uint16_t time);
+  /* So com ext == FSDRV_EXT_ITEMSLONG. A pasta inteira, com o nome longo
+   * completo de cada item, numa varredura so (sem long_name por item). */
+  int (*items_long)(void* vol, const char* path, struct fsdrv_entry* out, int max);
 };
 
 typedef const struct fsdrv_ops* (*fsdrv_entry_fn)(void);

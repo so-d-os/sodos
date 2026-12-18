@@ -1798,6 +1798,30 @@ int fat_dir_items(const char* path, struct dir_item* out, int max) {
   return n;
 }
 
+/* Como fat_dir_items, mas com o nome longo inteiro de cada item, numa
+ * varredura so (o k_dir_long nao chama long_name por item). */
+int fat_dir_items_long(const char* path, struct dir_item_long* out, int max) {
+  static char lname[FAT_NAME_MAX];
+  struct dir_view v;
+  struct fat_dir_entry* e;
+  int n = 0, i = 0, k;
+  if (!out || max <= 0 || fat_type == 0) return -1;
+  if (dir_at(path, &v) != 0) return -1;
+  while (n < max && (e = dir_next(&v, &i, lname, 0)) != 0) {
+    if (entry_dot(e)) continue;
+    for (k = 0; lname[k] && k < 255; k++) out[n].name[k] = lname[k];
+    out[n].name[k] = 0;
+    if (!out[n].name[0]) continue;
+    out[n].dir = (e->attributes & 0x10) ? 1 : 0;
+    out[n].size = out[n].dir ? 0 : e->size;
+    out[n].date = e->date;
+    out[n].time = e->time;
+    out[n].pad[0] = out[n].pad[1] = out[n].pad[2] = 0;
+    n++;
+  }
+  return n;
+}
+
 /* Entrada do ultimo nome de path (arquivo ou pasta) com uma busca so: nome
  * longo inteiro, tamanho e data. 0 achou; -1 nao. */
 int fat_entry(const char* path, char* name, int max, uint32_t* size, uint16_t* date,
