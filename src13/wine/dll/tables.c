@@ -55,6 +55,9 @@ static const char* const known[] = {
     /* Windows Overlay Filter (fill.c): o servico do Office (repoman.dll) pergunta
      * se comprime os binarios; sem a DLL a instalacao parava no "streaming" */
     "wofutil",
+    /* Acesso remoto (fill.c): sem conexoes RAS; o proxy padrao do .NET
+     * Framework pergunta por elas antes de qualquer HttpWebRequest */
+    "rasapi32",
     /* Direct3D 10 (fill.c, "sem suporte"): a janela de progresso do Office
      * (OfficeC2RClient.exe) pega o D3D10CreateDevice1 por carga atrasada; o
      * modulo vazio devolvia 0 = S_OK sem dispositivo e ela caia */
@@ -64,9 +67,11 @@ static const char* const known[] = {
 extern const struct wine_sym ntio_syms[]; /* ntio.c */
 extern const struct wine_sym sspi_syms[]; /* sspi.c */
 static const struct wine_sym* const tables[] = {
+                                                sspi_syms, /* sspi.c: SChannel (TLS do secur32); o
+                                                            * SslStream do .NET Framework de 32 bits
+                                                            * tambem (ZLauncher) */
 #ifndef __i386__
                                                 ntio_syms, /* ntio.c: E/S assincrona pela ntdll */
-                                                sspi_syms, /* sspi.c: SChannel (TLS do secur32) */
                                                 wrpc_syms, wsvc_syms, /* RPC local e servicos */
                                                 ucrt_syms, /* ucrt.c: arquivos de verdade no lugar do stdio do crt.c */
 #endif

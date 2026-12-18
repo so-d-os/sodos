@@ -45,10 +45,10 @@ CFLAGS32 = -pipe -m32 -malign-double -mincoming-stack-boundary=2 -msse2 -mfpmath
   -fno-strict-aliasing -fno-tree-loop-distribute-patterns -ffreestanding -fno-pic -fno-pie \
   -fno-stack-protector -fno-asynchronous-unwind-tables -nostdinc -isystem $(CC_DIR)/include \
   -Wall -Wno-unused-function
-SRC32 = $(filter-out exc bashbox mf wasapi dshow picker wow64 api32 kbd mshtml winui alpc ntio sspi wrpc wsvc,$(SRC)) exc32 wow w32args api32
+SRC32 = $(filter-out exc bashbox mf wasapi dshow picker wow64 api32 kbd winui alpc ntio wrpc wsvc,$(SRC)) exc32 wow w32args api32
 LIBC32_SRC = string ctype stdlib stdio printf scanf fpconv math time misc wchar divdi
 OBJ32 = $(patsubst %,$(B32)/%.o,$(SRC32)) $(B32)/gui_menu.o $(B32)/wow32.o $(B32)/wowk32.o $(B32)/stub32.o \
-  $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC))
+  $(patsubst %,$(B32)/libc_%.o,$(LIBC32_SRC)) $(patsubst %,$(B32)/tgl_%.o,$(TGLSRC)) $(patsubst %,$(B32)/br_%.o,$(BRSRC))
 SRC_ALL_C = $(wildcard dll/*.c)
 
 # Cliente TLS do SODOS (c_compiler/tls, o mesmo da TLS.DLL) para o WinHTTP
@@ -175,6 +175,13 @@ $(B)/ogl.o: dll/ogl.c dll/wine_int.h dll/gui_int.h $(TGLDIR)/zgl.h | $(B)
 
 $(B)/br_%.o: $(BRDIR)/%.c $(BRDIR)/browser.h $(BRDIR)/docview.h | $(B)
 	gcc $(CFLAGS) $(BRFLAGS) -c $< -o $@
+
+# o WebBrowser do WPF (ZLauncher do Point Blank) e de 32 bits
+$(B32)/mshtml.o: dll/mshtml.c $(BRDIR)/docview.h $(BRDIR)/browser.h dll/wine_int.h | $(B32)
+	gcc $(CFLAGS32) -c $< -o $@
+
+$(B32)/br_%.o: $(BRDIR)/%.c $(BRDIR)/browser.h $(BRDIR)/docview.h | $(B32)
+	gcc $(CFLAGS32) $(BRFLAGS) -c $< -o $@
 
 # menus (barra e suspensos) comuns do SODOS: c_compiler/gui/menu.c
 $(B)/gui_menu.o: $(CC_DIR)/gui/menu.c $(CC_DIR)/gui/menu.h | $(B)

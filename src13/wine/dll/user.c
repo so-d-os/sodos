@@ -1729,12 +1729,21 @@ static WINAPI BOOL IsWindowEnabled(HANDLE h) {
   struct wwin* w = win_of(h);
   return w && w->enabled;
 }
+static void capture_set(struct wgui* g, struct wwin* nw);
 BOOL WINAPI wEnableWindow(HANDLE h, BOOL en) {
   struct wwin* w = win_of(h);
   int was;
   if (!w) return 0;
   was = !w->enabled;
+  if (wine_debug && !w->parent && w->enabled != (en != 0))
+    wlogx(en ? "EnableWindow de topo: habilita " : "EnableWindow de topo: desabilita ", (uint64_t)(uintptr_t)h);
   if (w->enabled != (en != 0)) {
+    struct wgui* g = gui_get();
+    /* desabilitar tira a captura do rato dela (WM_CANCELMODE), como o Windows */
+    if (!en && g && g->capture && (g->capture == w || win_top(g->capture) == w)) {
+      wsend(w, 0x001F /* WM_CANCELMODE */, 0, 0);
+      if (g->capture && (g->capture == w || win_top(g->capture) == w)) capture_set(g, 0);
+    }
     w->enabled = en != 0;
     if (en) w->style &= ~WS_DISABLED;
     else w->style |= WS_DISABLED;
@@ -2229,16 +2238,45 @@ static WINAPI HANDLE GetCapture(void) {
   struct wgui* g = gui_get();
   return g ? g->capture : 0;
 }
+/* Troca a captura do rato e avisa quem perdeu (WM_CAPTURECHANGED, lParam =
+ * a nova), como o Windows. O WPF so larga a captura dele com esse aviso: sem
+ * ele, o botao INSTALL do ZLauncher (Point Blank) seguia "apertado" depois de
+ * abrir o contrato, pedia SetCapture de novo a cada clique, e o OK do
+ * contrato soltava o botao no INSTALL: um contrato novo por OK. */
+static void capture_set(struct wgui* g, struct wwin* nw) {
+  struct wwin* old = g->capture;
+  g->capture = nw;
+  if (old && old != nw && !old->destroyed) wsend(old, 0x0215 /* WM_CAPTURECHANGED */, 0, (intptr_t)(uintptr_t)nw);
+}
 static WINAPI HANDLE SetCapture(HANDLE h) {
   struct wgui* g = gui_get();
   HANDLE old = g ? g->capture : 0;
-  if (g) g->capture = win_of(h);
+  if (g) capture_set(g, win_of(h));
+  if (wine_debug >= 2) wlogx("SetCapture ", (uint64_t)(uintptr_t)h);
   return old;
 }
 static WINAPI BOOL ReleaseCapture(void) {
   struct wgui* g = gui_get();
-  if (g) g->capture = 0;
+  if (g) capture_set(g, 0);
   return 1;
+}
+/* As de topo da thread (o ShowDialog do WPF desabilita todas assim antes de
+ * abrir o modal; antes era um esboco que nao chamava ninguem e a dona ficava
+ * habilitada, recebendo os cliques do dialogo). */
+typedef BOOL (WINAPI * enum_thr_fn)(HANDLE, intptr_t);
+static WINAPI BOOL EnumThreadWindows(DWORD tid, enum_thr_fn fn, intptr_t lp) {
+  struct wgui* g = gui_get();
+  struct wwin* v[256];
+  struct wwin* w;
+  int n = 0, i;
+  if (!g || !fn) return 0;
+  wlock();
+  for (w = g->wins; w && n < 256; w = w->next)
+    if (!w->parent && !w->destroyed && w->tid == tid) v[n++] = w;
+  wunlock();
+  for (i = 0; i < n; i++)
+    if (!v[i]->destroyed && !fn(v[i], lp)) break;
+  return n > 0;
 }
 
 /* ---------- entrada: eventos do WIN -> mensagens ---------- */
@@ -2324,9 +2362,32 @@ static volatile uint8_t key_down[256];
 /* Ultimo ponto do rato, em coordenadas de tela (= do canvas): GetCursorPos e
  * WindowFromPoint. */
 static volatile int mouse_sx, mouse_sy;
+/* Os botoes do rato tambem (VK_LBUTTON 1, VK_RBUTTON 2, VK_MBUTTON 4,
+ * VK_XBUTTON1/2 5 e 6): o WPF confere o estado do botao pelo GetKeyState ao
+ * receber o WM_LBUTTONDOWN e, com ele "solto", nenhum botao respondia ao
+ * clique (ZLauncher, 18/12/2026; o teclado funcionava). */
 static void keystate_track(const struct msg* m) {
-  if (m->message == WM_KEYDOWN && m->wparam < 256) key_down[m->wparam] = 1;
-  else if (m->message == WM_KEYUP && m->wparam < 256) key_down[m->wparam] = 0;
+  uint32_t mm = m->message;
+  if (mm == WM_KEYDOWN && m->wparam < 256) key_down[m->wparam] = 1;
+  else if (mm == WM_KEYUP && m->wparam < 256) key_down[m->wparam] = 0;
+  else if ((mm >= 0x0201 && mm <= 0x020D) || (mm >= 0x00A1 && mm <= 0x00AD)) {
+    /* cliente 0x201..0x20D e moldura 0xA1..0xAD, na mesma ordem */
+    uint32_t k = mm >= 0x0201 ? mm - 0x0201 : mm - 0x00A1;
+    int vk = 0, down = 0;
+    switch (k) {
+      case 0: case 2: vk = 1; down = 1; break; /* LBUTTONDOWN, LBUTTONDBLCLK */
+      case 1: vk = 1; break;                   /* LBUTTONUP */
+      case 3: case 5: vk = 2; down = 1; break; /* RBUTTON */
+      case 4: vk = 2; break;
+      case 6: case 8: vk = 4; down = 1; break; /* MBUTTON */
+      case 7: vk = 4; break;
+      case 10: case 12: down = 1; /* XBUTTONDOWN/DBLCLK */
+        /* fall through */
+      case 11: vk = ((m->wparam >> 16) & 0xFFFF) == 2 ? 6 : 5; break;
+      default: break;
+    }
+    if (vk) key_down[vk] = (uint8_t)down;
+  }
 }
 
 /* O WIN manda as teclas em CP850 (a fonte dele): ç = 0x87, é = 0x82, ã =
@@ -2526,6 +2587,17 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
       last_ms = now;
       lx = x;
       ly = y;
+    }
+  }
+  if (wine_debug && (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP)) { /* para onde vai o clique (ZLauncher: OK do contrato) */
+    struct wwin* tt = win_top(target);
+    wlogx(m == WM_LBUTTONDOWN ? "clique: desce em hwnd " : "clique: sobe em hwnd ", (uint64_t)(uintptr_t)target);
+    wlogx("  captura antes ", (uint64_t)(uintptr_t)g->capture);
+    if (tt && tt->cls && tt->cls->name) {
+      char t8[64];
+      int k = wutf16_to_8(tt->cls->name, -1, t8, 63);
+      t8[k > 0 ? k : 0] = 0;
+      wlog("  janela de topo da classe ", t8);
     }
   }
   if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) g->capture = target;
@@ -3255,6 +3327,7 @@ static int next_message(struct wgui* g, struct msg* m, HANDLE filter, int remove
     m->message = WM_QUIT;
     m->wparam = (uintptr_t)g->quit_code;
     if (remove) g->quit_posted = 0;
+    if (wine_debug && remove) wlog("WM_QUIT entregue (o laco de mensagens termina)", 0);
     return 1;
   }
   paint_dirty(g);
@@ -3358,6 +3431,7 @@ static WINAPI void PostQuitMessage(int code) {
   g->quit_code = code;
   g->quit_thread = me();
   g->quit_posted = 1;
+  if (wine_debug) wlogx("PostQuitMessage, codigo ", (uint64_t)(uint32_t)code);
   wsignal_global();
 }
 static WINAPI intptr_t SendMessageW(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
@@ -4175,10 +4249,21 @@ static WINAPI BOOL UpdateLayeredWindow(HANDLE h, HANDLE dd, const struct point* 
   }
   if (sz && sz[0] > 0 && sz[1] > 0 && (sz[0] != w->s.w || sz[1] != w->s.h)) top_resize(w, sz[0], sz[1], 0);
   if (src && src->px && w->s.px) {
+    /* as filhas (o WebBrowser do WPF, num HwndHost) ficam por cima do
+     * bitmap, como na composicao do Windows 8+: os pixels delas nao mudam */
+    struct rect kids[8];
+    int nk = win_child_rects(w, kids, 8), k;
     for (y = 0; y < w->s.h; y++) {
       int yy = sy + y;
       const uint8_t* srow;
       uint8_t* o = w->s.px + (size_t)y * (size_t)w->s.w * 4;
+      int kl = 0, kr = 0; /* uma faixa de filha nesta linha (a primeira) */
+      for (k = 0; k < nk; k++)
+        if (y >= kids[k].top && y < kids[k].bottom) {
+          kl = kids[k].left;
+          kr = kids[k].right;
+          break;
+        }
       if (yy < 0 || yy >= src->h) {
         memset(o, 0, (size_t)w->s.w * 4);
         continue;
@@ -4188,6 +4273,7 @@ static WINAPI BOOL UpdateLayeredWindow(HANDLE h, HANDLE dd, const struct point* 
         int xx = sx + x;
         const uint8_t* p;
         unsigned a;
+        if (x >= kl && x < kr) continue;
         if (xx < 0 || xx >= src->w) {
           o[0] = o[1] = o[2] = o[3] = 0;
           continue;
@@ -4249,7 +4335,7 @@ const struct wine_sym gui_syms[] = {
     S(GetWindowLongPtrW), S(SetWindowLongW), S(GetWindowLongW), S(GetWindowThreadProcessId), S(SetFocus),
     S(GetFocus), S(GetActiveWindow), S(SetActiveWindow), S(SetForegroundWindow), S(BringWindowToTop),
     S(GetForegroundWindow), S(GetDesktopWindow), S(GetShellWindow), S(IsIconic), S(IsZoomed), S(FindWindowExW),
-    S(FindWindowW), S(EnumChildWindows), S(EnumWindows), S(GetCapture), S(SetCapture), S(ReleaseCapture),
+    S(FindWindowW), S(EnumChildWindows), S(EnumWindows), S(GetCapture), S(SetCapture), S(ReleaseCapture), S(EnumThreadWindows),
     {"GetMessageW", (void*)wGetMessageW}, S(PeekMessageW), S(WaitMessage), S(TranslateMessage),
     {"DispatchMessageW", (void*)wDispatchMessageW}, S(PostMessageW), S(PostThreadMessageW), S(PostQuitMessage),
     S(SendMessageW), S(SendMessageTimeoutW), S(SendNotifyMessageW), S(CallWindowProcW),

@@ -23,7 +23,7 @@
  * file:///... e caminhos do disco (o FlameRobin grava a pagina num arquivo
  * temporario e chama LoadURL), ou o HTML do write (SetPage).
  *
- * So x64 (stub32.c no WINE32). Nada de static com estado: o WINE.DLL e
+ * x64 e WINE32 (o WebBrowser do WPF no ZLauncher). Nada de static com estado: o WINE.DLL e
  * compartilhado pelos processos. Por isso o html.c usa o wbr_malloc daqui
  * (heap do processo) e nao o malloc da libc, que guarda as listas livres
  * num static.
@@ -79,7 +79,6 @@ int img_hint(const char* url, int* w, int* h) {
   return 0;
 }
 
-#ifndef __i386__
 
 #define S_OK_ 0
 #define S_FALSE_ 1
@@ -109,7 +108,7 @@ int img_hint(const char* url, int* w, int* h) {
 #define SBW 12   /* barra de rolagem */
 #define MARGIN 6 /* da borda ate a coluna 0 */
 
-struct var { /* VARIANT x64: 24 bytes */
+struct var { /* VARIANT: 24 bytes no x64, 16 no x86 (u em +8 nos dois) */
   uint16_t vt, r1, r2, r3;
   union {
     int32_t l;
@@ -147,6 +146,12 @@ struct ie_wndclass { /* WNDCLASSW */
   const wchar16* menu;
   const wchar16* name;
 };
+
+/* tamanhos do Windows nos dois builds */
+_Static_assert(sizeof(struct var) == (sizeof(void*) == 8 ? 24 : 16), "VARIANT");
+_Static_assert(sizeof(struct ie_paint) == (sizeof(void*) == 8 ? 72 : 64), "PAINTSTRUCT");
+_Static_assert(sizeof(struct ie_wndclass) == (sizeof(void*) == 8 ? 72 : 40), "WNDCLASSW");
+_Static_assert(sizeof(struct dispparams) == (sizeof(void*) == 8 ? 24 : 16), "DISPPARAMS");
 
 typedef intptr_t(WINAPI* wndproc_fn)(HANDLE, unsigned, uintptr_t, intptr_t);
 
@@ -204,7 +209,9 @@ struct ie {
   const void* vt_vo;   /* IViewObject2 */
   const void* vt_pci;  /* IProvideClassInfo */
   const void* vt_cpc;  /* IConnectionPointContainer */
+  const void* vt_oct;  /* IOleCommandTarget: o WebBrowser do WPF manda OLECMDID_STOP antes de navegar */
   struct ie_doc doc;
+  struct ie_doc doc_psi; /* IPersistStreamInit do documento (NavigateToString do WPF) */
   struct ie_cp cp;
   volatile long refs;
   struct ie_api a;
@@ -249,6 +256,9 @@ static const uint8_t iid_wbapp[16] = OLEGUID(0x0002df05);
 static const uint8_t iid_wb2[16] = GUIDB(0xd30c1661, 0xcdaf, 0x11d0, 0x8a, 0x3e, 0x00, 0xc0, 0x4f, 0xc9, 0xe2, 0x6e);
 static const uint8_t iid_pci[16] = GUIDB(0xb196b283, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
 static const uint8_t iid_cpc[16] = GUIDB(0xb196b284, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
+static const uint8_t iid_psi[16] = GUIDB(0x7fd52380, 0x4e07, 0x101b, 0xae, 0x2d, 0x08, 0x00, 0x2b, 0x2e, 0xc7, 0x13);
+static const uint8_t iid_persist[16] = OLEGUID(0x0000010c);
+static const uint8_t iid_oct[16] = GUIDB(0xb722bccb, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
 static const uint8_t iid_cp[16] = GUIDB(0xb196b286, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
 static const uint8_t diid_events2[16] = GUIDB(0x34a715a0, 0x6587, 0x11d0, 0x92, 0x4a, 0x00, 0x20, 0xaf, 0xc7, 0xac, 0x4d);
 static const uint8_t iid_htmldoc[16] = GUIDB(0x626FC520, 0xA41E, 0x11CF, 0xA7, 0x31, 0x00, 0xA0, 0xC9, 0x08, 0x26, 0x37);
@@ -283,6 +293,8 @@ static long ie_qi(struct ie* o, const void* iid, void** out) {
     *out = &o->vt_pci;
   else if (geq(iid, iid_cpc))
     *out = &o->vt_cpc;
+  else if (geq(iid, iid_oct))
+    *out = &o->vt_oct;
   else {
     *out = 0;
     if (wine_debug) wlogx("IE: interface ausente, Data1 ", iid ? *(const DWORD*)iid : 0);
@@ -302,6 +314,34 @@ static void com_addref(void* unk) {
 
 static WINAPI long ie_notimpl(void) { return E_NOTIMPL_; }
 static WINAPI long ie_ok(void) { return S_OK_; }
+/* Metodo que falta numa vtable: NIn (E_NOTIMPL) e OKn (S_OK), n = palavras de
+ * 4 bytes na pilha, o this incluido (VARIANT por valor = 4). No x86 o metodo
+ * e stdcall e quem e chamado tira os argumentos: com o tamanho errado a pilha
+ * de quem chamou fica torta. No x64 quem chama limpa: todos sao um so. */
+#ifdef __i386__
+#define IE_STUB(n)                                                                                \
+  struct ie_w##n {                                                                                \
+    uint32_t w[n - 1];                                                                            \
+  };                                                                                              \
+  static WINAPI long ie_ni##n(void* t, struct ie_w##n a) { (void)t; (void)a; return E_NOTIMPL_; } \
+  static WINAPI long ie_ok##n(void* t, struct ie_w##n a) { (void)t; (void)a; return S_OK_; }
+static WINAPI long ie_ni1(void* t) { (void)t; return E_NOTIMPL_; }
+static WINAPI long ie_ok1(void* t) { (void)t; return S_OK_; }
+IE_STUB(2)
+IE_STUB(3)
+IE_STUB(4)
+IE_STUB(5)
+IE_STUB(6)
+IE_STUB(7)
+IE_STUB(8)
+IE_STUB(9)
+IE_STUB(15)
+#define NIN(n) ((void*)ie_ni##n)
+#define OKN(n) ((void*)ie_ok##n)
+#else
+#define NIN(n) ((void*)ie_notimpl)
+#define OKN(n) ((void*)ie_ok)
+#endif
 
 /* ---------- texto e BSTR ---------- */
 static wchar16* bstr_utf8(struct ie* o, const char* s) {
@@ -345,6 +385,7 @@ static void fire(struct ie* o, int dispid, struct var* args, int n) {
                                    void*, unsigned*);
   struct dispparams dp;
   void* s = o->sink;
+  if (wine_debug) wlogx(s ? "IE: evento " : "IE: evento sem ninguem ligado ", (uint64_t)dispid);
   if (!s) return;
   dp.arg = args;
   dp.named = 0;
@@ -536,6 +577,7 @@ static int file_path(const char* url, char* out, int max) {
 static long navigate(struct ie* o, const char* url) {
   char path[URL_MAX];
   if (!url || !url[0]) url = "about:blank";
+  if (wine_debug) wlog("IE: navega para ", url);
   if (fire_before(o, url)) return S_OK_; /* o programa cancelou (links fr://) */
   if (file_path(url, path, (int)sizeof(path))) {
     int n = k_fsize(path);
@@ -1102,26 +1144,28 @@ static WINAPI long wb_put_regd(void* p, int16_t v) {
   WB(p)->reg_drop = v;
   return S_OK_;
 }
-#define NI ((void*)ie_notimpl)
-#define OK ((void*)ie_ok)
 static const void* const wb_vt[71] = {
-    (void*)wb_qi, (void*)wb_addref, (void*)wb_release, (void*)wb_ticount, NI, (void*)wb_ids, (void*)wb_invoke,
-    /* IWebBrowser 7 */ OK, OK, OK, OK, (void*)wb_navigate, (void*)wb_refresh, (void*)wb_refresh2, OK,
+    (void*)wb_qi, (void*)wb_addref, (void*)wb_release, (void*)wb_ticount, NIN(4) /* GetTypeInfo */,
+    (void*)wb_ids, (void*)wb_invoke,
+    /* IWebBrowser 7: GoBack, GoForward, GoHome, GoSearch, Navigate, Refresh, Refresh2, Stop */ OKN(1), OKN(1),
+    OKN(1), OKN(1), (void*)wb_navigate, (void*)wb_refresh, (void*)wb_refresh2, OKN(1),
     /* 15 get_Application, Parent, Container, Document */ (void*)wb_self, (void*)wb_self, (void*)wb_self,
     (void*)wb_document,
-    /* 19 TopLevelContainer, Type, Left/Top/Width/Height (8) */ (void*)wb_true, (void*)wb_type, NI, OK, NI, OK, NI,
-    OK, NI, OK,
+    /* 19 TopLevelContainer, Type, Left/Top/Width/Height (8) */ (void*)wb_true, (void*)wb_type, NIN(2), OKN(2),
+    NIN(2), OKN(2), NIN(2), OKN(2), NIN(2), OKN(2),
     /* 29 LocationName, LocationURL, Busy */ (void*)wb_locname, (void*)wb_locurl, (void*)wb_false,
-    /* IWebBrowserApp 32: Quit, ClientToWindow, PutProperty, GetProperty, Name, HWND, FullName, Path */ OK, NI, NI,
-    NI, NI, (void*)wb_hwnd, NI, NI,
-    /* 40 Visible, StatusBar, StatusText, ToolBar, MenuBar, FullScreen (get/put) */ (void*)wb_true, OK,
-    (void*)wb_false, OK, NI, OK, NI, OK, (void*)wb_false, OK, (void*)wb_false, OK,
-    /* IWebBrowser2 52: Navigate2, QueryStatusWB, ExecWB, ShowBrowserBar, ReadyState */ (void*)wb_navigate2, NI,
-    OK, OK, (void*)wb_readystate,
+    /* IWebBrowserApp 32: Quit, ClientToWindow, PutProperty(BSTR, VARIANT), GetProperty, Name, HWND, FullName,
+     * Path */
+    OKN(1), NIN(3), NIN(6), NIN(3), NIN(2), (void*)wb_hwnd, NIN(2), NIN(2),
+    /* 40 Visible, StatusBar, StatusText, ToolBar, MenuBar, FullScreen (get/put) */ (void*)wb_true, OKN(2),
+    (void*)wb_false, OKN(2), NIN(2), OKN(2), NIN(2), OKN(2), (void*)wb_false, OKN(2), (void*)wb_false, OKN(2),
+    /* IWebBrowser2 52: Navigate2, QueryStatusWB, ExecWB, ShowBrowserBar, ReadyState */ (void*)wb_navigate2,
+    NIN(3), OKN(5), OKN(4), (void*)wb_readystate,
     /* 57 Offline, Silent, RegisterAsBrowser, RegisterAsDropTarget */ (void*)wb_get_offline,
     (void*)wb_put_offline, (void*)wb_get_silent, (void*)wb_put_silent, (void*)wb_get_regb, (void*)wb_put_regb,
     (void*)wb_get_regd, (void*)wb_put_regd,
-    /* 65 TheaterMode, AddressBar, Resizable */ (void*)wb_false, OK, (void*)wb_false, OK, (void*)wb_true, OK};
+    /* 65 TheaterMode, AddressBar, Resizable */ (void*)wb_false, OKN(2), (void*)wb_false, OKN(2), (void*)wb_true,
+    OKN(2)};
 
 /* ---------- IOleObject ---------- */
 #define OO(p) IE_OF(p, vt_oo)
@@ -1146,6 +1190,11 @@ static WINAPI long oo_doverb(void* p, int verb, void* msg, void* site, int idx, 
                              const struct ie_rect* r) {
   struct ie* o = OO(p);
   (void)msg; (void)site; (void)idx;
+  if (wine_debug) {
+    wlogx("IE: DoVerb ", (uint64_t)(int64_t)verb);
+    wlogx("  janela mae ", (uint64_t)(uintptr_t)parent);
+    if (r) wlogx("  largura<<32|altura ", ((uint64_t)(uint32_t)(r->r - r->l) << 32) | (uint32_t)(r->b - r->t));
+  }
   if (verb == -5 || verb == -4 || verb == -1 || verb == 0) { /* INPLACEACTIVATE, UIACTIVATE, SHOW, PRIMARY */
     make_window(o, parent, r);
     if (o->hwnd) o->a.ShowWindow(o->hwnd, 5);
@@ -1181,9 +1230,12 @@ static WINAPI long oo_misc(void* p, DWORD aspect, DWORD* st) {
   return S_OK_;
 }
 static const void* const oo_vt[24] = {
-    (void*)oo_qi, (void*)oo_addref, (void*)oo_release, (void*)oo_setsite, (void*)oo_getsite, OK /* SetHostNames */,
-    OK /* Close */, NI, NI, NI, NI, (void*)oo_doverb, NI, OK, OK, (void*)oo_classid, NI, (void*)oo_setextent,
-    (void*)oo_getextent, (void*)oo_advise, OK, NI, (void*)oo_misc, OK};
+    (void*)oo_qi, (void*)oo_addref, (void*)oo_release, (void*)oo_setsite, (void*)oo_getsite,
+    OKN(3) /* SetHostNames */, OKN(2) /* Close */, NIN(3) /* SetMoniker */, NIN(4) /* GetMoniker */,
+    NIN(4) /* InitFromData */, NIN(3) /* GetClipboardData */, (void*)oo_doverb, NIN(2) /* EnumVerbs */,
+    OKN(1) /* Update */, OKN(1) /* IsUpToDate */, (void*)oo_classid, NIN(3) /* GetUserType */, (void*)oo_setextent,
+    (void*)oo_getextent, (void*)oo_advise, OKN(2) /* Unadvise */, NIN(2) /* EnumAdvise */, (void*)oo_misc,
+    OKN(2) /* SetColorScheme */};
 
 /* ---------- IOleInPlaceObject / IOleInPlaceActiveObject ---------- */
 #define IPO(p) IE_OF(p, vt_ipo)
@@ -1203,9 +1255,11 @@ static WINAPI long ipo_rects(void* p, const struct ie_rect* pos, const struct ie
   if (o->hwnd && pos) o->a.MoveWindow(o->hwnd, pos->l, pos->t, pos->r - pos->l, pos->b - pos->t, 1);
   return S_OK_;
 }
-static const void* const ipo_vt[9] = {(void*)ipo_qi,     (void*)ipo_addref, (void*)ipo_release,
-                                      (void*)ipo_window, NI,                OK,
-                                      OK,                (void*)ipo_rects,  NI};
+static const void* const ipo_vt[9] = {(void*)ipo_qi,     (void*)ipo_addref,
+                                      (void*)ipo_release, (void*)ipo_window,
+                                      NIN(2) /* ContextSensitiveHelp */, OKN(1) /* InPlaceDeactivate */,
+                                      OKN(1) /* UIDeactivate */, (void*)ipo_rects,
+                                      NIN(1) /* ReactivateAndUndo */};
 static WINAPI long ipao_qi(void* p, const void* iid, void** out) { return ie_qi(IPAO(p), iid, out); }
 static WINAPI DWORD ipao_addref(void* p) { return ie_addref(IPAO(p)); }
 static WINAPI DWORD ipao_release(void* p) { return ie_release(IPAO(p)); }
@@ -1215,7 +1269,9 @@ static WINAPI long ipao_accel(void* p, void* msg) {
   return S_FALSE_; /* nao tratou: a tecla segue para a janela */
 }
 static const void* const ipao_vt[10] = {(void*)ipao_qi, (void*)ipao_addref, (void*)ipao_release,
-                                        (void*)ipao_window, NI, (void*)ipao_accel, OK, OK, OK, OK};
+                                        (void*)ipao_window, NIN(2) /* ContextSensitiveHelp */, (void*)ipao_accel,
+                                        OKN(2) /* OnFrameWindowActivate */, OKN(2) /* OnDocWindowActivate */,
+                                        OKN(4) /* ResizeBorder */, OKN(2) /* EnableModeless */};
 
 /* ---------- IViewObject2: o wxActiveXContainer pinta por aqui ---------- */
 #define VO(p) IE_OF(p, vt_vo)
@@ -1234,8 +1290,9 @@ static WINAPI long vo_extent(void* p, DWORD aspect, int idx, void* td, struct ie
   if (s) *s = VO(p)->extent;
   return S_OK_;
 }
-static const void* const vo_vt[10] = {(void*)vo_qi, (void*)vo_addref, (void*)vo_release, (void*)vo_draw, NI,
-                                      OK,           OK,               OK,                NI,             (void*)vo_extent};
+static const void* const vo_vt[10] = {(void*)vo_qi, (void*)vo_addref, (void*)vo_release, (void*)vo_draw,
+                                      NIN(7) /* GetColorSet */, OKN(5) /* Freeze */, OKN(2) /* Unfreeze */,
+                                      OKN(4) /* SetAdvise */, NIN(4) /* GetAdvise */, (void*)vo_extent};
 
 /* ---------- ITypeInfo minimo (somente leitura: vale para todos) ---------- */
 struct ie_ti {
@@ -1266,12 +1323,15 @@ static WINAPI long ti_attr(void* p, uint8_t** out) {
   memcpy(a, t->kind == 0 ? clsid_webbrowser : t->kind == 1 ? iid_wb2 : diid_events2, 16);
   *(int32_t*)(a + 24) = -1;                 /* memidConstructor */
   *(int32_t*)(a + 28) = -1;                 /* memidDestructor */
-  *(int32_t*)(a + 44) = t->kind == 0 ? 5 : 4; /* TKIND_COCLASS : TKIND_DISPATCH */
-  *(uint16_t*)(a + 52) = t->kind == 0 ? 2 : 0; /* cImplTypes */
-  *(uint16_t*)(a + 54) = 7 * 8;             /* cbSizeVft */
-  *(uint16_t*)(a + 56) = 8;                 /* cbAlignment */
-  *(uint16_t*)(a + 60) = 1;                 /* versao 1.1 */
-  *(uint16_t*)(a + 62) = 1;
+  /* depois do lpstrSchema (ponteiro, +32) tudo vem 4 bytes antes no x86 */
+#define TA(o) (a + (o) - (8 - (int)sizeof(void*)))
+  *(int32_t*)TA(44) = t->kind == 0 ? 5 : 4;   /* TKIND_COCLASS : TKIND_DISPATCH */
+  *(uint16_t*)TA(52) = t->kind == 0 ? 2 : 0;  /* cImplTypes */
+  *(uint16_t*)TA(54) = 7 * sizeof(void*);     /* cbSizeVft */
+  *(uint16_t*)TA(56) = sizeof(void*);         /* cbAlignment */
+  *(uint16_t*)TA(60) = 1;                     /* versao 1.1 */
+  *(uint16_t*)TA(62) = 1;
+#undef TA
   *out = a;
   return S_OK_;
 }
@@ -1299,10 +1359,12 @@ static WINAPI void ti_relattr(void* p, void* a) {
   if (a) k_free(a);
 }
 static WINAPI void ti_relnone(void* p, void* a) { (void)p; (void)a; }
-static const void* const ti_vt[22] = {(void*)ti_qi, (void*)ti_ref, (void*)ti_ref, (void*)ti_attr, NI, NI, NI,
-                                      NI, (void*)ti_reftype, (void*)ti_implflags, NI, NI, NI, NI,
-                                      (void*)ti_reftypeinfo, NI, NI, NI, NI, (void*)ti_relattr, (void*)ti_relnone,
-                                      (void*)ti_relnone};
+static const void* const ti_vt[22] = {
+    (void*)ti_qi, (void*)ti_ref, (void*)ti_ref, (void*)ti_attr, NIN(2) /* GetTypeComp */, NIN(3) /* GetFuncDesc */,
+    NIN(3) /* GetVarDesc */, NIN(5) /* GetNames */, (void*)ti_reftype, (void*)ti_implflags,
+    NIN(4) /* GetIDsOfNames */, NIN(8) /* Invoke */, NIN(6) /* GetDocumentation */, NIN(6) /* GetDllEntry */,
+    (void*)ti_reftypeinfo, NIN(4) /* AddressOfMember */, NIN(4) /* CreateInstance */, NIN(3) /* GetMops */,
+    NIN(3) /* GetContainingTypeLib */, (void*)ti_relattr, (void*)ti_relnone, (void*)ti_relnone};
 static const struct ie_ti ti_objs[3] = {{ti_vt, 0}, {ti_vt, 1}, {ti_vt, 2}};
 
 /* ---------- IProvideClassInfo, IConnectionPointContainer, IConnectionPoint ---------- */
@@ -1331,7 +1393,8 @@ static WINAPI long cpc_find(void* p, const void* iid, void** out) {
   ie_addref(o);
   return S_OK_;
 }
-static const void* const cpc_vt[5] = {(void*)cpc_qi, (void*)cpc_addref, (void*)cpc_release, NI, (void*)cpc_find};
+static const void* const cpc_vt[5] = {(void*)cpc_qi, (void*)cpc_addref, (void*)cpc_release,
+                                      NIN(2) /* EnumConnectionPoints */, (void*)cpc_find};
 
 #define CPO(p) (((struct ie_cp*)(p))->ie)
 static WINAPI long cp_qi(void* p, const void* iid, void** out) {
@@ -1378,14 +1441,42 @@ static WINAPI long cp_unadvise(void* p, DWORD cookie) {
   return S_OK_;
 }
 static const void* const cp_vt[8] = {(void*)cp_qi,        (void*)cp_addref, (void*)cp_release, (void*)cp_iface,
-                                     (void*)cp_container, (void*)cp_advise, (void*)cp_unadvise, NI};
+                                     (void*)cp_container, (void*)cp_advise, (void*)cp_unadvise,
+                                     NIN(2) /* EnumConnections */};
+
+/* ---------- IOleCommandTarget ----------
+ * O WebBrowser do WPF (DoNavigate) faz Exec(OLECMDID_STOP) antes de cada
+ * Navigate e consulta comandos de edicao: nada a fazer, sem comando ligado. */
+#define OCT(p) IE_OF(p, vt_oct)
+static WINAPI long oct_qi(void* p, const void* iid, void** out) { return ie_qi(OCT(p), iid, out); }
+static WINAPI DWORD oct_addref(void* p) { return ie_addref(OCT(p)); }
+static WINAPI DWORD oct_release(void* p) { return ie_release(OCT(p)); }
+static WINAPI long oct_query(void* p, const void* group, uint32_t n, uint32_t* cmds, void* text) {
+  uint32_t i;
+  (void)p; (void)group; (void)text;
+  for (i = 0; cmds && i < n; i++) cmds[2 * i + 1] = 0; /* OLECMD {cmdID, cmdf}: nao suportado */
+  return S_OK_;
+}
+static WINAPI long oct_exec(void* p, const void* group, DWORD id, DWORD opt, struct var* in, struct var* out) {
+  (void)p; (void)group; (void)opt; (void)in;
+  if (wine_debug) wlogx("IE: IOleCommandTarget.Exec ", id);
+  if (out) memset(out, 0, sizeof(*out));
+  return S_OK_;
+}
+static const void* const oct_vt[5] = {(void*)oct_qi, (void*)oct_addref, (void*)oct_release, (void*)oct_query,
+                                      (void*)oct_exec};
 
 /* ---------- IHTMLDocument2 ---------- */
 #define DOC(p) (((struct ie_doc*)(p))->ie)
 static WINAPI long doc_qi(void* p, const void* iid, void** out) {
   if (!out) return E_POINTER_;
   if (geq(iid, iid_unknown) || geq(iid, iid_dispatch) || geq(iid, iid_htmldoc) || geq(iid, iid_htmldoc2)) {
-    *out = p;
+    *out = &DOC(p)->doc;
+    ie_addref(DOC(p));
+    return S_OK_;
+  }
+  if (geq(iid, iid_psi) || geq(iid, iid_persist)) {
+    *out = &DOC(p)->doc_psi;
     ie_addref(DOC(p));
     return S_OK_;
   }
@@ -1401,7 +1492,11 @@ static WINAPI long doc_ids(void* p, const void* riid, wchar16** names, unsigned 
   for (i = 0; i < n; i++) ids[i] = -1;
   return DISP_E_UNKNOWNNAME_;
 }
-static WINAPI long doc_invoke(void) { return DISP_E_MEMBERNOTFOUND_; }
+static WINAPI long doc_invoke(void* p, int32_t id, const void* riid, DWORD lcid, uint16_t flags, void* dp, void* res,
+                              void* ex, unsigned* argerr) {
+  (void)p; (void)id; (void)riid; (void)lcid; (void)flags; (void)dp; (void)res; (void)ex; (void)argerr;
+  return DISP_E_MEMBERNOTFOUND_;
+}
 static WINAPI long doc_null(void* p, void** out) {
   (void)p;
   if (out) *out = 0;
@@ -1431,8 +1526,13 @@ static WINAPI long doc_write(void* p, const uint8_t* sa) {
     o->writing = 1;
     o->scroll = 0;
   }
+#ifdef __i386__
+  v = *(const struct var* const*)(sa + 12); /* pvData */
+  n = *(const uint32_t*)(sa + 16);         /* rgsabound[0].cElements */
+#else
   v = *(const struct var* const*)(sa + 16); /* pvData */
   n = *(const uint32_t*)(sa + 24);         /* rgsabound[0].cElements */
+#endif
   for (i = 0; v && i < n; i++) {
     const wchar16* s = arg_bstr(&v[i]);
     int len, k;
@@ -1471,22 +1571,98 @@ static WINAPI long doc_exec(void* p, const wchar16* cmd, int16_t ui, struct var 
   if (out) *out = 0;
   return S_OK_;
 }
+/* IPersistStreamInit do documento: o NavigateToString do WebBrowser do WPF
+ * navega para about:blank e, no DocumentComplete, carrega o HTML por
+ * Load(IStream). UTF-8 (com ou sem BOM) ou UTF-16 com BOM. */
+static WINAPI long psi_qi(void* p, const void* iid, void** out) { return doc_qi(p, iid, out); }
+static WINAPI DWORD psi_addref(void* p) { return ie_addref(DOC(p)); }
+static WINAPI DWORD psi_release(void* p) { return ie_release(DOC(p)); }
+static WINAPI long psi_classid(void* p, void* id) {
+  static const uint8_t clsid_htmldoc[16] =
+      GUIDB(0x25336920, 0x03f9, 0x11cf, 0x8f, 0xd0, 0x00, 0xaa, 0x00, 0x68, 0x6f, 0x13);
+  (void)p;
+  if (!id) return E_POINTER_;
+  memcpy(id, clsid_htmldoc, 16);
+  return S_OK_;
+}
+static WINAPI long psi_load(void* p, void* stm) {
+  typedef long(WINAPI * read_fn)(void*, void*, uint32_t, uint32_t*);
+  struct ie* o = DOC(p);
+  char* buf = 0;
+  int n = 0, cap = 0, k;
+  if (!stm) return E_POINTER_;
+  for (;;) {
+    uint32_t got = 0;
+    long hr;
+    if (cap - n < 65536) {
+      char* nb = (char*)k_malloc((unsigned)cap + 131072u);
+      if (!nb) break;
+      if (buf) {
+        memcpy(nb, buf, (size_t)n);
+        k_free(buf);
+      }
+      buf = nb;
+      cap += 131072;
+    }
+    hr = ((read_fn)(*(void***)stm)[3])(stm, buf + n, (uint32_t)(cap - n - 1), &got);
+    if (hr < 0 || got == 0) break;
+    n += (int)got;
+  }
+  if (wine_debug) wlogx("IE: documento carregado do IStream, bytes ", (uint64_t)n);
+  if (!buf) return (long)0x8007000E;
+  if (n >= 2 && (uint8_t)buf[0] == 0xFF && (uint8_t)buf[1] == 0xFE) { /* UTF-16LE */
+    int len = (n - 2) / 2;
+    char* u8 = (char*)k_malloc((unsigned)len * 3u + 4u);
+    k = u8 ? wutf16_to_8((const wchar16*)(buf + 2), len, u8, len * 3 + 3) : -1;
+    html_set(o, u8 && k > 0 ? u8 : "", u8 && k > 0 ? k : 0);
+    if (u8) k_free(u8);
+  } else if (n >= 3 && (uint8_t)buf[0] == 0xEF && (uint8_t)buf[1] == 0xBB && (uint8_t)buf[2] == 0xBF) {
+    html_set(o, buf + 3, n - 3);
+  } else {
+    html_set(o, buf, n);
+  }
+  k_free(buf);
+  o->writing = 0;
+  o->scroll = 0;
+  relayout(o);
+  invalidate(o);
+  if (o->d.title[0]) fire_title(o);
+  return S_OK_;
+}
+static WINAPI long psi_isdirty(void* p) {
+  (void)p;
+  return S_FALSE_; /* nada a gravar */
+}
+static const void* const psi_vt[9] = {(void*)psi_qi,   (void*)psi_addref, (void*)psi_release,
+                                      (void*)psi_classid, (void*)psi_isdirty, (void*)psi_load,
+                                      NIN(3) /* Save */, NIN(2) /* GetSizeMax */, OKN(1) /* InitNew */};
+
 static const void* doc_vt[116];
 static void doc_vt_fill(void) {
   /* vtable montada uma vez (o conteudo e o mesmo em todos os processos) */
   int i;
   if (doc_vt[0]) return;
-  for (i = 0; i < 116; i++) doc_vt[i] = NI;
+  /* o que nao esta abaixo: get_/put_ de 1 argumento; os put_on* e os put_*Color
+   * levam VARIANT por valor */
+  for (i = 0; i < 116; i++) doc_vt[i] = NIN(2);
+  for (i = 26; i <= 34; i += 2) doc_vt[i] = NIN(5);
+  for (i = 73; i <= 105; i += 2) doc_vt[i] = NIN(5);
+  doc_vt[110] = doc_vt[112] = NIN(5);
+  doc_vt[4] = NIN(4);    /* GetTypeInfo */
+  doc_vt[71] = NIN(3);   /* execCommandShowHelp */
+  doc_vt[72] = NIN(3);   /* createElement */
+  doc_vt[107] = NIN(4);  /* elementFromPoint */
+  doc_vt[115] = NIN(4);  /* createStyleSheet */
   doc_vt[1] = (void*)doc_addref;
   doc_vt[2] = (void*)doc_release;
   doc_vt[3] = (void*)wb_ticount;
   doc_vt[5] = (void*)doc_ids;
   doc_vt[6] = (void*)doc_invoke;
   for (i = 7; i <= 15; i++) doc_vt[i] = (void*)doc_null; /* Script, all, body, activeElement, images... */
-  doc_vt[16] = OK;                                         /* put_title */
+  doc_vt[16] = OKN(2);                                     /* put_title */
   doc_vt[17] = (void*)doc_title;
   doc_vt[18] = (void*)doc_null; /* scripts */
-  doc_vt[19] = OK;              /* put_designMode */
+  doc_vt[19] = OKN(2);          /* put_designMode */
   doc_vt[21] = (void*)doc_null; /* selection */
   doc_vt[22] = (void*)doc_readystate;
   doc_vt[23] = (void*)doc_null; /* frames */
@@ -1494,7 +1670,7 @@ static void doc_vt_fill(void) {
   doc_vt[58] = (void*)doc_title; /* nameProp */
   doc_vt[59] = (void*)doc_write;
   doc_vt[60] = (void*)doc_write; /* writeln */
-  doc_vt[61] = (void*)doc_null;  /* open */
+  doc_vt[61] = NIN(15);          /* open(url, 3 VARIANT, IDispatch**) */
   doc_vt[62] = (void*)doc_close;
   doc_vt[63] = (void*)doc_clear;
   for (i = 64; i <= 69; i++) doc_vt[i] = (void*)doc_query; /* queryCommand* */
@@ -1544,8 +1720,11 @@ int wie_cocreate(const void* clsid, const void* iid, void** out) {
   o->vt_vo = vo_vt;
   o->vt_pci = pci_vt;
   o->vt_cpc = cpc_vt;
+  o->vt_oct = oct_vt;
   o->doc.vt = doc_vt;
   o->doc.ie = o;
+  o->doc_psi.vt = psi_vt;
+  o->doc_psi.ie = o;
   o->cp.vt = cp_vt;
   o->cp.ie = o;
   strcpy(o->url, "about:blank");
@@ -1588,4 +1767,3 @@ static WINAPI long CoInternetIsFeatureEnabled(int feature, DWORD flags) {
 const struct wine_sym mshtml_syms[] = {S(OleRun), S(OleSetContainedObject), S(OleLockRunning),
                                        S(CoInternetSetFeatureEnabled), S(CoInternetIsFeatureEnabled), {0, 0}};
 
-#endif /* !__i386__ */

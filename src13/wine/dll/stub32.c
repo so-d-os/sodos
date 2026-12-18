@@ -7,7 +7,7 @@ static const struct wine_sym none[] = {{0, 0}};
 const struct wine_sym picker_syms[] = {{0, 0}};
 const struct wine_sym mf_syms[] = {{0, 0}};
 /* dwrite_syms: dwrite.c (tambem no WINE32: o WPF do .NET Framework) */
-const struct wine_sym mshtml_syms[] = {{0, 0}};
+/* mshtml_syms e wie_cocreate: mshtml.c (tambem no WINE32: o WebBrowser do WPF) */
 
 /* 0 = esta classe nao e daqui: o CoCreateInstance (sys.c) segue e responde
  * REGDB_E_CLASSNOTREG. Devolvia 0x80040154 (nao zero = "criei"), e todo
@@ -29,11 +29,6 @@ int wds_cocreate(const void* clsid, const void* iid, void** out, int* res) {
 }
 int waudio_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
 int wtsf_cocreate(const void* clsid, void** out) { return wpicker_create(clsid, out); }
-/* IE embutido (mshtml.c): so no x64 */
-int wie_cocreate(const void* clsid, const void* iid, void** out) {
-  (void)iid;
-  return wpicker_create(clsid, out);
-}
 void waudio_pid_gone(uint32_t kpid) { (void)kpid; }
 /* bash do Claude Code (bashbox.c): nao existe no WINE32 */
 int wbash_wanted(void) { return 0; }

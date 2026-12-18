@@ -150,7 +150,12 @@ static void exc_report(const char* what, const struct exc_record* rec, const uin
   wlogx("  edx ", C32(ctx, CTX_EDX));
   wlogx("  esi ", C32(ctx, CTX_ESI));
   wlogx("  edi ", C32(ctx, CTX_EDI));
-  if (m && eip >= (uint32_t)(uintptr_t)m->base + 64 && eip + 32 <= (uint32_t)(uintptr_t)m->base + m->size) {
+  /* fora de modulo (codigo gerado: thunks do CLR, JIT): os bytes tambem, se
+   * a memoria em volta existe */
+  if ((m && eip >= (uint32_t)(uintptr_t)m->base + 64 && eip + 32 <= (uint32_t)(uintptr_t)m->base + m->size) ||
+      (!m && rec->code == 0xC0000005u && rec->nparams >= 2 && eip >= 0x10000u + 64 &&
+       ((eip - 64) >> 12) == ((eip + 31) >> 12) &&
+       rec->info[1] != eip /* a CPU buscou codigo nesta pagina: ela existe */)) {
     static const char hx[] = "0123456789abcdef";
     char line[200];
     const uint8_t* c = (const uint8_t*)(uintptr_t)(eip - 64);
@@ -164,10 +169,62 @@ static void exc_report(const char* what, const struct exc_record* rec, const uin
   }
 }
 
+/* ---------- pilha no fim e faltas aninhadas ----------
+ * O WINE32 roda no anel 0: o quadro do kernel, a struct wow_fault e o CONTEXT
+ * de cada falta vao para a propria pilha da thread (~0x8b0 por falta), e essa
+ * pilha (vm_reserve na arena baixa) nao tem pagina de guarda: abaixo do
+ * StackLimit fica memoria de outro dono. 18/12/2026 13:03: o StorageService
+ * do CefSharp falhou dentro do tratador de C++ (vcruntime140_clr0400 rva
+ * 0x2b67, eax 0), o tratador falhou de novo, 51 vezes, cada uma 0x8b0 mais
+ * abaixo, e o PC reiniciou (triple fault, sem CRASH.LOG). Agora, como o
+ * Windows quando a pilha acaba sem reserva: o processo sai com
+ * STATUS_STACK_OVERFLOW, por pilha perto do fim ou por faltas demais uma
+ * dentro da outra.
+ * TEB_FAULTS: [0] = n, [1..n] = endereco da wow_fault de cada falta em
+ * andamento, com FAULT_COOKIE ^ endereco no pad[0] dela. Registro abaixo do
+ * esp atual, ou cujo cookie sumiu (o catch do C++ pulou por cima da falta e o
+ * programa reusou a pilha), e de falta que ja acabou. */
+#define FAULT_MAX 15u
+#define FAULT_NEST_MAX 12u
+#define FAULT_COOKIE 0x464C5457u
+#define STACK_MARGIN 0x8000u /* fora o que o tratador usa: o kernel quer 16 KB abaixo do quadro */
+
+static uint32_t faults_live(uint32_t esp) {
+  uint32_t* fs = (uint32_t*)(wteb() + TEB_FAULTS);
+  uint32_t n = fs[0] <= FAULT_MAX ? fs[0] : 0, i, k = 0;
+  for (i = 1; i <= n; i++) {
+    uint32_t a = fs[i];
+    if (a >= esp && ((const struct wow_fault*)(uintptr_t)a)->pad[0] == (FAULT_COOKIE ^ a)) fs[++k] = a;
+  }
+  fs[0] = k;
+  return k;
+}
+
+/* here esta nesta pilha (ou logo abaixo dela, ja estourada)? lo = StackLimit */
+static int on_thread_stack(uint32_t here, uint32_t* lo_out) {
+  uint8_t* t = wteb();
+  uint32_t lo = *(uint32_t*)(t + TEB_STACKLIMIT), hi = *(uint32_t*)(t + TEB_STACKBASE);
+  *lo_out = lo;
+  return lo && hi > lo && here < hi && here + 0x100000u > lo;
+}
+
+__attribute__((noreturn)) static void stack_overflow_exit(const char* why, const struct exc_record* rec,
+                                                          const uint8_t* ctx, uint32_t here, uint32_t lo,
+                                                          uint32_t nest) {
+  wlog(why, 0);
+  wlogx("  StackLimit ", lo);
+  wlogx("  quadro atual ", here);
+  wlogx("  faltas em andamento ", nest);
+  exc_report("  excecao que estourou, codigo ", rec, ctx);
+  k_puts("wine: pilha estourada durante uma excecao; o processo acaba (detalhes na serial)\n");
+  wterminate((int)0xC00000FDu); /* STATUS_STACK_OVERFLOW */
+}
+
 /* ---------- retomar ---------- */
 __attribute__((noreturn)) static void ctx_resume(const uint8_t* ctx) {
   uint32_t* rs = (uint32_t*)(wteb() + 0x1C00);
   uint8_t* fx = wteb() + 0x1C40; /* 16 alinhado: o TEB32 e alinhado a 64 */
+  faults_live(C32(ctx, CTX_ESP)); /* as faltas abaixo de onde o programa volta acabaram */
   rs[0] = C32(ctx, CTX_EDI);
   rs[1] = C32(ctx, CTX_ESI);
   rs[2] = C32(ctx, CTX_EBX);
@@ -369,6 +426,23 @@ __attribute__((noreturn)) void wow_fault32(struct wow_fault* f) {
   }
   {
     int dropped = wlock_drop_mine("falta da CPU com a trava global na mao; solta antes dos handlers. tid ");
+    {
+      uint32_t here = (uint32_t)(uintptr_t)f, lo;
+      if (on_thread_stack(here, &lo)) {
+        uint32_t* fs = (uint32_t*)(wteb() + TEB_FAULTS);
+        uint32_t n = faults_live(f->esp);
+        if (here < lo + STACK_MARGIN)
+          stack_overflow_exit("falta da CPU com a pilha da thread no fim: o processo acaba", &rec, ctx, here, lo, n);
+        if (n >= FAULT_NEST_MAX)
+          stack_overflow_exit("faltas da CPU uma dentro da outra (o tratador falha de novo): o processo acaba", &rec,
+                              ctx, here, lo, n);
+        f->pad[0] = FAULT_COOKIE ^ here;
+        if (n < FAULT_MAX) {
+          fs[n + 1] = here;
+          fs[0] = n + 1;
+        }
+      }
+    }
     if (wine_debug) {
       wlogx("falta da CPU, codigo ", rec.code);
       wlogx("  eip ", f->eip);
@@ -543,6 +617,13 @@ void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* arg
   if (n > 15) n = 15;
   rec.nparams = args ? n : 0;
   for (i = 0; i < rec.nparams; i++) rec.info[i] = args[i];
+  {
+    /* throw dentro do catch, em laco: a mesma pilha sem guarda (acima) */
+    uint32_t here = (uint32_t)(uintptr_t)ctx, lo;
+    if (on_thread_stack(here, &lo) && here < lo + STACK_MARGIN)
+      stack_overflow_exit("RaiseException com a pilha da thread no fim: o processo acaba", &rec, ctx, here, lo,
+                          faults_live(C32(ctx, CTX_ESP)));
+  }
   if (wine_debug) {
     wlogx("RaiseException, codigo ", code);
     wlogx("  eip ", C32(ctx, CTX_EIP));

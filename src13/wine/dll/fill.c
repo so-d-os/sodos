@@ -494,10 +494,7 @@ static WINAPI BOOL RegisterPointerDeviceNotifications(HANDLE w, BOOL r) {
   (void)r;
   return 1;
 }
-static WINAPI BOOL EnumThreadWindows(DWORD tid, void* fn, intptr_t lp) {
-  (void)tid; (void)fn; (void)lp;
-  return 1;
-}
+/* EnumThreadWindows: user.c */
 HANDLE wicon_new(void); /* uimisc.c */
 /* um handle novo, como no Windows (ver wicon_new); cursor copiado fica com a forma */
 static WINAPI HANDLE CopyIcon(HANDLE h) {
@@ -3285,6 +3282,62 @@ static WINAPI unsigned MsiGetFileVersionA(const char* path, char* ver, DWORD* pc
   return r;
 }
 
+/* ---------- Acesso remoto (rasapi32.dll) ----------
+ * O SODOS nao tem conexoes discadas/VPN do RAS: nenhuma conexao, nenhuma
+ * entrada na agenda. O System.dll do .NET Framework pergunta ao montar o
+ * proxy padrao (AutoDetector: RasEnumConnections, RasConnectionNotification);
+ * sem a DLL, todo HttpWebRequest falhava com "Error creating the Web Proxy
+ * specified in the 'system.net/defaultProxy'" (ZLauncher, 18/12/2026). */
+static WINAPI DWORD RasEnumConnectionsW(void* conns, DWORD* cb, DWORD* count) {
+  (void)conns;
+  if (!cb || !count) return 87; /* ERROR_INVALID_PARAMETER */
+  *count = 0;
+  return 0;
+}
+static WINAPI DWORD RasEnumConnectionsA(void* conns, DWORD* cb, DWORD* count) {
+  return RasEnumConnectionsW(conns, cb, count);
+}
+static WINAPI DWORD RasEnumEntriesW(const void* rsv, const void* book, void* ent, DWORD* cb, DWORD* count) {
+  (void)rsv; (void)book; (void)ent;
+  if (!cb || !count) return 87;
+  *count = 0;
+  return 0;
+}
+static WINAPI DWORD RasEnumEntriesA(const void* rsv, const void* book, void* ent, DWORD* cb, DWORD* count) {
+  return RasEnumEntriesW(rsv, book, ent, cb, count);
+}
+/* aceita e nunca sinaliza: nao ha conexao que caia ou suba */
+static WINAPI DWORD RasConnectionNotificationW(HANDLE conn, HANDLE ev, DWORD flags) {
+  (void)conn; (void)ev; (void)flags;
+  return 0;
+}
+static WINAPI DWORD RasConnectionNotificationA(HANDLE conn, HANDLE ev, DWORD flags) {
+  return RasConnectionNotificationW(conn, ev, flags);
+}
+static WINAPI DWORD RasGetConnectStatusW(HANDLE conn, void* st) {
+  (void)conn; (void)st;
+  return 6; /* ERROR_INVALID_HANDLE: nenhuma conexao existe */
+}
+static WINAPI DWORD RasGetConnectStatusA(HANDLE conn, void* st) {
+  return RasGetConnectStatusW(conn, st);
+}
+static WINAPI DWORD RasGetEntryPropertiesW(const void* book, const void* name, void* ent, DWORD* cb, void* dev,
+                                           DWORD* devcb) {
+  (void)book; (void)name; (void)ent; (void)cb; (void)dev; (void)devcb;
+  return 623; /* ERROR_CANNOT_FIND_PHONEBOOK_ENTRY */
+}
+static WINAPI DWORD RasGetEntryPropertiesA(const void* book, const void* name, void* ent, DWORD* cb, void* dev,
+                                           DWORD* devcb) {
+  return RasGetEntryPropertiesW(book, name, ent, cb, dev, devcb);
+}
+static WINAPI DWORD RasHangUpW(HANDLE conn) {
+  (void)conn;
+  return 6;
+}
+static WINAPI DWORD RasHangUpA(HANDLE conn) {
+  return RasHangUpW(conn);
+}
+
 /* ---------- Windows Overlay Filter (wofutil.dll) ----------
  * Compressao transparente de arquivos (CompactOS). O SODOS nao tem: nunca
  * comprime, nenhum arquivo e "externo", e pedir a compressao e aceito sem
@@ -3730,6 +3783,9 @@ const struct wine_sym fill_syms[] = {
     S(CreateActCtxW), S(ActivateActCtx), S(DeactivateActCtx),
 #endif
     S(WofShouldCompressBinaries), S(WofIsExternalFile), S(WofSetFileDataLocation), S(WofGetDriverVersion),
+    S(RasEnumConnectionsW), S(RasEnumConnectionsA), S(RasEnumEntriesW), S(RasEnumEntriesA),
+    S(RasConnectionNotificationW), S(RasConnectionNotificationA), S(RasGetConnectStatusW), S(RasGetConnectStatusA),
+    S(RasGetEntryPropertiesW), S(RasGetEntryPropertiesA), S(RasHangUpW), S(RasHangUpA),
     S(WsCreateError), S(WsCreateHeap), S(WsCreateReader), S(WsCreateWriter), S(WsFreeError), S(WsFreeHeap),
     S(WsFreeReader), S(WsFreeWriter), S(WsGetErrorProperty), S(WsGetErrorString), S(WsSetInput), S(WsFillReader),
     S(WsReadToStartElement), S(WsReadStartElement), S(WsReadType),
@@ -3774,7 +3830,7 @@ const struct wine_sym fill_syms[] = {
     S(AllowSetForegroundWindow), S(GetLayeredWindowAttributes), S(SetWindowRgn), S(GetWindowRgn), S(SetWindowDisplayAffinity),
     S(GetWindowDisplayAffinity), S(IsWindowArranged), S(MapVirtualKeyExW), S(MapVirtualKeyW), S(ToUnicodeEx),
     S(GetPointerType), S(GetPointerDevices), S(GetPointerDevice), S(GetPointerPenInfo),
-    S(RegisterPointerDeviceNotifications), S(EnumThreadWindows), S(CopyIcon), S(GetCursorInfo), S(GetGuiResources),
+    S(RegisterPointerDeviceNotifications), S(CopyIcon), S(GetCursorInfo), S(GetGuiResources),
     S(GetDisplayConfigBufferSizes), S(QueryDisplayConfig), S(DisplayConfigGetDeviceInfo), S(EnumDisplayDevicesW),
     S(EnumDisplaySettingsExW), S(EnumDisplaySettingsW), S(EnumDisplaySettingsA), S(ChangeDisplaySettingsA),
     S(ChangeDisplaySettingsW), S(ChangeDisplaySettingsExA), S(ChangeDisplaySettingsExW), S(MonitorFromRect), S(GetMonitorInfoA),

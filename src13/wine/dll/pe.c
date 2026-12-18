@@ -990,6 +990,7 @@ void pe_thread_notify(uint32_t reason) {
   typedef int (WINAPI * dllmain_fn)(void*, uint32_t, void*);
   for (m = wp()->mods; m; m = m->next) {
     if (!m->base) continue;
+    if (m->is_dll && !__atomic_load_n(&m->attached, __ATOMIC_ACQUIRE)) continue; /* ainda carregando */
     pe_call_tls_callbacks(m, reason);
     if (m->is_dll && m->entry) ((dllmain_fn)(uintptr_t)m->entry)(m->base, reason, 0);
   }
@@ -1453,6 +1454,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
       wsay(m->name, ": DllMain recusou");
       return 0;
     }
+    __atomic_store_n(&m->attached, 1, __ATOMIC_RELEASE);
   }
   return m;
 }
@@ -1461,7 +1463,7 @@ void pe_detach_all(void) {
   struct wmod* m;
   typedef int (WINAPI * dllmain_fn)(void*, uint32_t, void*);
   for (m = wp()->mods; m; m = m->next) {
-    if (!m->base || !m->is_dll) continue;
+    if (!m->base || !m->is_dll || !m->attached) continue;
     pe_call_tls_callbacks(m, 0);
     if (m->entry) ((dllmain_fn)(uintptr_t)m->entry)(m->base, 0, (void*)1);
   }

@@ -233,9 +233,12 @@ static long acquire(const void* pkg, int wide, DWORD use, const void* auth, stru
   if (!c) return SEC_E_INSUFFICIENT_MEMORY_;
   c->magic = CRED_MAGIC;
   if (auth) {
+    /* dwFlags depois dos ponteiros: SCHANNEL_CRED tem 5 deles antes (72 no
+     * x64, 48 no x86), SCH_CREDENTIALS 4 (52 e 32) */
     DWORD ver = *(const DWORD*)auth;
-    if (ver == 4) c->flags = *(const DWORD*)((const uint8_t*)auth + 72);      /* SCHANNEL_CRED */
-    else if (ver == 5) c->flags = *(const DWORD*)((const uint8_t*)auth + 52); /* SCH_CREDENTIALS */
+    int p = (int)sizeof(void*);
+    if (ver == 4) c->flags = *(const DWORD*)((const uint8_t*)auth + (p == 8 ? 72 : 48));      /* SCHANNEL_CRED */
+    else if (ver == 5) c->flags = *(const DWORD*)((const uint8_t*)auth + (p == 8 ? 52 : 32)); /* SCH_CREDENTIALS */
   }
   out->lower = (uintptr_t)c;
   out->upper = CRED_MAGIC;
@@ -590,26 +593,28 @@ static long pkg_info(const void* name, int wide, void** out, int ansi) {
   static const char nm[] = "Microsoft Unified Security Protocol Provider";
   static const char cm[] = "Schannel Security Package";
   size_t ln = sizeof(nm), lc = sizeof(cm), cs = ansi ? 1 : 2, i;
+  /* Name e Comment: no x64 em 16 e 24 (alinhados), no x86 em 12 e 16 */
+  size_t pn = sizeof(void*) == 8 ? 16 : 12, hd = 32;
   uint8_t* b;
   if (!out) return SEC_E_INVALID_PARAMETER_;
   *out = 0;
   if (!is_schannel(name, wide)) return SEC_E_SECPKG_NOT_FOUND_;
-  b = (uint8_t*)k_malloc((unsigned)(32 + (ln + lc) * cs));
+  b = (uint8_t*)k_malloc((unsigned)(hd + (ln + lc) * cs));
   if (!b) return SEC_E_INSUFFICIENT_MEMORY_;
-  memset(b, 0, 32);
+  memset(b, 0, hd);
   *(DWORD*)b = 0x107B3;          /* INTEGRITY|PRIVACY|CONNECTION|MULTI_REQUIRED|EXTENDED_ERROR|IMPERSONATION|ACCEPT_WIN32_NAME|STREAM|MUTUAL_AUTH */
   *(uint16_t*)(b + 4) = 1;       /* wVersion */
   *(uint16_t*)(b + 6) = 0xE;     /* wRPCID: UNISP_RPC_ID */
   *(DWORD*)(b + 8) = 0x6000;     /* cbMaxToken */
-  *(void**)(b + 16) = b + 32;
-  *(void**)(b + 24) = b + 32 + ln * cs;
+  *(void**)(b + pn) = b + hd;
+  *(void**)(b + pn + sizeof(void*)) = b + hd + ln * cs;
   for (i = 0; i < ln; i++) {
-    if (ansi) b[32 + i] = (uint8_t)nm[i];
-    else ((uint16_t*)(b + 32))[i] = (uint8_t)nm[i];
+    if (ansi) b[hd + i] = (uint8_t)nm[i];
+    else ((uint16_t*)(b + hd))[i] = (uint8_t)nm[i];
   }
   for (i = 0; i < lc; i++) {
-    if (ansi) b[32 + ln + i] = (uint8_t)cm[i];
-    else ((uint16_t*)(b + 32 + ln * 2))[i] = (uint8_t)cm[i];
+    if (ansi) b[hd + ln + i] = (uint8_t)cm[i];
+    else ((uint16_t*)(b + hd + ln * 2))[i] = (uint8_t)cm[i];
   }
   *out = b;
   return SEC_E_OK_;

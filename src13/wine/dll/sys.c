@@ -1062,6 +1062,69 @@ static WINAPI long CoCreateInstance(const void* clsid, void* outer, DWORD ctx, c
   }
   return (long)0x80040154; /* REGDB_E_CLASSNOTREG */
 }
+
+/* CoGetClassObject: uma IClassFactory que cria pelo CoCreateInstance acima.
+ * O CLR do .NET Framework cria os objetos COM por aqui (Activator.CreateInstance
+ * de um tipo COM: ComClassFactory), e nao pelo CoCreateInstance. Era o stub
+ * E_NOTIMPL do k32.c: o WebBrowser do WPF (ZLauncher do Point Blank, botao
+ * INSTALL) caia em NotImplementedException. A classe so ganha fabrica se o
+ * CoCreateInstance a conhece (cria uma e solta), para quem testa o retorno. */
+struct wclassfac {
+  const void* vt;
+  volatile long refs;
+  uint8_t clsid[16];
+};
+static const uint8_t iid_iunknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static const uint8_t iid_iclassfactory[16] = {1, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+static WINAPI long cf_qi(struct wclassfac* f, const void* iid, void** out) {
+  if (!out) return (long)0x80004003; /* E_POINTER */
+  if (!memcmp(iid, iid_iunknown, 16) || !memcmp(iid, iid_iclassfactory, 16)) {
+    __sync_fetch_and_add(&f->refs, 1);
+    *out = f;
+    return 0;
+  }
+  *out = 0;
+  return (long)0x80004002; /* E_NOINTERFACE */
+}
+static WINAPI DWORD cf_addref(struct wclassfac* f) { return (DWORD)__sync_add_and_fetch(&f->refs, 1); }
+static WINAPI DWORD cf_release(struct wclassfac* f) {
+  long r = __sync_sub_and_fetch(&f->refs, 1);
+  if (r == 0) k_free(f);
+  return (DWORD)r;
+}
+static WINAPI long cf_create(struct wclassfac* f, void* outer, const void* iid, void** out) {
+  if (!out) return (long)0x80004003;
+  *out = 0;
+  if (outer) return (long)0x80040110; /* CLASS_E_NOAGGREGATION */
+  return CoCreateInstance(f->clsid, 0, 1, iid ? iid : iid_iunknown, out);
+}
+static WINAPI long cf_lock(struct wclassfac* f, BOOL lock) {
+  (void)f;
+  (void)lock;
+  return 0;
+}
+static const void* const cf_vt[5] = {(void*)cf_qi, (void*)cf_addref, (void*)cf_release, (void*)cf_create,
+                                     (void*)cf_lock};
+static WINAPI long CoGetClassObject(const void* clsid, DWORD ctx, void* server, const void* iid, void** out) {
+  struct wclassfac* f;
+  void* probe = 0;
+  long hr;
+  (void)server;
+  if (!out) return (long)0x80004003;
+  *out = 0;
+  hr = CoCreateInstance(clsid, 0, ctx, iid_iunknown, &probe);
+  if (wine_debug) wlogx("CoGetClassObject: classe ", *(const DWORD*)clsid);
+  if (hr != 0 || !probe) return hr ? hr : (long)0x80040154;
+  ((DWORD(WINAPI*)(void*))(*(void***)probe)[2])(probe); /* Release */
+  f = (struct wclassfac*)k_malloc(sizeof(*f));
+  if (!f) return (long)0x8007000E;
+  f->vt = cf_vt;
+  f->refs = 1;
+  memcpy(f->clsid, clsid, 16);
+  hr = cf_qi(f, iid ? iid : iid_iclassfactory, out);
+  cf_release(f);
+  return hr;
+}
 /* RO_INIT_SINGLETHREADED (0) = STA, RO_INIT_MULTITHREADED (1) = MTA */
 static WINAPI long RoInitialize(int type) { return wcom_init(type ? 0 : 2); }
 static WINAPI void RoUninitialize(void) { wcom_uninit(); }
@@ -1084,6 +1147,6 @@ const struct wine_sym sys_syms[] = {
     S(EqualSid), S(AllocateAndInitializeSid), S(FreeSid), S(CheckTokenMembership),
     S(GlobalAlloc), S(GlobalFree), S(GlobalLock), S(GlobalUnlock), S(SHGetKnownFolderPath),
     S(SHGetFolderPathW), S(SHGetSpecialFolderPathW), S(SHGetSpecialFolderPathA), S(CoTaskMemFree), S(CoTaskMemAlloc), S(CommandLineToArgvW),
-    S(CoInitializeEx), S(CoInitialize), S(CoUninitialize), S(CoGetApartmentType), S(CoCreateInstance), S(RoInitialize),
+    S(CoInitializeEx), S(CoInitialize), S(CoUninitialize), S(CoGetApartmentType), S(CoCreateInstance), S(CoGetClassObject), S(RoInitialize),
     S(RoUninitialize),
     {0, 0}};

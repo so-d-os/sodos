@@ -80,6 +80,7 @@ struct pinst {
   int closing;             /* o cliente fechou: a instancia so aceita outro
                             * depois do DisconnectNamedPipe (como no Windows) */
   DWORD pid[2];
+  uint32_t kpid_end[2];    /* pid do SODOS de cada lado (wpipe_pid_gone) */
   struct chunk *q[2], *qt[2]; /* q[x] = o que o lado x vai ler */
   int msg_read[2];
   int nowait[2];           /* FILE_PIPE_COMPLETE_OPERATION: ler vazio falha na hora */
@@ -336,6 +337,7 @@ static WINAPI HANDLE CreateNamedPipeW(const wchar16* name, DWORD omode, DWORD pm
   pi->msg_read[0] = (pmode & PIPE_READMODE_MESSAGE) != 0;
   pi->open[0] = 1;
   pi->pid[0] = wp()->pid;
+  pi->kpid_end[0] = wp()->kpid;
   pi->used = 1;
   wlock();
   /* FILE_FLAG_FIRST_PIPE_INSTANCE: recusa se o nome ja existe. O libuv
@@ -420,6 +422,7 @@ HANDLE wpipe_open(const wchar16* name, DWORD flags) {
     pi->ever_client = 1;
     pi->open[1] = 1;
     pi->pid[1] = wp()->pid;
+    pi->kpid_end[1] = wp()->kpid;
     pi->cflags = flags;
     pi->msg_read[1] = 0;
     if (pi->conn.used) {
@@ -873,9 +876,12 @@ void wpipe_proc_exit(void) {
  * longo, o Desktop escreveu no stdin dele e travou todos os EXEs do Windows.
  * O kernel chama antes de soltar a memoria do processo (module.c
  * exec_release), com as threads dele ja paradas. */
+static void side_gone_locked(struct pinst* pi, int x, struct done_list* d);
 void wpipe_pid_gone(uint32_t kpid) {
-  int i, x, n = 0, locked;
+  int i, x, n = 0, locked, ends = 0;
+  struct done_list d;
   if (!kpid) return;
+  d.n = 0;
   /* sem a trava em 200 ms: limpa assim mesmo (as threads do morto ja pararam;
    * o pior caso e uma escrita que ja estava no meio do take) */
   locked = wlock_try_ms(200);
@@ -891,22 +897,27 @@ void wpipe_pid_gone(uint32_t kpid) {
       pend_drop_locked(&pi->conn);
       n++;
     }
+    /* o lado do morto conta como fechado: sem isto o nome ficava preso e o
+     * FILE_FLAG_FIRST_PIPE_INSTANCE do proximo dava ERROR_ACCESS_DENIED (o
+     * ZLauncher do Point Blank encerrado pelo Analisador de Memoria: o
+     * seguinte caia na partida com UnauthorizedAccessException, 18/12) */
+    for (x = 0; x < 2; x++)
+      if (pipes[i] == pi && pi->open[x] && pi->kpid_end[x] == kpid) {
+        side_gone_locked(pi, x, &d);
+        ends++;
+      }
   }
   if (locked) wunlock();
+  deliver(&d);
   if (n) wlogx("pipe: pendencias de um processo que acabou sem wexit, soltas: ", (uint64_t)n);
+  if (ends) wlogx("pipe: lados de um processo que acabou sem wexit, fechados: ", (uint64_t)ends);
   if (!locked) wlog("pipe: wpipe_pid_gone sem a trava global (ocupada)", "");
 }
 
-/* CloseHandle do ultimo handle de um lado (wh_close) */
-void wpipe_close(struct wobj* o) {
-  struct pinst* pi = (struct pinst*)o->p2;
-  int x = (int)o->u2, y = x ^ 1, slot;
-  struct done_list d;
-  if (!pi) return;
-  plog(x ? "fechar (cliente)" : "fechar (servidor)", pi, 0);
-  d.n = 0;
-  wlock();
-  if (pi->obj[x] == o) pi->obj[x] = 0;
+/* Fecha o lado x (com a trava): o ultimo handle dele, ou o processo dele
+ * acabou sem wexit (wpipe_pid_gone). */
+static void side_gone_locked(struct pinst* pi, int x, struct done_list* d) {
+  int y = x ^ 1, slot;
   pi->open[x] = 0;
   if (x == 1) {
     if (pi->connected) pi->closing = 1;
@@ -915,14 +926,27 @@ void wpipe_close(struct wobj* o) {
   if (pi->rd[x].used) { /* o proprio lado fechou */
     if (pi->rd[x].sync) {
       pi->rd[x].used = 0;
-      defer_p(&d, 0, &pi->rd[x], ST_BROKEN, 0); /* quem espera acorda */
+      defer_p(d, 0, &pi->rd[x], ST_BROKEN, 0); /* quem espera acorda */
     } else
       pend_drop_locked(&pi->rd[x]);
   }
   if (pi->conn.used && x == 0) pend_drop_locked(&pi->conn);
-  serve_read(pi, y, &d);                    /* o outro lado: ERROR_BROKEN_PIPE */
+  serve_read(pi, y, d);                     /* o outro lado: ERROR_BROKEN_PIPE */
   slot = slot_of(pi);
   if (slot >= 0) inst_release_if_done(pi, slot);
+}
+
+/* CloseHandle do ultimo handle de um lado (wh_close) */
+void wpipe_close(struct wobj* o) {
+  struct pinst* pi = (struct pinst*)o->p2;
+  int x = (int)o->u2;
+  struct done_list d;
+  if (!pi) return;
+  plog(x ? "fechar (cliente)" : "fechar (servidor)", pi, 0);
+  d.n = 0;
+  wlock();
+  if (pi->obj[x] == o) pi->obj[x] = 0;
+  side_gone_locked(pi, x, &d);
   wunlock();
   deliver(&d);
 }

@@ -2803,7 +2803,179 @@ static WCDECL int ms_except_handler4_common(void* cookie, void* check, void* rec
 static int ms_adjust_fdiv;
 
 #define S(n) {#n, (void*)n}
+/* ---------- funcoes A que o instalador NSIS ANSI usa ----------
+ * O PointBlankSetup.exe (NSIS, chamado pelo ZLauncher do Point Blank com /S)
+ * saia com 2 logo na partida: o GetTempFileNameA era esboco que devolvia 0 e
+ * o NSIS nao tinha onde descompactar. As outras da lista vinham juntas como
+ * esboco. Todas convertem (ANSI = Latin-1, como o a2w) e chamam a W. */
+static wchar16* a2w_dup(const char* s) {
+  size_t n;
+  wchar16* w;
+  if (!s) return 0;
+  n = strlen(s);
+  w = (wchar16*)k_malloc((n + 1) * 2);
+  if (w) a2w(w, s, (int)n + 1);
+  return w;
+}
+static WINAPI uint32_t GetTempFileNameA(const char* path, const char* pre, uint32_t uniq, char* out) {
+  typedef uint32_t(WINAPI * fn)(const wchar16*, const wchar16*, uint32_t, wchar16*);
+  fn f = W("GetTempFileNameW", fn);
+  wchar16 p[300], x[16], o[300];
+  uint32_t r;
+  if (!f || !path || !out) return 0;
+  a2w(p, path, 300);
+  a2w(x, pre ? pre : "", 16);
+  r = f(p, x, uniq, o);
+  if (r) w2a(out, o, 260);
+  return r;
+}
+static WINAPI DWORD SearchPathA(const char* path, const char* file, const char* ext, DWORD n, char* buf,
+                                char** part) {
+  wchar16 *p = a2w_dup(path), fl[300], e[16], o[300];
+  DWORD r;
+  if (!file) {
+    k_free(p);
+    return 0;
+  }
+  a2w(fl, file, 300);
+  if (ext) a2w(e, ext, 16);
+  r = SearchPathW(p, fl, ext ? e : 0, 300, o, 0);
+  k_free(p);
+  if (!r || r >= 300) return r;
+  if (!buf || r + 1 > n) return r + 1;
+  w2a(buf, o, (int)n);
+  if (part) {
+    char* sl = strrchr(buf, '\\');
+    *part = sl ? sl + 1 : buf;
+  }
+  return r;
+}
+static WINAPI long RegEnumKeyA(HANDLE k, DWORD i, char* name, DWORD cch) {
+  typedef long(WINAPI * fn)(HANDLE, DWORD, char*, DWORD*, DWORD*, char*, DWORD*, void*);
+  fn f = W("RegEnumKeyExA", fn);
+  DWORD n = cch;
+  return f ? f(k, i, name, &n, 0, 0, 0, 0) : 6;
+}
+static WINAPI BOOL SetFileSecurityA(const char* name, DWORD si, void* sd) {
+  typedef BOOL(WINAPI * fn)(const wchar16*, DWORD, void*);
+  fn f = W("SetFileSecurityW", fn);
+  wchar16 p[300];
+  if (!f || !name) return 0;
+  a2w(p, name, 300);
+  return f(p, si, sd);
+}
+/* lista "a\0b\0\0" -> UTF-16 */
+static wchar16* multi_a2w(const char* s) {
+  const char* q = s;
+  size_t n;
+  wchar16* w;
+  if (!s) return 0;
+  while (*q) q += strlen(q) + 1;
+  n = (size_t)(q - s) + 1;
+  w = (wchar16*)k_malloc(n * 2);
+  if (w) {
+    size_t i;
+    for (i = 0; i < n; i++) w[i] = (uint8_t)s[i];
+  }
+  return w;
+}
+/* SHFILEOPSTRUCTA de 32 bits e pack(1) (shellapi.h): hwnd 0, wFunc 4,
+ * pFrom 8, pTo 12, fFlags 16, fAnyOperationsAborted 18, hNameMappings 22,
+ * lpszProgressTitle 26. A W do shell.c le a struct com o alinhamento natural. */
+static WINAPI int SHFileOperationA(uint8_t* op) {
+  struct {
+    HANDLE hwnd;
+    uint32_t func;
+    const wchar16* from;
+    const wchar16* to;
+    uint16_t flags;
+    BOOL aborted;
+    void* mappings;
+    const wchar16* title;
+  } w;
+  typedef int(WINAPI * fn)(void*);
+  fn f = W("SHFileOperationW", fn);
+  const char *from, *to;
+  wchar16 *wf, *wt;
+  int r;
+  if (!f || !op) return 2;
+  memset(&w, 0, sizeof(w));
+  memcpy(&w.hwnd, op, 4);
+  memcpy(&w.func, op + 4, 4);
+  memcpy(&from, op + 8, 4);
+  memcpy(&to, op + 12, 4);
+  memcpy(&w.flags, op + 16, 2);
+  wf = multi_a2w(from);
+  wt = multi_a2w(to);
+  w.from = wf;
+  w.to = wt;
+  r = f(&w);
+  memcpy(op + 18, &w.aborted, 4);
+  k_free(wf);
+  k_free(wt);
+  return r;
+}
+/* MSGBOXPARAMSA (32 bits): cbSize, hwndOwner 4, hInstance 8, lpszText 12,
+ * lpszCaption 16, dwStyle 20 */
+static WINAPI int MessageBoxIndirectA(const uint8_t* mb) {
+  typedef int(WINAPI * fn)(HANDLE, const char*, const char*, uint32_t);
+  fn f = W("MessageBoxA", fn);
+  HANDLE h;
+  const char *t, *c;
+  uint32_t st;
+  if (!f || !mb) return 0;
+  memcpy(&h, mb + 4, 4);
+  memcpy(&t, mb + 12, 4);
+  memcpy(&c, mb + 16, 4);
+  memcpy(&st, mb + 20, 4);
+  return f(h, (uintptr_t)t >= 0x10000 ? t : "", (uintptr_t)c >= 0x10000 ? c : 0, st);
+}
+static WINAPI uint32_t GetDlgItemTextA(HANDLE d, int id, char* buf, int n) {
+  typedef uint32_t(WINAPI * fn)(HANDLE, int, wchar16*, int);
+  fn f = W("GetDlgItemTextW", fn);
+  wchar16* w;
+  uint32_t r;
+  if (!f || !buf || n <= 0) return 0;
+  w = (wchar16*)k_malloc((size_t)n * 2);
+  if (!w) return 0;
+  r = f(d, id, w, n);
+  w[n - 1] = 0;
+  w2a(buf, w, n);
+  k_free(w);
+  return r ? (uint32_t)strlen(buf) : 0;
+}
+static WINAPI BOOL SetDlgItemTextA(HANDLE d, int id, const char* s) {
+  typedef BOOL(WINAPI * fn)(HANDLE, int, const wchar16*);
+  fn f = W("SetDlgItemTextW", fn);
+  wchar16* w = a2w_dup(s ? s : "");
+  BOOL r = f && w ? f(d, id, w) : 0;
+  k_free(w);
+  return r;
+}
+static WINAPI DWORD SetClassLongA(HANDLE h, int i, int32_t v) { return SetClassLongW(h, i, v); }
+static WINAPI HANDLE CreateDialogParamA(HANDLE inst, const char* name, HANDLE parent, void* proc, intptr_t lp) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, const wchar16*, HANDLE, void*, intptr_t);
+  fn f = W("CreateDialogParamW", fn);
+  wchar16* w = (uintptr_t)name < 0x10000 ? (wchar16*)name : a2w_dup(name);
+  HANDLE r = f ? f(inst, w, parent, proc, lp) : 0;
+  if ((uintptr_t)name >= 0x10000) k_free(w);
+  return r;
+}
+static WINAPI HANDLE FindWindowExA(HANDLE parent, HANDLE after, const char* cls, const char* title) {
+  typedef HANDLE(WINAPI * fn)(HANDLE, HANDLE, const wchar16*, const wchar16*);
+  fn f = W("FindWindowExW", fn);
+  wchar16* wc = (uintptr_t)cls < 0x10000 ? (wchar16*)cls : a2w_dup(cls);
+  wchar16* wt = a2w_dup(title);
+  HANDLE r = f ? f(parent, after, wc, wt) : 0;
+  if ((uintptr_t)cls >= 0x10000) k_free(wc);
+  k_free(wt);
+  return r;
+}
+
 const struct wine_sym api32_syms[] = {
+    S(GetTempFileNameA), S(SearchPathA), S(RegEnumKeyA), S(SetFileSecurityA), S(SHFileOperationA),
+    S(MessageBoxIndirectA), S(GetDlgItemTextA), S(SetDlgItemTextA), S(SetClassLongA), S(CreateDialogParamA),
+    S(FindWindowExA),
     S(InterlockedIncrement), S(InterlockedDecrement), S(InterlockedExchange), S(InterlockedCompareExchange),
     S(InterlockedExchangeAdd), S(lstrcpynA), S(lstrcpyA), S(lstrcatA), S(lstrcmpA), S(FreeResource),
     S(SetThreadLocale), S(GetLocaleInfoA), S(FatalAppExitA), S(FindFirstFileA), S(FindNextFileA),

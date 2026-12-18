@@ -190,13 +190,13 @@ static const struct {
     {"mmdevapi.dll#17", RV_ENOTIMPL}, {"d3d12.dll#101", RV_ENOTIMPL},
     /* HRESULT: ole32 */
     {"CoAllowSetForegroundWindow", RV_ENOTIMPL}, {"CoCreateFreeThreadedMarshaler", RV_ENOTIMPL},
-    {"CoGetClassObject", RV_ENOTIMPL},
+    /* CoGetClassObject: sys.c */
     {"CoGetInterfaceAndReleaseStream", RV_ENOTIMPL}, {"CoMarshalInterThreadInterfaceInStream", RV_ENOTIMPL},
     {"CoRegisterMessageFilter", RV_ENOTIMPL}, {"CreateILockBytesOnHGlobal", RV_ENOTIMPL},
     {"GetHGlobalFromILockBytes", RV_ENOTIMPL}, {"GetHGlobalFromStream", RV_ENOTIMPL},
     {"StgCreateDocfileOnILockBytes", RV_ENOTIMPL}, {"StringFromCLSID", RV_ENOTIMPL},
     /* codigos de erro do Win32 */
-    {"RegQueryValueExA", RV_ERR}, {"GetAdaptersInfo", RV_ERR}, {"GetIfTable2", RV_ERR},
+    {"RegQueryValueExA", RV_ERR}, {"GetIfTable2", RV_ERR},
     {"IpReleaseAddress", RV_ERR}, {"IpRenewAddress", RV_ERR}, {"WinHttpCreateProxyResolver", RV_ERR},
     {"WinHttpGetProxyForUrlEx", RV_ERR}, {"WinHttpGetProxyResult", RV_ERR}, {"PowerReadACValue", RV_ERR},
     {"PowerReadDCValue", RV_ERR}, {"BluetoothGetRadioInfo", RV_ERR}, {"BluetoothSdpGetAttributeValue", RV_ERR},

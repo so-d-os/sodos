@@ -378,6 +378,7 @@ void win_set_text(struct wwin* w, const wchar16* t);
 int win_get_text(struct wwin* w, wchar16* buf, int n);
 void win_set_focus(struct wwin* w);
 void win_abs_client(struct wwin* w, int* x, int* y); /* origem do cliente na superficie */
+int win_child_rects(struct wwin* w, struct rect* out, int max); /* gdi.c: filhas visiveis, na superficie */
 int message_pump_one(int wait);                     /* dlg.c: um ciclo do laco */
 BOOL WINAPI wGetMessageW(struct msg* m, HANDLE h, DWORD lo, DWORD hi);
 intptr_t WINAPI wDispatchMessageW(const struct msg* m);

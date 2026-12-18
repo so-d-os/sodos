@@ -687,14 +687,25 @@ static WINAPI BOOL MakeAbsoluteSD(const struct sd_abs* rel, struct sd_abs* abs, 
   return 1;
 }
 
-/* SD self-relative so com dono = usuario e DACL ausente (tudo permitido) */
-static uint8_t* sd_default(DWORD* len) {
+/* SD self-relative so com dono = usuario e DACL ausente (tudo permitido).
+ * Pedida a SACL ou o rotulo de integridade (what & 0x08 / 0x10), vai uma
+ * SACL presente e vazia, como o Windows responde para objeto sem rotulo: o
+ * Chromium le sacl->AceCount sem olhar se veio, e o servico de rede do CEF
+ * (CefSharp.BrowserSubprocess do ZLauncher) caia com leitura em 0x4
+ * (libcef rva 0x2f5f4ed, 18/12/2026). */
+static uint8_t* sd_default_for(DWORD what, DWORD* len) {
   struct sd_abs a;
   uint8_t* out;
   DWORD n;
+  uint32_t empty[2];
   InitializeSecurityDescriptor(&a, 1);
   a.owner = (uint8_t*)user_sid;
   a.group = (uint8_t*)user_sid;
+  if (what & 0x18) { /* SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION */
+    InitializeAcl((struct acl*)empty, sizeof(empty), 2);
+    a.sacl = (struct acl*)empty;
+    a.control |= SE_SACL_PRESENT;
+  }
   n = to_rel(&a, 0, 0);
   out = (uint8_t*)lalloc(n);
   if (!out) return 0;
@@ -702,6 +713,7 @@ static uint8_t* sd_default(DWORD* len) {
   if (len) *len = n;
   return out;
 }
+static uint8_t* sd_default(DWORD* len) { return sd_default_for(0, len); }
 
 /* ---------- SDDL ---------- */
 static int rights_of(const wchar16* s, int n, DWORD* mask) {
@@ -844,13 +856,13 @@ static WINAPI BOOL ConvertSecurityDescriptorToStringSecurityDescriptorW(const vo
 /* ---------- objetos: nada e imposto ---------- */
 static WINAPI DWORD GetSecurityInfo(HANDLE h, int type, DWORD what, void** owner, void** group, void** dacl,
                                     void** sacl, void** sd) {
-  uint8_t* d = sd_default(0);
-  (void)h; (void)type; (void)what;
+  uint8_t* d = sd_default_for(what, 0);
+  (void)h; (void)type;
   if (!d) return 8;
   if (owner) *owner = sd_part(d, 0);
   if (group) *group = sd_part(d, 1);
   if (dacl) *dacl = 0;
-  if (sacl) *sacl = 0;
+  if (sacl) *sacl = sd_part(d, 2);
   if (sd) *sd = d; /* as partes apontam para dentro dele (como no Windows) */
   return 0;
 }
@@ -873,8 +885,8 @@ static WINAPI BOOL SetKernelObjectSecurity(HANDLE h, DWORD what, const void* sd)
 }
 static WINAPI BOOL GetKernelObjectSecurity(HANDLE h, DWORD what, void* sd, DWORD len, DWORD* need) {
   DWORD n = 0;
-  uint8_t* d = sd_default(&n);
-  (void)h; (void)what;
+  uint8_t* d = sd_default_for(what, &n);
+  (void)h;
   if (!d) return 0;
   if (need) *need = n;
   if (!sd || len < n) {

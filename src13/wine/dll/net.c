@@ -29,6 +29,7 @@ int wiocp_post(struct wobj* port, DWORD bytes, uintptr_t key, void* ov); /* obj.
 #define WSAECONNRESET 10054
 #define WSAENOBUFS 10055
 #define WSAENOTCONN 10057
+#define WSAENETUNREACH 10051
 #define WSAETIMEDOUT 10060
 #define WSAECONNREFUSED 10061
 #define WSAHOST_NOT_FOUND 11001
@@ -81,6 +82,7 @@ struct wsock {
   int lport;                /* porta do bind (ordem do host) */
   int listening;            /* listen: k e uma porta do TCP local */
   struct waccept* aq;       /* AcceptEx esperando uma conexao, na ordem */
+  int dgram;                /* UDP: existe, mas nao conecta nem troca dados (new_socket) */
 };
 /* Um WSASend pendente. No Windows um envio sobreposto so termina com todos os
  * bytes de todos os pedacos entregues, e o programa nao confere (a libuv manda
@@ -1103,7 +1105,14 @@ static uintptr_t new_socket(int af, int type) {
   struct wobj* o;
   struct wsock* s;
   HANDLE h;
-  if (af != 2 /* AF_INET */ || type != 1 /* SOCK_STREAM */) {
+  /* UDP de IPv4: o kernel nao tem, mas o soquete pode existir. O .NET
+   * Framework (Socket.InitializeSockets) cria um UDP de cada familia so para
+   * saber se ela existe; recusado, OSSupportsIPv4 dava false, o ServicePoint
+   * nao criava o soquete IPv4 e todo HttpWebRequest falhava com "Unable to
+   * connect to the remote server" + NullReferenceException (ZLauncher,
+   * 18/12/2026). connect e listen dele recusam; send/recv dao WSAENOTCONN. */
+  int dgram = af == 2 && type == 2 /* SOCK_DGRAM */;
+  if (af != 2 /* AF_INET */ || (type != 1 /* SOCK_STREAM */ && !dgram)) {
     if (wine_debug) wlogx("rede: soquete recusado (af<<8|tipo) ", (uint64_t)((af << 8) | type));
     wset_lasterr(WSAEAFNOSUPPORT);
     return (uintptr_t)-1;
@@ -1116,6 +1125,8 @@ static uintptr_t new_socket(int af, int type) {
   }
   o->p2 = s;
   s->obj = o;
+  s->dgram = dgram;
+  if (dgram && wine_debug) wlog("rede: soquete UDP (sem rede: so existe)", 0);
   h = wh_new(o);
   wglock(net_lockw());
   s->next = n->socks;
@@ -1233,7 +1244,7 @@ static WINAPI int ms_getsockopt(uintptr_t s, int lvl, int opt, char* v, int* len
   if (v && len && *len >= 4) {
     *(int*)v = 0;
     if (opt == 0x1007 /* SO_ERROR */ && k->failed) *(int*)v = WSAECONNREFUSED;
-    if (opt == 0x1008 /* SO_TYPE */) *(int*)v = 1;
+    if (opt == 0x1008 /* SO_TYPE */) *(int*)v = k->dgram ? 2 : 1;
     *len = 4;
   }
   return 0;
@@ -1256,6 +1267,10 @@ static int start_connect(struct wsock* k, const struct sockaddr_in4* a) {
                 a->addr[3];
   int port = (a->port >> 8) | ((a->port & 0xFF) << 8);
   int h;
+  if (k->dgram) { /* UDP so existe (new_socket): nao ha para onde mandar */
+    wset_lasterr(WSAENETUNREACH);
+    return 0;
+  }
   if (a->family != 2) {
     wset_lasterr(WSAEAFNOSUPPORT);
     return 0;
@@ -1321,6 +1336,17 @@ static WINAPI int ms_connect(uintptr_t s, const struct sockaddr_in4* addr, int l
   }
 }
 
+/* WSAConnect: o Socket.Connect sincrono do .NET Framework chama este. Faltava,
+ * o stub devolvia 0 sem conectar e o primeiro envio dava WSAENOTCONN ("Unable
+ * to write data to the transport connection: 10057", ZLauncher 18/12/2026).
+ * Sem dados de conexao nem QoS: so o connect. */
+static WINAPI int WSAConnect(uintptr_t s, const struct sockaddr_in4* addr, int len, void* caller, void* callee,
+                             void* sqos, void* gqos) {
+  (void)caller; (void)gqos;
+  if (callee) memset(callee, 0, sizeof(uint32_t)); /* WSABUF.len = 0: nada do outro lado */
+  (void)sqos;
+  return ms_connect(s, addr, len);
+}
 static WINAPI int WSARecv(uintptr_t s, struct wsabuf* bufs, DWORD nb, DWORD* got, DWORD* flags,
                           struct overlapped* ov, void* fn) {
   NTR("WSARecv", s);
@@ -1628,6 +1654,10 @@ static WINAPI int ms_listen(uintptr_t s, int backlog) {
   int port, lk;
   (void)backlog;
   if (!k) return SOCKET_ERROR;
+  if (k->dgram) {
+    wset_lasterr(10045); /* WSAEOPNOTSUPP: UDP nao escuta */
+    return SOCKET_ERROR;
+  }
   if (k->listening) return 0;
   port = k->lport;
   lk = lb_listen(&port);
@@ -1780,6 +1810,24 @@ static WINAPI int WSAIoctl(uintptr_t s, DWORD code, const DWORD* in, DWORD inlen
     *(uintptr_t*)out = s;
     if (ret) *ret = sizeof(uintptr_t);
     return 0;
+  }
+  /* SIO_ADDRESS_LIST_CHANGE e SIO_ROUTING_INTERFACE_CHANGE: avisam quando o
+   * endereco ou a rota mudam, o que no SODOS nao acontece. Fica pendente para
+   * sempre, como no Windows sem troca. O NetworkChange do .NET Framework pede
+   * o primeiro no soquete UDP nao bloqueante e so aceita WSAEWOULDBLOCK; com
+   * 10045 o inicializador estatico caia ("Startup failed: The type initializer
+   * ... threw an exception", ZLauncher 18/12/2026). */
+  if (code == 0x28000017u || code == 0x28000015u) {
+    struct wsock* k = sock_of(s, 0);
+    if (!k) return SOCKET_ERROR;
+    if (ov) {
+      ((struct overlapped*)ov)->internal = 0x103; /* STATUS_PENDING */
+      wset_lasterr(ERROR_IO_PENDING);
+    } else {
+      /* bloqueante esperaria para sempre: devolve como nao bloqueante */
+      wset_lasterr(WSAEWOULDBLOCK);
+    }
+    return SOCKET_ERROR;
   }
   if (wine_debug) wlogx("WSAIoctl sem suporte, codigo ", code);
   wset_lasterr(WSAEOPNOTSUPP);
@@ -2000,11 +2048,166 @@ static WINAPI DWORD GetNetworkParams(struct fixed_info* fi, DWORD* len) {
   fi->node_type = 1; /* BROADCAST_NODETYPE */
   return 0;
 }
-/* iphlpapi: sem adaptadores para listar (o Go so usa para net.Interfaces). */
+/* iphlpapi: uma placa Ethernet "SODOS Ethernet", ligada, sem endereco IP
+ * listado (o kernel nao expoe o IP nem o MAC da placa). O MAC e administrado
+ * localmente (bit 0x02), sorteado uma vez e guardado no registro
+ * (HKLM\SOFTWARE\SODOS, MacAddress): o mesmo em toda execucao. Antes nao havia
+ * placa nenhuma e o login do ZLauncher (Point Blank) dizia "Falha ao obter o
+ * endereco MAC" (NetworkInterface do .NET -> GetAdaptersAddresses). */
+static void net_mac(uint8_t mac[6]) {
+  static uint8_t m[6];
+  static int ok;
+  typedef long(WINAPI * create_fn)(HANDLE, const wchar16*, DWORD, wchar16*, DWORD, DWORD, void*, HANDLE*, DWORD*);
+  typedef long(WINAPI * query_fn)(HANDLE, const wchar16*, DWORD*, DWORD*, uint8_t*, DWORD*);
+  typedef long(WINAPI * set_fn)(HANDLE, const wchar16*, DWORD, DWORD, const uint8_t*, DWORD);
+  typedef long(WINAPI * close_fn)(HANDLE);
+  static const wchar16 key[] = {'S', 'O', 'F', 'T', 'W', 'A', 'R', 'E', '\\', 'S', 'O', 'D', 'O', 'S', 0};
+  static const wchar16 val[] = {'M', 'a', 'c', 'A', 'd', 'd', 'r', 'e', 's', 's', 0};
+  if (!ok) {
+    create_fn cr = (create_fn)builtin_lookup("RegCreateKeyExW");
+    query_fn q = (query_fn)builtin_lookup("RegQueryValueExW");
+    set_fn st = (set_fn)builtin_lookup("RegSetValueExW");
+    close_fn cl = (close_fn)builtin_lookup("RegCloseKey");
+    HANDLE k = 0;
+    DWORD type = 0, n = 6, disp = 0;
+    int have = 0;
+    if (cr && cr((HANDLE)(uintptr_t)0x80000002u, key, 0, 0, 0, 0xF003F, 0, &k, &disp) == 0) {
+      if (q && q(k, val, 0, &type, m, &n) == 0 && type == 3 && n == 6) have = 1;
+      if (!have) {
+        uint64_t t = wnow_ms() * 6364136223846793005ull + (uint64_t)(uintptr_t)&t + __builtin_ia32_rdtsc();
+        int i;
+        for (i = 0; i < 6; i++) {
+          t = t * 6364136223846793005ull + 1442695040888963407ull;
+          m[i] = (uint8_t)(t >> 56);
+        }
+        m[0] = (uint8_t)((m[0] & 0xFC) | 0x02); /* administrado localmente, unicast */
+        if (st) st(k, val, 0, 3 /* REG_BINARY */, m, 6);
+        have = 1;
+      }
+      if (cl) cl(k);
+    }
+    if (!have) { /* sem registro: fixo */
+      static const uint8_t def[6] = {0x02, 0x53, 0x4F, 0x44, 0x4F, 0x53};
+      memcpy(m, def, 6);
+    }
+    ok = 1;
+  }
+  memcpy(mac, m, 6);
+}
+typedef uint64_t u64a __attribute__((aligned(8)));
+struct sock_address {
+  void* sa;
+  int len;
+};
+/* IP_ADAPTER_ADDRESSES (LH) com o alinhamento do MSVC (64 bits alinhados em 8
+ * tambem no i386) */
+struct ip_adapter_addresses {
+  u64a head; /* Length | IfIndex << 32 */
+  struct ip_adapter_addresses* next;
+  char* adapter_name;
+  void *unicast, *anycast, *multicast, *dns;
+  wchar16 *dns_suffix, *description, *friendly;
+  uint8_t phys[8];
+  DWORD phys_len, flags, mtu, if_type;
+  int oper_status;
+  DWORD ipv6_ifindex;
+  DWORD zone[16];
+  void* first_prefix;
+  u64a tx_speed, rx_speed;
+  void *wins, *gateway;
+  DWORD ipv4_metric, ipv6_metric;
+  u64a luid;
+  struct sock_address dhcp4;
+  DWORD compartment;
+  uint8_t guid[16];
+  int conn_type, tunnel_type;
+  struct sock_address dhcp6;
+  uint8_t duid[130];
+  DWORD duid_len, iaid;
+  void* first_dns_suffix;
+};
+static const char nic_guid[] = "{534F444F-532D-4E49-4300-000000000001}";
 static WINAPI DWORD GetAdaptersAddresses(DWORD fam, DWORD fl, void* r, void* buf, DWORD* len) {
-  (void)fam; (void)fl; (void)r; (void)buf;
-  if (len) *len = 0;
-  return 232; /* ERROR_NO_DATA */
+  static const wchar16 desc[] = {'S', 'O', 'D', 'O', 'S', ' ', 'E', 't', 'h', 'e', 'r', 'n', 'e', 't', 0};
+  static const wchar16 fr[] = {'E', 't', 'h', 'e', 'r', 'n', 'e', 't', 0};
+  struct ip_adapter_addresses* a = (struct ip_adapter_addresses*)buf;
+  size_t need = sizeof(*a) + sizeof(nic_guid) + 2 + sizeof(desc) + sizeof(fr) + 8;
+  uint8_t* p;
+  (void)fl;
+  (void)r;
+  if (!len) return 87;
+  if (fam != 0 && fam != 2) { /* so IPv6: nada */
+    *len = 0;
+    return 232; /* ERROR_NO_DATA */
+  }
+  if (!buf || *len < need) {
+    *len = (DWORD)need;
+    return 111; /* ERROR_BUFFER_OVERFLOW */
+  }
+  memset(a, 0, need);
+  a->head = (uint64_t)sizeof(*a) | (uint64_t)2 << 32; /* IfIndex 2 */
+  p = (uint8_t*)(a + 1);
+  memcpy(p, nic_guid, sizeof(nic_guid));
+  a->adapter_name = (char*)p;
+  p += sizeof(nic_guid);
+  p = (uint8_t*)(((uintptr_t)p + 1) & ~(uintptr_t)1);
+  a->dns_suffix = (wchar16*)p; /* vazio */
+  p += 2;
+  memcpy(p, desc, sizeof(desc));
+  a->description = (wchar16*)p;
+  p += sizeof(desc);
+  memcpy(p, fr, sizeof(fr));
+  a->friendly = (wchar16*)p;
+  net_mac(a->phys);
+  a->phys_len = 6;
+  a->flags = 0x04 | 0x80; /* DHCP_ENABLED | IPV4_ENABLED */
+  a->mtu = 1500;
+  a->if_type = 6;     /* IF_TYPE_ETHERNET_CSMACD */
+  a->oper_status = 1; /* IfOperStatusUp */
+  a->tx_speed = a->rx_speed = 1000000000ull;
+  a->ipv4_metric = 25;
+  a->luid = (uint64_t)6 << 48 | (uint64_t)2 << 24; /* IfType 6, NetLuidIndex 2 */
+  a->compartment = 1;
+  memcpy(a->guid, "\x4F\x44\x4F\x53\x2D\x53\x49\x4E\x43\x00\x00\x00\x00\x00\x00\x01", 16);
+  a->conn_type = 1; /* NET_IF_CONNECTION_DEDICATED */
+  return 0;
+}
+/* IP_ADAPTER_INFO (o time_t do MSVC tem 64 bits, alinhado em 8 tambem no i386) */
+struct ip_adapter_info {
+  struct ip_adapter_info* next;
+  DWORD combo;
+  char name[260];
+  char desc[132];
+  uint32_t addr_len;
+  uint8_t addr[8];
+  DWORD index;
+  uint32_t type, dhcp;
+  struct ip_addr_string* cur;
+  struct ip_addr_string ip, gw, dhcp_srv;
+  BOOL wins;
+  struct ip_addr_string wins1, wins2;
+  u64a lease_got, lease_exp;
+};
+static WINAPI DWORD GetAdaptersInfo(struct ip_adapter_info* a, DWORD* len) {
+  if (!len) return 87;
+  if (!a || *len < sizeof(*a)) {
+    *len = sizeof(*a);
+    return 111; /* ERROR_BUFFER_OVERFLOW */
+  }
+  memset(a, 0, sizeof(*a));
+  a->combo = 2;
+  strcpy(a->name, nic_guid);
+  strcpy(a->desc, "SODOS Ethernet");
+  a->addr_len = 6;
+  net_mac(a->addr);
+  a->index = 2;
+  a->type = 6; /* MIB_IF_TYPE_ETHERNET */
+  a->dhcp = 1;
+  strcpy(a->ip.addr, "0.0.0.0");
+  strcpy(a->ip.mask, "0.0.0.0");
+  strcpy(a->gw.addr, "0.0.0.0");
+  strcpy(a->gw.mask, "0.0.0.0");
+  return 0;
 }
 
 /* iphlpapi: tabela de IPs com so o 127.0.0.1. O Quake3e (Urban Terror) chama
@@ -2329,12 +2532,12 @@ const struct wine_sym net_syms[] = {
     {"socket", (void*)ms_socket}, S(closesocket), {"shutdown", (void*)ms_shutdown},
     {"bind", (void*)ms_bind}, {"setsockopt", (void*)ms_setsockopt},
     {"getsockopt", (void*)ms_getsockopt}, S(ioctlsocket), S(ConnectEx), S(AcceptEx), S(GetAcceptExSockaddrs),
-    {"connect", (void*)ms_connect}, S(WSARecv), S(WSASend), {"recv", (void*)ms_recv},
+    {"connect", (void*)ms_connect}, S(WSAConnect), S(WSARecv), S(WSASend), {"recv", (void*)ms_recv},
     {"send", (void*)ms_send}, S(WSAGetOverlappedResult), S(GetOverlappedResult), S(CancelIoEx),
     S(CancelIo), S(SetFileCompletionNotificationModes), S(getsockname), S(getpeername),
     S(WSAIoctl), S(WSAEnumProtocolsW), S(WSAEnumProtocolsA),S(GetAddrInfoW), S(FreeAddrInfoW),
     {"gethostname", (void*)ms_gethostname}, {"htons", (void*)ms_htons},
     {"ntohs", (void*)ms_htons}, {"htonl", (void*)ms_htonl}, {"ntohl", (void*)ms_htonl},
-    S(GetAdaptersAddresses), S(GetNetworkParams), S(GetIpAddrTable), {"listen", (void*)ms_listen}, {"accept", (void*)ms_accept}, S(WSAAccept),
+    S(GetAdaptersAddresses), S(GetAdaptersInfo), S(GetNetworkParams), S(GetIpAddrTable), {"listen", (void*)ms_listen}, {"accept", (void*)ms_accept}, S(WSAAccept),
     {"__WSAFDIsSet", (void*)ms_WSAFDIsSet}, {"getservbyname", (void*)ms_getservbyname},
     {0, 0}};

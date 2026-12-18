@@ -55,6 +55,7 @@ typedef void* HANDLE;
 #define TEB_WTHREAD 0x1800    /* nosso: struct wobj da thread */
 #define TEB_COINITS 0x1838
 #define TEB_OLEDATA 0x1840
+#define TEB_FAULTS 0x1B00     /* nosso (exc32.c): faltas da CPU em andamento, n + 15 enderecos */
 #define TEB_NOKILL (0x1900 - (int)TEB32_OFS) /* no TEB64, onde o kernel le */
 #define TLS_SLOTS 64
 #define TLS_MODS 512         /* DLLs com .tls (ThreadLocalStoragePointer): o Inkscape traz ~150 */
@@ -133,6 +134,11 @@ struct wmod {
   uint32_t size;
   uint64_t entry;
   int is_dll;
+  /* DLL ja passou pelo DLL_PROCESS_ATTACH: so entao recebe THREAD_ATTACH/
+   * DETACH. Antes, uma thread que saia enquanto outra carregava a DLL chamava
+   * o DllMain com a IAT ainda crua (CefSharp.Core.Runtime do ZLauncher: o
+   * jmp [_CorDllMain] ia ao RVA do nome, eip 0x15458a, 18/12/2026). */
+  volatile int attached;
   int tls_index;                /* -1 sem TLS */
   int builtin;                  /* DLL do sistema: funcoes do WINE.DLL */
   uint32_t pdata_rva, pdata_size;

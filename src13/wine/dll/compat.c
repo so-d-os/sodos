@@ -554,8 +554,105 @@ static WINAPI long IUnknown_QueryService(void* unk, const void* sid, const void*
   return (long)0x80004002; /* E_NOINTERFACE */
 }
 
+/* ---------- oleaut32: DECIMAL (VarDecRound, VarDecCmp) ----------
+ * O CLR chama as duas (carga atrasada, ordinais 203 e 204) nas contas com
+ * System.Decimal: Decimal.Round e as comparacoes. Antes eram esboco que
+ * devolvia 0 sem escrever o resultado: o ZLauncher (Point Blank) caia ao abrir
+ * a janela do caminho da instalacao. DECIMAL: wReserved, scale, sign (0x80 =
+ * negativo), Hi32, Lo64: valor = (Hi32:Lo64) / 10^scale. So 32 bits (WINE32). */
+struct wdecimal {
+  uint16_t res;
+  uint8_t scale, sign;
+  uint32_t hi;
+  uint32_t lo, mid;
+};
+#define DEC_W 7
+static void dec_get(const struct wdecimal* d, uint32_t* m) {
+  memset(m, 0, sizeof(uint32_t) * DEC_W);
+  m[0] = d->lo;
+  m[1] = d->mid;
+  m[2] = d->hi;
+}
+static int dec_zero(const uint32_t* m) {
+  int i;
+  for (i = 0; i < DEC_W; i++)
+    if (m[i]) return 0;
+  return 1;
+}
+static void dec_mul10(uint32_t* m) {
+  uint32_t carry = 0;
+  int i;
+  for (i = 0; i < DEC_W; i++) {
+    uint64_t v = (uint64_t)m[i] * 10u + carry;
+    m[i] = (uint32_t)v;
+    carry = (uint32_t)(v >> 32);
+  }
+}
+static unsigned dec_div10(uint32_t* m) { /* devolve o resto */
+  uint32_t rem = 0;
+  int i;
+  for (i = DEC_W - 1; i >= 0; i--) {
+    uint64_t v = ((uint64_t)rem << 32) | m[i];
+    m[i] = (uint32_t)(v / 10u);
+    rem = (uint32_t)(v % 10u);
+  }
+  return rem;
+}
+static int dec_ucmp(const uint32_t* a, const uint32_t* b) {
+  int i;
+  for (i = DEC_W - 1; i >= 0; i--)
+    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+/* VARCMP_LT 0, VARCMP_EQ 1, VARCMP_GT 2 */
+static WINAPI long VarDecCmp(const struct wdecimal* l, const struct wdecimal* r) {
+  uint32_t a[DEC_W], b[DEC_W];
+  int sl, sr, c, i;
+  if (!l || !r) return (long)0x80070057;
+  dec_get(l, a);
+  dec_get(r, b);
+  sl = dec_zero(a) ? 0 : (l->sign & 0x80) ? -1 : 1;
+  sr = dec_zero(b) ? 0 : (r->sign & 0x80) ? -1 : 1;
+  if (sl != sr) return sl < sr ? 0 : 2;
+  if (!sl) return 1;
+  for (i = l->scale; i < r->scale; i++) dec_mul10(a);
+  for (i = r->scale; i < l->scale; i++) dec_mul10(b);
+  c = dec_ucmp(a, b);
+  if (sl < 0) c = -c;
+  return c < 0 ? 0 : c > 0 ? 2 : 1;
+}
+/* arredonda para 'places' casas, empate para o par (como o Decimal.Round) */
+static WINAPI long VarDecRound(const struct wdecimal* in, int places, struct wdecimal* out) {
+  uint32_t m[DEC_W];
+  unsigned d = 0, sticky = 0;
+  int k;
+  if (!in || !out || places < 0) return (long)0x80070057;
+  if (in->scale <= places) {
+    *out = *in;
+    return 0;
+  }
+  dec_get(in, m);
+  for (k = in->scale - places; k > 0; k--) {
+    sticky |= d;
+    d = dec_div10(m);
+  }
+  if (d > 5 || (d == 5 && (sticky || (m[0] & 1)))) {
+    int i;
+    for (i = 0; i < DEC_W && ++m[i] == 0; i++) {
+    }
+  }
+  out->res = 0;
+  out->scale = (uint8_t)places;
+  out->sign = in->sign;
+  out->lo = m[0];
+  out->mid = m[1];
+  out->hi = m[2];
+  return 0;
+}
+
 #define S(n) {#n, (void*)n}
 const struct wine_sym compat_syms[] = {
+    S(VarDecCmp), S(VarDecRound),
     S(OutputDebugStringW), S(OutputDebugStringA), S(ReadConsoleW), S(OemToCharA), S(OemToCharBuffA),
     S(OemToCharBuffW), S(CharToOemA), S(CharToOemBuffA), S(CharToOemBuffW), S(CompareStringA), S(BackupRead),
     S(BackupSeek), S(ExitWindowsEx), S(SetSuspendState), S(LsaOpenPolicy), S(LsaClose), S(LsaAddAccountRights),

@@ -471,6 +471,62 @@ static struct rect dc_clip_abs(struct wdc* d) {
   return r;
 }
 
+/* Retangulos das filhas visiveis diretas de w, na superficie da janela de
+ * topo. Ate max. */
+int win_child_rects(struct wwin* w, struct rect* out, int max) {
+  struct wwin* c;
+  int n = 0;
+  for (c = w ? w->child : 0; c && n < max; c = c->sibling) {
+    int x = 0, y = 0;
+    if (!c->visible || c->destroyed || c->w <= 0 || c->h <= 0) continue;
+    win_abs_client(c, &x, &y);
+    out[n].left = x;
+    out[n].top = y;
+    out[n].right = x + c->w;
+    out[n].bottom = y + c->h;
+    n++;
+  }
+  return n;
+}
+
+/* clip menos as filhas da janela do DC, quando ela tem WS_CLIPCHILDREN: a mae
+ * nao pinta por cima delas, como no Windows. Antes a copia da janela inteira
+ * (o WPF apresenta o quadro todo de uma vez) cobria a filha: o WebBrowser do
+ * contrato do ZLauncher (Point Blank) aparecia no redimensionar e sumia. Ate
+ * max pedacos; 0 = nada a desenhar. */
+#define CLIP_PIECES 24
+static int dc_clip_pieces(struct wdc* d, struct rect clip, struct rect* out, int max) {
+  struct rect kids[8];
+  int nk, n = 1, i, k;
+  out[0] = clip;
+  if (clip.left >= clip.right || clip.top >= clip.bottom) return 0;
+  if (!d->win || !(d->win->style & 0x02000000u /* WS_CLIPCHILDREN */)) return 1;
+  nk = win_child_rects(d->win, kids, 8);
+  for (k = 0; k < nk; k++) {
+    struct rect c = kids[k];
+    struct rect tmp[CLIP_PIECES];
+    int m = 0;
+    for (i = 0; i < n; i++) {
+      struct rect a = out[i];
+      if (c.right <= a.left || c.left >= a.right || c.bottom <= a.top || c.top >= a.bottom) {
+        if (m < CLIP_PIECES) tmp[m++] = a;
+        continue;
+      }
+      /* em cima, embaixo, esquerda, direita da filha */
+      if (c.top > a.top && m < CLIP_PIECES) tmp[m++] = (struct rect){a.left, a.top, a.right, c.top};
+      if (c.bottom < a.bottom && m < CLIP_PIECES) tmp[m++] = (struct rect){a.left, c.bottom, a.right, a.bottom};
+      {
+        int t = c.top > a.top ? c.top : a.top, b = c.bottom < a.bottom ? c.bottom : a.bottom;
+        if (c.left > a.left && m < CLIP_PIECES) tmp[m++] = (struct rect){a.left, t, c.left, b};
+        if (c.right < a.right && m < CLIP_PIECES) tmp[m++] = (struct rect){c.right, t, a.right, b};
+      }
+    }
+    n = m < max ? m : max;
+    memcpy(out, tmp, sizeof(struct rect) * (size_t)n);
+  }
+  return n;
+}
+
 static struct wdc* dc_new(void) {
   struct wgui* g = gui_get();
   struct wdc* d = (struct wdc*)wzalloc(sizeof(*d));
@@ -1518,16 +1574,24 @@ static WINAPI BOOL RoundRect(HANDLE dc, int l, int t, int r, int b, int w, int h
   return Rectangle(dc, l, t, r, b);
 }
 
+static void stretch_blt_in(struct wdc* dd, struct wdc* sd, struct surf* d, struct surf* s, int dx, int dy, int dw,
+                           int dh, int sx, int sy, int sw, int sh, DWORD rop, struct rect clip);
 static WINAPI BOOL StretchBlt(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE sdc, int sx, int sy, int sw, int sh,
                               DWORD rop) {
   struct wdc* dd = dc_of(ddc);
   struct wdc* sd = dc_of(sdc);
   struct surf* d = dd ? dc_surf(dd) : 0;
   struct surf* s = sd ? dc_surf(sd) : 0;
-  struct rect clip;
-  int smono, dmono;
+  struct rect pc[CLIP_PIECES];
+  int np, i;
   if (!d || !s) return 0;
-  clip = dc_clip_abs(dd);
+  np = dc_clip_pieces(dd, dc_clip_abs(dd), pc, CLIP_PIECES);
+  for (i = 0; i < np; i++) stretch_blt_in(dd, sd, d, s, dx, dy, dw, dh, sx, sy, sw, sh, rop, pc[i]);
+  return 1;
+}
+static void stretch_blt_in(struct wdc* dd, struct wdc* sd, struct surf* d, struct surf* s, int dx, int dy, int dw,
+                           int dh, int sx, int sy, int sw, int sh, DWORD rop, struct rect clip) {
+  int smono, dmono;
   smono = !sd->win && sd->bitmap && sd->bitmap->mono;
   dmono = !dd->win && dd->bitmap && dd->bitmap->mono;
   /* Operacao de raster (ROP3) e cor <-> mono, como o Windows. Antes toda
@@ -1570,10 +1634,9 @@ static WINAPI BOOL StretchBlt(HANDLE ddc, int dx, int dy, int dw, int dh, HANDLE
         dp[3] = 255;
       }
     }
-    return 1;
+    return;
   }
   surf_blit(d, dx + dd->ox, dy + dd->oy, dw, dh, s, sx + sd->ox, sy + sd->oy, sw, sh, &clip);
-  return 1;
 }
 /* WINEDEBUG=2: desenho que vai para uma janela (1o e depois 1 a cada 200) */
 static void blit_note(const char* what, HANDLE dc, int w, int h) {
@@ -1929,15 +1992,17 @@ static WINAPI int SetDIBitsToDevice(HANDLE dc, int dx, int dy, DWORD w, DWORD h,
   struct wdc* d = dc_of(dc);
   struct wgdi* b;
   struct surf* ds;
-  struct rect clip;
   (void)start;
   blit_note("SetDIBitsToDevice na janela ", dc, (int)w, (int)h);
   (void)use;
   if (!d || !(ds = dc_surf(d))) return 0;
   b = bitmap_from_dib(bmi, (const uint8_t*)bits);
   if (!b) return 0;
-  clip = dc_clip_abs(d);
-  surf_blit(ds, dx + d->ox, dy + d->oy, (int)w, (int)h, &b->s, sx, sy, (int)w, (int)h, &clip);
+  {
+    struct rect pc[CLIP_PIECES];
+    int np = dc_clip_pieces(d, dc_clip_abs(d), pc, CLIP_PIECES), i;
+    for (i = 0; i < np; i++) surf_blit(ds, dx + d->ox, dy + d->oy, (int)w, (int)h, &b->s, sx, sy, (int)w, (int)h, &pc[i]);
+  }
   DeleteObject(b);
   return (int)lines;
 }
@@ -1946,15 +2011,17 @@ static WINAPI int StretchDIBits(HANDLE dc, int dx, int dy, int dw, int dh, int s
   struct wdc* d = dc_of(dc);
   struct wgdi* b;
   struct surf* ds;
-  struct rect clip;
   (void)use;
   blit_note("StretchDIBits na janela ", dc, dw, dh);
   (void)rop;
   if (!d || !(ds = dc_surf(d))) return 0;
   b = bitmap_from_dib(bmi, (const uint8_t*)bits);
   if (!b) return 0;
-  clip = dc_clip_abs(d);
-  surf_blit(ds, dx + d->ox, dy + d->oy, dw, dh, &b->s, sx, sy, sw, sh, &clip);
+  {
+    struct rect pc[CLIP_PIECES];
+    int np = dc_clip_pieces(d, dc_clip_abs(d), pc, CLIP_PIECES), i;
+    for (i = 0; i < np; i++) surf_blit(ds, dx + d->ox, dy + d->oy, dw, dh, &b->s, sx, sy, sw, sh, &pc[i]);
+  }
   DeleteObject(b);
   return dh;
 }
