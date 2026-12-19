@@ -37,6 +37,11 @@ int net_sock_err(int h);
 int net_sock_send(int h, const void* data, int len);
 int net_sock_recv(int h, void* data, int cap, int peek);
 void net_sock_close(int h);
+/* Anel de recepcao dos soquetes novos (net janela). kb 0 = padrao (128 KB);
+ * secs > 0: volta sozinho ao padrao depois desse prazo, sem net_sock_janela_ok. */
+int net_sock_janela(uint32_t kb, uint32_t secs);
+int net_sock_janela_ok(void);
+void net_sock_janela_info(uint32_t* kb, uint32_t* resta, uint32_t* grandes, uint32_t* padrao);
 /* Fecha todos os soquetes de um programa (pid). */
 void net_sock_release_owner(uint32_t owner);
 int net_sock_info(int h, uint32_t* lip, int* lport, uint32_t* rip, int* rport);

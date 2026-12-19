@@ -1434,6 +1434,16 @@ static int tcp_csum_ok(uint32_t src, uint32_t dst, const uint8_t* seg, int len) 
   return fold(sum) == 0xFFFFu || fold(sum) == 0;
 }
 
+/* Nossa escala de janela: a menor (a partir de TCP_WS) em que o anel inteiro
+ * cabe nos 16 bits do cabecalho. Depende so do tcp_rx_cap, que nao muda
+ * durante a conexao, entao o SYN e os segmentos seguintes usam a mesma. Com
+ * os aneis de 128 e 256 KB continua 3; o "net janela" maior pede 4 ou mais. */
+static int tcp_our_ws(void) {
+  int ws = TCP_WS;
+  while (ws < 14 && (tcp_rx_cap >> ws) > 65535) ws++;
+  return ws;
+}
+
 static void tcp_raw(uint8_t flags, const uint8_t* data, int len, uint32_t seq, int advance) {
   uint8_t seg[60 + TCP_MSS_TX];
   uint32_t sum;
@@ -1465,7 +1475,7 @@ static void tcp_raw(uint8_t flags, const uint8_t* data, int len, uint32_t seq, i
   if (!nlink && win > (PSTOP - PSTART) * 256 - 3 * 1536) win = (PSTOP - PSTART) * 256 - 3 * 1536;
   if (win < 0) win = 0;
   /* no SYN a janela nunca tem escala; depois, so se o servidor aceitou */
-  if (tcp_ws_ok && !(flags & 0x02)) win >>= TCP_WS;
+  if (tcp_ws_ok && !(flags & 0x02)) win >>= tcp_our_ws();
   if (win > 65535) win = 65535;
   wr16(seg + 14, (uint16_t)win);
   if (flags & 0x02) {
@@ -1476,7 +1486,7 @@ static void tcp_raw(uint8_t flags, const uint8_t* data, int len, uint32_t seq, i
       seg[24] = 1;              /* NOP, window scale */
       seg[25] = 3;
       seg[26] = 3;
-      seg[27] = TCP_WS;
+      seg[27] = (uint8_t)tcp_our_ws();
       seg[28] = 1;              /* NOP, NOP, SACK permitido */
       seg[29] = 1;
       seg[30] = 4;
@@ -2555,6 +2565,77 @@ static void ks_tab_init(void) {
   done = 1;
 }
 
+/* Anel de recepcao dos soquetes (net janela, 19/12/2026): com 128 KB e ~50 ms
+ * de ida e volta efetiva (o laco do WIN le a placa) cada conexao parava em
+ * ~2,5 MB/s. ks_rx_want = tamanho para os soquetes NOVOS (0 = KS_RX);
+ * ks_rx_until = net_ms() em que ele volta sozinho a 0 (0 = sem prazo), para
+ * um teste que derrube a rede se desfazer sem ninguem mexer. Soquete aberto
+ * fica com o anel com que nasceu. ks_rx_sz = tamanho do rxbuf de cada vaga
+ * (0 = KS_RX): as fixas guardam o anel entre usos. Variaveis novas, sem
+ * mudar struct: a troca a quente (TROCA /N) vale. */
+static uint32_t ks_rx_want;
+static uint32_t ks_rx_until;
+static uint32_t ks_rx_sz[KS_MAX];
+
+static uint32_t ks_rx_now(void) {
+  if (ks_rx_want && ks_rx_until && (int32_t)(net_ms() - ks_rx_until) >= 0) {
+    ks_rx_want = 0;
+    ks_rx_until = 0;
+    serial_puts("[net] janela: o prazo acabou; soquetes novos voltam a 128 KB\n");
+  }
+  return ks_rx_want ? ks_rx_want : (uint32_t)KS_RX;
+}
+
+/* kb: 0 volta a KS_RX; senao potencia de 2 entre 64 e 4096. secs: 0 = fixa. */
+int net_sock_janela(uint32_t kb, uint32_t secs) {
+  uint32_t b = kb * 1024u;
+  if (kb && (kb < 64 || kb > 4096 || (b & (b - 1)))) return -1;
+  ks_rx_want = (b == (uint32_t)KS_RX) ? 0 : b;
+  ks_rx_until = (ks_rx_want && secs) ? net_ms() + secs * 1000u : 0;
+  if (ks_rx_want && ks_rx_until == 0 && secs) ks_rx_until = 1;
+  return 0;
+}
+
+/* Confirma o tamanho atual (tira o prazo). 0 se havia o que confirmar. */
+int net_sock_janela_ok(void) {
+  ks_rx_now();
+  if (!ks_rx_want || !ks_rx_until) return -1;
+  ks_rx_until = 0;
+  return 0;
+}
+
+/* KB dos soquetes novos, segundos ate voltar (0 = fixa), vagas com anel
+ * maior e com o padrao. */
+void net_sock_janela_info(uint32_t* kb, uint32_t* resta, uint32_t* grandes, uint32_t* padrao) {
+  uint32_t w = ks_rx_now(), g = 0, p = 0;
+  int i;
+  *kb = w / 1024u;
+  *resta = (ks_rx_want && ks_rx_until) ? (ks_rx_until - net_ms() + 999u) / 1000u : 0;
+  ks_tab_init();
+  for (i = 0; i < ks_hi; i++) {
+    struct ksock* k = KS(i);
+    if (!k || !k->rxbuf) continue;
+    if (ks_rx_sz[i]) g++;
+    else p++;
+  }
+  *grandes = g;
+  *padrao = p;
+}
+
+/* Anel maior que o padrao vem de acima de 4 GB (hmalloc): o heap alto dos
+ * programas fica abaixo de 4 GB e e o que o WINE32 e o Firefox disputam. O
+ * de 128 KB continua no umalloc_top. Solta pelo endereco. */
+static uint8_t* ks_rx_alloc(uint32_t n) {
+  if (n == (uint32_t)KS_RX) return (uint8_t*)umalloc_top(KS_RX);
+  return hm_ready() ? (uint8_t*)hmalloc(n) : 0;
+}
+
+static void ks_rx_free(uint8_t* p) {
+  if (!p) return;
+  if ((uint64_t)(uintptr_t)p >= 0x100000000ull) hfree(p);
+  else ufree(p);
+}
+
 static struct tcb_ctx ks_legacy;   /* o TCB da API bloqueante enquanto um soquete ocupa as globais */
 static struct ksock* ks_cur;
 
@@ -2652,8 +2733,9 @@ static void ks_free(struct ksock* s) {
   s->t.state = ST_CLOSED;
   if (s->dyn && s != ks_cur) {
     int slot = s->slot;
-    if (s->rxbuf) ufree(s->rxbuf);
+    ks_rx_free(s->rxbuf);
     if (s->txq) ufree(s->txq);
+    ks_rx_sz[slot] = 0;
     ks_tab[slot] = 0;
     ufree(s);
     ks_dyn_n--;
@@ -2676,6 +2758,7 @@ static struct ksock* ks_new_dyn(int slot) {
   }
   s->slot = slot;
   s->dyn = 1;
+  ks_rx_sz[slot] = 0;
   ks_tab[slot] = s;
   ks_dyn_n++;
   if (slot + 1 > ks_hi) ks_hi = slot + 1;
@@ -2860,7 +2943,25 @@ int net_sock_connect(uint32_t ip, int port, uint32_t owner) {
   }
   /* Vaga fixa: os buffers ficam com o slot para sempre, do fim da arena,
    * longe dos programas. A dinamica ja nasceu com eles. */
-  if (!s->rxbuf) s->rxbuf = (uint8_t*)umalloc_top(KS_RX);
+  {
+    /* anel do tamanho do "net janela"; sem memoria para o maior, o padrao */
+    uint32_t want = ks_rx_now();
+    uint32_t have = ks_rx_sz[s->slot] ? ks_rx_sz[s->slot] : (uint32_t)KS_RX;
+    if (s->rxbuf && have != want && s != ks_cur) {
+      ks_rx_free(s->rxbuf);
+      s->rxbuf = 0;
+    }
+    if (!s->rxbuf) {
+      have = want;
+      s->rxbuf = ks_rx_alloc(want);
+      if (!s->rxbuf && want != (uint32_t)KS_RX) {
+        serial_puts("[net] janela: sem memoria acima de 4 GB para o anel; usa 128 KB\n");
+        have = KS_RX;
+        s->rxbuf = (uint8_t*)umalloc_top(KS_RX);
+      }
+      ks_rx_sz[s->slot] = (have == (uint32_t)KS_RX) ? 0 : have;
+    }
+  }
   if (!s->txq) s->txq = (uint8_t*)umalloc_top(KS_TXQ);
   if (!s->rxbuf || !s->txq) return -2;
   /* O ARP antes de carregar o TCB: ele le a placa e entrega segmentos. */
@@ -2881,7 +2982,7 @@ int net_sock_connect(uint32_t ip, int port, uint32_t owner) {
   tcp_rst = 0;
   tcp_fin = 0;
   tcp_rx = s->rxbuf;
-  tcp_rx_cap = KS_RX;
+  tcp_rx_cap = ks_rx_sz[s->slot] ? (int)ks_rx_sz[s->slot] : KS_RX;
   tcp_rx_len = 0;
   tcp_rx_head = 0;
   tcp_ooo_n = 0;

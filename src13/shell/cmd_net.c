@@ -16,6 +16,9 @@ static int usage(void) {
   puts_k("     net wifi stop | status | test | watch [s]\n");
   puts_k("     net wifi drop [placa] simula uma queda (o vigia reconecta)\n");
   puts_k("     net dhcp renew        pede de novo o mesmo IP (INIT-REBOOT)\n");
+  puts_k("     net janela [KB [s|fixa]] anel de recepcao dos soquetes novos (padrao 128);\n");
+  puts_k("                           com prazo (padrao 120 s) volta sozinho a 128\n");
+  puts_k("     net janela ok | 0     confirma o tamanho atual | volta a 128 agora\n");
   return 1;
 }
 
@@ -88,6 +91,45 @@ static int do_wifi(int argc, char** argv) {
   return usage();
 }
 
+static void put_u(uint32_t v) {
+  char num[16];
+  uint32_to_string(v, num, (int)sizeof(num));
+  puts_k(num);
+}
+
+static int do_janela(int argc, char** argv) {
+  uint32_t kb, resta, grandes, padrao, secs = 120;
+  if (argc > 2 && name_eq(argv[2], "ok")) {
+    if (net_sock_janela_ok() == 0) puts_k("net janela: confirmada, sem prazo\n");
+    else puts_k("net janela: nada a confirmar (ja esta no padrao ou sem prazo)\n");
+  } else if (argc > 2) {
+    kb = str_to_uint32(argv[2], 10);
+    if (argc > 3) secs = name_eq(argv[3], "fixa") ? 0 : str_to_uint32(argv[3], 10);
+    if (kb && argc > 3 && !secs && !name_eq(argv[3], "fixa")) secs = 120;
+    if (net_sock_janela(kb, secs) != 0) {
+      puts_k("net janela: KB precisa ser potencia de 2 entre 64 e 4096 (ou 0 = 128)\n");
+      return 1;
+    }
+  }
+  net_sock_janela_info(&kb, &resta, &grandes, &padrao);
+  puts_k("Soquetes novos: anel de ");
+  put_u(kb);
+  puts_k(" KB");
+  if (resta) {
+    puts_k("; volta a 128 KB em ");
+    put_u(resta);
+    puts_k(" s (net janela ok confirma)");
+  } else if (kb != 128) {
+    puts_k(" (fixo ate o reboot)");
+  }
+  puts_k("\nVagas com anel maior: ");
+  put_u(grandes);
+  puts_k("; com 128 KB: ");
+  put_u(padrao);
+  puts_k("\n");
+  return 0;
+}
+
 int cmd_net(int argc, char** argv) {
   if (argc < 2 || name_eq(argv[1], "status")) {
     if (virtio_net_present()) virtio_net_status();
@@ -113,5 +155,6 @@ int cmd_net(int argc, char** argv) {
   }
   if (name_eq(argv[1], "dhcp")) return do_dhcp();
   if (name_eq(argv[1], "wifi")) return do_wifi(argc, argv);
+  if (name_eq(argv[1], "janela")) return do_janela(argc, argv);
   return usage();
 }
