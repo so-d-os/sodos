@@ -603,6 +603,71 @@ static void cxx_exc_log(const uint32_t* obj, const uint32_t* ti) {
   }
 }
 
+/* Excecao do CLR (0xE0434352; info[0] = HRESULT). O registro nao traz o
+ * objeto, e o CLR aqui escreve "StackOverflowException" no console no lugar
+ * da mensagem. O objeto esta na pilha de quem levantou (argumento do
+ * IL_Throw): procura uma palavra que aponte para um System.Exception do .NET
+ * 4 de 32 bits (_message em +0x10, _innerException em +0x18, _HResult em
+ * +0x40 ou +0x48 igual ao do registro) e escreve a mensagem. So com WINEDEBUG. */
+/* [a, a+n) e memoria commitada e legivel? Pelo VirtualQuery do proprio WINE
+ * (as palavras da pilha sao quaisquer: ler direto derrubava o processo). Guarda
+ * o ultimo trecho bom para nao perguntar de novo a cada palavra. */
+static int clr_rd_ok(uint32_t a, uint32_t n) {
+  struct {
+    uint32_t base, alloc_base, alloc_protect, region, state, protect, type;
+  } m;
+  typedef uint32_t(WINAPI * vq_fn)(uint32_t, void*, uint32_t);
+  static vq_fn vq;
+  uint32_t lo = 0, hi = 0; /* sem cache: o __thread nao existe aqui */
+  if (a < 0x10000 || a + n < a) return 0;
+  if (a >= lo && a + n <= hi) return 1;
+  if (!vq) vq = (vq_fn)builtin_lookup("VirtualQuery");
+  if (!vq || !vq(a, &m, sizeof(m)) || m.state != 0x1000 /* MEM_COMMIT */) return 0;
+  if (!(m.protect & 0xEE) || (m.protect & 0x100)) return 0; /* sem leitura, ou pagina de guarda */
+  if (a + n > m.base + m.region) return 0;
+  lo = m.base;
+  hi = m.base + m.region;
+  return 1;
+}
+static int clr_str_log(const char* tag, uint32_t sp) {
+  const uint32_t* s = (const uint32_t*)(uintptr_t)sp;
+  const uint16_t* w;
+  char t[240];
+  uint32_t n, k;
+  if ((sp & 3) || !clr_rd_ok(sp, 12)) return 0;
+  n = s[1];
+  if (n < 4 || n > 600 || !clr_rd_ok(sp, 8 + n * 2)) return 0;
+  w = (const uint16_t*)(s + 2);
+  for (k = 0; k < n; k++)
+    if (w[k] < 9 || (w[k] >= 0xD800 && w[k] < 0xE000)) return 0;
+  for (k = 0; k < n && k < sizeof(t) - 1; k++) t[k] = w[k] >= 32 && w[k] < 127 ? (char)w[k] : (w[k] < 32 ? ' ' : '?');
+  t[k] = 0;
+  wlog(tag, t);
+  return 1;
+}
+static void clr_exc_log(const uint8_t* ctx, uint32_t hr) {
+  uint8_t* t = wteb();
+  uint32_t esp = C32(ctx, CTX_ESP) & ~3u, hi = *(uint32_t*)(t + TEB_STACKBASE), a, tries = 0;
+  if (hi < esp || hi - esp > 0x4000) hi = esp + 0x4000;
+  if (!clr_rd_ok(esp, 16)) return;
+  for (a = esp; a + 4 <= hi && tries < 600; a += 4) {
+    uint32_t v;
+    const uint32_t* o;
+    if (!(a & 0xFFF) && !clr_rd_ok(a, 4)) break;
+    v = *(const uint32_t*)(uintptr_t)a;
+    o = (const uint32_t*)(uintptr_t)v;
+    if (v < 0x10000 || (v & 3) || (v >= esp && v < hi)) continue;
+    tries++;
+    if (!clr_rd_ok(v, 0x60)) continue;
+    /* MethodTable e _HResult (+0x40 no .NET 4.8 do ZLauncher; +0x48 em outros) */
+    if (o[0] < 0x10000 || (o[0] & 3) || (o[0x10] != hr && o[0x12] != hr)) continue;
+    if (!clr_str_log("  excecao do .NET: ", o[4])) continue;
+    if (o[6] >= 0x10000 && !(o[6] & 3) && clr_rd_ok(o[6], 0x50))
+      clr_str_log("    excecao de dentro: ", ((const uint32_t*)(uintptr_t)o[6])[4]);
+    return;
+  }
+}
+
 /* wow_RaiseException (wow32.S) chega aqui com o CONTEXT de quem chamou. */
 void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* args) {
   struct exc_record rec;
@@ -635,6 +700,7 @@ void wow_raise(uint8_t* ctx, DWORD code, DWORD fl, DWORD n, const uintptr_t* arg
       cxx_exc_log((const uint32_t*)(uintptr_t)rec.info[1], (const uint32_t*)(uintptr_t)rec.info[2]);
       exc_frames(ctx);
     }
+    if (code == 0xE0434352u && rec.nparams >= 1) clr_exc_log(ctx, (uint32_t)rec.info[0]);
   } else if (code == 0xE06D7363u && rec.nparams >= 3 && __sync_fetch_and_add(&wp()->cxx_reports, 1) < 6) {
     /* as 6 primeiras de cada processo, como no x64: o OfficeSetup.exe saia
      * com 3 (shared::Exception sem catch) sem dizer de onde */

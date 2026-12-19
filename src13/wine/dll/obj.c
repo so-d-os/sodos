@@ -574,6 +574,17 @@ void wnamed_pid_gone(uint32_t kpid) {
 
 /* Solta uma referencia; a ultima fecha o objeto. */
 void wobj_unref(struct wobj* o) {
+  /* Arquivo com outra referencia viva (handle duplicado ou herdado por um
+   * processo filho): o que esta so na memoria vai ao disco ja, sem esperar a
+   * ultima referencia. A do filho nunca e solta (o fim do processo nao fecha
+   * os handles herdados), e o fim do arquivo se perdia: o ZLauncher baixava
+   * um .7z de 277591 bytes, abria o hpatchz no meio e no disco ficavam os
+   * 253064 da ultima gravacao automatica (so ate 256 KB), "Invalid archive"
+   * e "patch run ERROR" em 2% dos arquivos (18/12/2026). */
+  if (o->type == OBJ_FILE && o->refs > 1) {
+    int wfile_flush(struct wobj* f); /* file.c */
+    wfile_flush(o);
+  }
   wlock();
   if (--o->refs > 0) o = 0;
   else if (o->named) wnamed_drop_locked(o);

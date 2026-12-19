@@ -651,6 +651,9 @@ int pidl_path(const void* pidl, wchar16* out, int max);
 wchar16* wdup8to16(const char* s);
 void* wzalloc(size_t n);
 int wlow_tight(void); /* util.c: arena baixa abaixo de SET WINELOWMIN (400 MB): nao pedir a ela */
+void* wlow_alloc_keep(unsigned n, unsigned align); /* util.c: WINE32, poupa o maior buraco da arena baixa */
+#define W32_FOLGA_INFO (256u << 20) /* WINE32: folga escondida do GlobalMemoryStatusEx */
+#define W32_FOLGA_MIN (128u << 20)  /* WINE32: VirtualAlloc grande recusado abaixo disto livre */
 int wcpu_count(void);                              /* util.c: CPUs do SODOS (SET WINECPUS limita) */
 uint64_t wcpu_mask(void);                          /* util.c: mascara de afinidade com todas */
 void wmem_info(uint64_t* total, uint64_t* avail);  /* util.c: RAM total e livre (cota HIMEM + arena baixa) */

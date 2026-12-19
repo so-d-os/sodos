@@ -374,9 +374,30 @@ static inline uint32_t pre(uint32_t c, uint32_t a) { return (c * a + 127) / 255;
 static inline uint32_t le16(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
 static inline uint32_t le32(const uint8_t* p) { return le16(p) | le16(p + 2) << 16; }
 
-static int can_from(int f) { return f > F_DONTCARE && f != F_GF32 && f != F_RGBAF128 && f != F_PRGBAF128 && f != F_RGBF128; }
-static int can_to(int f) {
-  return can_from(f) && f != F_101010 && f != F_CMYK;
+static int can_from(int f) { return f > F_DONTCARE && f != F_RGBAF128 && f != F_PRGBAF128 && f != F_RGBF128; }
+/* 32bpp Gray Float: o WPF pede ao deixar um icone cinza (FormatConvertedBitmap
+ * Gray32Float num botao desabilitado) e depois converte de volta para 32bpp
+ * BGR/PBGRA na hora de desenhar; sem a ida o ZLauncher do Point Blank caia no
+ * INSTALL e sem a volta caia depois do LOGIN ("Pixel format not supported",
+ * 0x88982F80). */
+static int can_to(int f) { return can_from(f) && f != F_101010 && f != F_CMYK; }
+/* sRGB (0..255) -> linear (gama 1,0 do scRGB), aproximacao cubica */
+static float gf_lin(uint32_t y) {
+  float v = (float)y / 255.0f;
+  return v * (v * (v * 0.305306011f + 0.682171111f) + 0.012522878f);
+}
+/* a volta: o nivel sRGB cujo linear fica mais perto (busca binaria, a ida e
+ * crescente), para a ida e a volta darem o mesmo cinza */
+static uint32_t gf_srgb(float l) {
+  uint32_t lo = 0, hi = 255;
+  if (!(l > 0.0f)) return 0; /* negativo ou NaN */
+  if (l >= 1.0f) return 255;
+  while (hi - lo > 1) {
+    uint32_t m = (lo + hi) / 2;
+    if (gf_lin(m) <= l) lo = m;
+    else hi = m;
+  }
+  return l - gf_lin(lo) <= gf_lin(hi) - l ? lo : hi;
 }
 /* n pixels de s (comecando no bit 0) -> out */
 static void row_to_bgra(int f, const uint8_t* s, uint32_t n, uint32_t* out, const uint32_t* pal, uint32_t npal) {
@@ -396,6 +417,13 @@ static void row_to_bgra(int f, const uint8_t* s, uint32_t n, uint32_t* out, cons
       case F_G4: v = (uint32_t)(s[x >> 1] >> (4 - 4 * (x & 1))) & 15; v *= 17; out[x] = bgra(v, v, v, 255); break;
       case F_G8: v = s[x]; out[x] = bgra(v, v, v, 255); break;
       case F_G16: v = s[x * 2 + 1]; out[x] = bgra(v, v, v, 255); break;
+      case F_GF32: {
+        float l;
+        memcpy(&l, s + x * 4, 4);
+        v = gf_srgb(l);
+        out[x] = bgra(v, v, v, 255);
+        break;
+      }
       case F_555: v = le16(s + x * 2); out[x] = bgra((v & 31) * 255 / 31, (v >> 5 & 31) * 255 / 31, (v >> 10 & 31) * 255 / 31, 255); break;
       case F_565: v = le16(s + x * 2); out[x] = bgra((v & 31) * 255 / 31, (v >> 5 & 63) * 255 / 63, (v >> 11 & 31) * 255 / 31, 255); break;
       case F_BGR24: p = s + x * 3; out[x] = bgra(p[0], p[1], p[2], 255); break;
@@ -451,6 +479,11 @@ static void row_from_bgra(int f, const uint32_t* in, uint32_t n, uint8_t* d, con
       case F_G2: d[x >> 2] |= (uint8_t)((y >> 6) << (6 - 2 * (x & 3))); break;
       case F_G4: d[x >> 1] |= (uint8_t)((y >> 4) << (4 - 4 * (x & 1))); break;
       case F_G8: d[x] = (uint8_t)y; break;
+      case F_GF32: {
+        float l = gf_lin(y);
+        memcpy(d + x * 4, &l, 4);
+        break;
+      }
       case F_G16: d[x * 2] = (uint8_t)y; d[x * 2 + 1] = (uint8_t)y; break;
       case F_555: { uint32_t v = (b >> 3) | (g >> 3) << 5 | (r >> 3) << 10; d[x * 2] = (uint8_t)v; d[x * 2 + 1] = (uint8_t)(v >> 8); break; }
       case F_565: { uint32_t v = (b >> 3) | (g >> 2) << 5 | (r >> 3) << 11; d[x * 2] = (uint8_t)v; d[x * 2 + 1] = (uint8_t)(v >> 8); break; }

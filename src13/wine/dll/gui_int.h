@@ -292,8 +292,12 @@ struct wgui {
   char req_title[96];
   /* entrada */
   struct wwin* capture;
+  int capture_expl;            /* 1 = pedida pelo programa (SetCapture); 0 = a do botao apertado */
   struct wwin* active;
   int mouse_down;
+  volatile uintptr_t pump_owner; /* thread que esta tirando eventos do WIN (pump_events) */
+  int pump_depth;
+  uint64_t pump_since;
   struct wgdi stock[21]; /* 0..19 do GetStockObject (18 DC_BRUSH, 19 DC_PEN); 20 = bitmap padrao do DC de memoria */
   struct wgdi sysbrush[31];
   /* bandeja (Shell_NotifyIconW, so com SET BANDEJA=1): id no kernel = indice + 1 */

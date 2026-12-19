@@ -120,12 +120,12 @@ struct vmreg* vm_reserve(size_t n, int kind, int committed) {
    * kernel. */
   {
     int tight = wlow_tight();
-    if (n <= (16u << 20) && !tight) raw = k_malloc_aligned((unsigned)n, 0x10000);
+    if (n <= (16u << 20) && !tight) raw = wlow_alloc_keep((unsigned)n, 0x10000);
     if (!raw) {
       raw = k_hmalloc(n, 0x10000);
       high = raw != 0;
     }
-    if (!raw && n < 0xFFF00000u && !tight) raw = k_malloc_aligned((unsigned)n, 0x10000);
+    if (!raw && n < 0xFFF00000u && !tight) raw = wlow_alloc_keep((unsigned)n, 0x10000);
     if (raw && !high && n >= (4u << 20)) wlogx("VirtualAlloc: na arena baixa, bytes ", (uint64_t)n);
   }
   if (!raw) {
@@ -279,6 +279,24 @@ void* WINAPI wVirtualAlloc(void* addr, size_t n, DWORD type, DWORD prot) {
   }
   if (!addr) {
     r = 0;
+#ifdef __i386__
+    /* A reserva de 32 bits gasta RAM da arena baixa (nao ha memoria virtual
+     * aqui). O coletor do .NET reserva segmentos de 16 MB enquanto o pedido
+     * e atendido, e so coleta de verdade quando a reserva falha: extraindo o
+     * .7z do Point Blank ele levou a arena a zero em 40 s e quem ficou sem
+     * memoria foi a abertura de arquivo. Com a arena no fim, o bloco grande
+     * e recusado e o programa coleta ou trata o erro. */
+    if (n >= (4u << 20)) {
+      unsigned lt = 0, lf = 0;
+      k_meminfo(&lt, &lf);
+      if (lf < n || lf - n < W32_FOLGA_MIN) {
+        wlogx("VirtualAlloc (32 bits): recusado, arena baixa no fim; bytes pedidos ", (uint64_t)n);
+        wlogx("  livre na arena ", lf);
+        wset_lasterr(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+      }
+    }
+#endif
     /* memoria virtual primeiro (quadros do heap alto, pagina a pagina): a
      * arena abaixo de 4 GB acabava com o PartitionAlloc/V8 de 4 processos
      * do Chromium. Reserva sem commit grande: so enderecos. */
@@ -755,14 +773,33 @@ struct memstatusex {
 };
 static WINAPI BOOL GlobalMemoryStatusEx(struct memstatusex* s) {
   uint64_t t = 0, a = 0;
+#ifdef __i386__
+  /* WINE32: o processo so tem a arena abaixo de 4 GB (~1,5 GB, dividida com
+   * o sistema todo). Com a RAM da maquina (62 GB, carga de 30%) o coletor
+   * do .NET nao via pressa nenhuma: o ZLauncher extraindo o .7z do Point
+   * Blank deixou a arena com 148 MB livres (18/12/2026). Agora a carga e a
+   * da arena, e o coletor aperta quando ela enche. */
+  unsigned lt = 0, lf = 0;
+  k_meminfo(&lt, &lf);
+  /* com uma folga escondida: o coletor do .NET so aperta acima de 90% de
+   * carga, e 10% desta arena (150 MB) e pouco para o resto do sistema */
+  t = lt > 2 * W32_FOLGA_INFO ? lt - W32_FOLGA_INFO : lt;
+  a = lf > W32_FOLGA_INFO ? lf - W32_FOLGA_INFO : 0;
+#else
   wmem_info(&t, &a);
+#endif
   s->total_phys = t;
   s->avail_phys = a;
   s->load = t ? (DWORD)(100 - a * 100 / t) : 50;
   s->total_page = s->total_phys;
   s->avail_page = s->avail_phys;
+#ifdef __i386__
+  s->total_virt = 0x7FFE0000ull;
+  s->avail_virt = a;
+#else
   s->total_virt = 0x7FFFFFFE0000ull;
   s->avail_virt = 0x7FFF00000000ull;
+#endif
   s->avail_ext = 0;
   return 1;
 }

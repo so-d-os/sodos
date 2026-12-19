@@ -2446,6 +2446,29 @@ static WINAPI BOOL GetMessageA(void* msg, HANDLE h, DWORD a, DWORD b) {
   fn f = W("GetMessageW", fn);
   return f ? f(msg, h, a, b) : 0;
 }
+/* ntdll: mensagens para o depurador. Sem depurador nao fazem nada (devolvem
+ * STATUS_SUCCESS). Faltando, a chamada era fatal: o ZLauncher (WPF) saia com
+ * 0xC0000139 ao abrir o CHECK, em "funcao nao implementada: DbgPrintEx". As
+ * duas primeiras tem argumentos variaveis (no i386 o gcc as trata como cdecl
+ * mesmo com o stdcall do WINAPI). */
+static WINAPI uint32_t DbgPrintEx(uint32_t comp, uint32_t level, const char* fmt, ...) {
+  (void)comp;
+  (void)level;
+  (void)fmt;
+  return 0;
+}
+static WINAPI uint32_t DbgPrint(const char* fmt, ...) {
+  (void)fmt;
+  return 0;
+}
+static WINAPI uint32_t vDbgPrintEx(uint32_t comp, uint32_t level, const char* fmt, void* ap) {
+  (void)comp;
+  (void)level;
+  (void)fmt;
+  (void)ap;
+  return 0;
+}
+
 /* MEMORYSTATUS (x64) tem o mesmo comeco do MEMORYSTATUSEX */
 static WINAPI void GlobalMemoryStatus(uint8_t* ms) {
   typedef BOOL(WINAPI * fn)(void*);
@@ -2455,8 +2478,23 @@ static WINAPI void GlobalMemoryStatus(uint8_t* ms) {
   memset(ex, 0, sizeof(ex));
   *(DWORD*)ex = sizeof(ex);
   if (f) f(ex);
-  memcpy(ms + 4, ex + 4, sizeof(void*) == 8 ? 52 : 28);
-  *(DWORD*)ms = sizeof(void*) == 8 ? 56 : 32;
+  if (sizeof(void*) == 8) {
+    memcpy(ms + 4, ex + 4, 52);
+    *(DWORD*)ms = 56;
+  } else {
+    /* MEMORYSTATUS de 32 bits: campos de 4 bytes (a copia direta punha a
+     * metade alta do total no lugar do livre); o que passa de 2 GB fica em
+     * 2 GB, como no Windows */
+    int i;
+    *(DWORD*)ms = 32;
+    *(DWORD*)(ms + 4) = *(DWORD*)(ex + 4);
+    for (i = 0; i < 6; i++) {
+      uint64_t v;
+      memcpy(&v, ex + 8 + 8 * i, 8);
+      if (v > 0x7FFFFFFFu) v = 0x7FFFFFFFu;
+      *(DWORD*)(ms + 8 + 4 * i) = (DWORD)v;
+    }
+  }
 }
 
 /* dwmapi: sem composicao com desfoque; o GDK so pede */
@@ -3051,7 +3089,7 @@ const struct wine_sym api64_syms[] = {
     S(SystemParametersInfoA), S(GetUserObjectInformationA), S(RegisterClassA), S(RegisterClassExA), S(GetClassInfoExA), S(SendMessageA), S(PostMessageA),
     S(DefWindowProcA), S(CallWindowProcA), S(PeekMessageA), S(DispatchMessageA), S(IsDialogMessageA),
     S(GetWindowLongA), S(SetWindowLongA), S(GetWindowLongPtrA), S(SetWindowLongPtrA), S(GetMessageA),
-    S(GlobalMemoryStatus), S(DwmEnableBlurBehindWindow), S(LoadCursorA), S(LoadImageA), S(GlobalAddAtomA),
+    S(DbgPrintEx), S(DbgPrint), S(vDbgPrintEx), S(GlobalMemoryStatus), S(DwmEnableBlurBehindWindow), S(LoadCursorA), S(LoadImageA), S(GlobalAddAtomA),
     S(GlobalAddAtomW), S(GlobalFindAtomW), S(GlobalDeleteAtom), S(GlobalGetAtomNameW), S(GetCursor),
     S(CreateCursor), {"DestroyCursor", (void*)caret_ok1}, S(GetUpdateRgn), S(GetGraphicsMode), S(ChildWindowFromPoint),
     S(ShowOwnedPopups), S(SetWindowFeedbackSetting), S(GetColorDirectoryW), S(SetThreadErrorMode),

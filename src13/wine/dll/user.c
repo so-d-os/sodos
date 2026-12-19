@@ -377,11 +377,27 @@ static WINAPI uintptr_t SetClassLongPtrW(HANDLE h, int idx, uintptr_t v) {
 }
 
 /* ---------- mensagens enviadas ---------- */
+/* WINEDEBUG: mensagens de estado que chegam a uma janela de topo (enviadas ou
+ * tiradas da fila), para seguir um dialogo modal (ZLauncher: o OK das opcoes
+ * de instalacao). como: 1 enviada, 2 da fila */
+static void top_msg_log(struct wwin* w, DWORD m, uintptr_t wp_, int como) {
+  if (!wine_debug || !w || w->parent) return;
+  switch (m) {
+    case 0x02: case 0x06: case 0x07: case 0x08: case 0x0A: case 0x10: case 0x12: case 0x18: case 0x1C: case 0x1F:
+    case 0x86: case 0x100: case 0x112: case 0x201: case 0x202: case 0x215:
+      wlogx(como == 1 ? "msg de topo enviada (m<<32|hwnd) " : "msg de topo da fila (m<<32|hwnd) ",
+            (uint64_t)m << 32 | (uint32_t)(uintptr_t)w);
+      wlogx("  wparam ", (uint64_t)wp_);
+      break;
+    default: break;
+  }
+}
 intptr_t wsend(struct wwin* w, DWORD m, uintptr_t wp_, intptr_t lp) {
   struct wgui* g;
   struct sentmsg s;
   struct wproc* p;
   if (!w || w->destroyed || !w->proc) return 0;
+  top_msg_log(w, m, wp_, 1);
   /* mesma thread, ou controle embutido (sem estado de thread): chama direto */
   if (w->thread == me() || (w->cls->kind != CK_APP && !w->cls->sub) || !w->thread) return w->proc(w, m, wp_, lp);
   /* outra thread: entra na fila dela e espera ela atender (no GetMessage) */
@@ -1417,6 +1433,7 @@ void win_destroy(struct wwin* w) {
   if (!w || w->destroyed) return;
   /* filhas primeiro */
   for (c = w->child; c; c = c->sibling) win_destroy(c);
+  if (wine_debug && !w->parent) wlogx("janela de topo destruida, hwnd ", (uint64_t)(uintptr_t)w);
   wsend(w, WM_DESTROY, 0, 0);
   wsend(w, WM_NCDESTROY, 0, 0);
   w->destroyed = 1;
@@ -1445,7 +1462,10 @@ void win_destroy(struct wwin* w) {
       }
     if (win_top(w)->focus == w) win_top(w)->focus = 0;
   }
-  if (g->capture == w) g->capture = 0;
+  if (g->capture == w) {
+    g->capture = 0;
+    g->capture_expl = 0;
+  }
   if (g->active == w) g->active = active_after(g, w);
   /* A superficie (largura x altura x 4 na arena baixa) ficava ate o fim do
    * processo: o navegador do Chrome cria e destroi pop-ups o tempo todo
@@ -2151,6 +2171,11 @@ static WINAPI HANDLE SetFocus(HANDLE h) {
   if (!w) return 0;
   t = win_top(w);
   old = t->focus;
+  if (wine_debug && !w->parent) { /* DIAG-FOCO */
+    struct wmod* mm = pe_from_addr((uintptr_t)__builtin_return_address(0));
+    wlogx("SetFocus de topo, hwnd ", (uint64_t)(uintptr_t)h);
+    wlog("  chamado por ", mm ? mm->name : "?");
+  }
   win_set_focus(w);
   return old;
 }
@@ -2168,6 +2193,7 @@ static WINAPI HANDLE SetActiveWindow(HANDLE h) {
   struct wgui* g = gui_get();
   struct wwin* w = win_of(h);
   HANDLE old = g ? g->active : 0;
+  if (wine_debug) wlogx("SetActiveWindow/Foreground, hwnd ", (uint64_t)(uintptr_t)h); /* DIAG-FOCO */
   if (w && g) {
     g->active = win_top(w);
     g->active->z = ++g->zseq;
@@ -2244,19 +2270,24 @@ static WINAPI HANDLE GetCapture(void) {
  * abrir o contrato, pedia SetCapture de novo a cada clique, e o OK do
  * contrato soltava o botao no INSTALL: um contrato novo por OK. */
 static void capture_set(struct wgui* g, struct wwin* nw) {
-  struct wwin* old = g->capture;
+  struct wwin* old;
+  wlock();
+  old = g->capture;
   g->capture = nw;
+  g->capture_expl = nw != 0;
+  wunlock();
   if (old && old != nw && !old->destroyed) wsend(old, 0x0215 /* WM_CAPTURECHANGED */, 0, (intptr_t)(uintptr_t)nw);
 }
 static WINAPI HANDLE SetCapture(HANDLE h) {
   struct wgui* g = gui_get();
   HANDLE old = g ? g->capture : 0;
   if (g) capture_set(g, win_of(h));
-  if (wine_debug >= 2) wlogx("SetCapture ", (uint64_t)(uintptr_t)h);
+  if (wine_debug) wlogx("SetCapture ", (uint64_t)(uintptr_t)h); /* DIAG-FOCO */
   return old;
 }
 static WINAPI BOOL ReleaseCapture(void) {
   struct wgui* g = gui_get();
+  if (g && wine_debug && g->capture) wlogx("ReleaseCapture, estava em ", (uint64_t)(uintptr_t)g->capture); /* DIAG-FOCO */
   if (g) capture_set(g, 0);
   return 1;
 }
@@ -2600,8 +2631,22 @@ static void mouse_msg(struct wgui* g, struct wwin* root, DWORD m, int key, int c
       wlog("  janela de topo da classe ", t8);
     }
   }
-  if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) g->capture = target;
-  if (m == WM_LBUTTONUP) g->capture = 0;
+  /* Botao apertado: a janela fica com o rato ate ele soltar (captura do
+   * botao). A captura pedida pelo programa (SetCapture) so sai quando ele
+   * chama ReleaseCapture, como no Windows: antes o botao solto a apagava em
+   * silencio, e se o programa tinha pedido a captura um instante antes (o
+   * WPF, ao tratar o WM_LBUTTONDOWN) o ReleaseCapture dele ja nao achava
+   * captura e o WM_CAPTURECHANGED nao saia. O WPF so larga a captura dele com
+   * esse aviso: o campo ou o botao seguia "com o rato", os cliques seguintes
+   * nao pegavam e cada clique no dialogo de Login do ZLauncher soltava o
+   * START de novo (um Login novo por clique). */
+  wlock();
+  if ((m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) && g->capture != target) {
+    g->capture = target;
+    g->capture_expl = 0;
+  }
+  if (m == WM_LBUTTONUP && !g->capture_expl) g->capture = 0;
+  wunlock();
   if (sc) q_push(g, target, WM_SETCURSOR, (uintptr_t)target, 1 | (intptr_t)WM_MOUSEMOVE << 16, 0);
   glm_client(g, target, &x, &y); /* jogo OpenGL escalado: o ponto da imagem dele */
   q_push(g, target, m, (uintptr_t)key, ((intptr_t)(y & 0xFFFF) << 16) | (x & 0xFFFF), 0);
@@ -3227,6 +3272,7 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
         if (root) break;
         c = g->capture ? g->capture : g->canvas_main;
         g->capture = 0;
+        g->capture_expl = 0;
         if (c) q_push(g, c, 0x0215, 0, 0, 0);                      /* WM_CAPTURECHANGED */
         if (g->canvas_main) q_push(g, g->canvas_main, 0x001F, 0, 0, 0); /* WM_CANCELMODE */
         if (g->canvas_main) q_push(g, g->canvas_main, 0x001C, 0, 0, 0); /* WM_ACTIVATEAPP, sai */
@@ -3275,13 +3321,36 @@ static void pump_scr(struct wgui* g, struct wwin* root, int id) {
   }
 }
 
+/* Uma thread por vez tira os eventos do WIN. Toda thread com laco de mensagens
+ * chega aqui (next_message); com duas ao mesmo tempo, uma pegava o apertar e
+ * a outra o soltar do mesmo clique e os dois entravam na fila trocados
+ * (WM_LBUTTONUP antes do WM_LBUTTONDOWN): o clique nao valia. No ZLauncher
+ * (WPF + CEF num processo so) o INSTALL e o X falhavam assim, uma vez em
+ * poucas. A mesma thread pode reentrar (laco modal dentro de uma mensagem
+ * enviada daqui); dona parada ha mais de 1 s (laco modal, thread morta) perde
+ * a vez. */
 static void pump_events(struct wgui* g) {
+  uintptr_t self = me();
   int i;
+  if (g->pump_owner != self) {
+    if (!__sync_bool_compare_and_swap(&g->pump_owner, 0, self)) {
+      uintptr_t o = g->pump_owner;
+      if (!o || wnow_ms() - g->pump_since < 1000) return;
+      if (!__sync_bool_compare_and_swap(&g->pump_owner, o, self)) return;
+    }
+    g->pump_depth = 0;
+    g->pump_since = wnow_ms();
+  }
+  g->pump_depth++;
   if (g->tray_n) tray_pump(g);
   if (g->canvas_open) pump_scr(g, 0, -1);
   for (i = 0; i < 8; i++) {
     struct wwin* w = g->xtra[i].w;
     if (w) pump_scr(g, w, g->xtra[i].id);
+  }
+  if (g->pump_owner == self && --g->pump_depth <= 0) {
+    g->pump_depth = 0;
+    __sync_bool_compare_and_swap(&g->pump_owner, self, 0);
   }
 }
 
@@ -3408,6 +3477,7 @@ intptr_t WINAPI wDispatchMessageW(const struct msg* m) {
     ole_drop_msg(w, (uint8_t*)m->wparam, m->lparam);
     return 0;
   }
+  top_msg_log(w, m->message, m->wparam, 2);
   return w->proc ? w->proc(w, m->message, m->wparam, m->lparam) : 0;
 }
 static WINAPI BOOL PostMessageW(HANDLE h, DWORD m, uintptr_t wp_, intptr_t lp) {
@@ -4305,6 +4375,30 @@ static WINAPI BOOL UpdateLayeredWindow(HANDLE h, HANDLE dd, const struct point* 
   wsignal_global();
   return 1;
 }
+
+/* UpdateLayeredWindowIndirect: o mesmo, com os argumentos numa estrutura (e o
+ * retangulo sujo, que aqui nao poupa nada). O WPF usa esta nas janelas com
+ * AllowsTransparency; sem ela o milcore dava UCEERR_RENDERTHREADFAILURE
+ * (0x88980406) e o ZLauncher caia ao abrir o dialogo do CHECK. */
+struct ulw_info {
+  DWORD size;
+  HANDLE dst;
+  const struct point* pt;
+  const int32_t* sz;
+  HANDLE src;
+  const struct point* sp;
+  DWORD key;
+  const struct blendfn* bl;
+  DWORD flags;
+  const struct rect* dirty;
+};
+static WINAPI BOOL UpdateLayeredWindowIndirect(HANDLE h, const struct ulw_info* i) {
+  if (!i) {
+    wset_lasterr(87);
+    return 0;
+  }
+  return UpdateLayeredWindow(h, i->dst, i->pt, i->sz, i->src, i->sp, i->key, i->bl, i->flags);
+}
 /* Janela em camadas pintada pelo WM_PAINT (alfa constante ou cor-chave):
  * aqui opaca, como uma janela comum. */
 static WINAPI BOOL SetLayeredWindowAttributes(HANDLE h, DWORD key, uint8_t a, DWORD fl) {
@@ -4349,7 +4443,7 @@ const struct wine_sym gui_syms[] = {
     S(MonitorFromWindow), S(MonitorFromPoint), S(GetMonitorInfoW), S(MessageBeep), S(SetUserObjectInformationW),
     S(WaitForInputIdle), S(SetProcessDefaultLayout), S(FlashWindowEx),
     S(IsWindowUnicode), S(SetRect), S(SetRectEmpty), S(CopyRect), S(OffsetRect), S(InflateRect), S(PtInRect),
-    S(IsRectEmpty), S(EqualRect), S(IntersectRect), S(UnionRect), S(UpdateLayeredWindow),
+    S(IsRectEmpty), S(EqualRect), S(IntersectRect), S(UnionRect), S(UpdateLayeredWindow), S(UpdateLayeredWindowIndirect),
     S(SetLayeredWindowAttributes),
     {0, 0}};
 

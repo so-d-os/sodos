@@ -153,7 +153,27 @@ char* wpath(const char* in, char* out, int max) {
   /* C: sem unidade C: no SODOS: e a unidade do sistema, vira D:. O Lucrativo
    * guarda o banco como "localhost:c:\Lucrativo\dados\..." e o servidor do
    * Firebird abre esse caminho. */
-  if (o >= 2 && (out[0] | 32) == 'c' && out[1] == ':' && !(k_drive_mask() & 4u)) out[0] = 'D';
+  if (o >= 2 && (out[0] | 32) == 'c' && out[1] == ':') {
+    int real = (k_drive_mask() & 4u) != 0;
+    /* Com uma unidade C: montada (neste PC, um disco de exemplos de poucos
+     * KB onde nao se cria pasta): so o que ja existe nela fica nela (a raiz e
+     * o primeiro nome do caminho). O resto e "a unidade do sistema" e vai para
+     * D:, como sem unidade C:. O instalador do Point Blank (NSIS, a pasta Zepetto em C:
+     * pelo /D=) falhava no CreateDirectory e o ZLauncher parava em
+     * "Could not find a part of the path" (18/12/2026). */
+    if (real && o > 3 && out[2] == '\\') {
+      char top[64];
+      int k = 0;
+      while (k < 60 && 3 + k < o && out[3 + k] != '\\') k++;
+      if (k < 60) {
+        memcpy(top, out, (size_t)(3 + k));
+        top[0] = 'C';
+        top[3 + k] = 0;
+        if (!wstat(top, 0)) real = 0;
+      }
+    }
+    if (!real) out[0] = 'D';
+  }
   appdata_disk(out, max);
   return out;
 }
@@ -682,7 +702,16 @@ static int fdirect_extend(struct wobj* f, uint64_t want) {
  * crescia com k_realloc e parava em 128 MB: de 128 para 192 MB faltava um
  * bloco contiguo na arena abaixo de 4 GB, e o WriteFile dava ERROR_DISK_FULL.
  * Os temporarios de /d//WINE//TEMP continuam em RAM (ver RAM_MIN). */
+/* WINE32: a copia em memoria sai da arena baixa (nao ha RAM acima de 4 GB
+ * para o processo de 32 bits) e cresce dobrando, entao um arquivo de 17 MB
+ * pede 32 MB contiguos. Com a arena picada o pedido falha: o ZLauncher
+ * (Point Blank) parava a extracao do .7z com ERROR_DISK_FULL no primeiro
+ * pacote de mais de 16 MB, com 377 GB livres no disco (18/12/2026). */
+#ifdef __i386__
+#define DIRECT_AT (4u << 20)
+#else
 #define DIRECT_AT (32u << 20)
+#endif
 #define LONG_MS 3000u /* handle aberto ha mais que isto: modo direto na escrita */
 #define F_NODIRECT 4u /* a unidade nao grava no lugar (FAT16, RAM): fica na memoria */
 static int fgo_direct(struct wobj* f) {
@@ -1105,6 +1134,12 @@ BOOL wfile_write(struct wobj* f, const void* buf, DWORD n, DWORD* done, struct o
      * trocados pelo Google, e a sessao caia ("Verify it's you", 14/12/2026).
      * No Windows o que o WriteFile entregou sobrevive ao fim do processo. */
     if (!fdirect(f) && !(f->u2 & F_NODIRECT) && k_ms() - f->born_ms > LONG_MS) fgo_direct(f);
+    /* sem memoria para a copia crescer: grava no lugar em vez de responder
+     * "disco cheio" (so falha se a unidade nao grava no lugar) */
+    if (!fdirect(f) && !grow(f, (pos > f->size ? pos : f->size) + n)) {
+      wlogx("WriteFile: sem memoria para a copia do arquivo, vai ao modo direto, bytes ", f->size);
+      fgo_direct(f);
+    }
     if (fdirect(f)) {
       int rc;
       fdirect_size(f);
@@ -1263,6 +1298,7 @@ static WINAPI BOOL SetEndOfFile(HANDLE h) {
   struct wobj* f = wh_get(h, OBJ_FILE);
   if (!f || !f->writable) return 0;
   if (!fdirect(f) && f->pos > DIRECT_AT) fgo_direct(f);
+  if (!fdirect(f) && !grow(f, f->pos)) fgo_direct(f); /* sem memoria para a copia */
   if (fdirect(f)) {
     int rc;
     fdirect_size(f);
@@ -1717,6 +1753,7 @@ static WINAPI BOOL CreateDirectoryA(const char* name, void* sa) {
   int r = k_mkdir(wfpath(name, p, (int)sizeof(p)));
   (void)sa;
   if (r != 0 && r != 1 && dir_exists(p)) r = 1;
+  if (wine_debug) wlog(r == 0 ? "CreateDirectoryA " : r == 1 ? "CreateDirectoryA (ja existe) " : "CreateDirectoryA (falhou) ", p);
   if (r == 1) wset_lasterr(ERROR_ALREADY_EXISTS);
   else if (r) wset_lasterr(ERROR_PATH_NOT_FOUND);
   if (is_lock_path(p)) wlog(r == 0 ? "trava pega: " : r == 1 ? "trava ocupada: " : "trava: mkdir falhou ", p);

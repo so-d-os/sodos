@@ -1215,6 +1215,68 @@ out:
 }
 #endif
 
+#ifdef __i386__
+/* WINE32: reserva para a DLL gigante da pasta do programa. A libcef.dll (CEF,
+ * 119 MB de imagem) so carrega depois do .NET e do resto do programa, e ate
+ * la os blocos pequenos do processo (que preferem enderecos baixos) roem o
+ * unico buraco grande de uma arena picada: 1195 MB livres, um buraco de
+ * 120 MB, e o ZLauncher saia com 0xC0000139 (18/12/2026). O bloco e pego
+ * quando o EXE carrega e entregue ao carregador quando a DLL chega; se ela
+ * nao vier, o kernel o solta no fim do processo. */
+static struct big_slot {
+  struct wproc* p;
+  DWORD pid;
+  uint8_t* blk;
+  uint32_t size;
+} big_slots[8];
+static void big_slot_reserve(const char* exe_path) {
+  struct wproc* p = wp();
+  char cand[300];
+  uint8_t hdr[1024];
+  uint32_t pe_off, size_image;
+  uint8_t* b;
+  int n = (int)strlen(exe_path), i, k = -1;
+  if (n + 12 >= (int)sizeof(cand)) return;
+  strcpy(cand, exe_path);
+  while (n > 0 && cand[n - 1] != '\\' && cand[n - 1] != '/') n--;
+  strcpy(cand + n, "libcef.dll");
+  if (k_fsize(cand) < (int)(64u << 20)) return;
+  if (k_fread(cand, 0, (char*)hdr, (int)sizeof(hdr)) != (int)sizeof(hdr)) return;
+  memcpy(&pe_off, hdr + 0x3c, 4);
+  if (pe_off > sizeof(hdr) - 0x60 || hdr[pe_off] != 'P' || hdr[pe_off + 1] != 'E') return;
+  memcpy(&size_image, hdr + pe_off + 24 + 56, 4);
+  if (size_image < (64u << 20) || size_image > (512u << 20)) return;
+  b = (uint8_t*)k_malloc_aligned(size_image, 0x10000);
+  if (!b) {
+    wlogx("reserva para a libcef.dll: sem bloco contiguo, bytes ", size_image);
+    return;
+  }
+  wlock();
+  for (i = 0; i < 8; i++)
+    if (!big_slots[i].blk || big_slots[i].pid != (big_slots[i].p ? big_slots[i].p->pid : 0)) k = i;
+  if (k < 0) k = 0; /* cheia: a mais antiga fica sem registro (o kernel solta no fim do dono) */
+  big_slots[k].p = p;
+  big_slots[k].pid = p->pid;
+  big_slots[k].blk = b;
+  big_slots[k].size = size_image;
+  wunlock();
+  wlogx("reserva para a libcef.dll guardada, bytes ", size_image);
+}
+static uint8_t* big_slot_take(uint32_t size) {
+  struct wproc* p = wp();
+  uint8_t* b = 0;
+  int i;
+  wlock();
+  for (i = 0; i < 8 && !b; i++)
+    if (big_slots[i].blk && big_slots[i].p == p && big_slots[i].pid == p->pid && big_slots[i].size >= size) {
+      b = big_slots[i].blk;
+      big_slots[i].blk = 0;
+    }
+  wunlock();
+  return b;
+}
+#endif
+
 struct wmod* pe_load(const char* name, int is_exe) {
   int fixed = 0;
   char path[300];
@@ -1223,6 +1285,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
   uint8_t* file;
   uint8_t* base;
   int fsz, i, cached = 0, high = 0, trimmed = 0;
+  int stream_fsz = 0; /* WINE32: > 0 = secoes lidas direto do disco (tamanho do arquivo) */
   if (!is_exe) {
     m = pe_find(name);
     if (m) return m;
@@ -1265,6 +1328,15 @@ struct wmod* pe_load(const char* name, int is_exe) {
       fsz = need;
       trimmed = 1;
     }
+  }
+  /* Imagem grande: so os cabecalhos vao para a memoria e cada secao e lida
+   * do disco direto no lugar. A copia inteira do arquivo pedia um segundo
+   * bloco contiguo do tamanho da DLL (libcef.dll: 117 MB de arquivo mais
+   * 119 MB de imagem), que uma arena picada nao tem. */
+  if (!cached && fsz >= (int)(32u << 20)) {
+    stream_fsz = fsz;
+    fsz = 256 * 1024;
+    trimmed = 1;
   }
 #endif
   /* grande: lido direto em memoria compartilhada, que vira o cache (acima de
@@ -1359,7 +1431,10 @@ struct wmod* pe_load(const char* name, int is_exe) {
        * 260 MB de imagem cada */
       base = (uint8_t*)k_hmalloc(pi.size_image, 0x10000);
       high = base != 0;
-      if (!base) base = (uint8_t*)k_malloc_aligned(pi.size_image, 0x10000);
+#ifdef __i386__
+      if (!base && !is_exe && pi.size_image >= (64u << 20)) base = big_slot_take(pi.size_image);
+#endif
+      if (!base) base = (uint8_t*)wlow_alloc_keep(pi.size_image, 0x10000);
     }
   }
   if (!base) {
@@ -1373,7 +1448,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
     const uint8_t* s = pi.sect + 40 * i;
     uint32_t vsz = RD32(s + 8), va = RD32(s + 12), rsz = RD32(s + 16), roff = RD32(s + 20);
     uint32_t n = rsz < vsz || !vsz ? rsz : vsz;
-    if (va + (vsz > rsz ? vsz : rsz) > pi.size_image || roff + n > (uint32_t)fsz) {
+    if (va + (vsz > rsz ? vsz : rsz) > pi.size_image || roff + n > (uint32_t)(stream_fsz ? stream_fsz : fsz)) {
       wsay(path, ": secao fora da imagem");
       if (!fixed) {
         if (high) k_hfree(base);
@@ -1382,7 +1457,16 @@ struct wmod* pe_load(const char* name, int is_exe) {
       if (!cached) img_file_free(file, fsz);
       return 0;
     }
-    memcpy(base + va, file + roff, n);
+    if (!stream_fsz) memcpy(base + va, file + roff, n);
+    else if (n && k_fread(path, roff, (char*)(base + va), (int)n) != (int)n) {
+      wsay("erro lendo uma secao de ", path);
+      if (!fixed) {
+        if (high) k_hfree(base);
+        else k_free(base);
+      }
+      img_file_free(file, fsz);
+      return 0;
+    }
   }
   if (!cached) img_file_free(file, fsz);
   /* daqui em diante a imagem mapeada tem os cabecalhos */
@@ -1417,6 +1501,9 @@ struct wmod* pe_load(const char* name, int is_exe) {
   if (is_exe) {
     wp()->exe = m;
     *(uintptr_t*)(wp()->peb + PEB_IMAGEBASE) = (uint64_t)(uintptr_t)base;
+#ifdef __i386__
+    big_slot_reserve(path);
+#endif
   }
   wlog("carregado ", path);
   if (wine_debug) wlogx("  base ", (uint64_t)(uintptr_t)base);

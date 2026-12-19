@@ -752,6 +752,29 @@ static void ws_free(void* p) {
   wgunlock(&s->lk[c]);
 }
 
+/* WINE32: tudo sai da arena abaixo de 4 GB, e ela fica picada (18/12/2026:
+ * 1199 MB livres, maior bloco 122 MB). Um bloco medio (segmento de 16 MB do
+ * coletor do .NET, imagem de DLL) caia no maior buraco e depois nao sobrava
+ * onde por a libcef.dll de 119 MB: o ZLauncher saia com 0xC0000139. Aqui o
+ * maior buraco fica guardado por um bloco provisorio enquanto o pedido e
+ * atendido em outro lugar; se nao couber em outro lugar, usa o buraco. */
+void* wlow_alloc_keep(unsigned n, unsigned align) {
+#ifdef __i386__
+  static const unsigned try_mb[3] = {120, 96, 64};
+  void* ph = 0;
+  void* p;
+  int i;
+  if (n >= (64u << 20) || n < (256u << 10)) return k_malloc_aligned(n, align);
+  for (i = 0; i < 3 && !ph; i++) ph = k_malloc_aligned(try_mb[i] << 20, 0x10000);
+  p = k_malloc_aligned(n, align);
+  if (ph) k_free(ph);
+  if (!p && ph) p = k_malloc_aligned(n, align);
+  return p;
+#else
+  return k_malloc_aligned(n, align);
+#endif
+}
+
 void* wheap_alloc(size_t n) {
   void* p = 0;
   struct wsheap* s;
