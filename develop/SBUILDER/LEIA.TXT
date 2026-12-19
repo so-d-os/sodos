@@ -10,7 +10,7 @@ Uso
   SBUILDER          tela cheia. F1 ajuda, F4 liga o vigia de novo,
                     F5 atualiza, F10 ou ESC sai.
   SBUILDER -l       imprime o estado e sai (scripts, saida desviada).
-  SBUILDER -c KERNEL WINE APPS WIN
+  SBUILDER -c KERNEL WINE APPS WIN PAK
                     pede a compilacao e sai (o mesmo do F2).
 
 Iniciar uma compilacao (F2)
@@ -31,6 +31,10 @@ cancela. Os marcados rodam na VM, um depois do outro, na arvore de verdade
           make install-gerados (os .ICN dos temas e as miniaturas). O nucleo
           do WIN (video\visual.c) esta no kernel: a tecla W marca KERNEL e
           WIN juntos.
+  PAK     o pacote de boot: make sodos.pak. Compila o FAT32.DLL e o
+          DISKSYNC.EXE se mudaram e junta os dois com o tools/mkpak (a lista
+          e o PAK_FILES do src13\Makefile). O kernel poe esses arquivos no Z:
+          a cada boot.
 
 So compila: nao instala nada no BOOT nem em D:\SODOS. A linha "Pedido" da
 tela mostra a fila e, no fim, o resultado de cada um (ok, ERRO n, e o build
@@ -69,6 +73,8 @@ marcar o que precisa), ENTER pede a confirmacao e instala, ESC cancela.
           recarrega o WIN: reaplica o tema em uso relendo os arquivos (como o
           TEMAAPL) e encerra o WINMENU residente, para a tecla Win abrir o
           novo. Programas abertos ficam com o EXE antigo ate fechar.
+  PAK     src13\sodos.pak -> D:\BOOT\SODOS.PAK (vale no reboot). So instala
+          um arquivo com o cabecalho SODOSPAK.
 
 "Precisa atualizar" = o compilado e diferente do instalado E mais novo que
 ele. Antes de trocar, cada arquivo vai para

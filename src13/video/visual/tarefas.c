@@ -462,7 +462,8 @@ static int desk_find(const char* path, char* out, int max);
 static void ma_abre(const char* motivo) {
   char exe[48];
   if (ma_rodando() || launch_pending) return;
-  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe))) {
+  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe)) &&
+      !desk_find("D:\\MEMAVISO.EXE", exe, (int)sizeof(exe))) {
     app_status_set("pouca memoria: encerre algum programa");
     return;
   }

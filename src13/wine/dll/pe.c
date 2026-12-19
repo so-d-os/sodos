@@ -1182,6 +1182,41 @@ static void img_file_free(uint8_t* file, int fsz) {
   else k_free(file);
 }
 
+#ifndef __i386__
+/* 64 bits: o pedido acima de 4 GB falhou (cota do SET HIMEM ou nenhum bloco
+ * contiguo) e a imagem, ou a copia do arquivo dela, cairia na arena baixa,
+ * que e de todos e pouca (887 MB num PC com 943 MB de RAM abaixo de 4 GB). Em
+ * 19/12/2026 o claude.exe do Code (392 MB de imagem, 307 MB de arquivo) caiu
+ * ali sem aviso: sobraram 100 MB, o ZLauncher (32 bits) nao abria e cada
+ * claude.exe novo (o rg do Grep) saia com "sem memoria para a imagem". Agora
+ * a queda vai para a serial com os numeros, e o que e grande nao cai (1): o
+ * programa nao abre e os outros seguem.
+ * Teto: 64 MB ou 1/8 da arena baixa, o maior (887 MB: 110 MB; num PC com
+ * 3 GB de arena: 384 MB). Sem RAM acima de 4 GB ou com SET HIMEM=0 (cota 0)
+ * a arena baixa e o unico lugar: vale tudo. */
+static int low_too_big(const char* path, uint64_t size, const char* what) {
+  void k_hminfo(uint64_t* quota, uint64_t* used, uint64_t* total_ram);
+  uint64_t q = 0, u = 0, t = 0;
+  unsigned lt = 0, lf = 0, lim;
+  k_hminfo(&q, &u, &t);
+  k_meminfo(&lt, &lf);
+  wlog("nao coube acima de 4 GB: ", path);
+  wlog("  o que: ", what);
+  wlogx("  tamanho (MB) ", size >> 20);
+  wlogx("  HIMEM cota (MB) ", q >> 20);
+  wlogx("  HIMEM usado (MB) ", u >> 20);
+  wlogx("  RAM total (MB) ", t >> 20);
+  wlogx("  arena baixa livre (MB) ", (uint64_t)(lf >> 20));
+  lim = lt / 8u;
+  if (lim < (64u << 20)) lim = 64u << 20;
+  if (!q || size < lim) return 0;
+  wsay(path, ": sem memoria acima de 4 GB (SET HIMEM, ou feche programas); grande demais para a arena baixa");
+  return 1;
+}
+#else
+#define low_too_big(path, size, what) 0
+#endif
+
 #ifdef __i386__
 /* Bytes do arquivo que a imagem usa: cabecalhos e o fim da ultima secao. O
  * resto e "overlay" (instaladores Inno Setup e NSIS guardam ali os dados:
@@ -1344,6 +1379,7 @@ struct wmod* pe_load(const char* name, int is_exe) {
    * 935 MB que antes ocupavam a arena baixa) */
   if (!file && fsz >= (int)IMG_CACHE_MIN) {
     file = (uint8_t*)wshared_high_alloc((uint64_t)fsz + 1u, 16);
+    if (!file && low_too_big(path, (uint64_t)fsz, "arquivo")) return 0;
     if (!file) file = (uint8_t*)k_malloc_shared((unsigned)fsz + 1u);
   } else if (!file) {
     file = (uint8_t*)k_malloc((unsigned)fsz + 1u);
@@ -1434,6 +1470,10 @@ struct wmod* pe_load(const char* name, int is_exe) {
 #ifdef __i386__
       if (!base && !is_exe && pi.size_image >= (64u << 20)) base = big_slot_take(pi.size_image);
 #endif
+      if (!base && low_too_big(path, pi.size_image, "imagem")) {
+        if (!cached) img_file_free(file, fsz);
+        return 0;
+      }
       if (!base) base = (uint8_t*)wlow_alloc_keep(pi.size_image, 0x10000);
     }
   }

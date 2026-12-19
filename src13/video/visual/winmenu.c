@@ -334,7 +334,8 @@ static void host_open_memaviso(struct wm_win* wins, int* focus, int big) {
       gui_raise_title("Analisador de Mem\xa2ria - Pouca mem\xa2ria") ||
       gui_raise_title("Pouca mem\xa2ria") || ma_rodando())
     return;
-  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe)))
+  if (!desk_find("D:\\SODOS\\MEMAVISO.EXE", exe, (int)sizeof(exe)) &&
+      !desk_find("D:\\MEMAVISO.EXE", exe, (int)sizeof(exe)))
     wm_copy_str(exe, (int)sizeof(exe), "D:\\SODOS\\MEMAVISO.EXE");
   wm_exec(wins, focus, big, exe);
 }

@@ -4,7 +4,14 @@
  *   WGET https://exemplo.com/a.bin D:A.BIN
  *   WGET -O SAIDA.TXT http://exemplo.com/a
  *   WGET -m 1024 https://exemplo.com/grande.bin D:\TEMP\GRANDE.BIN
+ *   WGET -p 4096 http://web.archive.org/web/...id_/... D:\TEMP\A.EXE
  * Segue ate 5 redirecionamentos (URLs de ate 2 KB: as do GitHub Releases).
+ * -p KB baixa por partes de KB (Range com inicio e fim, resposta 206). Uma
+ * parte cortada vale pelo que chegou e o proximo pedido continua dali; um
+ * pedido sem nenhum byte e tentado ate 20 vezes, com espera crescente entre
+ * as tentativas (5 s a 60 s, uns 13 minutos ao todo). Para servidores que cortam a
+ * conexao no meio (o archive.org corta perto de 10 MB e nao responde a um
+ * Range aberto "bytes=N-").
  * O arquivo passa pela memoria (o FS grava arquivos inteiros): ate 512 MB,
  * ou -m MB. Com Content-Length a memoria e reservada de uma vez e o corpo e
  * gravado do proprio buffer, sem copia. */
@@ -20,6 +27,9 @@
 #define BODY_TOP (1536 * 1024 * 1024)
 
 static int BODY_MAX = BODY_DEF; /* -m MB */
+static char g_range[64];       /* "inicio-fim" do pedido atual (-p); vazio = tudo */
+static char g_crange[96];      /* Content-Range da ultima resposta */
+static int g_parcial;          /* -p: um 206 cortado vale pelo que chegou */
 
 static int ci_start(const char* s, const char* p) {
   while (*p) {
@@ -203,6 +213,7 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
   char* buf = 0;
   int len = 0, cap = 0, hdr_end = -1, clen = -1, chunked = 0, done = 0;
   int shown = 0;
+  unsigned t_dado;
   const char* hostport = u->host;
   char hp[160];
 
@@ -214,10 +225,16 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
     snprintf(hp, sizeof(hp), "%s:%d", u->host, u->port);
     hostport = hp;
   }
-  snprintf(req, sizeof(req),
-           "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: SO-Wget/1.0\r\n"
-           "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-           u->path, hostport);
+  {
+    char rh[96];
+    rh[0] = 0;
+    if (g_range[0]) snprintf(rh, sizeof(rh), "Range: bytes=%s\r\n", g_range);
+    snprintf(req, sizeof(req),
+             "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: SO-Wget/1.0\r\n"
+             "Accept: */*\r\nAccept-Encoding: identity\r\n%sConnection: close\r\n\r\n",
+             u->path, hostport, rh);
+  }
+  g_crange[0] = 0;
   printf("conectando em %s:%d ...\n", u->host, u->port);
   if (u->tls) {
     if (tls_connect(u->host, u->port) != 0) {
@@ -237,6 +254,7 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
     c_close(u->tls);
     return -1;
   }
+  t_dado = k_ms();
   while (!done) {
     int n;
     if (cap - len < 4096) {
@@ -266,6 +284,13 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
       cap = nc;
     }
     n = c_recv(u->tls, buf + len, cap - len - 1);
+    /* O k_tcp_recv desiste com 8 s sem dados (-1) ou numa tecla/clique do
+     * WIN (-3). O archive.org leva mais que isso para comecar a responder a
+     * um Range: com a conexao ainda aberta, espera ate 90 s sem dados. */
+    if (n < 0 && !u->tls && k_net_pending() >= 0 && k_ms() - t_dado < 90000u) continue;
+    if (n > 0) t_dado = k_ms();
+    /* -p: o que ja chegou de uma resposta 206 fica; o resto vem no proximo pedido */
+    if (n < 0 && g_parcial && hdr_end >= 0 && *status == 206 && !chunked && len > hdr_end) break;
     if (n < 0) {
       snprintf(err, 160, "falha ao receber");
       c_close(u->tls);
@@ -287,6 +312,7 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
         if (header(buf, hdr_end, "Transfer-Encoding", v, (int)sizeof(v)) && strstr(v, "chunked"))
           chunked = 1;
         header(buf, hdr_end, "Location", location, URL_MAX);
+        header(buf, hdr_end, "Content-Range", g_crange, (int)sizeof(g_crange));
         if (clen > BODY_MAX) {
           snprintf(err, 160, "arquivo de %d bytes passa de %d (use -m MB)", clen, BODY_MAX);
           c_close(u->tls);
@@ -338,6 +364,10 @@ static int fetch(const struct url* u, int* status, char** body, int* blen, char*
         return -1;
       }
     } else if (clen >= 0) {
+      if (body_n < clen && g_parcial && *status == 206 && body_n > 0) {
+        printf("  cortado em %d de %d bytes: o resto vem no proximo pedido\n", body_n, clen);
+        clen = body_n;
+      }
       if (body_n < clen) {
         free(buf);
         snprintf(err, 160, "download cortado (%d de %d)", body_n, clen);
@@ -400,7 +430,138 @@ static void usage(void) {
   printf("  WGET https://exemplo.com/a.bin D:A.BIN\n");
   printf("  WGET -O SAIDA.TXT http://exemplo.com/a\n");
   printf("  WGET -m 1024 https://exemplo.com/grande.bin D:\\TEMP\\G.BIN\n");
+  printf("  WGET -p 4096 http://exemplo.com/grande.bin D:\\TEMP\\G.BIN\n");
   printf("HTTP e HTTPS. Ate 512 MB (ou -m MB, ate 1536). Ate 5 redirecionamentos.\n");
+  printf("-p KB: por partes de KB, cada uma tentada ate 20 vezes.\n");
+}
+
+/* Pedido com os redirecionamentos. *u passa a ser a URL final (as partes
+ * seguintes vao direto). 0 = ok; status e corpo da resposta final. */
+static int get_url(struct url* u, int* status, char** body, int* blen, char* err) {
+  char location[URL_MAX];
+  int hop;
+  for (hop = 0; hop < 5; hop++) {
+    char shown[URL_MAX];
+    struct url next;
+    url_text(u, shown, URL_MAX);
+    printf("GET %s%s%s\n", shown, g_range[0] ? "  bytes=" : "", g_range);
+    err[0] = 0;
+    if (fetch(u, status, body, blen, location, err) != 0) {
+      if (!err[0]) snprintf(err, 160, "falhou");
+      return -1;
+    }
+    if (*status >= 300 && *status < 400 && location[0]) {
+      printf("HTTP %d -> %s\n", *status, location);
+      if (url_join(u, location, &next) != 0) {
+        snprintf(err, 160, "redirecionamento invalido");
+        return -1;
+      }
+      *u = next;
+      continue;
+    }
+    return 0;
+  }
+  snprintf(err, 160, "redirecionamentos demais");
+  return -1;
+}
+
+static void espera_ms(unsigned ms) {
+  unsigned t = k_ms();
+  while (k_ms() - t < ms) k_yield();
+}
+
+/* "bytes A-B/T" -> A e T (T = -1 se "*"). 0 = ok. */
+static int crange_parse(const char* s, long long* a, long long* t) {
+  const char* p = s;
+  while (*p && !isdigit((unsigned char)*p)) p++;
+  if (!*p) return -1;
+  *a = 0;
+  while (isdigit((unsigned char)*p)) *a = *a * 10 + (*p++ - '0');
+  p = strchr(p, '/');
+  if (!p) return -1;
+  p++;
+  if (*p == '*') {
+    *t = -1;
+    return 0;
+  }
+  *t = 0;
+  while (isdigit((unsigned char)*p)) *t = *t * 10 + (*p++ - '0');
+  return 0;
+}
+
+/* -p: baixa por partes para *out (malloc). 0 = ok. */
+static int por_partes(struct url* u, int part, char** out, int* out_len) {
+  char err[160];
+  char* all = 0;
+  long long total = -1, off = 0;
+  g_parcial = 1;
+  while (total < 0 || off < total) {
+    long long end = off + part - 1;
+    int tries, ok = 0;
+    if (total > 0 && end >= total) end = total - 1;
+    snprintf(g_range, sizeof(g_range), "%d-%d", (int)off, (int)end);
+    for (tries = 0; tries < 20 && !ok; tries++) {
+      char* body = 0;
+      int blen = 0, status = 0;
+      long long a = 0, t = -1;
+      if (tries) {
+        /* espera crescente (5 s, 10 s... ate 60 s): o archive.org recusa a
+         * conexao por alguns minutos a quem pede rapido demais */
+        int s = tries * 5 > 60 ? 60 : tries * 5;
+        printf("  tentando a parte de novo em %d s (%d/19)\n", s, tries);
+        espera_ms((unsigned)s * 1000u);
+      }
+      if (get_url(u, &status, &body, &blen, err) != 0) {
+        printf("  %s\n", err);
+        continue;
+      }
+      if (status == 200 && off == 0) { /* servidor sem Range: veio tudo */
+        all = body;
+        total = off = blen;
+        ok = 1;
+        break;
+      }
+      if (status != 206 || crange_parse(g_crange, &a, &t) != 0 || a != off || blen <= 0) {
+        printf("  resposta inesperada: HTTP %d, Content-Range \"%s\", %d bytes\n", status, g_crange, blen);
+        free(body);
+        continue;
+      }
+      if (total < 0) {
+        if (t <= 0) {
+          printf("  o servidor nao diz o tamanho total\n");
+          free(body);
+          return -1;
+        }
+        if (t > BODY_MAX) {
+          printf("  arquivo de %d MB passa de %d MB (use -m MB)\n", (int)(t >> 20), BODY_MAX >> 20);
+          free(body);
+          return -1;
+        }
+        total = t;
+        all = (char*)malloc((size_t)total + 1);
+        if (!all) {
+          printf("  sem memoria para %d bytes\n", (int)total);
+          free(body);
+          return -1;
+        }
+      }
+      if (off + blen > total) blen = (int)(total - off);
+      memcpy(all + off, body, (size_t)blen);
+      off += blen;
+      free(body);
+      printf("  %d KB de %d KB (%d%%)\n", (int)(off >> 10), (int)(total >> 10), (int)(off * 100 / total));
+      ok = 1;
+    }
+    if (!ok) {
+      printf("a parte %s falhou 20 vezes\n", g_range);
+      free(all);
+      return -1;
+    }
+  }
+  g_range[0] = 0;
+  *out = all;
+  *out_len = (int)total;
+  return 0;
 }
 
 int main(int argc, char** argv) {
@@ -409,16 +570,21 @@ int main(int argc, char** argv) {
   struct url u;
   char final_name[16];
   char err[160];
-  char location[URL_MAX];
   char* body = 0;
-  int blen = 0, status = 0, hop;
+  int blen = 0, status = 0, part_kb = 0;
   unsigned t0;
 
-  if (argc >= 3 && argv[1][0] == '-' && argv[1][1] == 'm' && argv[1][2] == 0) {
-    long long mb = atoi(argv[2]);
-    if (mb < 1) mb = 1;
-    if (mb * 1024 * 1024 > BODY_TOP) mb = BODY_TOP / (1024 * 1024);
-    BODY_MAX = (int)(mb * 1024 * 1024);
+  while (argc >= 3 && argv[1][0] == '-' && (argv[1][1] == 'm' || argv[1][1] == 'p') && argv[1][2] == 0) {
+    if (argv[1][1] == 'm') {
+      long long mb = atoi(argv[2]);
+      if (mb < 1) mb = 1;
+      if (mb * 1024 * 1024 > BODY_TOP) mb = BODY_TOP / (1024 * 1024);
+      BODY_MAX = (int)(mb * 1024 * 1024);
+    } else {
+      part_kb = atoi(argv[2]);
+      if (part_kb < 64) part_kb = 64;
+      if (part_kb > 65536) part_kb = 65536;
+    }
     argv += 2;
     argc -= 2;
   }
@@ -446,30 +612,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   t0 = k_ms();
-  for (hop = 0; hop < 5; hop++) {
-    char shown[URL_MAX];
-    struct url next;
-    url_text(&u, shown, URL_MAX);
-    printf("GET %s\n", shown);
-    err[0] = 0;
-    if (fetch(&u, &status, &body, &blen, location, err) != 0) {
-      printf("%s\n", err[0] ? err : "falhou");
-      return 1;
-    }
-    if (status >= 300 && status < 400 && location[0]) {
-      printf("HTTP %d -> %s\n", status, location);
-      if (url_join(&u, location, &next) != 0) {
-        printf("redirecionamento invalido\n");
-        return 1;
-      }
-      u = next;
-      continue;
-    }
-    break;
-  }
-  if (hop == 5) {
-    printf("redirecionamentos demais\n");
-    free(body);
+  if (part_kb > 0) {
+    if (por_partes(&u, part_kb * 1024, &body, &blen) != 0) return 1;
+    status = 200;
+  } else if (get_url(&u, &status, &body, &blen, err) != 0) {
+    printf("%s\n", err);
     return 1;
   }
   if (status != 200) {

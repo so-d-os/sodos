@@ -14,6 +14,10 @@
 #           EXPLORER, TASKMGR, NOTEPAD, TEMAS, WINMENU, WINTAB...; lista em
 #           WIN.LST) e o "make install-gerados" (os .ICN dos temas e as
 #           miniaturas). O nucleo do WIN (video/visual.c) esta no KERNEL.
+#   PAK     o pacote de boot: make sodos.pak (compila o FAT32.DLL e o
+#           DISKSYNC.EXE se mudaram e junta com o tools/mkpak; a lista e o
+#           PAK_FILES do src13/Makefile). O kernel poe esses arquivos no Z:
+#           a cada boot (kernel/bootpak.c).
 # So compila: nao instala nada no BOOT nem em D:\SODOS.
 S=/d/SOURCE/SODOS/src13
 JOB=/z/SBUILD.JOB
@@ -21,7 +25,7 @@ JOB=/z/SBUILD.JOB
 LOG=/tmp/sbuild.log
 
 if [ "$1" != --roda ]; then
-  [ $# -gt 0 ] || { echo "uso: COMPILA.SH KERNEL|WINE|APPS|WIN ..."; exit 1; }
+  [ $# -gt 0 ] || { echo "uso: COMPILA.SH KERNEL|WINE|APPS|WIN|PAK ..."; exit 1; }
   setsid sh "$0" --roda "$@" </dev/null >/dev/null 2>&1 &
   echo "compilacao pedida: $*"
   exit 0
@@ -84,6 +88,15 @@ for c in "$@"; do
         echo "make install-gerados (.ICN dos temas, miniaturas)" >> "$LOG"
         make -C "$S" install-gerados >> "$LOG" 2>&1
         rc=$?
+      fi
+      ;;
+    PAK)
+      make -C "$S" sodos.pak >> "$LOG" 2>&1
+      rc=$?
+      # um pak sem o cabecalho nao serve para o boot
+      if [ $rc = 0 ] && [ "$(head -c 8 "$S/sodos.pak" 2>/dev/null)" != SODOSPAK ]; then
+        echo "sodos.pak sem o cabecalho SODOSPAK" >> "$LOG"
+        rc=98
       fi
       ;;
     *)

@@ -14,7 +14,7 @@
  *   cc -I D:\SOURCE\SODOS\src13\c_compiler\include\ -L D:\ -o SBUILDER.EXE SBUILDER.C TELA.C
  * Uso: SBUILDER          tela (F1 ajuda, F4 religa o vigia, F10 sai)
  *      SBUILDER -l       imprime o estado e sai (WIN, saida desviada, scripts)
- *      SBUILDER -c KERNEL WINE APPS WIN   pede a compilacao (o mesmo do F2)
+ *      SBUILDER -c KERNEL WINE APPS WIN PAK   pede a compilacao (o mesmo do F2)
  *      SBUILDER -d       mostra o que o deploy (F3) atualizaria */
 #include "SB.H"
 
@@ -241,14 +241,16 @@ struct pedido {
 };
 static struct pedido job;
 
-#define N_COMP 4
+#define N_COMP 5
 #define C_WIN 3
-static const char* const comp_nome[N_COMP] = { "KERNEL", "WINE", "APPS", "WIN" };
+#define C_PAK 4
+static const char* const comp_nome[N_COMP] = { "KERNEL", "WINE", "APPS", "WIN", "PAK" };
 static const char* const comp_desc[N_COMP] = {
   "kernel_multiboot.elf",
   "WINE.DLL (programas do Windows)",
   "c_compiler: LIBC, drivers e programas do SODOS",
   "visual: programas do WIN, temas, papeis de parede e fontes",
+  "sodos.pak: pacote de boot (FAT32.DLL e DISKSYNC.EXE do Z:)",
 };
 static int comp_marca[N_COMP];
 
@@ -917,7 +919,7 @@ static void deploy_tela(void) {
     } else if (k == K_ESC || k == K_EOF || k == K_F(10)) {
       return;
     } else if (k == K_ENTER) {
-      char res[600];
+      char res[1000];
       int o = 0;
       if (!n) {
         nota = "Nada marcado. So da para marcar o que precisa atualizar.";
@@ -929,7 +931,7 @@ static void deploy_tela(void) {
         if (comps[0]) strcat(comps, " ");
         strcat(comps, comp_nome[i]);
       }
-      sprintf(b, "Instalar: %s\nOs arquivos de hoje vao para D:\\BACKUP\\SBUILD\\<data-hora>.\nKERNEL so passa a valer no proximo reboot.%s", comps,
+      sprintf(b, "Instalar: %s\nOs arquivos de hoje vao para D:\\BACKUP\\SBUILD\\<data-hora>.\nKERNEL e PAK so passam a valer no proximo reboot.%s", comps,
               marca[C_WIN] ? "\nWIN: o TEMA.CFG (tema escolhido) nao e tocado." : "");
       if (!pergunta(" Deploy: confirmar ", b)) continue;
       sprintf(id, "%u", k_ms());
@@ -974,9 +976,10 @@ static void ajuda(void) {
         "O andamento so aparece no KBUILD.BAT (kernel), que grava a etapa\n"
         "em Z:\\SBUILD.DOS.\n"
         "\n"
-        "F2 escolhe o que compilar (KERNEL, WINE, APPS, WIN) e inicia\n"
+        "F2 escolhe o que compilar (KERNEL, WINE, APPS, WIN, PAK) e inicia\n"
         "na VM. WIN = programas do visual, temas e icones; o nucleo do\n"
-        "WIN esta no KERNEL (W no F2 marca os dois).\n"
+        "WIN esta no KERNEL (W no F2 marca os dois). PAK = sodos.pak,\n"
+        "o pacote de boot (vai para D:\\BOOT\\SODOS.PAK no F3).\n"
         "F3 instala o que foi compilado: mostra o que precisa atualizar,\n"
         "faz backup do que esta instalado e troca pelos novos. No WIN\n"
         "instala tambem temas novos e reaplica o tema em uso.\n"
@@ -1071,7 +1074,7 @@ int main(int argc, char** argv) {
       for (k = 0; k < N_COMP; k++)
         if (igual_nc(argv[i], comp_nome[k])) break;
       if (k == N_COMP) {
-        printf("SBUILDER: componente desconhecido: %s (use KERNEL, WINE, APPS, WIN)\n", argv[i]);
+        printf("SBUILDER: componente desconhecido: %s (use KERNEL, WINE, APPS, WIN, PAK)\n", argv[i]);
         return 1;
       }
       if (comps[0]) strcat(comps, " ");

@@ -22,6 +22,9 @@
 #             fontes do WIN (fonts/ship -> D:\SODOS\FONTS).
 #           Instala tambem o que ainda nao esta no disco (um tema novo). A
 #           escolha do usuario (D:\SODOS\TEMA.CFG) nunca e tocada.
+#   PAK     src13/sodos.pak -> D:\BOOT\SODOS.PAK, o pacote que o GRUB carrega
+#           junto com o kernel (vale no reboot). So instala um arquivo com o
+#           cabecalho SODOSPAK.
 #
 # "Precisa atualizar" = o compilado e diferente do instalado E mais novo que
 # ele. Se o instalado e mais novo (feito por outro caminho), nao troca.
@@ -40,7 +43,7 @@ LOG=/tmp/sbdeploy.log
 BS='\'
 
 if [ "$1" != --roda ]; then
-  case "$1" in --ve | --faz) ;; *) echo "uso: DEPLOY.SH --ve ID | --faz ID KERNEL|WINE|APPS|WIN ..."; exit 1 ;; esac
+  case "$1" in --ve | --faz) ;; *) echo "uso: DEPLOY.SH --ve ID | --faz ID KERNEL|WINE|APPS|WIN|PAK ..."; exit 1 ;; esac
   if [ -n "$SB_FRENTE" ]; then exec sh "$0" --roda "$@"; fi
   setsid sh "$0" --roda "$@" </dev/null >/dev/null 2>&1 &
   echo "deploy: $*"
@@ -145,6 +148,8 @@ KSRC=$FONTE/kernel_multiboot.elf
 KDST=$RAIZ/BOOT/KERNEL.ELF
 WSRC=$FONTE/wine/build/WINE.DLL
 WDST=$RAIZ/SODOS/DRV/WINE.DLL
+PSRC=$FONTE/sodos.pak
+PDST=$RAIZ/BOOT/SODOS.PAK
 
 confere() {
   kn=$(build_de "$KSRC"); ko=$(build_de "$KDST")
@@ -184,17 +189,25 @@ confere() {
   elif [ "$WMAIS" -gt 0 ]; then CN="2 $WMAIS arquivo(s) instalado(s) mais novo(s) que o do fonte; o resto em dia"
   else CN="0 programas, temas, papeis de parede e fontes do WIN em dia"
   fi
+  case $(compara "$PSRC" "$PDST") in
+    1) CP="1 sodos.pak compilado ($(wc -c < "$PSRC") bytes) e diferente do SODOS.PAK do BOOT" ;;
+    3) CP="1 sodos.pak compilado; o BOOT ainda nao tem o SODOS.PAK" ;;
+    0) CP="0 o SODOS.PAK do BOOT e igual ao compilado" ;;
+    2) CP="2 o SODOS.PAK do BOOT e mais novo que o compilado" ;;
+    *) CP="-1 nao compilado (falta o sodos.pak)" ;;
+  esac
 }
 
-RK=""; RW=""; RA=""; RN=""; BKW=""
+RK=""; RW=""; RA=""; RN=""; RP=""; BKW=""
 grava() {   # estado
   {
     printf 'SBDEP 1\r\nid=%s\r\nestado=%s\r\nbackup=%s\r\n' "$ID" "$1" "$BKW"
-    printf 'c.KERNEL=%s\r\nc.WINE=%s\r\nc.APPS=%s\r\nc.WIN=%s\r\n' "$CK" "$CW" "$CA" "$CN"
+    printf 'c.KERNEL=%s\r\nc.WINE=%s\r\nc.APPS=%s\r\nc.WIN=%s\r\nc.PAK=%s\r\n' "$CK" "$CW" "$CA" "$CN" "$CP"
     [ -n "$RK" ] && printf 'r.KERNEL=%s\r\n' "$RK"
     [ -n "$RW" ] && printf 'r.WINE=%s\r\n' "$RW"
     [ -n "$RA" ] && printf 'r.APPS=%s\r\n' "$RA"
     [ -n "$RN" ] && printf 'r.WIN=%s\r\n' "$RN"
+    [ -n "$RP" ] && printf 'r.PAK=%s\r\n' "$RP"
     printf 'FIM\r\n'
   } > "$DEP"
 }
@@ -299,6 +312,17 @@ for c in "$@"; do
           fi ;;
         *) RN="0 nada a fazer (${CN#* })" ;;
       esac ;;
+    PAK)
+      case "$CP" in
+        1*)
+          # so um pacote de verdade vai para o BOOT: o kernel monta o Z: com ele
+          if [ "$(head -c 8 "$PSRC")" != SODOSPAK ]; then
+            RP="1 o sodos.pak nao tem o cabecalho SODOSPAK: nao instalado"
+          elif troca "$PSRC" "$PDST"; then RP="0 SODOS.PAK trocado no BOOT; vale no reboot"
+          else RP="1 falhou; o SODOS.PAK anterior continua no BOOT"
+          fi ;;
+        *) RP="0 nada a fazer (${CP#* })" ;;
+      esac ;;
   esac
   grava copiando
 done
@@ -308,7 +332,8 @@ done
   printf 'Componentes pedidos: %s\r\n\r\n' "$*"
   printf 'Aqui estao os arquivos que foram substituidos, na mesma arvore de pastas\r\n'
   printf 'do D:. Para desfazer tudo: RESTAURA.BAT (nesta pasta). Kernel: vale no\r\n'
-  printf 'reboot; se o sistema nao subir, copie BOOT%sKERNEL.ELF daqui para D:%sBOOT.\r\n\r\n' "$BS" "$BS"
+  printf 'reboot; se o sistema nao subir, copie BOOT%sKERNEL.ELF daqui para D:%sBOOT.\r\n' "$BS" "$BS"
+  printf 'O mesmo vale para o BOOT%sSODOS.PAK (pacote de boot).\r\n\r\n' "$BS"
   sed 's/$/\r/' "$LOG"
 } > "$BK/LEIA.TXT"
 confere        # depois da troca: o que ainda falta
